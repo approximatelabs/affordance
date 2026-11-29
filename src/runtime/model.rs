@@ -1762,7 +1762,32 @@ pub struct Chat {
     pub window: Window,
     /// What happens after a call fails (the binding's `retry`).
     pub retry: RetryPolicy,
+    /// The request field a chat completions call sends its output limit in (`max_tokens_field`).
+    pub limit_field: LimitField,
     established: Established,
+}
+
+/// The request field a chat completions call (`Api::Chat`) sends its output limit in. OpenAI's
+/// newer models take only `max_completion_tokens`; many OpenAI-compatible servers know only
+/// `max_tokens`, and a server that does not know a field ignores it (the reply then has no limit),
+/// so the binding names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LimitField {
+    /// `max_tokens`, which OpenAI-compatible servers take (vLLM, SGLang, llama.cpp, Ollama).
+    #[default]
+    MaxTokens,
+    /// `max_completion_tokens`, which OpenAI's chat completions take for every model.
+    MaxCompletionTokens,
+}
+
+impl LimitField {
+    /// The field's name on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            LimitField::MaxTokens => "max_tokens",
+            LimitField::MaxCompletionTokens => "max_completion_tokens",
+        }
+    }
 }
 
 /// A hosted binding's provider protocol.
@@ -1797,6 +1822,7 @@ impl Chat {
             api: Api::Chat,
             window: Window::Server,
             retry: RetryPolicy::default(),
+            limit_field: LimitField::default(),
             established: Established::new(),
         }
     }
@@ -2015,10 +2041,10 @@ impl Chat {
             Api::Responses { strict_tools } => hosted::responses_messages(&doc, &self.model, *strict_tools)?,
         };
         body["model"] = json!(self.model);
-        let limit = if matches!(self.api, Api::Responses { .. }) {
-            "max_output_tokens"
-        } else {
-            "max_tokens"
+        let limit = match self.api {
+            Api::Responses { .. } => "max_output_tokens",
+            Api::Chat => self.limit_field.name(),
+            Api::Anthropic { .. } => "max_tokens",
         };
         body[limit] = json!(req.max_new);
         merge(&mut body, &self.provider_options);
@@ -2042,11 +2068,14 @@ impl Chat {
                 fields.remove("tool_choice");
             }
         }
-        if body.get("n").is_some_and(|n| n != &json!(1))
-            || body["stream"] == true
-            || body.get("max_completion_tokens").is_some()
-        {
-            return Err(ModelError::fatal("chat: use one non-streaming choice and max_tokens"));
+        // One limit, in the binding's field: an app's sampling cannot add the other.
+        let other = ["max_tokens", "max_completion_tokens"]
+            .into_iter()
+            .find(|f| *f != limit && body.get(*f).is_some());
+        if body.get("n").is_some_and(|n| n != &json!(1)) || body["stream"] == true || other.is_some() {
+            return Err(ModelError::fatal(format!(
+                "chat: use one non-streaming choice, with the output limit in {limit}"
+            )));
         }
         body[limit]
             .as_u64()

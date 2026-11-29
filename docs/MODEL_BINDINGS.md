@@ -159,6 +159,25 @@ error, not retried.
 Base URLs cannot contain credentials, queries or fragments. Paths such as `/api/v1` are valid.
 Do not include the final `/generate`, `/v1/completions` or `/chat/completions` suffix.
 
+## The output limit on chat completions
+
+A `chat` binding sends each call's output limit (`max_new`) as `max_tokens`, the field that
+OpenAI-compatible servers such as vLLM, SGLang, llama.cpp and Ollama read. OpenAI's own chat
+completions take `max_completion_tokens`, and its newer models refuse `max_tokens` with an
+error. For those, name the field:
+
+```yaml
+model:
+  kind: chat
+  url: https://api.openai.com/v1
+  model: gpt-6.2-sol
+  max_tokens_field: max_completion_tokens
+```
+
+The default stays `max_tokens` because a server ignores a field it does not know, and a request
+whose limit is ignored has no limit at all. Neither field can be set in `sampling` or
+`provider_options`: the limit is the call's own.
+
 ## Describing tools without allowing calls
 
 `ModelContext callable={false}` (or `TurnStrategy callable={false}`) retains tool definitions

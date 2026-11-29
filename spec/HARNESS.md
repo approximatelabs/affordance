@@ -338,6 +338,7 @@ before inference. Each binding config is an object with these fields:
 | `model` | Chat | Required nonempty provider model selector. |
 | `headers` | Chat | Optional object of non-secret string values. HTTP token names, valid header values, case-insensitive uniqueness; Authorization and Content-Type are client-owned. |
 | `stream` | Chat | Only false is supported; omitted means false. |
+| `max_tokens_field` | Chat | The request field the output limit is sent in: `max_tokens` (default) or `max_completion_tokens` (OpenAI's chat completions, which newer OpenAI models require). |
 | `model`, `headers`, `stream` | Anthropic | As for chat; `url` defaults to `https://api.anthropic.com`; `x-api-key` and `anthropic-version` are also client-owned headers. |
 | `model`, `headers`, `stream` | Responses | As for chat; `url` defaults to `https://api.openai.com/v1`; bearer auth. |
 | `stall_s` | Chat, Anthropic, Responses | The longest a streamed reply may go without data, in seconds; the call then fails as `interrupted`. Unset: only `request_timeout_s` bounds it. |

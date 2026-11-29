@@ -454,7 +454,14 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
     let specific: &[&str] = match kind {
         "sglang" => &["ranks", "stream", "stall_s", "sessions"],
         "completions" => &["name", "ranks", "stream", "stall_s"],
-        "chat" => &["model", "headers", "key_header", "stream", "stall_s"],
+        "chat" => &[
+            "model",
+            "headers",
+            "key_header",
+            "stream",
+            "stall_s",
+            "max_tokens_field",
+        ],
         "anthropic" => &["model", "headers", "key_header", "stream", "stall_s", "cache_ttl"],
         "responses" => &["model", "headers", "key_header", "stream", "stall_s", "strict_tools"],
         _ => {
@@ -668,6 +675,11 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
             if m.get("key_header").is_some() {
                 c.key_header = Some(string("key_header")?.into())
             }
+            c.limit_field = match m.get("max_tokens_field").map(|v| v.as_str()) {
+                None | Some(Some("max_tokens")) => super::model::LimitField::MaxTokens,
+                Some(Some("max_completion_tokens")) => super::model::LimitField::MaxCompletionTokens,
+                _ => return Err("model.max_tokens_field must be max_tokens or max_completion_tokens".into()),
+            };
             c.sampling = sampling;
             c.provider_options = options;
             if let Some(headers) = m.get("headers") {
