@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `max_tokens_field: max_completion_tokens` on a `chat` binding sends the output limit in the
+  field OpenAI's chat completions require for its newer models. The default stays `max_tokens`.
+
 ## 0.2.0 (beta)
 
 A run is now controlled the way a browser's embedder controls a page, and its files are laid out

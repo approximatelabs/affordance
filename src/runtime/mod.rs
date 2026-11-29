@@ -26,7 +26,8 @@ pub use host::{
     Control, Delivery, Ended, InstanceReport, InstanceSpec, Observed, Observer, Report, Runtime, RuntimeConfig,
 };
 pub use model::{
-    Api, Chat, Completions, Credentials, Delta, FnModel, GenReply, GenRequest, Model, Sessions, Sglang, Window,
+    Api, Chat, Completions, Credentials, Delta, FnModel, GenReply, GenRequest, LimitField, Model, Sessions, Sglang,
+    Window,
 };
 
 mod checkpoint;

@@ -576,3 +576,103 @@ fn a_command_resent_after_a_crash_carries_the_same_client_and_call() {
         "the re-sent call is recognisable"
     );
 }
+
+/// A stand-in for OpenAI's chat completions with its newer models: a request with `max_tokens` is
+/// refused with OpenAI's own 400, one with `max_completion_tokens` is answered with `answer`. It
+/// keeps every request body it receives.
+fn openai_like(answer: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let (kept, answer) = (seen.clone(), answer.to_string());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut length, mut line) = (0, String::new());
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let (status, reply) = if request.get("max_tokens").is_some() {
+                (
+                    400,
+                    json!({"error": {"message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.", "type": "invalid_request_error", "param": "max_tokens", "code": "unsupported_parameter"}}),
+                )
+            } else {
+                (
+                    200,
+                    json!({"id": "c", "object": "chat.completion", "model": "gpt-test", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": answer}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+                )
+            };
+            kept.lock().unwrap().push(request);
+            let text = reply.to_string();
+            let _ = write!(
+                &stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+/// "My agent runs on an OpenAI model that takes only max_completion_tokens." Against a server that
+/// refuses `max_tokens`, the default chat binding fails with the server's own reason, and
+/// `max_tokens_field: max_completion_tokens` sends the run's limit in that field instead.
+#[test]
+fn a_chat_binding_can_send_its_output_limit_as_max_completion_tokens() {
+    let dir = temp("max-completion");
+    stdout(&affordance(&dir, &["init", "agent"]));
+    let app = dir.join("agent");
+    let (url, seen) = openai_like("Done.");
+    let url_set = format!("model.url={url}");
+    let refused = affordance(&app, &["run", "--set", &url_set, "--set", "model.retry.for_s=0"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(
+        said.contains("max_completion_tokens"),
+        "the server's reason is shown: {said}"
+    );
+
+    let out = affordance(
+        &app,
+        &[
+            "run",
+            "--fresh",
+            "--set",
+            &url_set,
+            "--set",
+            "model.max_tokens_field=max_completion_tokens",
+        ],
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", stderr(&out)));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(report["per_instance"][0]["stopped"]["answer"], "Done.", "{report}");
+    let last = seen.lock().unwrap().last().cloned().unwrap();
+    assert!(last.get("max_tokens").is_none(), "{last}");
+    assert!(last["max_completion_tokens"].as_u64().is_some_and(|n| n > 0), "{last}");
+
+    // Any other value is a configuration error, before a request is sent.
+    let bad = affordance(
+        &app,
+        &[
+            "run",
+            "--fresh",
+            "--set",
+            &url_set,
+            "--set",
+            "model.max_tokens_field=limit",
+        ],
+    );
+    assert!(
+        stderr(&bad).contains("max_tokens_field must be max_tokens or max_completion_tokens"),
+        "{}",
+        stderr(&bad)
+    );
+}
