@@ -23,6 +23,7 @@ the generation prompt ends inside an open thinking block. The parsers live in `s
 | `mistral_args` | Ministral 3, Mistral Small 3.2 / 4, Medium 3.5, Magistral | `[TOOL_CALLS]x[CALL_ID]id[ARGS]{json}` | `[THINK]…[/THINK]` |
 | `harmony` | gpt-oss | `<|start|>assistant to=functions.x<|channel|>commentary json<|message|>{json}` | `analysis` channel |
 | `atem` | Muse Glimmer | `<|start|>assistant to=x<|message|><atem:function_calls>…` | `to=self` messages |
+| `lumine` | Lumine 2 | one action, `<|action_start|>dx dy wheel<|action_sep|> W Shift<|action_sep|>…<|action_end|>`, calling the render's one action with `{dx, dy, wheel, keys}` (`keys`: the keys held in each chunk) | `<|thought_start|>…<|thought_end|>` |
 | none | DeepSeek LLM, Llama 2, Llama 3, Qwen2 (no tools); GLM-4 classic (`glm-4-9b-chat`, GLM-4-0414, GLM-Z1-0414: the model's call format is not confirmed from the references) | | |
 
 A model bound by name whose format has no way to write a tool call gets the syntax `text`: its
@@ -65,7 +66,10 @@ arguments. `tests/any_model.rs` checks each of those models through the app.
 1. Write the view (`views/<family>/…`) and add it to `views/index.json` (conformance as usual).
 2. Add its row to `views/reply_protocols.json`: `syntax` (an existing one, or `null` with a
    `reason`), `stop` (the token strings that end a reply), `in_think` (does the default generation
-   prompt end inside an open thinking block?).
+   prompt end inside an open thinking block?). A model trained on its own replies with no tool
+   list (Lumine 2) also sets `"keep_replies": true`, so a past reply stays the tokens it
+   generated, and `"tools": false`, so the template writes no tool list. A converted view's row
+   overrides what `tools/measure_agents.py` measured from its template.
 3. If the format is new, add a `Syntax` variant (`src/reply.rs`, name in `Syntax::NAMES` /
    `Syntax::parse`) and its parser in `src/reply_formats.rs` returning `Parts`.
 4. Run `cargo test --release --test suite reply_coverage::`. It fails for a view without a row, and it

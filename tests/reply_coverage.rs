@@ -237,10 +237,18 @@ fn every_chat_view_has_a_reply_protocol_and_every_parser_reads_back_its_view() {
     }
     eprintln!("{}", report.join("\n"));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // Every row belongs to a view that exists (no stale rows).
+    // Every row belongs to a view that exists (no stale rows). A converted view may have one: it
+    // takes the place of what was measured from its template (Lumine 2 writes its own actions).
+    let views: std::collections::BTreeSet<String> = index
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| !k.starts_with('_'))
+        .map(|(_, e)| format!("{}::{}", e["view"].as_str().unwrap(), e["entry"].as_str().unwrap()))
+        .collect();
     for key in protocols.as_object().unwrap().keys().filter(|k| !k.starts_with('_')) {
         assert!(
-            seen.contains_key(key),
+            views.contains(key),
             "views/reply_protocols.json row {key} matches no entry in views/index.json"
         );
     }
