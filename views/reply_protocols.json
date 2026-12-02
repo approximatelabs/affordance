@@ -48,5 +48,6 @@
   "qwen/qwen35.tsx::Qwen36": {"syntax": "xml", "stop": ["<|im_end|>", "<|endoftext|>"], "in_think": true},
   "qwen/qwen35.tsx::Qwen38": {"syntax": "xml", "stop": ["<|im_end|>", "<|endoftext|>"], "in_think": true},
   "qwen/qwen3_2507.tsx::Qwen3Instruct2507": {"syntax": "hermes", "stop": ["<|im_end|>", "<|endoftext|>"], "in_think": false},
-  "qwen/qwen3_coder.tsx::Qwen3Coder": {"syntax": "xml", "stop": ["<|im_end|>", "<|endoftext|>"], "in_think": false}
+  "qwen/qwen3_coder.tsx::Qwen3Coder": {"syntax": "xml", "stop": ["<|im_end|>", "<|endoftext|>"], "in_think": false},
+  "third_party/lumineresearch/Lumine2.tsx::Main": {"syntax": "lumine", "stop": ["<|im_end|>"], "in_think": false, "tools": false, "keep_replies": true, "reason": "Lumine 2 writes its own thought and action tokens, not the template's tool calls; it was trained on its past replies as it wrote them, with no tool list"}
 }

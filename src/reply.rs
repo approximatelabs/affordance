@@ -56,11 +56,14 @@ pub enum Syntax {
     /// A reply that is text and nothing else, with its thinking split off: for a model whose
     /// format has no way to write a tool call.
     Text,
+    /// Lumine 2: an optional thought, then one action (mouse and keys), which calls the render's
+    /// one action.
+    Lumine,
 }
 
 impl Syntax {
     /// Every syntax's name, as a template app's protocol span gives it.
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 18] = [
         "hermes",
         "xml",
         "glm",
@@ -78,6 +81,7 @@ impl Syntax {
         "choice",
         "pattern",
         "text",
+        "lumine",
     ];
 
     /// Types text arguments by the action's schema (XML-style values).
@@ -108,6 +112,7 @@ impl Syntax {
             "choice" => Ok(Syntax::Choice),
             "pattern" => Ok(Syntax::Pattern),
             "text" => Ok(Syntax::Text),
+            "lumine" => Ok(Syntax::Lumine),
             other => Err(format!(
                 "unknown reply syntax {other:?} (one of {})",
                 Syntax::NAMES.join(", ")
@@ -436,6 +441,13 @@ pub fn parse_reply(text: &str, syntax: Syntax, actions: &ActionSet, in_think: bo
         Syntax::Harmony => f::harmony(text),
         Syntax::Atem => f::atem(text),
         Syntax::Chat => f::chat(text),
+        Syntax::Lumine => {
+            let only = match actions.actions.as_slice() {
+                [one] => Some(one.name.as_str()),
+                _ => None,
+            };
+            f::lumine(text, only)
+        }
         Syntax::Pattern => match &actions.pattern {
             Some(pattern) => pattern.read(text, in_think),
             None => f::Parts {

@@ -54,6 +54,7 @@ mod js_differential;
 mod js_semantics;
 mod lifecycle;
 mod lint;
+mod lumine;
 mod machine_stdin;
 mod mcp;
 mod media_layout;

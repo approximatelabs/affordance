@@ -494,6 +494,11 @@
   "license_link": "LICENSE",
   "revision": "05b80faf5553"
  },
+ "LumineResearch/Lumine2": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "64536d015fde"
+ },
  "MemTensor/MemT-1.0-Nano": {
   "license": "apache-2.0",
   "license_link": null,

@@ -6,6 +6,10 @@
 
 - `max_tokens_field: max_completion_tokens` on a `chat` binding sends the output limit in the
   field OpenAI's chat completions require for its newer models. The default stays `max_tokens`.
+- Lumine 2 (`"template": "LumineResearch/Lumine2"`), a game-playing model on Qwen3.5-9B. Its
+  reply (an optional thought, then one mouse-and-keys action) calls the app's one action with
+  `{dx, dy, wheel, keys}`. Its past replies stay the tokens it generated, and its prompt has no
+  tool list, as in its training.
 
 ## 0.2.0 (beta)
 

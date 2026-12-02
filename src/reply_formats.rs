@@ -13,6 +13,7 @@
 //! | `MistralArgs` | Ministral 3, Small 3.2/4, Medium 3.5, Magistral | `[THINK]..[/THINK]` then `[TOOL_CALLS]x[CALL_ID]id[ARGS]{..}` repeated |
 //! | `Harmony` | gpt-oss | `<\|channel\|>analysis<\|message\|>..<\|end\|><\|start\|>assistant to=functions.x<\|channel\|>commentary json<\|message\|>{..}` |
 //! | `Atem` | Muse Glimmer | messages `<\|start\|>assistant to=x<\|message\|><atem:function_calls>..</atem:function_calls><\|eom\|>` |
+//! | `Lumine` | Lumine 2 | `<\|thought_start\|>..<\|thought_end\|>` then `<\|action_start\|>dx dy wheel<\|action_sep\|> W Shift<\|action_sep\|>..<\|action_end\|>` |
 use crate::reply::Call;
 use serde_json::{Value as J, json};
 
@@ -825,3 +826,49 @@ pub fn atem(text: &str) -> Parts {
 #[cfg(test)]
 #[path = "reply_formats_tests.rs"]
 mod tests;
+
+/// Lumine 2's reply: an optional thought, then one action, which calls `action` (the one action
+/// the render offers). The action is the mouse's relative movement and wheel (`dx dy wheel`), then
+/// the keys held in each of its short chunks, in order (an empty chunk holds no key). Its
+/// arguments are `{dx, dy, wheel, keys: [[key, ..], ..]}`.
+pub fn lumine(text: &str, action: Option<&str>) -> Parts {
+    const THOUGHT: (&str, &str) = ("<|thought_start|>", "<|thought_end|>");
+    const ACTION: (&str, &str) = ("<|action_start|>", "<|action_end|>");
+    let (think, closed, rest) = split_think(text, THOUGHT.0, THOUGHT.1, false, ACTION.0);
+    let mut p = Parts {
+        think,
+        think_closed: closed,
+        ..Default::default()
+    };
+    let Some(start) = rest.find(ACTION.0) else {
+        p.prose = rest.trim().to_string();
+        return p;
+    };
+    p.prose = rest[..start].trim().to_string();
+    let body = &rest[start + ACTION.0.len()..];
+    let Some(end) = body.find(ACTION.1) else {
+        p.errors.push(format!("`{}` is never closed", ACTION.0));
+        return p;
+    };
+    p.trailing = body[end + ACTION.1.len()..].trim().to_string();
+    let mut fields = body[..end].split("<|action_sep|>");
+    let mouse: Vec<&str> = fields.next().unwrap_or("").split_whitespace().collect();
+    let numbers: Option<Vec<i64>> = mouse.iter().map(|n| n.parse().ok()).collect();
+    let Some([dx, dy, wheel]) = numbers.and_then(|n| <[i64; 3]>::try_from(n).ok()) else {
+        p.errors
+            .push(format!("the mouse is written `dx dy wheel`, not {:?}", mouse.join(" ")));
+        return p;
+    };
+    let keys: Vec<Vec<&str>> = fields.map(|chunk| chunk.split_whitespace().collect()).collect();
+    let Some(name) = action else {
+        p.errors
+            .push("a Lumine reply calls the render's one action, and this render offers none or several".into());
+        return p;
+    };
+    p.calls.push(Call {
+        name: name.to_string(),
+        args: json!({"dx": dx, "dy": dy, "wheel": wheel, "keys": keys}),
+        id: None,
+    });
+    p
+}

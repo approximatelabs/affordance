@@ -168,7 +168,7 @@ pub fn model_module(library: &std::path::Path, templates: &[String]) -> Result<S
             )
         };
         source += &format!(
-            "const R{i} = {row};\nfunction T{i}({{ children, system, keep_replies, ...options }}) {{\n  return ChatApp({{...R{i}, children, system, keep_replies, options, format: F{i}}});\n}}\n"
+            "const R{i} = {row};\nfunction T{i}({{ children, system, keep_replies, ...options }}) {{\n  return ChatApp({{...R{i}, children, system, keep_replies: keep_replies ?? R{i}.keep_replies, options, format: F{i}}});\n}}\n"
         );
         entries.push(format!("{}: T{i}", quoted(template)));
     }

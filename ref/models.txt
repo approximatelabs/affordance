@@ -739,3 +739,4 @@ converted | moonshotai/Kimi-VL-A3B-Thinking
 converted | moonshotai/Kimi-VL-A3B-Thinking-2506
 converted | Dream-org/Dream-v0-Instruct-7B
 converted | openbmb/MiniCPM-o-2_6
+converted | LumineResearch/Lumine2
