@@ -1432,24 +1432,6 @@
    }
   }
  },
- "mistralai__Mistral-7B-Instruct-v0.2": {
-  "view": "third_party/mistralai/Mistral-7B-Instruct-v0.2.tsx",
-  "entry": "Main",
-  "converted": true,
-  "agent": {
-   "stop": [
-    "</s>"
-   ],
-   "in_think": false,
-   "syntax": null,
-   "alternate": true,
-   "special": {
-    "bos_token": "<s>",
-    "eos_token": "</s>",
-    "unk_token": "<unk>"
-   }
-  }
- },
  "openbmb__MiniCPM-V-4.7-35B-A3B": {
   "view": "third_party/openbmb/MiniCPM-V-4.7-35B-A3B.tsx",
   "entry": "Main",
@@ -2935,144 +2917,6 @@
    }
   }
  },
- "ibm-granite__granite-vision-4.1-4b": {
-  "view": "third_party/ibm-granite/granite-vision-4.1-4b.tsx",
-  "entry": "Main",
-  "converted": true,
-  "agent": {
-   "stop": [
-    "<|end_of_text|>"
-   ],
-   "in_think": false,
-   "syntax": "hermes",
-   "media": {
-    "image": "<image>"
-   },
-   "special": {
-    "bos_token": "<|end_of_text|>",
-    "eos_token": "<|end_of_text|>",
-    "unk_token": "<|unk|>",
-    "pad_token": "<|pad|>"
-   },
-   "media_metrics": {
-    "image": {
-     "kind": "anyres",
-     "tile": 384,
-     "side": 12,
-     "pinpoints": [
-      [
-       384,
-       384
-      ],
-      [
-       384,
-       768
-      ],
-      [
-       384,
-       1152
-      ],
-      [
-       384,
-       1536
-      ],
-      [
-       384,
-       1920
-      ],
-      [
-       384,
-       2304
-      ],
-      [
-       384,
-       2688
-      ],
-      [
-       384,
-       3072
-      ],
-      [
-       384,
-       3456
-      ],
-      [
-       384,
-       3840
-      ],
-      [
-       768,
-       384
-      ],
-      [
-       768,
-       768
-      ],
-      [
-       768,
-       1152
-      ],
-      [
-       768,
-       1536
-      ],
-      [
-       768,
-       1920
-      ],
-      [
-       1152,
-       384
-      ],
-      [
-       1152,
-       768
-      ],
-      [
-       1152,
-       1152
-      ],
-      [
-       1536,
-       384
-      ],
-      [
-       1536,
-       768
-      ],
-      [
-       1920,
-       384
-      ],
-      [
-       1920,
-       768
-      ],
-      [
-       2304,
-       384
-      ],
-      [
-       2688,
-       384
-      ],
-      [
-       3072,
-       384
-      ],
-      [
-       3456,
-       384
-      ],
-      [
-       3840,
-       384
-      ]
-     ]
-    }
-   }
-  }
- },
  "nvidia__NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16": {
   "view": "third_party/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.tsx",
   "entry": "Main",
@@ -4526,45 +4370,6 @@
    }
   }
  },
- "thinkingmachines__Inkling-2-Small": {
-  "view": "third_party/thinkingmachines/Inkling-2-Small.tsx",
-  "entry": "Main",
-  "converted": true,
-  "agent": {
-   "stop": [
-    "<|end_message|>"
-   ],
-   "in_think": false,
-   "syntax": "pattern",
-   "media": {
-    "image": "<|unused_200054|>"
-   },
-   "special": {
-    "endoftext": "<|endoftext|>",
-    "message_user": "<|message_user|>",
-    "message_model": "<|message_model|>",
-    "message_system": "<|message_system|>",
-    "message_tool": "<|message_tool|>",
-    "content_text": "<|content_text|>",
-    "content_image": "<|content_image|>",
-    "content_model_end_sampling": "<|content_model_end_sampling|>",
-    "content_thinking": "<|content_thinking|>",
-    "end_message": "<|end_message|>",
-    "content_tool_error": "<|content_tool_error|>",
-    "content_xml": "<|content_xml|>",
-    "begin_of_text": "<|begin_of_text|>",
-    "content_invoke_tool_json": "<|content_invoke_tool_json|>",
-    "content_invoke_tool_text": "<|content_invoke_tool_text|>"
-   },
-   "media_metrics": {
-    "image": {
-     "kind": "patches",
-     "patch": 20,
-     "limit": 1000000000000
-    }
-   }
-  }
- },
  "yanolja__YanoljaNEXT-EEVE-Instruct-10.8B": {
   "view": "third_party/yanolja/YanoljaNEXT-EEVE-Instruct-10.8B.tsx",
   "entry": "Main",
@@ -4614,36 +4419,6 @@
     "eos_token": "<|endoftext|>",
     "unk_token": "<|endoftext|>",
     "pad_token": "<|pad|>"
-   }
-  }
- },
- "mistralai__Mistral-Large-4-1T-A52B": {
-  "view": "third_party/mistralai/Mistral-Large-4-1T-A52B.tsx",
-  "entry": "Main",
-  "converted": true,
-  "agent": {
-   "stop": [
-    "</s>"
-   ],
-   "in_think": false,
-   "syntax": "mistral_args",
-   "media": {
-    "image": "[IMG]"
-   },
-   "special": {
-    "bos_token": "<s>",
-    "eos_token": "</s>",
-    "unk_token": "<unk>",
-    "pad_token": "<pad>"
-   },
-   "media_metrics": {
-    "image": {
-     "kind": "rows",
-     "cell": 28,
-     "longest": 1540,
-     "row_end": "[IMG_BREAK]",
-     "end": "[IMG_END]"
-    }
    }
   }
  },
@@ -10639,25 +10414,6 @@
     "eos_token": "</s>",
     "unk_token": "<unk>",
     "pad_token": "<pad>"
-   }
-  }
- },
- "mistralai__Mistral-7B-Instruct-v0.1": {
-  "view": "third_party/mistralai/Mistral-7B-Instruct-v0.2.tsx",
-  "entry": "Main",
-  "converted": true,
-  "shared": "mistralai__Mistral-7B-Instruct-v0.2",
-  "agent": {
-   "stop": [
-    "</s>"
-   ],
-   "in_think": false,
-   "syntax": null,
-   "alternate": true,
-   "special": {
-    "bos_token": "<s>",
-    "eos_token": "</s>",
-    "unk_token": "<unk>"
    }
   }
  },
@@ -17197,6 +16953,251 @@
     "video_token": "<|video_pad|>",
     "vision_bos_token": "<|vision_start|>",
     "vision_eos_token": "<|vision_end|>"
+   }
+  }
+ },
+ "ibm-granite__granite-vision-4.1-4b": {
+  "view": "third_party/ibm-granite/granite-vision-4.1-4b.tsx",
+  "entry": "Main",
+  "converted": true,
+  "agent": {
+   "stop": [
+    "<|end_of_text|>"
+   ],
+   "in_think": false,
+   "syntax": "hermes",
+   "media": {
+    "image": "<image>"
+   },
+   "special": {
+    "bos_token": "<|end_of_text|>",
+    "eos_token": "<|end_of_text|>",
+    "unk_token": "<|unk|>",
+    "pad_token": "<|pad|>"
+   },
+   "media_metrics": {
+    "image": {
+     "kind": "anyres",
+     "tile": 384,
+     "side": 12,
+     "pinpoints": [
+      [
+       384,
+       384
+      ],
+      [
+       384,
+       768
+      ],
+      [
+       384,
+       1152
+      ],
+      [
+       384,
+       1536
+      ],
+      [
+       384,
+       1920
+      ],
+      [
+       384,
+       2304
+      ],
+      [
+       384,
+       2688
+      ],
+      [
+       384,
+       3072
+      ],
+      [
+       384,
+       3456
+      ],
+      [
+       384,
+       3840
+      ],
+      [
+       768,
+       384
+      ],
+      [
+       768,
+       768
+      ],
+      [
+       768,
+       1152
+      ],
+      [
+       768,
+       1536
+      ],
+      [
+       768,
+       1920
+      ],
+      [
+       1152,
+       384
+      ],
+      [
+       1152,
+       768
+      ],
+      [
+       1152,
+       1152
+      ],
+      [
+       1536,
+       384
+      ],
+      [
+       1536,
+       768
+      ],
+      [
+       1920,
+       384
+      ],
+      [
+       1920,
+       768
+      ],
+      [
+       2304,
+       384
+      ],
+      [
+       2688,
+       384
+      ],
+      [
+       3072,
+       384
+      ],
+      [
+       3456,
+       384
+      ],
+      [
+       3840,
+       384
+      ]
+     ]
+    }
+   }
+  }
+ },
+ "mistralai__Mistral-7B-Instruct-v0.1": {
+  "view": "third_party/mistralai/Mistral-7B-Instruct-v0.1.tsx",
+  "entry": "Main",
+  "converted": true,
+  "agent": {
+   "stop": [
+    "</s>"
+   ],
+   "in_think": false,
+   "syntax": null,
+   "special": {
+    "bos_token": "<s>",
+    "eos_token": "</s>",
+    "unk_token": "<unk>"
+   }
+  }
+ },
+ "mistralai__Mistral-Large-4-1T-A52B": {
+  "view": "third_party/mistralai/Mistral-Large-4-1T-A52B.tsx",
+  "entry": "Main",
+  "converted": true,
+  "agent": {
+   "stop": [
+    "</s>"
+   ],
+   "in_think": false,
+   "syntax": "mistral_args",
+   "media": {
+    "image": "[IMG]"
+   },
+   "special": {
+    "bos_token": "<s>",
+    "eos_token": "</s>",
+    "unk_token": "<unk>",
+    "pad_token": "<pad>"
+   },
+   "media_metrics": {
+    "image": {
+     "kind": "rows",
+     "cell": 28,
+     "longest": 1540,
+     "row_end": "[IMG_BREAK]",
+     "end": "[IMG_END]"
+    }
+   }
+  }
+ },
+ "thinkingmachines__Inkling-2-Small": {
+  "view": "third_party/thinkingmachines/Inkling-2-Small.tsx",
+  "entry": "Main",
+  "converted": true,
+  "agent": {
+   "stop": [
+    "<|content_model_end_sampling|>",
+    "<|end_message|>"
+   ],
+   "in_think": false,
+   "syntax": "pattern",
+   "media": {
+    "image": "<|unused_200054|>"
+   },
+   "special": {
+    "eos_token": "<|content_model_end_sampling|>",
+    "pad_token": "<|endoftext|>",
+    "endoftext": "<|endoftext|>",
+    "message_user": "<|message_user|>",
+    "message_model": "<|message_model|>",
+    "message_system": "<|message_system|>",
+    "message_tool": "<|message_tool|>",
+    "content_text": "<|content_text|>",
+    "content_image": "<|content_image|>",
+    "content_model_end_sampling": "<|content_model_end_sampling|>",
+    "content_thinking": "<|content_thinking|>",
+    "end_message": "<|end_message|>",
+    "content_tool_error": "<|content_tool_error|>",
+    "content_xml": "<|content_xml|>",
+    "begin_of_text": "<|begin_of_text|>",
+    "content_invoke_tool_json": "<|content_invoke_tool_json|>",
+    "content_invoke_tool_text": "<|content_invoke_tool_text|>"
+   },
+   "media_metrics": {
+    "image": {
+     "kind": "patches",
+     "patch": 20,
+     "limit": 1000000000000
+    }
+   }
+  }
+ },
+ "mistralai__Mistral-7B-Instruct-v0.2": {
+  "view": "third_party/mistralai/Mistral-7B-Instruct-v0.1.tsx",
+  "entry": "Main",
+  "converted": true,
+  "shared": "mistralai__Mistral-7B-Instruct-v0.1",
+  "agent": {
+   "stop": [
+    "</s>"
+   ],
+   "in_think": false,
+   "syntax": null,
+   "special": {
+    "bos_token": "<s>",
+    "eos_token": "</s>",
+    "unk_token": "<unk>"
    }
   }
  }

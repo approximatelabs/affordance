@@ -27,8 +27,8 @@ THE MODEL IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPL
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
-- `Mistral-7B-Instruct-v0.2.tsx`: [mistralai/Mistral-7B-Instruct-v0.1](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.1/tree/ec5deb64f2c6) at revision `ec5deb64f2c6`. License: [apache-2.0](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.1).
-- `Mistral-7B-Instruct-v0.2.tsx`: [mistralai/Mistral-7B-Instruct-v0.2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/tree/63a8b0818953) at revision `63a8b0818953`. License: [apache-2.0](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2).
+- `Mistral-7B-Instruct-v0.1.tsx`: [mistralai/Mistral-7B-Instruct-v0.1](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.1/tree/ec5deb64f2c6) at revision `ec5deb64f2c6`. License: [apache-2.0](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.1).
+- `Mistral-7B-Instruct-v0.1.tsx`: [mistralai/Mistral-7B-Instruct-v0.2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/tree/63a8b0818953) at revision `63a8b0818953`. License: [apache-2.0](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2).
 - `Mistral-Large-4-1T-A52B.tsx`: [mistralai/Mistral-Large-4-1T-A52B](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/tree/af26e7869af6) at revision `af26e7869af6`. License: [other](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B).
 - `Mistral-7B-Instruct-v0.2.tsx`: [prometheus-eval/prometheus-7b-v2.0](https://huggingface.co/prometheus-eval/prometheus-7b-v2.0/tree/66ffb1fc20be) at revision `66ffb1fc20be`. License: [apache-2.0](https://huggingface.co/prometheus-eval/prometheus-7b-v2.0).
 
