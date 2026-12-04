@@ -26,9 +26,11 @@ Each file below is the chat template of the model named, converted to TSX by
 - `granite-4.2-8b.tsx`: [ibm-granite/granite-4.2-3b](https://huggingface.co/ibm-granite/granite-4.2-3b/tree/4e9c275e232f) at revision `4e9c275e232f`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-4.2-3b).
 - `granite-4.2-8b.tsx`: [ibm-granite/granite-4.2-8b](https://huggingface.co/ibm-granite/granite-4.2-8b/tree/a7042144125c) at revision `a7042144125c`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-4.2-8b).
 - `granite-docling-258M.tsx`: [ibm-granite/granite-docling-258M](https://huggingface.co/ibm-granite/granite-docling-258M/tree/982fe3b40f2f) at revision `982fe3b40f2f`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-docling-258M).
+- `granite-docling-258M.tsx`: [ibm-granite/granite-docling-v2-2b](https://huggingface.co/ibm-granite/granite-docling-v2-2b/tree/1188de9c73d1) at revision `1188de9c73d1`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-docling-v2-2b).
 - `granite-vision-3.2-2b.tsx`: [ibm-granite/granite-vision-3.1-2b-preview](https://huggingface.co/ibm-granite/granite-vision-3.1-2b-preview/tree/bd1c154ecbfe) at revision `bd1c154ecbfe`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-vision-3.1-2b-preview).
 - `granite-vision-3.2-2b.tsx`: [ibm-granite/granite-vision-3.2-2b](https://huggingface.co/ibm-granite/granite-vision-3.2-2b/tree/ec894191f2e9) at revision `ec894191f2e9`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-vision-3.2-2b).
 - `granite-vision-4.1-4b.tsx`: [ibm-granite/granite-vision-4.1-4b](https://huggingface.co/ibm-granite/granite-vision-4.1-4b/tree/37d591f06319) at revision `37d591f06319`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-vision-4.1-4b).
+- `granite-vision-5.0-4b.tsx`: [ibm-granite/granite-vision-5.0-4b](https://huggingface.co/ibm-granite/granite-vision-5.0-4b/tree/3f336654d2c9) at revision `3f336654d2c9`. License: [apache-2.0](https://huggingface.co/ibm-granite/granite-vision-5.0-4b).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

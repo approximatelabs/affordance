@@ -59,6 +59,16 @@
   "license_link": null,
   "revision": "5b252386ba61"
  },
+ "Aleph-Alpha/Bienenelfe-1.1": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "bedf8f691045"
+ },
+ "Amazon-FMR/Ergo": {
+  "license": "amazon-ergo-open-weight-license",
+  "license_link": "https://huggingface.co/Amazon-FMR/Ergo/blob/main/LICENSE.md",
+  "revision": "6c3135eb42c8"
+ },
  "BAAI/AREX-2": {
   "license": "apache-2.0",
   "license_link": null,
@@ -284,6 +294,11 @@
   "license_link": null,
   "revision": "a7311550557e"
  },
+ "JetBrains/Mellum2.1-12B-A2.5B-Instruct": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "f9626ec67e04"
+ },
  "JetBrains/Mellum2.1-12B-A2.5B-Thinking": {
   "license": "apache-2.0",
   "license_link": null,
@@ -299,10 +314,20 @@
   "license_link": null,
   "revision": "35479c5fc9a1"
  },
+ "KRAFTON/Raon-1-mini": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "0e4f53b9a81d"
+ },
  "KRAFTON/Raon-1-mini-preview": {
   "license": "apache-2.0",
   "license_link": null,
   "revision": "1b4f494d71df"
+ },
+ "KRAFTON/Raon-1-nano": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "b2ad9e4ba2e3"
  },
  "Kwaipilot/KAT-Coder-V2.5-Dev": {
   "license": "apache-2.0",
@@ -499,10 +524,20 @@
   "license_link": null,
   "revision": "64536d015fde"
  },
+ "LumineResearch/Lumine2-EN": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "6bad6ea536dd"
+ },
  "MemTensor/MemT-1.0-Nano": {
   "license": "apache-2.0",
   "license_link": null,
   "revision": "30fe0b22422c"
+ },
+ "MemTensor/MemT-1.0-Pro": {
+  "license": "openmdw-1.1",
+  "license_link": "https://openmdw.ai/license/1-1/",
+  "revision": "046a1626642f"
  },
  "MiniMaxAI/MiniMax-M1-40k": {
   "license": "apache-2.0",
@@ -548,6 +583,11 @@
   "license": "not stated",
   "license_link": null,
   "revision": "308b79934be1"
+ },
+ "MinimaLabs/KLM-1.6-Chat": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "ec8e64be3205"
  },
  "Motif-Technologies/Motif-3": {
   "license": "mit",
@@ -954,6 +994,11 @@
   "license_link": null,
   "revision": "2a247be0c0ae"
  },
+ "RecursiveSI/flint-v1.1": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "db1fdc0fbffe"
+ },
  "RikiyaT/Qwen3.5-0.8B-weight-space-programming": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1029,6 +1074,11 @@
   "license_link": null,
   "revision": "9bfc59b72baf"
  },
+ "XingChen-AGI/Xing4.1-Preview": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "0b056837dd19"
+ },
  "YannQi/R-4B": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1069,6 +1119,16 @@
   "license_link": null,
   "revision": "e28fa28597e5"
  },
+ "allenai/Molmo3-4B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "59552be97281"
+ },
+ "allenai/Molmo3-8B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "c142d44cd6a0"
+ },
  "allenai/OLMo-2-0325-32B-Instruct": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1098,6 +1158,11 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "97ade57a9cc5"
+ },
+ "allenai/molmoweb2_9B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "80c62b3f94be"
  },
  "allenai/olmOCR-2-7B-1025": {
   "license": "apache-2.0",
@@ -1634,6 +1699,11 @@
   "license_link": null,
   "revision": "982fe3b40f2f"
  },
+ "ibm-granite/granite-docling-v2-2b": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "1188de9c73d1"
+ },
  "ibm-granite/granite-vision-3.1-2b-preview": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1648,6 +1718,11 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "37d591f06319"
+ },
+ "ibm-granite/granite-vision-5.0-4b": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "3f336654d2c9"
  },
  "inclusionAI/LLaDA2.1-flash": {
   "license": "apache-2.0",
@@ -1704,6 +1779,11 @@
   "license_link": null,
   "revision": "2109a6863fb1"
  },
+ "inclusionAI/Ling-3.2-air": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "ff099487f6f5"
+ },
  "inclusionAI/Ling-flash-2.0": {
   "license": "mit",
   "license_link": null,
@@ -1713,6 +1793,16 @@
   "license": "mit",
   "license_link": null,
   "revision": "a810f6416bc4"
+ },
+ "inclusionAI/LingSante-3.1-air-VL": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "1f398c937d60"
+ },
+ "inclusionAI/LingSante-3.1-flash": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "fd356b3ba21a"
  },
  "inclusionAI/Ring-2.6-1T": {
   "license": "mit",
@@ -1733,6 +1823,11 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "0f25c8f60f41"
+ },
+ "internlm/Sage-Med-Preview": {
+  "license": "not stated",
+  "license_link": null,
+  "revision": "aff4a4afe26c"
  },
  "internlm/internlm2_5-7b-chat": {
   "license": "other",
@@ -1814,6 +1909,11 @@
   "license_link": null,
   "revision": "834bf5ffe304"
  },
+ "meituan-longcat/LongCat-2.5": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "60032d966e63"
+ },
  "meituan-longcat/LongCat-Flash-Chat": {
   "license": "mit",
   "license_link": null,
@@ -1843,6 +1943,11 @@
   "license": "llama4",
   "license_link": null,
   "revision": "87acb4b94e93"
+ },
+ "microsoft/Aion-1.0-Instruct-2.3B": {
+  "license": "mit",
+  "license_link": "https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B/blob/main/LICENSE",
+  "revision": "c29e95f3e7ad"
  },
  "microsoft/DialoGPT-medium": {
   "license": "mit",
@@ -2099,6 +2204,11 @@
   "license_link": null,
   "revision": "87420286149d"
  },
+ "nex-agi/Nex-N2.6": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "987472298e78"
+ },
  "nvidia/Cosmos-Reason1-7B": {
   "license": "nvidia-open-model-license",
   "license_link": "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license",
@@ -2339,6 +2449,11 @@
   "license_link": null,
   "revision": "3a8dfed9c79a"
  },
+ "openbmb/MiniCPM5-15B-A2.5B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "7fb38b9e63b5"
+ },
  "openbmb/MiniCPM5-1B": {
   "license": "apache-2.0",
   "license_link": null,
@@ -2474,6 +2589,11 @@
   "license_link": null,
   "revision": "abe264bdb8fb"
  },
+ "sarvamai/sarvam-105b-1711": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "e8a53d10330a"
+ },
  "sarvamai/sarvam-30b": {
   "license": "apache-2.0",
   "license_link": null,
@@ -2589,6 +2709,16 @@
   "license_link": null,
   "revision": "549c2b3a0fd5"
  },
+ "tencent/Hy4": {
+  "license": "tencent-hy-license",
+  "license_link": "https://huggingface.co/tencent/Hy4/blob/main/LICENSE",
+  "revision": "d5189e504c89"
+ },
+ "tencent/Hy4-base": {
+  "license": "tencent-hy-license",
+  "license_link": "https://huggingface.co/tencent/Hy4-base/blob/main/LICENSE",
+  "revision": "675c0473ce60"
+ },
  "tencent/Hy4-preview": {
   "license": "apache-2.0",
   "license_link": null,
@@ -2613,6 +2743,11 @@
   "license": "apache-2.0",
   "license_link": "https://www.apache.org/licenses/LICENSE-2.0",
   "revision": "828496eeae4c"
+ },
+ "thinkingmachines/Inkling-2-Mini": {
+  "license": "apache-2.0",
+  "license_link": "https://www.apache.org/licenses/LICENSE-2.0",
+  "revision": "fcd43a4241eb"
  },
  "thinkingmachines/Inkling-2-Small": {
   "license": "apache-2.0",

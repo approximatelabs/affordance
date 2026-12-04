@@ -10,6 +10,13 @@
   reply (an optional thought, then one mouse-and-keys action) calls the app's one action with
   `{dx, dy, wheel, keys}`. Its past replies stay the tokens it generated, and its prompt has no
   tool list, as in its training.
+- 31 more models, each matching its official template on every case set. These 19 have a
+  template of their own: MiniCPM5-15B-A2.5B, Ergo, Ling-3.2-air, LingSante-3.1-flash, Hy4,
+  Hy4-base, Aion-1.0-Instruct-2.3B, Molmo3-4B and 8B, Bienenelfe-1.1, Mellum2.1, sarvam-105b-1711,
+  granite-vision-5.0-4b, Sage-Med-Preview, molmoweb2-9B, KLM-1.6-Chat, LongCat-2.5, Nex-N2.6 and
+  Raon-1-nano. These 12 use a registered model's template: Inkling-2-Mini, Lumine2-EN, LingSante-3.1-air-VL,
+  Xing4.1-Preview, Raon-1-mini, MemT-1.0-Pro, flint-v1.1, granite-docling-v2-2b, Bienenelfe-1,
+  DR-Tulu2-4B, SenseNova-Loop-9B and OCRia-1.
 
 ## 0.2.0 (beta)
 

@@ -3125,11 +3125,24 @@ export default function Main({ order }) {
         let mut rt = Runtime::new(cfg, enc.clone(), model);
         let seen: Arc<Mutex<Vec<(i64, Instant, Instant)>>> = Arc::default();
         let log = seen.clone();
+        // Run at once, each call waits (up to 10 s) until the other has started, so a busy machine
+        // that starts the second call late still shows the two overlapping. In order, the second
+        // cannot start until the first answers, and the first answers after 200 ms.
+        let started_count: Arc<(Mutex<usize>, std::sync::Condvar)> = Arc::default();
+        let together = order.is_some();
         rt.bind_machine(
             "home",
             Arc::new(move |_: &affordance::runtime::CallContext, args: &J| {
                 let started = Instant::now();
-                std::thread::sleep(Duration::from_millis(200));
+                if together {
+                    let (count, cv) = &*started_count;
+                    let mut n = count.lock().unwrap();
+                    *n += 1;
+                    cv.notify_all();
+                    let _ = cv.wait_timeout_while(n, Duration::from_secs(10), |n| *n < 2).unwrap();
+                } else {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
                 log.lock()
                     .unwrap()
                     .push((args["n"].as_i64().unwrap(), started, Instant::now()));

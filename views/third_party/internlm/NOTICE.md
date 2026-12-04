@@ -10,6 +10,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Intern-S1.tsx`: [internlm/Intern-S1](https://huggingface.co/internlm/Intern-S1/tree/4ecad381e282) at revision `4ecad381e282`. License: [apache-2.0](https://huggingface.co/internlm/Intern-S1).
 - `Intern-S1-Pro.tsx`: [internlm/Intern-S1-Pro](https://huggingface.co/internlm/Intern-S1-Pro/tree/054ef1ef4bb7) at revision `054ef1ef4bb7`. License: [apache-2.0](https://huggingface.co/internlm/Intern-S1-Pro).
 - `Intern-S1.tsx`: [internlm/Intern-S1-mini](https://huggingface.co/internlm/Intern-S1-mini/tree/0f25c8f60f41) at revision `0f25c8f60f41`. License: [apache-2.0](https://huggingface.co/internlm/Intern-S1-mini).
+- `Sage-Med-Preview.tsx`: [internlm/Sage-Med-Preview](https://huggingface.co/internlm/Sage-Med-Preview/tree/aff4a4afe26c) at revision `aff4a4afe26c`. License: [not stated](https://huggingface.co/internlm/Sage-Med-Preview).
 - `internlm3-8b-instruct.tsx`: [internlm/internlm2_5-7b-chat](https://huggingface.co/internlm/internlm2_5-7b-chat/tree/eb72b541689b) at revision `eb72b541689b`. License: [other](https://huggingface.co/internlm/internlm2_5-7b-chat).
 - `internlm3-8b-instruct.tsx`: [internlm/internlm3-8b-instruct](https://huggingface.co/internlm/internlm3-8b-instruct/tree/28c99415adaf) at revision `28c99415adaf`. License: [apache-2.0](https://huggingface.co/internlm/internlm3-8b-instruct).
 

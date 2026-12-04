@@ -18,8 +18,11 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Ling-3.0-tiny.tsx`: [inclusionAI/Ling-3.0-tiny](https://huggingface.co/inclusionAI/Ling-3.0-tiny/tree/9a98e35fe1c9) at revision `9a98e35fe1c9`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.0-tiny).
 - `Ling-3.1-flash.tsx`: [inclusionAI/Ling-3.1-flash](https://huggingface.co/inclusionAI/Ling-3.1-flash/tree/dde57b1c6a36) at revision `dde57b1c6a36`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.1-flash).
 - `Ling-3.1-flash.tsx`: [inclusionAI/Ling-3.1-flash-1019](https://huggingface.co/inclusionAI/Ling-3.1-flash-1019/tree/2109a6863fb1) at revision `2109a6863fb1`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.1-flash-1019).
+- `Ling-3.2-air.tsx`: [inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air/tree/ff099487f6f5) at revision `ff099487f6f5`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.2-air).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/Ling-flash-2.0](https://huggingface.co/inclusionAI/Ling-flash-2.0/tree/96f9b7a73e53) at revision `96f9b7a73e53`. License: [mit](https://huggingface.co/inclusionAI/Ling-flash-2.0).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/Ling-mini-2.0](https://huggingface.co/inclusionAI/Ling-mini-2.0/tree/a810f6416bc4) at revision `a810f6416bc4`. License: [mit](https://huggingface.co/inclusionAI/Ling-mini-2.0).
+- `Ling-3.0-flash-VL.tsx`: [inclusionAI/LingSante-3.1-air-VL](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL/tree/1f398c937d60) at revision `1f398c937d60`. License: [mit](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL).
+- `LingSante-3.1-flash.tsx`: [inclusionAI/LingSante-3.1-flash](https://huggingface.co/inclusionAI/LingSante-3.1-flash/tree/fd356b3ba21a) at revision `fd356b3ba21a`. License: [mit](https://huggingface.co/inclusionAI/LingSante-3.1-flash).
 - `Ring-2.6-1T.tsx`: [inclusionAI/Ring-2.6-1T](https://huggingface.co/inclusionAI/Ring-2.6-1T/tree/2314abdf9e38) at revision `2314abdf9e38`. License: [mit](https://huggingface.co/inclusionAI/Ring-2.6-1T).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own

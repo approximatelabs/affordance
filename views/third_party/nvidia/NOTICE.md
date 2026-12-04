@@ -11,6 +11,7 @@ Open Model License: https://www.nvidia.com/en-us/agreements/enterprise-software/
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16.tsx`: [MemTensor/MemT-1.0-Pro](https://huggingface.co/MemTensor/MemT-1.0-Pro/tree/046a1626642f) at revision `046a1626642f`. License: [openmdw-1.1](https://openmdw.ai/license/1-1/).
 - `Llama-3.1-Nemotron-70B-Instruct-HF.tsx`: [nvidia/Llama-3.1-Nemotron-70B-Instruct-HF](https://huggingface.co/nvidia/Llama-3.1-Nemotron-70B-Instruct-HF/tree/031d4042f36a) at revision `031d4042f36a`. License: [llama3.1](https://huggingface.co/nvidia/Llama-3.1-Nemotron-70B-Instruct-HF).
 - `Llama-3.1-Nemotron-Nano-4B-v1.1.tsx`: [nvidia/Llama-3.1-Nemotron-Nano-4B-v1.1](https://huggingface.co/nvidia/Llama-3.1-Nemotron-Nano-4B-v1.1/tree/d552708a9d57) at revision `d552708a9d57`. License: [nvidia-open-model-license](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
 - `Llama-3.1-Nemotron-Nano-8B-v1.tsx`: [nvidia/Llama-3.1-Nemotron-Nano-8B-v1](https://huggingface.co/nvidia/Llama-3.1-Nemotron-Nano-8B-v1/tree/54641c1611fc) at revision `54641c1611fc`. License: [nvidia-open-model-license](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).

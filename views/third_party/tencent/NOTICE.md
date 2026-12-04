@@ -13,6 +13,8 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Hy-Memory-30B-A3B.tsx`: [tencent/Hy-Memory-30B-A3B](https://huggingface.co/tencent/Hy-Memory-30B-A3B/tree/64a460a94d54) at revision `64a460a94d54`. License: [apache-2.0](https://huggingface.co/tencent/Hy-Memory-30B-A3B).
 - `Hy3.tsx`: [tencent/Hy3](https://huggingface.co/tencent/Hy3/tree/a960ebc3da32) at revision `a960ebc3da32`. License: [apache-2.0](https://huggingface.co/tencent/Hy3).
 - `Hy3-preview.tsx`: [tencent/Hy3-preview](https://huggingface.co/tencent/Hy3-preview/tree/549c2b3a0fd5) at revision `549c2b3a0fd5`. License: [other](https://huggingface.co/tencent/Hy3-preview).
+- `Hy4.tsx`: [tencent/Hy4](https://huggingface.co/tencent/Hy4/tree/d5189e504c89) at revision `d5189e504c89`. License: [tencent-hy-license](https://huggingface.co/tencent/Hy4/blob/main/LICENSE).
+- `Hy4-base.tsx`: [tencent/Hy4-base](https://huggingface.co/tencent/Hy4-base/tree/675c0473ce60) at revision `675c0473ce60`. License: [tencent-hy-license](https://huggingface.co/tencent/Hy4-base/blob/main/LICENSE).
 - `Hy4-preview.tsx`: [tencent/Hy4-preview](https://huggingface.co/tencent/Hy4-preview/tree/705d81ee5156) at revision `705d81ee5156`. License: [apache-2.0](https://huggingface.co/tencent/Hy4-preview).
 - `Youtu-LLM-2B.tsx`: [tencent/Youtu-LLM-2B](https://huggingface.co/tencent/Youtu-LLM-2B/tree/d69af0fc8881) at revision `d69af0fc8881`. License: [youtu-llm](https://huggingface.co/tencent/Youtu-LLM-2B/LICENSE.txt).
 - `Youtu-Parsing-Omni.tsx`: [tencent/Youtu-Parsing-Omni](https://huggingface.co/tencent/Youtu-Parsing-Omni/tree/77d243bfd75c) at revision `77d243bfd75c`. License: [youtu-parsing](https://huggingface.co/tencent/Youtu-Parsing-Omni/blob/main/LICENSE).

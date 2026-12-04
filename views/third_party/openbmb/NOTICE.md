@@ -27,6 +27,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `MiniCPM3-4B.tsx`: [openbmb/MiniCPM3-4B](https://huggingface.co/openbmb/MiniCPM3-4B/tree/d6b14ddaefdb) at revision `d6b14ddaefdb`. License: [apache-2.0](https://huggingface.co/openbmb/MiniCPM3-4B).
 - `MiniCPM-V-4.tsx`: [openbmb/MiniCPM4-8B](https://huggingface.co/openbmb/MiniCPM4-8B/tree/bb2ae14cf59d) at revision `bb2ae14cf59d`. License: [apache-2.0](https://huggingface.co/openbmb/MiniCPM4-8B).
 - `MiniCPM4.1-8B.tsx`: [openbmb/MiniCPM4.1-8B](https://huggingface.co/openbmb/MiniCPM4.1-8B/tree/3a8dfed9c79a) at revision `3a8dfed9c79a`. License: [apache-2.0](https://huggingface.co/openbmb/MiniCPM4.1-8B).
+- `MiniCPM5-15B-A2.5B.tsx`: [openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B/tree/7fb38b9e63b5) at revision `7fb38b9e63b5`. License: [apache-2.0](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B).
 - `MiniCPM5-1B.tsx`: [openbmb/MiniCPM5-1B](https://huggingface.co/openbmb/MiniCPM5-1B/tree/ac83f813ba7d) at revision `ac83f813ba7d`. License: [apache-2.0](https://huggingface.co/openbmb/MiniCPM5-1B).
 - `MiniCPM5-2B.tsx`: [openbmb/MiniCPM5-2B](https://huggingface.co/openbmb/MiniCPM5-2B/tree/42433e90dad9) at revision `42433e90dad9`. License: [apache-2.0](https://huggingface.co/openbmb/MiniCPM5-2B).
 - `MiniCPM-V-4.tsx`: [teknium/OpenHermes-2.5-Mistral-7B](https://huggingface.co/teknium/OpenHermes-2.5-Mistral-7B/tree/24c0bea14d53) at revision `24c0bea14d53`. License: [apache-2.0](https://huggingface.co/teknium/OpenHermes-2.5-Mistral-7B).
