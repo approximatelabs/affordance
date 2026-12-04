@@ -1,7 +1,7 @@
 // Meta Muse Glimmer 30B (ATEM tool protocol). Muse Spark has no open weights or public
 // template (Meta says Muse Spark 1.2 will be open); Glimmer is the open Muse model.
 "use strict_tokens";
-import { MUSE_TOOLS_EXAMPLE, MUSE_TOOLS_INTRO } from "../third_party/meta-muse/glimmer.tsx";
+import { MUSE_RESPONSE_SCHEMA, MUSE_TOOLS_EXAMPLE, MUSE_TOOLS_INTRO } from "../third_party/meta-muse/glimmer.tsx";
 import { templateItems, templateTruthy } from "../common/checks.tsx";
 
 function render_content(c) {
@@ -81,7 +81,14 @@ function tool_name(m, messages) {
 }
 
 
-export default function MuseGlimmer({ messages, tools, bos_token, add_generation_prompt, knowledge_cutoff, current_date, reasoning_strength, tool_namespace_descriptions }) {
+// A JSON-schema `response_format` is stated to the model in the system turn: the server enforces
+// it by sampling, and the model never sees it otherwise.
+function render_response_format(response_format) {
+  if (!templateTruthy(response_format) || response_format.type !== "json_schema") return "";
+  return MUSE_RESPONSE_SCHEMA + formatJSON(response_format.json_schema.schema);
+}
+
+export default function MuseGlimmer({ messages, tools, bos_token, add_generation_prompt, knowledge_cutoff, current_date, reasoning_strength, tool_namespace_descriptions, response_format }) {
   if (messages.length === 0) throw new Error("Cannot apply chat template to an empty conversation. Provide at least one message.");
   const lower = s => s.replaceAll("Reasoning effort", "Reasoning strength").replaceAll("Reasoning Effort", "Reasoning Strength")
                       .replaceAll("reasoning effort", "reasoning strength").replaceAll("REASONING EFFORT", "REASONING STRENGTH");
@@ -91,12 +98,12 @@ export default function MuseGlimmer({ messages, tools, bos_token, add_generation
       p`${tok.start}system${tok.message}You are a helpful AI assistant.`,
       "\nKnowledge cutoff: " + (templateTruthy(knowledge_cutoff) ? knowledge_cutoff : "2026-01-04") + ".",
       templateTruthy(current_date) ? "\nCurrent date: " + current_date + "." : "\nCurrent date: " + formatNow("%Y-%m-%d") + ".",
-      "\n\n" + render_reasoning(reasoning_strength), templateTruthy(tools) && toolDefs(), p`\n\n${render_system_meta(tools)}${tok.eot}`],
+      "\n\n" + render_reasoning(reasoning_strength), render_response_format(response_format), templateTruthy(tools) && toolDefs(), p`\n\n${render_system_meta(tools)}${tok.eot}`],
     messages.map((m, i) => {
       const endToken = i < messages.length - 1 && messages[i + 1].role === m.role ? tok.eom : tok.eot;
       if (m.role === "system") {
         const sys = lower(render_content(m.content));
-        return [p`${tok.start}system${tok.message}${sys}`, !sys.toLowerCase().includes("reasoning strength") && "\n\n" + render_reasoning(reasoning_strength),
+        return [p`${tok.start}system${tok.message}${sys}`, !sys.toLowerCase().includes("reasoning strength") && "\n\n" + render_reasoning(reasoning_strength), render_response_format(response_format),
                 templateTruthy(tools) && toolDefs(), p`\n\n${render_system_meta(tools)}${tok.eot}`];
       }
       if (m.role === "user") return p`${tok.start}user${tok.message}${render_content(m.content)}${tok.eot}`;
