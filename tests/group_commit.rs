@@ -254,12 +254,15 @@ fn a_crash_between_commits_keeps_every_blob_and_store_entry_a_committed_line_ref
         // loss takes.
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut at_commit = (0, 0);
+        let mut finished = false;
         loop {
             assert!(Instant::now() < deadline, "the run made no progress");
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "the run finished before it could be killed"
-            );
+            // A run that commits each blob before the next is seen can finish first (a macOS
+            // runner did): like a kill that falls on a commit, it leaves nothing to lose.
+            if child.try_wait().unwrap().is_some() {
+                finished = true;
+                break;
+            }
             let commits = len(&dir.join("commit.jsonl"));
             let blobs = std::fs::read_dir(dir.join("blobs")).map(|d| d.count()).unwrap_or(0);
             if commits != at_commit.0 {
@@ -268,6 +271,13 @@ fn a_crash_between_commits_keeps_every_blob_and_store_entry_a_committed_line_ref
                 break;
             }
             std::thread::yield_now();
+        }
+        if finished {
+            assert!(
+                attempt < 20,
+                "the run finished before a blob was seen between commits {attempt} times"
+            );
+            continue;
         }
         child.kill().unwrap();
         child.wait().unwrap();
