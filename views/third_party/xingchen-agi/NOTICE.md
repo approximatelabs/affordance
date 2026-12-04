@@ -9,6 +9,7 @@ Each file below is the chat template of the model named, converted to TSX by
 
 - `Xing4.0-29B-A4B.tsx`: [XingChen-AGI/Xing4.0-29B-A4B](https://huggingface.co/XingChen-AGI/Xing4.0-29B-A4B/tree/acbdebfe496d) at revision `acbdebfe496d`. License: [apache-2.0](https://huggingface.co/XingChen-AGI/Xing4.0-29B-A4B).
 - `Xing4.0-29B-Intent.tsx`: [XingChen-AGI/Xing4.0-29B-Intent](https://huggingface.co/XingChen-AGI/Xing4.0-29B-Intent/tree/9bfc59b72baf) at revision `9bfc59b72baf`. License: [apache-2.0](https://huggingface.co/XingChen-AGI/Xing4.0-29B-Intent).
+- `Xing4.0-29B-Intent.tsx`: [XingChen-AGI/Xing4.1-Preview](https://huggingface.co/XingChen-AGI/Xing4.1-Preview/tree/0b056837dd19) at revision `0b056837dd19`. License: [apache-2.0](https://huggingface.co/XingChen-AGI/Xing4.1-Preview).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

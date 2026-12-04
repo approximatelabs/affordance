@@ -7,6 +7,7 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Aion-1.0-Instruct-2.3B.tsx`: [microsoft/Aion-1.0-Instruct-2.3B](https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B/tree/c29e95f3e7ad) at revision `c29e95f3e7ad`. License: [mit](https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B/blob/main/LICENSE).
 - `DialoGPT-medium.tsx`: [microsoft/DialoGPT-medium](https://huggingface.co/microsoft/DialoGPT-medium/tree/7b40bb0f92c4) at revision `7b40bb0f92c4`. License: [mit](https://huggingface.co/microsoft/DialoGPT-medium).
 - `DialoGPT-medium.tsx`: [microsoft/DialoGPT-small](https://huggingface.co/microsoft/DialoGPT-small/tree/49c537161a45) at revision `49c537161a45`. License: [mit](https://huggingface.co/microsoft/DialoGPT-small).
 - `Mage-VL-Cowork.tsx`: [microsoft/Mage-VL-Cowork](https://huggingface.co/microsoft/Mage-VL-Cowork/tree/6fbe7f91da47) at revision `6fbe7f91da47`. License: [apache-2.0](https://huggingface.co/microsoft/Mage-VL-Cowork).
