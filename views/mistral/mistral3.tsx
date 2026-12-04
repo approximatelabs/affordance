@@ -1,22 +1,53 @@
 // Ministral-3 (2512), Mistral-Small-4 (2603) and Mistral-Medium-3.5: [SYSTEM_PROMPT]/[INST]/[TOOL_CALLS]name[ARGS]
-// format. `v4=true` adds [MODEL_SETTINGS] reasoning effort and [THINK] chunks (Small-4, Medium-3.5).
+// format. The default system prompt carries today's and yesterday's dates. `v4=true` adds [MODEL_SETTINGS] reasoning effort and [THINK] chunks (Small-4, Medium-3.5).
 "use strict_tokens";
 import { SYS_MEDIUM35, SYS_MINISTRAL3, SYS_SMALL4 } from "../third_party/mistralai/system_prompts.tsx";
 import { templateItems } from "../common/checks.tsx";
+import { str } from "../common/jinja.tsx";
 
 const present = x => x !== undefined && x !== null;
+
+// The default system prompt's dates, filled as in the model card's load_system_prompt(): today,
+// and the day before it.
+function dates() {
+  const today = formatNow("%Y-%m-%d");
+  let [year, month, day] = [Number(today.slice(0, 4)), Number(today.slice(5, 7)), Number(today.slice(8, 10))];
+  if (day > 1) { day = day - 1; }
+  else {
+    if (month === 1) { month = 12; year = year - 1; } else { month = month - 1; }
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    day = month === 2 ? (leap ? 29 : 28) : [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  }
+  const two = n => (n < 10 ? "0" : "") + String(n);
+  return {today, yesterday: String(year) + "-" + two(month) + "-" + two(day)};
+}
+
+// The default system prompt with its {today} and {yesterday} filled in.
+function withDates(text) {
+  const {today, yesterday} = dates();
+  return text.split("{today}").join(today).split("{yesterday}").join(yesterday);
+}
+
+// Every tool as {type, function: {name, description, parameters}}, with an empty description and
+// empty parameters where the tool has none.
+function toolList(tools) {
+  return tools.map(t => {
+    const f = t.function;
+    return {type: "type" in t ? t.type : "function", function: {name: f.name, description: present(f.description) ? f.description : "", parameters: present(f.parameters) ? f.parameters : {}}};
+  });
+}
 
 // Laid-out content (a template app's screen) is text.
 const isText = c => typeof c === "string" || isFragment(c);
 
 function render_content(content, context_name, desc, support_thinking, support_images) {
   if (isText(content)) { return content; }
-  if (!present(content) || content.length === 0) { throw new Error(context_name + " must have non-empty content."); }
-  let out = "";
+  if (!present(content) || content.length === 0) { throw new Error(context_name + " must have non-empty content."); }  let out = "";
   for (const b of templateItems(content)) {
     if (b.type === "text") { out = out + b.text; }
     else if (support_thinking && b.type === "thinking") {
-      out = out + tok.THINK + b.thinking;
+      // `~` writes any value as Python's str() would.
+      out = out + tok.THINK + (isText(b.thinking) ? b.thinking : str(b.thinking));
       if ("closed" in b ? b.closed : true) { out = out + tok.THINK_end; }
     }
     else if (support_images && ["image", "image_url"].includes(b.type)) { out = out + tok.IMG; }
@@ -31,7 +62,9 @@ function aggregate(messages, v4) {
   let out = [];
   let group = [];
   let role = null;
-  for (const message of [...messages, {role: "__sentinel__"}]) {
+  for (const given of [...messages, {role: "__sentinel__"}]) {
+    // A developer message is read as a system message, as the tokenizer does.
+    const message = given.role === "developer" ? {role: "system", content: given.content} : given;
     if (message.role !== role || message.role === "system" || message.role === "tool" || message.generated || group[0]?.generated) {
       if (role === "tool" || group[0]?.generated) { out = [...out, ...group]; }
       else if (role !== null) {
@@ -55,11 +88,16 @@ function aggregate(messages, v4) {
               else { msg = {role: msg.role, content: nc}; }
             }
           }
-          if (isText(msg.content)) { text_parts.push(msg.content); }
+          // Empty text adds nothing.
+          if (isText(msg.content)) { if (msg.content !== "") { text_parts.push(msg.content); } }
           else if (msg.content !== null) {
             let mparts = [];
-            for (const b of msg.content) {
+            // As Jinja iterates: an object as its keys (none of them a text chunk), a missing
+            // content as nothing.
+            const blocks = msg.content === undefined ? [] : isPlainObject(msg.content) ? Object.keys(msg.content) : msg.content;
+            for (const b of blocks) {
               if (b.type === "text") {
+                if (!b.text) { continue; }
                 if (v4) { mparts.push(b.text); } else { text_parts.push(b.text); }
               } else {
                 if (mparts.length > 0) { text_parts.push(mparts.join("")); mparts = []; }
@@ -92,7 +130,7 @@ function aggregate(messages, v4) {
 const ALLOWED_AFTER = {system: ["user", "assistant", "system"], user: ["assistant", "system", "user"], assistant: ["assistant", "user", "tool"], tool: ["assistant", "tool", "user"]};
 
 function check_order(msgs) {
-  if (msgs.length > 0 && !["user", "system"].includes(msgs[0].role)) { throw new Error("Conversation must start with a user or system message, got " + msgs[0].role + "."); }
+  if (msgs.length > 0 && !["user", "system", "assistant"].includes(msgs[0].role)) { throw new Error("Conversation must start with a user, system or assistant message, got " + msgs[0].role + "."); }
   let prev = null;
   for (const m of msgs) {
     if (prev !== null && prev in ALLOWED_AFTER && !ALLOWED_AFTER[prev].includes(m.role)) {
@@ -106,7 +144,8 @@ function check_order(msgs) {
 
 export default function Mistral3({ messages, tools, bos_token, eos_token, reasoning_effort, default_system = SYS_MINISTRAL3, v4 = false }) {
   if (messages.length === 0) throw new Error("Cannot apply chat template to an empty conversation. Provide at least one message.");
-  const availableTools = present(tools) && tools.length > 0 ? tok.AVAILABLE_TOOLS + formatJSON(tools) + tok.AVAILABLE_TOOLS_end : "";
+  if (messages.length === 1 && !["user", "system", "developer"].includes(messages[0].role)) throw new Error("Conversation must start with a user message or system message");
+  const availableTools = present(tools) && tools.length > 0 ? tok.AVAILABLE_TOOLS + formatJSON(toolList(tools)) + tok.AVAILABLE_TOOLS_end : "";
   let settings = "";
   if (v4) {
     const effort = reasoning_effort ?? "none";
@@ -117,7 +156,7 @@ export default function Mistral3({ messages, tools, bos_token, eos_token, reason
   check_order(msgs);
   const firstUser = msgs.findIndex(m => m.role === "user");
   return [bos_token,
-    messages[0].role !== "system" && default_system !== "" && tok.SYSTEM_PROMPT + default_system + tok.SYSTEM_PROMPT_end,
+    !["system", "developer"].includes(messages[0].role) && default_system !== "" && tok.SYSTEM_PROMPT + withDates(default_system) + tok.SYSTEM_PROMPT_end,
     msgs.map((m, i) => {
       if (m.role === "user") {
         const c = m.content;
@@ -135,7 +174,7 @@ export default function Mistral3({ messages, tools, bos_token, eos_token, reason
         return [!noContent && render_content(m.content, "assistant message contents", v4 ? "text and thinking" : "text", v4, false),
                 calls.map(t => {
                   const args = typeof t.function.arguments !== "string" ? formatJSON(t.function.arguments) : t.function.arguments === "" ? "{}" : t.function.arguments;
-                  return p`${tok.TOOL_CALLS}${t.function.name + tok.ARGS + args}`;
+                  return p`${tok.TOOL_CALLS}${str(t.function.name) + tok.ARGS + args}`;
                 }),
                 eos_token];
       }

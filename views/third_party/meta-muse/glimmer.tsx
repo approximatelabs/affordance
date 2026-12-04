@@ -17,4 +17,7 @@ const MUSE_TOOLS_EXAMPLE = "\n\nHere's an example of how to call a function in t
   + "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n"
   + "</atem:invoke>\n</atem:function_calls>";
 
-export { MUSE_TOOLS_EXAMPLE, MUSE_TOOLS_INTRO };
+// Before a json_schema response_format's schema.
+const MUSE_RESPONSE_SCHEMA = "\n\nIn your final response to the user's latest message the output must adhere to the following json schema: ";
+
+export { MUSE_RESPONSE_SCHEMA, MUSE_TOOLS_EXAMPLE, MUSE_TOOLS_INTRO };
