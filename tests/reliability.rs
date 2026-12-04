@@ -840,6 +840,10 @@ fn root_and_child_journals_recover_repeatedly_before_new_appends() {
     let mut last = first_report.instances.iter().find(|a| a.id == "a/child").unwrap().state["__ui"]["@n"]
         .as_u64()
         .unwrap();
+    // A restored run gets more time: it reopens and replays both journals first, and each new
+    // step is a durable write. On a macOS runner those took all of 100 ms, leaving no step.
+    let mut again = cfg.clone();
+    again.max_wall = Some(Duration::from_millis(500));
     for attempt in 0..3 {
         let mut prefixes = vec![];
         for path in [&root, &child] {
@@ -854,7 +858,7 @@ fn root_and_child_journals_recover_repeatedly_before_new_appends() {
             .unwrap();
             f.sync_all().unwrap();
         }
-        let report = Runtime::restore(cfg.clone(), enc.clone(), model())
+        let report = Runtime::restore(again.clone(), enc.clone(), model())
             .unwrap()
             .run()
             .unwrap();
