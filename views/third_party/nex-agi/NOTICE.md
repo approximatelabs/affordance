@@ -7,6 +7,7 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Nex-N2.5-mini.tsx`: [beipo-ai/NorthCUA-Mini](https://huggingface.co/beipo-ai/NorthCUA-Mini/tree/ca2b95a4018a) at revision `ca2b95a4018a`. License: [apache-2.0](https://huggingface.co/beipo-ai/NorthCUA-Mini).
 - `Nex-N2.5-mini.tsx`: [nex-agi/Nex-N2.5-mini](https://huggingface.co/nex-agi/Nex-N2.5-mini/tree/87420286149d) at revision `87420286149d`. License: [apache-2.0](https://huggingface.co/nex-agi/Nex-N2.5-mini).
 - `Nex-N2.6.tsx`: [nex-agi/Nex-N2.6](https://huggingface.co/nex-agi/Nex-N2.6/tree/987472298e78) at revision `987472298e78`. License: [apache-2.0](https://huggingface.co/nex-agi/Nex-N2.6).
 

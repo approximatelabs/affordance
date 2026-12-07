@@ -8,6 +8,7 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16.tsx`: [AEON-7/Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16](https://huggingface.co/AEON-7/Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16/tree/ab5dd22a0869) at revision `ab5dd22a0869`. License: [apache-2.0](https://huggingface.co/AEON-7/Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16).
+- `Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16.tsx`: [Axion1-0/Axion-1.0-35B](https://huggingface.co/Axion1-0/Axion-1.0-35B/tree/d4fdb2d6d284) at revision `d4fdb2d6d284`. License: [apache-2.0](https://huggingface.co/Axion1-0/Axion-1.0-35B).
 - `Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16.tsx`: [Qwen/Qwen-Image-Bench](https://huggingface.co/Qwen/Qwen-Image-Bench/tree/1b77ff83564a) at revision `1b77ff83564a`. License: [apache-2.0](https://huggingface.co/Qwen/Qwen-Image-Bench).
 - `Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16.tsx`: [empero-ai/Qwen3.8-35B-A3B-Distill](https://huggingface.co/empero-ai/Qwen3.8-35B-A3B-Distill/tree/bcc2dbe2f21b) at revision `bcc2dbe2f21b`. License: [apache-2.0](https://huggingface.co/empero-ai/Qwen3.8-35B-A3B-Distill).
 - `Qwen3.6-27B-AEON-Ultimate-Uncensored-BF16.tsx`: [huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated/tree/8f0ee727aff5) at revision `8f0ee727aff5`. License: [apache-2.0](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/LICENSE).

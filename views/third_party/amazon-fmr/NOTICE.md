@@ -8,6 +8,8 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `Ergo.tsx`: [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo/tree/6c3135eb42c8) at revision `6c3135eb42c8`. License: [amazon-ergo-open-weight-license](https://huggingface.co/Amazon-FMR/Ergo/blob/main/LICENSE.md).
+- `Ergo.tsx`: [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16/tree/173c7520f36a) at revision `173c7520f36a`. License: [amazon-ergo-open-weight-license](https://huggingface.co/Amazon-FMR/Ergo-bf16/blob/main/LICENSE.md).
+- `Ergo.tsx`: [OpenUncensored/Ergo-Uncensored](https://huggingface.co/OpenUncensored/Ergo-Uncensored/tree/08f6ad674ad8) at revision `08f6ad674ad8`. License: [amazon-ergo-open-weight-license](https://huggingface.co/OpenUncensored/Ergo-Uncensored).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

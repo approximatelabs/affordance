@@ -11,9 +11,12 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Ornith-1.0-35B.tsx`: [ornith-ai/Ornith-1.0-35B](https://huggingface.co/ornith-ai/Ornith-1.0-35B/tree/5df2ed3f675c) at revision `5df2ed3f675c`. License: [mit](https://huggingface.co/deepreinforce-ai/Ornith-1.0-35B/blob/main/LICENSE).
 - `Ornith-1.0-9B.tsx`: [ornith-ai/Ornith-1.0-9B](https://huggingface.co/ornith-ai/Ornith-1.0-9B/tree/83dc1f5e24ef) at revision `83dc1f5e24ef`. License: [mit](https://huggingface.co/deepreinforce-ai/Ornith-1.0-9B/blob/main/LICENSE).
 - `Ornith-1.5-9B.tsx`: [ornith-ai/Ornith-1.5-122B](https://huggingface.co/ornith-ai/Ornith-1.5-122B/tree/7681ef608624) at revision `7681ef608624`. License: [mit](https://huggingface.co/ornith-ai/Ornith-1.5-122B/blob/main/LICENSE).
+- `Ornith-1.0-9B.tsx`: [ornith-ai/Ornith-1.5-122B-NVFP4](https://huggingface.co/ornith-ai/Ornith-1.5-122B-NVFP4/tree/f049036f7946) at revision `f049036f7946`. License: [mit](https://huggingface.co/ornith-ai/Ornith-1.5-122B/blob/main/LICENSE).
 - `Ornith-1.0-35B.tsx`: [ornith-ai/Ornith-1.5-35B-A3B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B/tree/10fbf86fed7e) at revision `10fbf86fed7e`. License: [mit](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B/blob/main/LICENSE).
+- `Ornith-1.0-35B.tsx`: [ornith-ai/Ornith-1.5-35B-A3B-NVFP4](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-NVFP4/tree/94e431d9cc47) at revision `94e431d9cc47`. License: [mit](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B/blob/main/LICENSE).
 - `Ornith-1.0-9B.tsx`: [ornith-ai/Ornith-1.5-397B](https://huggingface.co/ornith-ai/Ornith-1.5-397B/tree/8f6cc8a7aea5) at revision `8f6cc8a7aea5`. License: [mit](https://huggingface.co/ornith-ai/Ornith-1.5-397B/blob/main/LICENSE).
 - `Ornith-1.5-9B.tsx`: [ornith-ai/Ornith-1.5-9B](https://huggingface.co/ornith-ai/Ornith-1.5-9B/tree/489cb97981b8) at revision `489cb97981b8`. License: [mit](https://huggingface.co/ornith-ai/Ornith-1.5-9B/blob/main/LICENSE).
+- `Ornith-1.0-35B.tsx`: [surogate/Surogate3.7-35B-A3B](https://huggingface.co/surogate/Surogate3.7-35B-A3B/tree/29246e713468) at revision `29246e713468`. License: [apache-2.0](https://huggingface.co/surogate/Surogate3.7-35B-A3B).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

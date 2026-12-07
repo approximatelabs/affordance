@@ -7,11 +7,15 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `LFM3-1.7B.tsx`: [Akahsizrr/voltron-1.1-mini](https://huggingface.co/Akahsizrr/voltron-1.1-mini/tree/a95570987729) at revision `a95570987729`. License: [other](https://huggingface.co/Akahsizrr/voltron-1.1-mini).
+- `LFM3-1.7B.tsx`: [Akahsizrr/voltron-1.2-mini](https://huggingface.co/Akahsizrr/voltron-1.2-mini/tree/431f1a603995) at revision `431f1a603995`. License: [other](https://huggingface.co/Akahsizrr/voltron-1.2-mini).
 - `LFM2-350M.tsx`: [LiquidAI/LFM2-1.2B](https://huggingface.co/LiquidAI/LFM2-1.2B/tree/40f3da0d0164) at revision `40f3da0d0164`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-1.2B).
+- `LFM2.5-1.2B-Base.tsx`: [LiquidAI/LFM2-1.2B-RAG](https://huggingface.co/LiquidAI/LFM2-1.2B-RAG/tree/cdbd46d305e6) at revision `cdbd46d305e6`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-1.2B-RAG).
 - `LFM2-350M.tsx`: [LiquidAI/LFM2-2.6B](https://huggingface.co/LiquidAI/LFM2-2.6B/tree/36ed799f7024) at revision `36ed799f7024`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-2.6B).
 - `LFM2-350M.tsx`: [LiquidAI/LFM2-2.6B-Exp](https://huggingface.co/LiquidAI/LFM2-2.6B-Exp/tree/2251c8653426) at revision `2251c8653426`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-2.6B-Exp).
 - `LFM2.5-350M.tsx`: [LiquidAI/LFM2-24B-A2B](https://huggingface.co/LiquidAI/LFM2-24B-A2B/tree/20052c41d2a7) at revision `20052c41d2a7`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-24B-A2B).
 - `LFM2-350M.tsx`: [LiquidAI/LFM2-350M](https://huggingface.co/LiquidAI/LFM2-350M/tree/f37d3f5c8c54) at revision `f37d3f5c8c54`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-350M).
+- `LFM2.5-1.2B-Base.tsx`: [LiquidAI/LFM2-350M-Extract](https://huggingface.co/LiquidAI/LFM2-350M-Extract/tree/d99a6f06ea16) at revision `d99a6f06ea16`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-350M-Extract).
 - `LFM2-350M.tsx`: [LiquidAI/LFM2-700M](https://huggingface.co/LiquidAI/LFM2-700M/tree/86f49fc9a380) at revision `86f49fc9a380`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-700M).
 - `LFM2-350M.tsx`: [LiquidAI/LFM2-8B-A1B](https://huggingface.co/LiquidAI/LFM2-8B-A1B/tree/7ed1404fdf50) at revision `7ed1404fdf50`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-8B-A1B).
 - `LFM2-VL-450M.tsx`: [LiquidAI/LFM2-VL-1.6B](https://huggingface.co/LiquidAI/LFM2-VL-1.6B/tree/2c2e7f9b0f48) at revision `2c2e7f9b0f48`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2-VL-1.6B).
@@ -24,6 +28,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `LFM2.5-2.6B.tsx`: [LiquidAI/LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B/tree/7141b56cd465) at revision `7141b56cd465`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2.5-2.6B).
 - `LFM2.5-230M.tsx`: [LiquidAI/LFM2.5-230M](https://huggingface.co/LiquidAI/LFM2.5-230M/tree/40cb2ad3b304) at revision `40cb2ad3b304`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2.5-230M).
 - `LFM2.5-2.6B.tsx`: [LiquidAI/LFM2.5-24B-A2B](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B/tree/3dc4cd09c9a2) at revision `3dc4cd09c9a2`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B).
+- `LFM2.5-24B-A2B-Base.tsx`: [LiquidAI/LFM2.5-24B-A2B-Base](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-Base/tree/9156f24f4a22) at revision `9156f24f4a22`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-Base).
 - `LFM2.5-350M.tsx`: [LiquidAI/LFM2.5-350M](https://huggingface.co/LiquidAI/LFM2.5-350M/tree/9921cd4d82c0) at revision `9921cd4d82c0`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2.5-350M).
 - `LFM2.5-230M.tsx`: [LiquidAI/LFM2.5-8B-A1B](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B/tree/dd83f5cb02aa) at revision `dd83f5cb02aa`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2.5-8B-A1B).
 - `LFM2.5-VL-1.6B.tsx`: [LiquidAI/LFM2.5-VL-1.6B](https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B/tree/919fde3d022e) at revision `919fde3d022e`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B).
@@ -36,6 +41,11 @@ Each file below is the chat template of the model named, converted to TSX by
 - `LFM3-1.7B.tsx`: [LiquidAI/LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B/tree/23387beda43c) at revision `23387beda43c`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM3-VL-2B).
 - `d1-2B.tsx`: [LiquidAI/d1-2B](https://huggingface.co/LiquidAI/d1-2B/tree/a6bce774e6dd) at revision `a6bce774e6dd`. License: [lfm1.0](https://huggingface.co/LiquidAI/d1-2B).
 - `d1-3B.tsx`: [LiquidAI/d1-3B](https://huggingface.co/LiquidAI/d1-3B/tree/05b80faf5553) at revision `05b80faf5553`. License: [lfm1.0](https://huggingface.co/LiquidAI/d1-3B).
+- `LFM3-Omni-2B.tsx`: [OpenIntelligenceNet/LFM3-Omni-2B-Uncensored](https://huggingface.co/OpenIntelligenceNet/LFM3-Omni-2B-Uncensored/tree/23b95a548729) at revision `23b95a548729`. License: [not stated](https://huggingface.co/OpenIntelligenceNet/LFM3-Omni-2B-Uncensored).
+- `LFM3-1.7B.tsx`: [Xa-AI/xaai-NEO-matrix-PRO](https://huggingface.co/Xa-AI/xaai-NEO-matrix-PRO/tree/05bdad14ecc5) at revision `05bdad14ecc5`. License: [lfm1.0](https://huggingface.co/Xa-AI/xaai-NEO-matrix-PRO).
+- `LFM3-1.7B.tsx`: [fabriciocarraro/LFM3-1.7B-BR](https://huggingface.co/fabriciocarraro/LFM3-1.7B-BR/tree/713d41863eda) at revision `713d41863eda`. License: [lfm1.0](https://huggingface.co/fabriciocarraro/LFM3-1.7B-BR).
+- `LFM3-1.7B.tsx`: [webbrain-one/lfm3-vld-2b](https://huggingface.co/webbrain-one/lfm3-vld-2b/tree/43e7aa852236) at revision `43e7aa852236`. License: [lfm1.0](https://huggingface.co/webbrain-one/lfm3-vld-2b).
+- `LFM3-1.7B.tsx`: [webbrain-one/lfm3-vld-2b-multipass](https://huggingface.co/webbrain-one/lfm3-vld-2b-multipass/tree/27ab664e5329) at revision `27ab664e5329`. License: [lfm1.0](https://huggingface.co/webbrain-one/lfm3-vld-2b-multipass).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

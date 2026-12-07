@@ -11,6 +11,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `LongCat-2.5.tsx`: [meituan-longcat/LongCat-2.5](https://huggingface.co/meituan-longcat/LongCat-2.5/tree/60032d966e63) at revision `60032d966e63`. License: [mit](https://huggingface.co/meituan-longcat/LongCat-2.5).
 - `LongCat-Flash-Chat.tsx`: [meituan-longcat/LongCat-Flash-Chat](https://huggingface.co/meituan-longcat/LongCat-Flash-Chat/tree/f0b8e8d73803) at revision `f0b8e8d73803`. License: [mit](https://huggingface.co/meituan-longcat/LongCat-Flash-Chat).
 - `LongCat-Flash-Lite.tsx`: [meituan-longcat/LongCat-Flash-Lite](https://huggingface.co/meituan-longcat/LongCat-Flash-Lite/tree/b62b68827ead) at revision `b62b68827ead`. License: [mit](https://huggingface.co/meituan-longcat/LongCat-Flash-Lite).
+- `LongCat-Flash-Thinking.tsx`: [meituan-longcat/LongCat-Flash-Thinking](https://huggingface.co/meituan-longcat/LongCat-Flash-Thinking/tree/7c9aad1e2dac) at revision `7c9aad1e2dac`. License: [mit](https://huggingface.co/meituan-longcat/LongCat-Flash-Thinking).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

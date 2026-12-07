@@ -10,6 +10,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Mellum2-12B-A2.5B-Thinking.tsx`: [JetBrains/Mellum2-12B-A2.5B-Thinking](https://huggingface.co/JetBrains/Mellum2-12B-A2.5B-Thinking/tree/a7311550557e) at revision `a7311550557e`. License: [apache-2.0](https://huggingface.co/JetBrains/Mellum2-12B-A2.5B-Thinking).
 - `Mellum2.1-12B-A2.5B-Instruct.tsx`: [JetBrains/Mellum2.1-12B-A2.5B-Instruct](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct/tree/f9626ec67e04) at revision `f9626ec67e04`. License: [apache-2.0](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Instruct).
 - `Mellum2.1-12B-A2.5B-Thinking.tsx`: [JetBrains/Mellum2.1-12B-A2.5B-Thinking](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking/tree/92ddae9fc766) at revision `92ddae9fc766`. License: [apache-2.0](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking).
+- `Mellum2.1-12B-A2.5B-Thinking.tsx`: [JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP/tree/d55846102dd1) at revision `d55846102dd1`. License: [apache-2.0](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-MTP).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

@@ -27,6 +27,7 @@ THE MODEL IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPL
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Mistral-7B-Instruct-v0.2.tsx`: [microsoft/Sentiment-Analysis-7B](https://huggingface.co/microsoft/Sentiment-Analysis-7B/tree/ac3324057c2b) at revision `ac3324057c2b`. License: [mit](https://huggingface.co/microsoft/Sentiment-Analysis-7B).
 - `Mistral-7B-Instruct-v0.1.tsx`: [mistralai/Mistral-7B-Instruct-v0.1](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.1/tree/ec5deb64f2c6) at revision `ec5deb64f2c6`. License: [apache-2.0](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.1).
 - `Mistral-7B-Instruct-v0.1.tsx`: [mistralai/Mistral-7B-Instruct-v0.2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2/tree/63a8b0818953) at revision `63a8b0818953`. License: [apache-2.0](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2).
 - `Mistral-Large-4-1T-A52B.tsx`: [mistralai/Mistral-Large-4-1T-A52B](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/tree/af26e7869af6) at revision `af26e7869af6`. License: [other](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B).

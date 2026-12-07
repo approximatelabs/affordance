@@ -20,9 +20,11 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `Llama-3.2-11B-Vision-Instruct.tsx`: [meta-llama/Llama-3.2-11B-Vision-Instruct](https://huggingface.co/meta-llama/Llama-3.2-11B-Vision-Instruct/tree/9eb2daaa8597) at revision `9eb2daaa8597`. License: [llama3.2](https://huggingface.co/meta-llama/Llama-3.2-11B-Vision-Instruct).
+- `Llama-4-Maverick-17B-128E.tsx`: [meta-llama/Llama-4-Maverick-17B-128E](https://huggingface.co/meta-llama/Llama-4-Maverick-17B-128E/tree/10751cb97a4d) at revision `10751cb97a4d`. License: [llama4](https://huggingface.co/meta-llama/Llama-4-Maverick-17B-128E).
 - `Llama-Guard-3-1B.tsx`: [meta-llama/Llama-Guard-3-1B](https://huggingface.co/meta-llama/Llama-Guard-3-1B/tree/acf7aafa60f0) at revision `acf7aafa60f0`. License: [llama3.2](https://huggingface.co/meta-llama/Llama-Guard-3-1B).
 - `Llama-Guard-3-8B.tsx`: [meta-llama/Llama-Guard-3-8B](https://huggingface.co/meta-llama/Llama-Guard-3-8B/tree/7327bd9f6efb) at revision `7327bd9f6efb`. License: [llama3.1](https://huggingface.co/meta-llama/Llama-Guard-3-8B).
 - `Llama-Guard-4-12B.tsx`: [meta-llama/Llama-Guard-4-12B](https://huggingface.co/meta-llama/Llama-Guard-4-12B/tree/87acb4b94e93) at revision `87acb4b94e93`. License: [llama4](https://huggingface.co/meta-llama/Llama-Guard-4-12B).
+- `Meta-Llama-Guard-2-8B.tsx`: [meta-llama/Meta-Llama-Guard-2-8B](https://huggingface.co/meta-llama/Meta-Llama-Guard-2-8B/tree/7d257f3c1a0e) at revision `7d257f3c1a0e`. License: [llama3](https://huggingface.co/meta-llama/Meta-Llama-Guard-2-8B).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

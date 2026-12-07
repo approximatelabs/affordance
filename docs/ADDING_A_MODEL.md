@@ -77,7 +77,18 @@ Docker container with no network and a read-only file system, and
 file and keeps it only if it gives the same ids as the publisher's code on every text. After
 both pass, run `tools/add_model.py` again.
 
-**"converter does not handle ..."** The template uses a Jinja feature the converter has not met.
+**"its repository has no chat template," from a model that renders in Python.** Qwen4, Kimi
+K3 and K3.1, ERNIE 5.5 and DeepSeek V3.2 and V4 ship a Python encoder in place of a Jinja
+template. It builds the prompt in pieces and tokenizes each piece on its own, so a user who types
+`<think>` gets text, never the control token. Their official output comes from the publisher's
+own `apply_chat_template`, run in the sandbox as above. Their views are ports of the encoder,
+written by hand (`views/qwen/qwen4.tsx`, `views/third_party/moonshotai/kimi_k3.tsx`,
+`views/ernie/ernie55.tsx`): each piece is a `<box>`, which the tokenizer encodes on its own, and
+the file says `"use safe_text"`. A fine-tune that ships the same encoder is registered with its
+base model's view once its sandbox run passes. `tools/check_templates.py` watches these models'
+`encoding*.py` and `tokenization*.py` files the way it watches templates.
+
+**"converter does not handle ..." The template uses a Jinja feature the converter has not met.
 Open an issue with the model's name and the message. The fix belongs in `tools/jinja2tsx.py`
 or `views/common/jinja.tsx`, and it usually unlocks other models too.
 

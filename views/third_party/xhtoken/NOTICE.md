@@ -7,8 +7,12 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Spark-X2.6-4B.tsx`: [JuneoAI/Laplace-1-Vector](https://huggingface.co/JuneoAI/Laplace-1-Vector/tree/252116cb5e59) at revision `252116cb5e59`. License: [apache-2.0](https://huggingface.co/JuneoAI/Laplace-1-Vector).
 - `Spark-X2.5-4B.tsx`: [XHToken/Spark-X2.5-4B](https://huggingface.co/XHToken/Spark-X2.5-4B/tree/0bcb35678590) at revision `0bcb35678590`. License: [apache-2.0](https://huggingface.co/XHToken/Spark-X2.5-4B).
+- `Spark-X2.6-4B.tsx`: [XHToken/Spark-X2.6-1.7B](https://huggingface.co/XHToken/Spark-X2.6-1.7B/tree/68502687140a) at revision `68502687140a`. License: [apache-2.0](https://huggingface.co/XHToken/Spark-X2.6-1.7B).
+- `Spark-X2.6-4B.tsx`: [XHToken/Spark-X2.6-1.7B-Base](https://huggingface.co/XHToken/Spark-X2.6-1.7B-Base/tree/b6e9cbe6e418) at revision `b6e9cbe6e418`. License: [apache-2.0](https://huggingface.co/XHToken/Spark-X2.6-1.7B-Base).
 - `Spark-X2.6-4B.tsx`: [XHToken/Spark-X2.6-4B](https://huggingface.co/XHToken/Spark-X2.6-4B/tree/64ca8f2a295b) at revision `64ca8f2a295b`. License: [apache-2.0](https://huggingface.co/XHToken/Spark-X2.6-4B).
+- `Spark-X2.6-4B.tsx`: [XHToken/Spark-X2.6-4B-Base](https://huggingface.co/XHToken/Spark-X2.6-4B-Base/tree/ec7af5e19b29) at revision `ec7af5e19b29`. License: [apache-2.0](https://huggingface.co/XHToken/Spark-X2.6-4B-Base).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

@@ -258,6 +258,10 @@ export function attr(o, name) {
   if (o instanceof Loop || o instanceof Namespace || o instanceof Cycler || o instanceof Joiner) return o[name];
   if (isMap(o)) return name in DICT ? DICT[name](o) : o[name];
   if (o instanceof Map) return name in MAP ? MAP[name](o) : undefined;
+  // `dict.x`: the class has no attribute x, so Jinja reads `dict['x']`, which on Python 3.9 and
+  // later is a generic alias of dict, and calling it calls dict (GigaChat 3.5 writes
+  // `dict.from_keys(pairs)`). `dict.fromkeys` is the real class method.
+  if (o === dict) return name === "fromkeys" ? (keys, v) => dict(iter(keys).map(key => [key, v === undefined ? null : v])) : dict;
   return undefined;
 }
 // `o[key]` (Jinja tries an item, then an attribute).
@@ -315,7 +319,27 @@ export function range(a, b, c) {
   for (let i = a; step > 0 ? i < b : i > b; i += step) out.push(i);
   return out;
 }
-export const dict = (...a) => { const [p, k] = split(a); const o = {...(p[0] || {}), ...k}; delete o.__kw; return o; };
+// dict(mapping, **kw) or dict(pairs, **kw): a list of key-value pairs gives a dict of them, with
+// non-string keys kept (as a Map, like a dict literal with such keys).
+export function dict(...a) {
+  const [p, k] = split(a);
+  const named = Object.entries(k).filter(([key]) => key !== "__kw");
+  const src = p[0] instanceof Map ? [...p[0].entries()] : p[0];
+  if (isList(src)) {
+    const entries = [...src.map(e => {
+      const pair = [...iter(e)];
+      if (pair.length !== 2) fail("ValueError: dictionary update sequence element has length " + String(pair.length) + "; 2 is required");
+      return pair;
+    }), ...named];
+    if (entries.every(([key]) => isStr(key))) { let o = {}; for (const [key, v] of entries) o[key] = v; return o; }
+    let m = new Map();
+    for (const [key, v] of entries) { const same = [...m.keys()].find(x => eq(x, key)); m.set(same === undefined ? key : same, v); }
+    return m;
+  }
+  const o = {...(src || {}), ...k};
+  delete o.__kw;
+  return o;
+}
 export function raise_exception(message) { throw new Error(message); }
 export const strftime_now = fmt => formatNow(fmt);
 

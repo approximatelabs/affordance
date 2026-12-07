@@ -12,6 +12,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `K2-Horizon-7B.tsx`: [IFM/K2-Horizon-375B-A23B](https://huggingface.co/IFM/K2-Horizon-375B-A23B/tree/bb3bfb4b5324) at revision `bb3bfb4b5324`. License: [apache-2.0](https://huggingface.co/IFM/K2-Horizon-375B-A23B).
 - `K2-Horizon-7B.tsx`: [IFM/K2-Horizon-7B](https://huggingface.co/IFM/K2-Horizon-7B/tree/1ad5223c80f6) at revision `1ad5223c80f6`. License: [apache-2.0](https://huggingface.co/IFM/K2-Horizon-7B).
 - `K2-Horizon-7B.tsx`: [IFM/K2-Horizon-MoVA-36B-A4B](https://huggingface.co/IFM/K2-Horizon-MoVA-36B-A4B/tree/cf253b232c10) at revision `cf253b232c10`. License: [apache-2.0](https://huggingface.co/IFM/K2-Horizon-MoVA-36B-A4B).
+- `K2-Think.tsx`: [IFM/K2-Think](https://huggingface.co/IFM/K2-Think/tree/9e218ac1be72) at revision `9e218ac1be72`. License: [apache-2.0](https://huggingface.co/IFM/K2-Think).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

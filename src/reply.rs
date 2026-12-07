@@ -59,11 +59,15 @@ pub enum Syntax {
     /// Lumine 2: an optional thought, then one action (mouse and keys), which calls the render's
     /// one action.
     Lumine,
+    /// Kimi K3's XTML: thinking, a response channel, then `call` tags with typed `argument` tags.
+    Xtml,
+    /// ERNIE 5.5: `<ernie:think>` thinking, then `<invoke>` calls with `<parameter>` arguments.
+    Ernie,
 }
 
 impl Syntax {
     /// Every syntax's name, as a template app's protocol span gives it.
-    pub const NAMES: [&'static str; 18] = [
+    pub const NAMES: [&'static str; 20] = [
         "hermes",
         "xml",
         "glm",
@@ -82,13 +86,15 @@ impl Syntax {
         "pattern",
         "text",
         "lumine",
+        "xtml",
+        "ernie",
     ];
 
     /// Types text arguments by the action's schema (XML-style values).
     fn text_args(self) -> bool {
         matches!(
             self,
-            Syntax::Xml | Syntax::Glm | Syntax::Atem | Syntax::Llama4 | Syntax::Pattern
+            Syntax::Xml | Syntax::Glm | Syntax::Atem | Syntax::Llama4 | Syntax::Pattern | Syntax::Ernie
         )
     }
 
@@ -113,6 +119,8 @@ impl Syntax {
             "pattern" => Ok(Syntax::Pattern),
             "text" => Ok(Syntax::Text),
             "lumine" => Ok(Syntax::Lumine),
+            "xtml" => Ok(Syntax::Xtml),
+            "ernie" => Ok(Syntax::Ernie),
             other => Err(format!(
                 "unknown reply syntax {other:?} (one of {})",
                 Syntax::NAMES.join(", ")
@@ -439,6 +447,8 @@ pub fn parse_reply(text: &str, syntax: Syntax, actions: &ActionSet, in_think: bo
         }
         Syntax::MistralArgs => f::mistral_args(text, in_think),
         Syntax::Harmony => f::harmony(text),
+        Syntax::Xtml => f::xtml(text, in_think),
+        Syntax::Ernie => f::ernie(text, in_think),
         Syntax::Atem => f::atem(text),
         Syntax::Chat => f::chat(text),
         Syntax::Lumine => {

@@ -7,10 +7,19 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Inkling-2-Small.tsx`: [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored/tree/4e5f06d72b5a) at revision `4e5f06d72b5a`. License: [apache-2.0](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored).
+- `Inkling-2-Small.tsx`: [caveman-so/caveling-2-mini](https://huggingface.co/caveman-so/caveling-2-mini/tree/ad836484fd04) at revision `ad836484fd04`. License: [apache-2.0](https://huggingface.co/caveman-so/caveling-2-mini).
+- `Inkling-2-Small.tsx`: [migtissera/Tess-4.5-26B-A3B](https://huggingface.co/migtissera/Tess-4.5-26B-A3B/tree/aa4682763e42) at revision `aa4682763e42`. License: [apache-2.0](https://huggingface.co/migtissera/Tess-4.5-26B-A3B).
+- `Inkling-2-Small.tsx`: [moeru-ai/Verre-26B-A3B-Preview-1129](https://huggingface.co/moeru-ai/Verre-26B-A3B-Preview-1129/tree/bc8e6701b68a) at revision `bc8e6701b68a`. License: [apache-2.0](https://huggingface.co/moeru-ai/Verre-26B-A3B-Preview-1129).
+- `Inkling-2-Small.tsx`: [nokeepai/Inkling-2-Mini-Prime](https://huggingface.co/nokeepai/Inkling-2-Mini-Prime/tree/ea1732e3f758) at revision `ea1732e3f758`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- `Inkling-2-Small.tsx`: [nokeepai/Inkling-2-Mini-Unbound](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound/tree/6966abffd2f4) at revision `6966abffd2f4`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - `Inkling.tsx`: [thinkingmachines/Inkling](https://huggingface.co/thinkingmachines/Inkling/tree/828496eeae4c) at revision `828496eeae4c`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - `Inkling-2-Small.tsx`: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/fcd43a4241eb) at revision `fcd43a4241eb`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - `Inkling-2-Small.tsx`: [thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small/tree/2ad1157016e1) at revision `2ad1157016e1`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- `Inkling-2-Small.tsx`: [thinkingmachines/Inkling-2-Small-MXFP8](https://huggingface.co/thinkingmachines/Inkling-2-Small-MXFP8/tree/14f2cb29a5d0) at revision `14f2cb29a5d0`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - `Inkling.tsx`: [thinkingmachines/Inkling-Small](https://huggingface.co/thinkingmachines/Inkling-Small/tree/8cc5877b44d3) at revision `8cc5877b44d3`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- `TML-d24-varloop-research.tsx`: [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research/tree/422ff4f8301c) at revision `422ff4f8301c`. License: [apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- `Inkling-2-Small.tsx`: [ukisai/Swift-Inkling-2-Mini](https://huggingface.co/ukisai/Swift-Inkling-2-Mini/tree/b4c962b25540) at revision `b4c962b25540`. License: [apache-2.0](https://huggingface.co/ukisai/Swift-Inkling-2-Mini/blob/main/LICENSE).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

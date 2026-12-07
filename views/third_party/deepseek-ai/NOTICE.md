@@ -35,6 +35,8 @@ SOFTWARE.
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `DeepSeek-R1-Distill-Qwen-1.5B.tsx`: [MuyaoYuan/LoCo-7B](https://huggingface.co/MuyaoYuan/LoCo-7B/tree/9e98cf6d58ec) at revision `9e98cf6d58ec`. License: [mit](https://huggingface.co/MuyaoYuan/LoCo-7B).
+- `DeepSeek-V4.1-Flash-1017.tsx`: [OpenUncensored/DeepSeek-V4.1-Flash-1017-Uncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1017-Uncensored/tree/6d739e25c56e) at revision `6d739e25c56e`. License: [mit](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1017-Uncensored).
 - `deepseek-coder-7b-instruct-v1.5.tsx`: [chatdb/natural-sql-7b](https://huggingface.co/chatdb/natural-sql-7b/tree/ac0e30435282) at revision `ac0e30435282`. License: [cc-by-sa-4.0](https://huggingface.co/chatdb/natural-sql-7b).
 - `DeepSeek-R1-0528-Qwen3-8B.tsx`: [deepseek-ai/DeepSeek-R1-0528-Qwen3-8B](https://huggingface.co/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B/tree/6e8885a6ff5c) at revision `6e8885a6ff5c`. License: [mit](https://huggingface.co/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B).
 - `DeepSeek-R1-Distill-Qwen-1.5B.tsx`: [deepseek-ai/DeepSeek-R1-Distill-Llama-70B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Llama-70B/tree/b1c0b44b4369) at revision `b1c0b44b4369`. License: [mit](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Llama-70B).
@@ -51,6 +53,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `deepseek-coder-7b-instruct-v1.5.tsx`: [deepseek-ai/deepseek-coder-6.7b-instruct](https://huggingface.co/deepseek-ai/deepseek-coder-6.7b-instruct/tree/e5d64addd26a) at revision `e5d64addd26a`. License: [deepseek](https://huggingface.co/deepseek-ai/deepseek-coder-6.7b-instruct).
 - `deepseek-coder-7b-instruct-v1.5.tsx`: [deepseek-ai/deepseek-coder-7b-instruct-v1.5](https://huggingface.co/deepseek-ai/deepseek-coder-7b-instruct-v1.5/tree/2a050a4c59d6) at revision `2a050a4c59d6`. License: [deepseek](https://huggingface.co/deepseek-ai/deepseek-coder-7b-instruct-v1.5).
 - `deepseek-vl2-small.tsx`: [deepseek-ai/deepseek-vl2-small](https://huggingface.co/deepseek-ai/deepseek-vl2-small/tree/6033e16432a1) at revision `6033e16432a1`. License: [deepseek](https://github.com/deepseek-ai/DeepSeek-LLM/blob/HEAD/LICENSE-MODEL).
+- `DeepSeek-R1-Distill-Qwen-1.5B.tsx`: [nvidia/Nemotron-Research-Reasoning-Qwen-1.5B](https://huggingface.co/nvidia/Nemotron-Research-Reasoning-Qwen-1.5B/tree/c62ac5e70bd5) at revision `c62ac5e70bd5`. License: [cc-by-nc-4.0](https://huggingface.co/nvidia/Nemotron-Research-Reasoning-Qwen-1.5B).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

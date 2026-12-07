@@ -12,7 +12,7 @@ the generation prompt ends inside an open thinking block. The parsers live in `s
 | Syntax | Families (entry views) | Tool calls | Thinking |
 |---|---|---|---|
 | `hermes` | Qwen2.5, QwQ, MiMo-7B, Qwen3 (+ Thinking/Instruct-2507), Kolibri | `<tool_call>\n{"name", "arguments"}\n</tool_call>` | `<think>` |
-| `xml` | Qwen3.5/3.6/3.8, Qwen3-Coder, MiMo V2/V2.5/V2.5-Pro/V2.6 | `<tool_call><function=x><parameter=k>v</parameter></function></tool_call>` (MiMo V2.6 also `<function=x>{json}</function>`) | `<think>` |
+| `xml` | Qwen3.5/3.6/3.8, Qwen4, Qwen3-Coder, MiMo V2/V2.5/V2.5-Pro/V2.6 | `<tool_call><function=x><parameter=k>v</parameter></function></tool_call>` (MiMo V2.6 also `<function=x>{json}</function>`) | `<think>` |
 | `glm` | GLM-4.5 … GLM-5.3 | `<tool_call>x<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` | `<think>` |
 | `deepseek_v3` | DeepSeek V2.5, V3, V3-0324, R1, R1-0528 | `<｜tool▁call▁begin｜>function<｜tool▁sep｜>x` + a ```` ```json ```` block | `<think>` |
 | `deepseek_v31` | DeepSeek V3.1 | `<｜tool▁call▁begin｜>x<｜tool▁sep｜>{json}<｜tool▁call▁end｜>` | `<think>` |
@@ -23,6 +23,8 @@ the generation prompt ends inside an open thinking block. The parsers live in `s
 | `mistral_args` | Ministral 3, Mistral Small 3.2 / 4, Medium 3.5, Magistral | `[TOOL_CALLS]x[CALL_ID]id[ARGS]{json}` | `[THINK]…[/THINK]` |
 | `harmony` | gpt-oss | `<|start|>assistant to=functions.x<|channel|>commentary json<|message|>{json}` | `analysis` channel |
 | `atem` | Muse Glimmer | `<|start|>assistant to=x<|message|><atem:function_calls>…` | `to=self` messages |
+| `xtml` | Kimi K3, K3.1 | `<|open|>call tool="x" index="1"<|sep|><|open|>argument key="k" type="string"<|sep|>v<|close|>argument<|sep|>…<|close|>call<|sep|>` inside a `tools` tag (a non-string argument is its JSON literal) | the `think` tag, then the `response` tag |
+| `ernie` | ERNIE 5.5 | `<ernie:tool_call>\n<invoke name="x"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>` | `<ernie:think>…</ernie:think>` |
 | `lumine` | Lumine 2 | one action, `<|action_start|>dx dy wheel<|action_sep|> W Shift<|action_sep|>…<|action_end|>`, calling the render's one action with `{dx, dy, wheel, keys}` (`keys`: the keys held in each chunk) | `<|thought_start|>…<|thought_end|>` |
 | none | DeepSeek LLM, Llama 2, Llama 3, Qwen2 (no tools); GLM-4 classic (`glm-4-9b-chat`, GLM-4-0414, GLM-Z1-0414: the model's call format is not confirmed from the references) | | |
 

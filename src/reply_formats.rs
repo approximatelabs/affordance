@@ -13,6 +13,8 @@
 //! | `MistralArgs` | Ministral 3, Small 3.2/4, Medium 3.5, Magistral | `[THINK]..[/THINK]` then `[TOOL_CALLS]x[CALL_ID]id[ARGS]{..}` repeated |
 //! | `Harmony` | gpt-oss | `<\|channel\|>analysis<\|message\|>..<\|end\|><\|start\|>assistant to=functions.x<\|channel\|>commentary json<\|message\|>{..}` |
 //! | `Atem` | Muse Glimmer | messages `<\|start\|>assistant to=x<\|message\|><atem:function_calls>..</atem:function_calls><\|eom\|>` |
+//! | `Xtml` | Kimi K3, K3.1 | `..<\|close\|>think<\|sep\|><\|open\|>response<\|sep\|>..<\|close\|>response<\|sep\|><\|open\|>tools<\|sep\|><\|open\|>call tool="x" index="1"<\|sep\|><\|open\|>argument key="k" type="string"<\|sep\|>v<\|close\|>argument<\|sep\|>..` |
+//! | `Ernie` | ERNIE 5.5 | `<ernie:tool_call>\n<invoke name="x"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>` |
 //! | `Lumine` | Lumine 2 | `<\|thought_start\|>..<\|thought_end\|>` then `<\|action_start\|>dx dy wheel<\|action_sep\|> W Shift<\|action_sep\|>..<\|action_end\|>` |
 use crate::reply::Call;
 use serde_json::{Value as J, json};
@@ -870,5 +872,215 @@ pub fn lumine(text: &str, action: Option<&str>) -> Parts {
         args: json!({"dx": dx, "dy": dy, "wheel": wheel, "keys": keys}),
         id: None,
     });
+    p
+}
+
+/// Kimi K3's XTML: tags written `<|open|>name attrs<|sep|>` .. `<|close|>name<|sep|>`. A reply is
+/// its thinking (to `<|close|>think<|sep|>`, when the prompt opened the think channel), its
+/// response channel, then an optional `tools` block of calls. A call's arguments are written one
+/// per `argument` tag with its JSON type (a `string` is the text itself; any other type is the
+/// JSON literal), or as one raw `json` block when they were not a JSON object.
+pub fn xtml(text: &str, in_think: bool) -> Parts {
+    const OPEN: &str = "<|open|>";
+    const CLOSE: &str = "<|close|>";
+    const SEP: &str = "<|sep|>";
+    let open = |tag: &str| format!("{OPEN}{tag}{SEP}");
+    let close = |tag: &str| format!("{CLOSE}{tag}{SEP}");
+    let mut p = Parts {
+        think_closed: true,
+        ..Default::default()
+    };
+    // The thinking channel: open when the prompt opened it (unless the reply shows it wrote a
+    // response with no thinking), or when the reply opens it.
+    let mut rest = text;
+    let t = text.trim_start();
+    let in_response =
+        !text.contains(&close("think")) && (text.contains(&close("response")) || text.contains(&open("tools")));
+    if (in_think && !in_response) || t.starts_with(&open("think")) {
+        let body = if t.starts_with(&open("think")) {
+            &t[open("think").len()..]
+        } else {
+            text
+        };
+        match body.find(&close("think")) {
+            Some(i) => {
+                p.think = Some(body[..i].trim().to_string());
+                rest = &body[i + close("think").len()..];
+            }
+            None => {
+                p.think = Some(body.trim().to_string());
+                p.think_closed = false;
+                return p;
+            }
+        }
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(open("response").as_str()).unwrap_or(rest);
+    let (prose, mut rest) = match rest.find(&close("response")) {
+        Some(i) => (&rest[..i], &rest[i + close("response").len()..]),
+        None => {
+            let end = [rest.find(&open("tools")), rest.find(&close("message"))]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        }
+    };
+    p.prose = prose.trim().to_string();
+    rest = rest.trim_start();
+    if let Some(body) = rest.strip_prefix(open("tools").as_str()) {
+        let Some(end) = body.find(&close("tools")) else {
+            p.errors.push("the `tools` block is never closed".into());
+            return p;
+        };
+        let mut calls = &body[..end];
+        rest = &body[end + close("tools").len()..];
+        while let Some(start) = calls.find(OPEN) {
+            let after = &calls[start + OPEN.len()..];
+            let Some(sep) = after.find(SEP) else {
+                p.errors.push("a call's tag is never ended with <|sep|>".into());
+                return p;
+            };
+            let (tag, attrs) = tag_and_attrs(&after[..sep]);
+            if tag != "call" {
+                p.errors.push(format!("a `{tag}` tag where a call was expected"));
+                return p;
+            }
+            let inner = &after[sep + SEP.len()..];
+            let Some(call_end) = inner.find(&close("call")) else {
+                p.errors.push("a call is never closed".into());
+                return p;
+            };
+            let name = attrs
+                .iter()
+                .find(|(k, _)| k == "tool")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            match xtml_args(&inner[..call_end]) {
+                Ok(args) => p.calls.push(Call { name, args, id: None }),
+                Err(e) => {
+                    p.errors.push(e);
+                    return p;
+                }
+            }
+            calls = &inner[call_end + close("call").len()..];
+        }
+        if !calls.trim().is_empty() {
+            p.trailing = calls.trim().to_string();
+        }
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(close("message").as_str()).unwrap_or(rest);
+    let rest = rest.trim();
+    if !rest.is_empty() {
+        p.trailing = rest.to_string();
+    }
+    p
+}
+
+/// A tag's name and its `key="value"` attributes (with `&quot;` and `&amp;` decoded).
+fn tag_and_attrs(head: &str) -> (String, Vec<(String, String)>) {
+    let mut parts = head.splitn(2, ' ');
+    let tag = parts.next().unwrap_or("").to_string();
+    let mut attrs = vec![];
+    let mut s = parts.next().unwrap_or("");
+    while let Some(eq) = s.find("=\"") {
+        let key = s[..eq].trim().to_string();
+        let after = &s[eq + 2..];
+        let end = after.find('"').unwrap_or(after.len());
+        attrs.push((key, after[..end].replace("&quot;", "\"").replace("&amp;", "&")));
+        s = after.get(end + 1..).unwrap_or("");
+    }
+    (tag, attrs)
+}
+
+/// A call's arguments: its `argument` tags, typed, or its raw `json` block.
+fn xtml_args(mut s: &str) -> Result<J, String> {
+    const OPEN: &str = "<|open|>";
+    const SEP: &str = "<|sep|>";
+    let mut args = serde_json::Map::new();
+    while let Some(start) = s.find(OPEN) {
+        let after = &s[start + OPEN.len()..];
+        let sep = after.find(SEP).ok_or("an argument's tag is never ended with <|sep|>")?;
+        let (tag, attrs) = tag_and_attrs(&after[..sep]);
+        let close = format!("<|close|>{tag}{SEP}");
+        let inner = &after[sep + SEP.len()..];
+        let end = inner.find(&close).ok_or(format!("a `{tag}` tag is never closed"))?;
+        let value = &inner[..end];
+        let attr = |k: &str| attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        match tag.as_str() {
+            "json" => {
+                return serde_json::from_str(value).map_err(|e| format!("a call's json block is not JSON: {e}"));
+            }
+            "argument" => {
+                let key = attr("key").ok_or("an argument has no key")?.to_string();
+                let v = match attr("type") {
+                    Some("string") | None => J::String(value.to_string()),
+                    Some(t) => serde_json::from_str(value)
+                        .map_err(|e| format!("argument {key:?} of type {t} is not a JSON {t}: {e}"))?,
+                };
+                args.insert(key, v);
+            }
+            other => return Err(format!("a `{other}` tag inside a call")),
+        }
+        s = &inner[end + close.len()..];
+    }
+    Ok(J::Object(args))
+}
+
+/// ERNIE 5.5: thinking to `</ernie:think>`, prose, then one `<ernie:tool_call>` block of
+/// `<invoke name="x">` calls, each with `<parameter name="k">v</parameter>` arguments (a string
+/// as itself, any other value as JSON; typed by the action's schema like the XML formats).
+pub fn ernie(text: &str, in_think: bool) -> Parts {
+    const CALLS: (&str, &str) = ("<ernie:tool_call>", "</ernie:tool_call>");
+    let (think, closed, rest) = split_think(text, "<ernie:think>", "</ernie:think>", in_think, CALLS.0);
+    let mut p = Parts {
+        think,
+        think_closed: closed,
+        ..Default::default()
+    };
+    let Some(start) = rest.find(CALLS.0) else {
+        p.prose = rest.trim().to_string();
+        return p;
+    };
+    p.prose = rest[..start].trim().to_string();
+    let body = &rest[start + CALLS.0.len()..];
+    let Some(end) = body.find(CALLS.1) else {
+        p.errors.push(format!("`{}` is never closed", CALLS.0));
+        return p;
+    };
+    p.trailing = body[end + CALLS.1.len()..].trim().to_string();
+    let mut calls = &body[..end];
+    while let Some(i) = calls.find("<invoke name=\"") {
+        let after = &calls[i + "<invoke name=\"".len()..];
+        let Some(q) = after.find("\">") else {
+            p.errors.push("an `<invoke name=\"..\">` tag is never ended".into());
+            return p;
+        };
+        let name = after[..q].to_string();
+        let inner = &after[q + 2..];
+        let Some(close) = inner.find("</invoke>") else {
+            p.errors.push("an `<invoke>` is never closed".into());
+            return p;
+        };
+        let mut args = serde_json::Map::new();
+        let mut params = &inner[..close];
+        while let Some(j) = params.find("<parameter name=\"") {
+            let after = &params[j + "<parameter name=\"".len()..];
+            let (Some(q), Some(e)) = (after.find("\">"), after.find("</parameter>")) else {
+                p.errors.push("a `<parameter>` is never closed".into());
+                return p;
+            };
+            args.insert(after[..q].to_string(), J::String(after[q + 2..e].to_string()));
+            params = &after[e + "</parameter>".len()..];
+        }
+        p.calls.push(Call {
+            name,
+            args: J::Object(args),
+            id: None,
+        });
+        calls = &inner[close + "</invoke>".len()..];
+    }
     p
 }

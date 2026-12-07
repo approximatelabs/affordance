@@ -133,6 +133,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `GLM-4.6V.tsx`: [zai-org/GLM-4.6V](https://huggingface.co/zai-org/GLM-4.6V/tree/4e2d47eb0b41) at revision `4e2d47eb0b41`. License: [mit](https://huggingface.co/zai-org/GLM-4.6V).
 - `GLM-4.6V-Flash.tsx`: [zai-org/GLM-4.6V-Flash](https://huggingface.co/zai-org/GLM-4.6V-Flash/tree/411bb4d77144) at revision `411bb4d77144`. License: [mit](https://huggingface.co/zai-org/GLM-4.6V-Flash).
 - `GLM-5.3-Flash.tsx`: [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash/tree/46a050bec130) at revision `46a050bec130`. License: [mit](https://huggingface.co/zai-org/GLM-5.3-Flash).
+- `GLM-5.3-Flash.tsx`: [zai-org/GLM-5.3-Flash-BF16](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16/tree/f9fed3bbc822) at revision `f9fed3bbc822`. License: [mit](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16).
 - `GLM-Z1-Rumination-32B-0414.tsx`: [zai-org/GLM-Z1-Rumination-32B-0414](https://huggingface.co/zai-org/GLM-Z1-Rumination-32B-0414/tree/6ae9ac6152a7) at revision `6ae9ac6152a7`. License: [mit](https://huggingface.co/zai-org/GLM-Z1-Rumination-32B-0414).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own

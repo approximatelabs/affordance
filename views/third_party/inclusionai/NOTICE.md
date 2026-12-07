@@ -7,6 +7,7 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `LLaDA2.1-mini.tsx`: [inclusionAI/LLaDA2.0-Uni](https://huggingface.co/inclusionAI/LLaDA2.0-Uni/tree/dc2cde43e008) at revision `dc2cde43e008`. License: [apache-2.0](https://huggingface.co/inclusionAI/LLaDA2.0-Uni).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/LLaDA2.1-flash](https://huggingface.co/inclusionAI/LLaDA2.1-flash/tree/2bf95e86ade3) at revision `2bf95e86ade3`. License: [apache-2.0](https://huggingface.co/inclusionAI/LLaDA2.1-flash).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/LLaDA2.1-mini](https://huggingface.co/inclusionAI/LLaDA2.1-mini/tree/20e64e2ad216) at revision `20e64e2ad216`. License: [apache-2.0](https://huggingface.co/inclusionAI/LLaDA2.1-mini).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/Ling-1T](https://huggingface.co/inclusionAI/Ling-1T/tree/9fd8c406bbd6) at revision `9fd8c406bbd6`. License: [mit](https://huggingface.co/inclusionAI/Ling-1T).
@@ -14,6 +15,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Ling-2.6-flash.tsx`: [inclusionAI/Ling-2.6-flash](https://huggingface.co/inclusionAI/Ling-2.6-flash/tree/89f8441a8702) at revision `89f8441a8702`. License: [mit](https://huggingface.co/inclusionAI/Ling-2.6-flash).
 - `Ling-3.0-flash.tsx`: [inclusionAI/Ling-3.0-flash](https://huggingface.co/inclusionAI/Ling-3.0-flash/tree/fcc60a52b34c) at revision `fcc60a52b34c`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.0-flash).
 - `Ling-3.0-flash-Fin.tsx`: [inclusionAI/Ling-3.0-flash-Fin](https://huggingface.co/inclusionAI/Ling-3.0-flash-Fin/tree/a5b4afb48f52) at revision `a5b4afb48f52`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.0-flash-Fin).
+- `Ling-3.0-flash.tsx`: [inclusionAI/Ling-3.0-flash-Sante](https://huggingface.co/inclusionAI/Ling-3.0-flash-Sante/tree/f74bd27bd26f) at revision `f74bd27bd26f`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.0-flash-Sante).
 - `Ling-3.0-flash-VL.tsx`: [inclusionAI/Ling-3.0-flash-VL](https://huggingface.co/inclusionAI/Ling-3.0-flash-VL/tree/c22bf252f15b) at revision `c22bf252f15b`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.0-flash-VL).
 - `Ling-3.0-tiny.tsx`: [inclusionAI/Ling-3.0-tiny](https://huggingface.co/inclusionAI/Ling-3.0-tiny/tree/9a98e35fe1c9) at revision `9a98e35fe1c9`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.0-tiny).
 - `Ling-3.1-flash.tsx`: [inclusionAI/Ling-3.1-flash](https://huggingface.co/inclusionAI/Ling-3.1-flash/tree/dde57b1c6a36) at revision `dde57b1c6a36`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.1-flash).
@@ -23,7 +25,11 @@ Each file below is the chat template of the model named, converted to TSX by
 - `LLaDA2.1-mini.tsx`: [inclusionAI/Ling-mini-2.0](https://huggingface.co/inclusionAI/Ling-mini-2.0/tree/a810f6416bc4) at revision `a810f6416bc4`. License: [mit](https://huggingface.co/inclusionAI/Ling-mini-2.0).
 - `Ling-3.0-flash-VL.tsx`: [inclusionAI/LingSante-3.1-air-VL](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL/tree/1f398c937d60) at revision `1f398c937d60`. License: [mit](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL).
 - `LingSante-3.1-flash.tsx`: [inclusionAI/LingSante-3.1-flash](https://huggingface.co/inclusionAI/LingSante-3.1-flash/tree/fd356b3ba21a) at revision `fd356b3ba21a`. License: [mit](https://huggingface.co/inclusionAI/LingSante-3.1-flash).
+- `Ring-1T.tsx`: [inclusionAI/Ring-1T](https://huggingface.co/inclusionAI/Ring-1T/tree/97ba07d0e076) at revision `97ba07d0e076`. License: [mit](https://huggingface.co/inclusionAI/Ring-1T).
 - `Ring-2.6-1T.tsx`: [inclusionAI/Ring-2.6-1T](https://huggingface.co/inclusionAI/Ring-2.6-1T/tree/2314abdf9e38) at revision `2314abdf9e38`. License: [mit](https://huggingface.co/inclusionAI/Ring-2.6-1T).
+- `Ring-flash-2.0.tsx`: [inclusionAI/Ring-flash-2.0](https://huggingface.co/inclusionAI/Ring-flash-2.0/tree/a73b44bcef0a) at revision `a73b44bcef0a`. License: [mit](https://huggingface.co/inclusionAI/Ring-flash-2.0).
+- `ZwZ2-9B.tsx`: [inclusionAI/ZwZ2-27B](https://huggingface.co/inclusionAI/ZwZ2-27B/tree/e2da6489353c) at revision `e2da6489353c`. License: [not stated](https://huggingface.co/inclusionAI/ZwZ2-27B).
+- `ZwZ2-9B.tsx`: [inclusionAI/ZwZ2-9B](https://huggingface.co/inclusionAI/ZwZ2-9B/tree/c254c2247d89) at revision `c254c2247d89`. License: [not stated](https://huggingface.co/inclusionAI/ZwZ2-9B).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.
