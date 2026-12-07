@@ -26,9 +26,10 @@ class _FixedDT(datetime.datetime):
 
 ctu.datetime = _FixedDT
 # A tokenizer class can sit in a file that also imports the model's image and video libraries.
-# Those are not installed; empty stand-ins let the file load, and the tokenizer never calls them.
+# Those are not installed (nor xgrammar, which Qwen4's tokenizer imports only to build a grammar for
+# constrained decoding); empty stand-ins let the file load, and the tokenizer never calls them.
 import importlib.util, types
-for missing in ["torch", "decord", "torchvision", "cv2"]:
+for missing in ["torch", "decord", "torchvision", "cv2", "xgrammar"]:
     if importlib.util.find_spec(missing) is None:
         stand_in = types.ModuleType(missing)
         stand_in.__getattr__ = lambda name: type(name, (), {})
@@ -37,7 +38,16 @@ for missing in ["torch", "decord", "torchvision", "cv2"]:
 # for drawing on video frames) gets an empty reply.
 import requests
 requests.get = lambda *a, **k: types.SimpleNamespace(content=b"", status_code=200)
-tok = AutoTokenizer.from_pretrained("/model", trust_remote_code=True)
+try:
+    tok = AutoTokenizer.from_pretrained("/model", trust_remote_code=True)
+except Exception:
+    # AutoTokenizer reads the model's config first, and a config of a model type this library
+    # does not know can fail to load (ERNIE 5.5's). The tokenizer's own config names its class.
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    auto = json.load(open("/model/tokenizer_config.json")).get("auto_map", {}).get("AutoTokenizer")
+    if not auto: raise
+    name = auto if isinstance(auto, str) else (auto[1] or auto[0])
+    tok = get_class_from_dynamic_module(name, "/model").from_pretrained("/model")
 if tok.chat_template is None:
     for name in ["chat_template.jinja", "chat_template.json"]:
         p = os.path.join("/model", name)

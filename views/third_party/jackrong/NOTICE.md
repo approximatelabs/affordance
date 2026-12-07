@@ -7,7 +7,9 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Qwopus3.8-27B-Coder-Flash.tsx`: [Egzakta/Kvark-Sparkle-1.0-27B](https://huggingface.co/Egzakta/Kvark-Sparkle-1.0-27B/tree/b4ae174d7722) at revision `b4ae174d7722`. License: [apache-2.0](https://huggingface.co/Egzakta/Kvark-Sparkle-1.0-27B).
 - `Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled.tsx`: [Jackrong/Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled](https://huggingface.co/Jackrong/Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled/tree/ad356102ce8e) at revision `ad356102ce8e`. License: [apache-2.0](https://huggingface.co/Jackrong/Qwen3.5-27B-Claude-4.6-Opus-Reasoning-Distilled).
+- `Qwopus3.8-27B-Coder-Flash.tsx`: [Jackrong/Qwopus3.8-27B-Coder-Flash](https://huggingface.co/Jackrong/Qwopus3.8-27B-Coder-Flash/tree/ba17a6ab741b) at revision `ba17a6ab741b`. License: [apache-2.0](https://huggingface.co/Jackrong/Qwopus3.8-27B-Coder-Flash).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

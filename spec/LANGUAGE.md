@@ -3,7 +3,7 @@
 Views are TypeScript/JSX files (`*.tsx`) implementing the JavaScript subset specified here.
 Intentional differences are in §7.3; unsupported features are in §7.4. Everything here is implemented in `src/` (`tsx.rs`,
 `parser.rs`, `interp.rs`, `jsvalue.rs`) and exercised by `views/`, including the
-conformance views that reproduce 740 models' official chat templates token for token.
+conformance views that reproduce 985 models' official chat templates token for token.
 
 ## 1. What a view is
 

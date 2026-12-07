@@ -7,15 +7,20 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Molmo2-8B.tsx`: [Alissonerdx/Molmo2-8B-Minimax-H3](https://huggingface.co/Alissonerdx/Molmo2-8B-Minimax-H3/tree/17737a900190) at revision `17737a900190`. License: [apache-2.0](https://huggingface.co/Alissonerdx/Molmo2-8B-Minimax-H3).
 - `OLMo-2-0325-32B-Instruct.tsx`: [allenai/Llama-3.1-Tulu-3-8B](https://huggingface.co/allenai/Llama-3.1-Tulu-3-8B/tree/666943798adb) at revision `666943798adb`. License: [llama3.1](https://huggingface.co/allenai/Llama-3.1-Tulu-3-8B).
 - `Molmo-7B-D-0924.tsx`: [allenai/Molmo-7B-D-0924](https://huggingface.co/allenai/Molmo-7B-D-0924/tree/cab33fb7f1a4) at revision `cab33fb7f1a4`. License: [apache-2.0](https://huggingface.co/allenai/Molmo-7B-D-0924).
 - `Molmo2-8B.tsx`: [allenai/Molmo2-8B](https://huggingface.co/allenai/Molmo2-8B/tree/e28fa28597e5) at revision `e28fa28597e5`. License: [apache-2.0](https://huggingface.co/allenai/Molmo2-8B).
+- `Molmo3-4B.tsx`: [allenai/Molmo3-4B](https://huggingface.co/allenai/Molmo3-4B/tree/59552be97281) at revision `59552be97281`. License: [apache-2.0](https://huggingface.co/allenai/Molmo3-4B).
+- `Molmo3-4B.tsx`: [allenai/Molmo3-8B](https://huggingface.co/allenai/Molmo3-8B/tree/c142d44cd6a0) at revision `c142d44cd6a0`. License: [apache-2.0](https://huggingface.co/allenai/Molmo3-8B).
 - `OLMo-2-0325-32B-Instruct.tsx`: [allenai/OLMo-2-0325-32B-Instruct](https://huggingface.co/allenai/OLMo-2-0325-32B-Instruct/tree/b96024342a77) at revision `b96024342a77`. License: [apache-2.0](https://huggingface.co/allenai/OLMo-2-0325-32B-Instruct).
 - `OLMoE-1B-7B-0924-Instruct.tsx`: [allenai/OLMoE-1B-7B-0924-Instruct](https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct/tree/7f1c97f440f0) at revision `7f1c97f440f0`. License: [apache-2.0](https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct).
 - `Olmo-3-32B-Think.tsx`: [allenai/Olmo-3-32B-Think](https://huggingface.co/allenai/Olmo-3-32B-Think/tree/f2edda15216e) at revision `f2edda15216e`. License: [apache-2.0](https://huggingface.co/allenai/Olmo-3-32B-Think).
 - `Olmo-3-7B-Instruct.tsx`: [allenai/Olmo-3-7B-Instruct](https://huggingface.co/allenai/Olmo-3-7B-Instruct/tree/6e5971d9eba4) at revision `6e5971d9eba4`. License: [apache-2.0](https://huggingface.co/allenai/Olmo-3-7B-Instruct).
 - `Olmo-3-7B-Think.tsx`: [allenai/Olmo-3-7B-Think](https://huggingface.co/allenai/Olmo-3-7B-Think/tree/d97e442d7cc6) at revision `d97e442d7cc6`. License: [apache-2.0](https://huggingface.co/allenai/Olmo-3-7B-Think).
 - `Olmo-3.1-32B-Think.tsx`: [allenai/Olmo-3.1-32B-Think](https://huggingface.co/allenai/Olmo-3.1-32B-Think/tree/97ade57a9cc5) at revision `97ade57a9cc5`. License: [apache-2.0](https://huggingface.co/allenai/Olmo-3.1-32B-Think).
+- `molmoweb2_9B.tsx`: [allenai/molmoweb2_27B](https://huggingface.co/allenai/molmoweb2_27B/tree/446afc4373b9) at revision `446afc4373b9`. License: [apache-2.0](https://huggingface.co/allenai/molmoweb2_27B).
+- `molmoweb2_9B.tsx`: [allenai/molmoweb2_9B](https://huggingface.co/allenai/molmoweb2_9B/tree/80c62b3f94be) at revision `80c62b3f94be`. License: [apache-2.0](https://huggingface.co/allenai/molmoweb2_9B).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

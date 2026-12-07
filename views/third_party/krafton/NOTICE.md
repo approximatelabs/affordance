@@ -7,7 +7,9 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Raon-1-mini-preview.tsx`: [KRAFTON/Raon-1-mini](https://huggingface.co/KRAFTON/Raon-1-mini/tree/0e4f53b9a81d) at revision `0e4f53b9a81d`. License: [apache-2.0](https://huggingface.co/KRAFTON/Raon-1-mini).
 - `Raon-1-mini-preview.tsx`: [KRAFTON/Raon-1-mini-preview](https://huggingface.co/KRAFTON/Raon-1-mini-preview/tree/1b4f494d71df) at revision `1b4f494d71df`. License: [apache-2.0](https://huggingface.co/KRAFTON/Raon-1-mini-preview).
+- `Raon-1-nano.tsx`: [KRAFTON/Raon-1-nano](https://huggingface.co/KRAFTON/Raon-1-nano/tree/b2ad9e4ba2e3) at revision `b2ad9e4ba2e3`. License: [apache-2.0](https://huggingface.co/KRAFTON/Raon-1-nano).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

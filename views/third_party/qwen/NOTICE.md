@@ -1,10 +1,11 @@
 # Qwen chat-template text
 
-`qwen.tsx` holds text copied verbatim from the chat templates of:
+`qwen.tsx` holds text copied verbatim from the chat templates (and Qwen4's encoder) of:
 
 - [Qwen/Qwen2.5-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c70) at revision `a09a35458c70`: the tools introduction and call instruction
 - [Qwen/Qwen3-Coder-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/tree/b2cff646eb4b) at revision `b2cff646eb4b`: the XML tool format and the default system message
 - [Qwen/Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B/tree/c20223623576) at revision `c20223623576`: the reasoning-effort text
+- [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/e45bb9529f2e) at revision `e45bb9529f2e` (`encoding_qwen4.py`): the tools block's text and call example
 
 These are licensed under the Apache License, Version 2.0 (the same text as this repository's
 `LICENSE`). Copyright 2024 Alibaba Cloud.
@@ -18,7 +19,11 @@ Each file below is the chat template of the model named, converted to TSX by
 
 - `Qwen3.5-2B.tsx`: [ATH-MaaS/OvisOCR2](https://huggingface.co/ATH-MaaS/OvisOCR2/tree/cbdede82e048) at revision `cbdede82e048`. License: [apache-2.0](https://huggingface.co/ATH-MaaS/OvisOCR2).
 - `Qwen3.5-2B.tsx`: [ATH-MaaS/OvisOCR3](https://huggingface.co/ATH-MaaS/OvisOCR3/tree/5b252386ba61) at revision `5b252386ba61`. License: [apache-2.0](https://huggingface.co/ATH-MaaS/OvisOCR3).
+- `Qwen3-1.7B-Base.tsx`: [ByteDance-Seed/Cola2](https://huggingface.co/ByteDance-Seed/Cola2/tree/db876b905cf7) at revision `db876b905cf7`. License: [not stated](https://huggingface.co/ByteDance-Seed/Cola2).
 - `Qwen3-Omni-30B-A3B-Instruct.tsx`: [Cloudflare/clef-omni](https://huggingface.co/Cloudflare/clef-omni/tree/189097bdeaaa) at revision `189097bdeaaa`. License: [apache-2.0](https://huggingface.co/Cloudflare/clef-omni).
+- `Qwen3.5-2B.tsx`: [ML-Intern-lab/Qwen3.5-0.8B-weight-space-programming](https://huggingface.co/ML-Intern-lab/Qwen3.5-0.8B-weight-space-programming/tree/d694e39051cb) at revision `d694e39051cb`. License: [apache-2.0](https://huggingface.co/ML-Intern-lab/Qwen3.5-0.8B-weight-space-programming).
+- `Qwen3-1.7B-Base.tsx`: [Octen/Octen-WebGR-0.6B](https://huggingface.co/Octen/Octen-WebGR-0.6B/tree/5c062c8ff81e) at revision `5c062c8ff81e`. License: [cc-by-nc-4.0](https://huggingface.co/Octen/Octen-WebGR-0.6B).
+- `Qwen3-1.7B-Base.tsx`: [Octen/Octen-WebGR-4B](https://huggingface.co/Octen/Octen-WebGR-4B/tree/213278e73e0b) at revision `213278e73e0b`. License: [cc-by-nc-4.0](https://huggingface.co/Octen/Octen-WebGR-4B).
 - `CodeQwen1.5-7B-Chat.tsx`: [Qwen/CodeQwen1.5-7B-Chat](https://huggingface.co/Qwen/CodeQwen1.5-7B-Chat/tree/7b0cc3380fe8) at revision `7b0cc3380fe8`. License: [tongyi-qianwen](https://huggingface.co/Qwen/CodeQwen1.5-7B-Chat/blob/main/LICENSE).
 - `QwQ-32B-Preview.tsx`: [Qwen/QwQ-32B-Preview](https://huggingface.co/Qwen/QwQ-32B-Preview/tree/91906fe41a48) at revision `91906fe41a48`. License: [apache-2.0](https://huggingface.co/Qwen/QwQ-32B-Preview/blob/main/LICENSE).
 - `Qwen-AgentWorld-35B-A3B.tsx`: [Qwen/Qwen-AgentWorld-35B-A3B](https://huggingface.co/Qwen/Qwen-AgentWorld-35B-A3B/tree/60d2b0434a53) at revision `60d2b0434a53`. License: [apache-2.0](https://huggingface.co/Qwen/Qwen-AgentWorld-35B-A3B/blob/main/LICENSE).
@@ -69,17 +74,22 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Qwen3.8-2.4T-A95B.tsx`: [Qwen/Qwen3.8-2.4T-A95B](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B/tree/4f885e51d6bb) at revision `4f885e51d6bb`. License: [qwen3.8-max](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B).
 - `Qwen3Guard-Gen-0.6B.tsx`: [Qwen/Qwen3Guard-Gen-0.6B](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B/tree/fada3b2f655b) at revision `fada3b2f655b`. License: [apache-2.0](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B/blob/main/LICENSE).
 - `Qwen3Guard-Gen-0.6B.tsx`: [Qwen/Qwen3Guard-Gen-8B](https://huggingface.co/Qwen/Qwen3Guard-Gen-8B/tree/4505cb1a6f18) at revision `4505cb1a6f18`. License: [apache-2.0](https://huggingface.co/Qwen/Qwen3Guard-Gen-8B/blob/main/LICENSE).
+- `Qwen3-VL-8B-Instruct.tsx`: [RL-MIND/UHR-BAT2](https://huggingface.co/RL-MIND/UHR-BAT2/tree/c8fc596470ef) at revision `c8fc596470ef`. License: [apache-2.0](https://huggingface.co/RL-MIND/UHR-BAT2).
 - `Qwen3.5-2B.tsx`: [RikiyaT/Qwen3.5-0.8B-weight-space-programming](https://huggingface.co/RikiyaT/Qwen3.5-0.8B-weight-space-programming/tree/d1671a178705) at revision `d1671a178705`. License: [apache-2.0](https://huggingface.co/RikiyaT/Qwen3.5-0.8B-weight-space-programming).
 - `Qwen3-VL-8B-Instruct.tsx`: [Tongyi-MAI/MAI-UI-8B](https://huggingface.co/Tongyi-MAI/MAI-UI-8B/tree/e00a0097abb9) at revision `e00a0097abb9`. License: [apache-2.0](https://huggingface.co/Tongyi-MAI/MAI-UI-8B).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [XingChen-AGI/TeleOCR](https://huggingface.co/XingChen-AGI/TeleOCR/tree/a32e21d4f766) at revision `a32e21d4f766`. License: [apache-2.0](https://huggingface.co/XingChen-AGI/TeleOCR).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [allenai/olmOCR-2-7B-1025](https://huggingface.co/allenai/olmOCR-2-7B-1025/tree/7c6fa1611328) at revision `7c6fa1611328`. License: [apache-2.0](https://huggingface.co/allenai/olmOCR-2-7B-1025).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [allenai/olmOCR-7B-0225-preview](https://huggingface.co/allenai/olmOCR-7B-0225-preview/tree/6f102f3807c4) at revision `6f102f3807c4`. License: [apache-2.0](https://huggingface.co/allenai/olmOCR-7B-0225-preview).
+- `Qwen3-1.7B-Base.tsx`: [black-forest-labs/flung-8b](https://huggingface.co/black-forest-labs/flung-8b/tree/38e2406e4850) at revision `38e2406e4850`. License: [cc-by-nc-4.0](https://huggingface.co/black-forest-labs/flung-8b).
+- `Qwen3.5-2B.tsx`: [davanstrien/ocr-decision-0.8b](https://huggingface.co/davanstrien/ocr-decision-0.8b/tree/2d11e11b7a7d) at revision `2d11e11b7a7d`. License: [apache-2.0](https://huggingface.co/davanstrien/ocr-decision-0.8b).
 - `Qwen3-VL-8B-Instruct.tsx`: [huihui-ai/Huihui-Qwen3-VL-4B-Instruct-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3-VL-4B-Instruct-abliterated/tree/ce72a7c22aac) at revision `ce72a7c22aac`. License: [apache-2.0](https://huggingface.co/huihui-ai/Huihui-Qwen3-VL-4B-Instruct-abliterated).
 - `Qwen3-VL-8B-Instruct.tsx`: [huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated](https://huggingface.co/huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated/tree/b47a0690b22e) at revision `b47a0690b22e`. License: [apache-2.0](https://huggingface.co/huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated).
+- `Qwen3.5-2B.tsx`: [labqoat/qev-0.8b](https://huggingface.co/labqoat/qev-0.8b/tree/9a095f35fe0e) at revision `9a095f35fe0e`. License: [apache-2.0](https://huggingface.co/labqoat/qev-0.8b).
 - `Qwen3.5-2B.tsx`: [lightonai/LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B/tree/36d863692532) at revision `36d863692532`. License: [apache-2.0](https://huggingface.co/lightonai/LightOnOCR-3-0.8B).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [llamaindex/vdr-2b-multi-v1](https://huggingface.co/llamaindex/vdr-2b-multi-v1/tree/3d0c03041662) at revision `3d0c03041662`. License: [apache-2.0](https://huggingface.co/llamaindex/vdr-2b-multi-v1).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [microsoft/Fara-7B](https://huggingface.co/microsoft/Fara-7B/tree/4fca9cdeeff2) at revision `4fca9cdeeff2`. License: [mit](https://huggingface.co/microsoft/Fara-7B).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [microsoft/Mage-VL](https://huggingface.co/microsoft/Mage-VL/tree/d88b153285f1) at revision `d88b153285f1`. License: [apache-2.0](https://huggingface.co/microsoft/Mage-VL).
+- `Qwen3.5-2B.tsx`: [moganai/MoganOCR-TR](https://huggingface.co/moganai/MoganOCR-TR/tree/40b9be5359c6) at revision `40b9be5359c6`. License: [apache-2.0](https://huggingface.co/moganai/MoganOCR-TR).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [nanonets/Nanonets-OCR-s](https://huggingface.co/nanonets/Nanonets-OCR-s/tree/3baad182cc87) at revision `3baad182cc87`. License: [not stated](https://huggingface.co/nanonets/Nanonets-OCR-s).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [nanonets/Nanonets-OCR2-3B](https://huggingface.co/nanonets/Nanonets-OCR2-3B/tree/c3886ff00bb0) at revision `c3886ff00bb0`. License: [not stated](https://huggingface.co/nanonets/Nanonets-OCR2-3B).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [nvidia/Cosmos-Reason1-7B](https://huggingface.co/nvidia/Cosmos-Reason1-7B/tree/375e24000b24) at revision `375e24000b24`. License: [nvidia-open-model-license](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license).
@@ -87,8 +97,14 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Qwen2.5-VL-7B-Instruct.tsx`: [opendatalab/MinerU2.5-2509-1.2B](https://huggingface.co/opendatalab/MinerU2.5-2509-1.2B/tree/1aa090b41282) at revision `1aa090b41282`. License: [agpl-3.0](https://huggingface.co/opendatalab/MinerU2.5-2509-1.2B).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [opendatalab/MinerU2.5-Pro-2604-1.2B](https://huggingface.co/opendatalab/MinerU2.5-Pro-2604-1.2B/tree/d3f5e08d073c) at revision `d3f5e08d073c`. License: [apache-2.0](https://huggingface.co/opendatalab/MinerU2.5-Pro-2604-1.2B).
 - `Qwen2.5-VL-7B-Instruct.tsx`: [opendatalab/MinerU2.5-Pro-2605-1.2B](https://huggingface.co/opendatalab/MinerU2.5-Pro-2605-1.2B/tree/08aaea840498) at revision `08aaea840498`. License: [apache-2.0](https://huggingface.co/opendatalab/MinerU2.5-Pro-2605-1.2B).
+- `Qwen3.5-2B.tsx`: [qvac/VisionPsy2-490M](https://huggingface.co/qvac/VisionPsy2-490M/tree/5a6e1d464f8c) at revision `5a6e1d464f8c`. License: [apache-2.0](https://huggingface.co/qvac/VisionPsy2-490M).
+- `Qwen3.5-2B.tsx`: [qvac/VisionPsy2-850M](https://huggingface.co/qvac/VisionPsy2-850M/tree/b7281d837ca9) at revision `b7281d837ca9`. License: [apache-2.0](https://huggingface.co/qvac/VisionPsy2-850M).
 - `Qwen3-1.7B-Base.tsx`: [sensenova/SenseNova-U1.5-8B-MoT](https://huggingface.co/sensenova/SenseNova-U1.5-8B-MoT/tree/a2462cc1b549) at revision `a2462cc1b549`. License: [apache-2.0](https://huggingface.co/sensenova/SenseNova-U1.5-8B-MoT).
+- `Qwen3-VL-8B-Instruct.tsx`: [stepfun-ai/GELab-Zero-4B-preview](https://huggingface.co/stepfun-ai/GELab-Zero-4B-preview/tree/838a527e40fe) at revision `838a527e40fe`. License: [apache-2.0](https://huggingface.co/stepfun-ai/GELab-Zero-4B-preview).
+- `Qwen3-VL-8B-Instruct.tsx`: [tencent/WeVisOne-VL-2B](https://huggingface.co/tencent/WeVisOne-VL-2B/tree/fcf8c8ca7fa4) at revision `fcf8c8ca7fa4`. License: [apache-2.0](https://huggingface.co/tencent/WeVisOne-VL-2B).
 - `Qwen3-VL-8B-Instruct.tsx`: [tencent/WeVisOne-VL-4B](https://huggingface.co/tencent/WeVisOne-VL-4B/tree/6b44a45873b4) at revision `6b44a45873b4`. License: [apache-2.0](https://huggingface.co/tencent/WeVisOne-VL-4B).
+- `Qwen3-1.7B-Base.tsx`: [togethercomputer/HybridAgent-14B-Agentic](https://huggingface.co/togethercomputer/HybridAgent-14B-Agentic/tree/1b726e326a4b) at revision `1b726e326a4b`. License: [mit](https://huggingface.co/togethercomputer/HybridAgent-14B-Agentic).
+- `Qwen3-1.7B-Base.tsx`: [togethercomputer/HybridAgent-8B-Agentic](https://huggingface.co/togethercomputer/HybridAgent-8B-Agentic/tree/13a5c61b1880) at revision `13a5c61b1880`. License: [mit](https://huggingface.co/togethercomputer/HybridAgent-8B-Agentic).
 - `Qwen3.5-2B.tsx`: [xiaomi-research/Xiaomi-OCR-0](https://huggingface.co/xiaomi-research/Xiaomi-OCR-0/tree/bbd8cf8d21f2) at revision `bbd8cf8d21f2`. License: [apache-2.0](https://huggingface.co/xiaomi-research/Xiaomi-OCR-0).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own

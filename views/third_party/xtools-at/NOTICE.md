@@ -7,7 +7,10 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.tsx`: [Jackrong/DeepSeek-V4-Pro-Qwen3.5-9B](https://huggingface.co/Jackrong/DeepSeek-V4-Pro-Qwen3.5-9B/tree/7d7edca1b1e8) at revision `7d7edca1b1e8`. License: [apache-2.0](https://huggingface.co/Jackrong/DeepSeek-V4-Pro-Qwen3.5-9B).
+- `DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.tsx`: [xtools-at/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic/tree/858daf75a6eb) at revision `858daf75a6eb`. License: [apache-2.0](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic).
 - `DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.tsx`: [xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic/tree/fbccdc6adf70) at revision `fbccdc6adf70`. License: [apache-2.0](https://huggingface.co/xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic).
+- `DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.tsx`: [xtools-at/Qwen3.5-9B-DeepThought-STEM](https://huggingface.co/xtools-at/Qwen3.5-9B-DeepThought-STEM/tree/e1f9066d91a2) at revision `e1f9066d91a2`. License: [apache-2.0](https://huggingface.co/xtools-at/Qwen3.5-9B-DeepThought-STEM).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

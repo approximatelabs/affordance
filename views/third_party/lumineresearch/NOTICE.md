@@ -8,6 +8,7 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `Lumine2.tsx`: [LumineResearch/Lumine2](https://huggingface.co/LumineResearch/Lumine2/tree/64536d015fde) at revision `64536d015fde`. License: [apache-2.0](https://huggingface.co/LumineResearch/Lumine2).
+- `Lumine2.tsx`: [LumineResearch/Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN/tree/6bad6ea536dd) at revision `6bad6ea536dd`. License: [apache-2.0](https://huggingface.co/LumineResearch/Lumine2-EN).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

@@ -21,7 +21,7 @@ export default function Hello({name = "world"}) {
 ## What it gives you
 
 - **Exact token IDs.** A render is the token sequence the model sees, with the chat template
-  applied by a TSX template app. For 740 models it matches the official template's IDs
+  applied by a TSX template app. For 985 models it matches the official template's IDs
   (`affordance check` compares every case and prints the first divergence), and
   [one command adds a model](docs/ADDING_A_MODEL.md) that is not among them.
 - **Images, audio and video.** `<img>`, `<audio>` and `<video>` put a model's placeholder tokens

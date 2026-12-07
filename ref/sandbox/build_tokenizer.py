@@ -96,8 +96,12 @@ def build(name, nfc=False):
         if nfc: tok.normalizer = normalizers.NFC()
         tok.decoder = decoders.ByteLevel()
         how = "byte-level BPE (vocab.json, merges.txt" + (", text normalised to NFC)" if nfc else ")")
+    elif "tokenizer.json" in files:
+        # A class around a standard tokenizer file (ERNIE 5.5's): the file itself, checked below.
+        tok = Tokenizer.from_file(os.path.join(d, "tokenizer.json"))
+        how = "its tokenizer.json"
     else:
-        raise SystemExit(f"{name}: no tiktoken, SentencePiece or vocab.json file")
+        raise SystemExit(f"{name}: no tiktoken, SentencePiece, vocab.json or tokenizer.json file")
     # The added tokens are the class's own list, with their ids.
     added = {int(i): a for i, a in info["added"].items()}
     # The class's own table names every reserved id; all of them are matched in text.

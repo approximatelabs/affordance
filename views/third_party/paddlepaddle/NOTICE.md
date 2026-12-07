@@ -10,6 +10,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `PaddleOCR-VL.tsx`: [PaddlePaddle/PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL/tree/dae299658439) at revision `dae299658439`. License: [apache-2.0](https://huggingface.co/PaddlePaddle/PaddleOCR-VL).
 - `PaddleOCR-VL-1.6.tsx`: [PaddlePaddle/PaddleOCR-VL-1.5](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5/tree/1e5216083435) at revision `1e5216083435`. License: [apache-2.0](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5).
 - `PaddleOCR-VL-1.6.tsx`: [PaddlePaddle/PaddleOCR-VL-1.6](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6/tree/132c45f52c0a) at revision `132c45f52c0a`. License: [apache-2.0](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6).
+- `PaddleOCR-VL-1.6.tsx`: [PaddlePaddle/PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8/tree/ca6cbfe01cd8) at revision `ca6cbfe01cd8`. License: [apache-2.0](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

@@ -8,6 +8,7 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `gemma-4-31B-it-uncensored-heretic.tsx`: [llmfan46/gemma-4-31B-it-uncensored-heretic](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic/tree/d5bfc0d99e30) at revision `d5bfc0d99e30`. License: [apache-2.0](https://ai.google.dev/gemma/docs/gemma_4_license).
+- `gemma-4-31B-it-uncensored-heretic.tsx`: [llmfan46/gemma-4-31B-it-uncensored-heretic-v1](https://huggingface.co/llmfan46/gemma-4-31B-it-uncensored-heretic-v1/tree/faea0227a437) at revision `faea0227a437`. License: [apache-2.0](https://ai.google.dev/gemma/docs/gemma_4_license).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

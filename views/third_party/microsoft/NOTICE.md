@@ -7,6 +7,7 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Aion-1.0-Instruct-2.3B.tsx`: [microsoft/Aion-1.0-Instruct-2.3B](https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B/tree/c29e95f3e7ad) at revision `c29e95f3e7ad`. License: [mit](https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B/blob/main/LICENSE).
 - `DialoGPT-medium.tsx`: [microsoft/DialoGPT-medium](https://huggingface.co/microsoft/DialoGPT-medium/tree/7b40bb0f92c4) at revision `7b40bb0f92c4`. License: [mit](https://huggingface.co/microsoft/DialoGPT-medium).
 - `DialoGPT-medium.tsx`: [microsoft/DialoGPT-small](https://huggingface.co/microsoft/DialoGPT-small/tree/49c537161a45) at revision `49c537161a45`. License: [mit](https://huggingface.co/microsoft/DialoGPT-small).
 - `Mage-VL-Cowork.tsx`: [microsoft/Mage-VL-Cowork](https://huggingface.co/microsoft/Mage-VL-Cowork/tree/6fbe7f91da47) at revision `6fbe7f91da47`. License: [apache-2.0](https://huggingface.co/microsoft/Mage-VL-Cowork).
@@ -26,6 +27,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Phi-4-reasoning.tsx`: [microsoft/Phi-4-reasoning](https://huggingface.co/microsoft/Phi-4-reasoning/tree/1de18ec97600) at revision `1de18ec97600`. License: [mit](https://huggingface.co/microsoft/Phi-4-reasoning/resolve/main/LICENSE).
 - `Phi-4-reasoning.tsx`: [microsoft/Phi-4-reasoning-plus](https://huggingface.co/microsoft/Phi-4-reasoning-plus/tree/69baf8528e1b) at revision `69baf8528e1b`. License: [mit](https://huggingface.co/microsoft/Phi-4-reasoning-plus/resolve/main/LICENSE).
 - `Phi-4-reasoning-vision-15B.tsx`: [microsoft/Phi-4-reasoning-vision-15B](https://huggingface.co/microsoft/Phi-4-reasoning-vision-15B/tree/c3e4fac79dda) at revision `c3e4fac79dda`. License: [mit](https://huggingface.co/microsoft/Phi-4-reasoning-vision-15B).
+- `UserLM-2.0.tsx`: [microsoft/UserLM-2.0](https://huggingface.co/microsoft/UserLM-2.0/tree/dcb646115d9c) at revision `dcb646115d9c`. License: [mit](https://huggingface.co/microsoft/UserLM-2.0).
 - `UserLM-8b.tsx`: [microsoft/UserLM-8b](https://huggingface.co/microsoft/UserLM-8b/tree/ce576a239996) at revision `ce576a239996`. License: [mit](https://huggingface.co/microsoft/UserLM-8b).
 - `bitnet-b1.58-2B-4T.tsx`: [microsoft/bitnet-b1.58-2B-4T](https://huggingface.co/microsoft/bitnet-b1.58-2B-4T/tree/04c3b9ad9361) at revision `04c3b9ad9361`. License: [mit](https://huggingface.co/microsoft/bitnet-b1.58-2B-4T/blob/main/LICENSE).
 - `phi-4.tsx`: [microsoft/phi-4](https://huggingface.co/microsoft/phi-4/tree/2db69c1c3e91) at revision `2db69c1c3e91`. License: [mit](https://huggingface.co/microsoft/phi-4/resolve/main/LICENSE).

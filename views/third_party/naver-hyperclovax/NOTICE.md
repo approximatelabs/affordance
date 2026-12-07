@@ -10,6 +10,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `HyperCLOVAX-SEED-Omni-8B.tsx`: [naver-hyperclovax/HyperCLOVAX-SEED-Omni-8B](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Omni-8B/tree/f1240321d605) at revision `f1240321d605`. License: [hyperclovax](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Omni-8B).
 - `HyperCLOVAX-SEED-Think-14B.tsx`: [naver-hyperclovax/HyperCLOVAX-SEED-Think-14B](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Think-14B/tree/9b74e35d4c7e) at revision `9b74e35d4c7e`. License: [hyperclovax-seed](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Think-14B).
 - `HyperCLOVAX-SEED-Think-32B.tsx`: [naver-hyperclovax/HyperCLOVAX-SEED-Think-32B](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Think-32B/tree/3c2b6338613c) at revision `3c2b6338613c`. License: [hyperclovax](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Think-32B).
+- `HyperCLOVAX-SEED-Vision-Instruct-3B.tsx`: [naver-hyperclovax/HyperCLOVAX-SEED-Vision-Instruct-3B](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Vision-Instruct-3B/tree/a78900bdac94) at revision `a78900bdac94`. License: [hyperclovax-seed](https://huggingface.co/naver-hyperclovax/HyperCLOVAX-SEED-Vision-Instruct-3B).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

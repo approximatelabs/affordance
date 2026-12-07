@@ -8,6 +8,8 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `flint.tsx`: [RecursiveSI/flint](https://huggingface.co/RecursiveSI/flint/tree/2a247be0c0ae) at revision `2a247be0c0ae`. License: [apache-2.0](https://huggingface.co/RecursiveSI/flint).
+- `flint.tsx`: [RecursiveSI/flint-v1.1](https://huggingface.co/RecursiveSI/flint-v1.1/tree/db1fdc0fbffe) at revision `db1fdc0fbffe`. License: [apache-2.0](https://huggingface.co/RecursiveSI/flint-v1.1).
+- `flint.tsx`: [orcarouter/Flint-v1.1-abliterated](https://huggingface.co/orcarouter/Flint-v1.1-abliterated/tree/4a3ea86e16cb) at revision `4a3ea86e16cb`. License: [apache-2.0](https://huggingface.co/orcarouter/Flint-v1.1-abliterated).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

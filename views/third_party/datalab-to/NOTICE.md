@@ -10,6 +10,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `chandra-ocr-2.tsx`: [datalab-to/chandra-ocr-2](https://huggingface.co/datalab-to/chandra-ocr-2/tree/af93b47dba1b) at revision `af93b47dba1b`. License: [openrail](https://huggingface.co/datalab-to/chandra-ocr-2).
 - `surya-ocr-2.tsx`: [datalab-to/lift](https://huggingface.co/datalab-to/lift/tree/221e0fcecfb3) at revision `221e0fcecfb3`. License: [openrail](https://huggingface.co/datalab-to/lift).
 - `surya-ocr-2.tsx`: [datalab-to/surya-ocr-2](https://huggingface.co/datalab-to/surya-ocr-2/tree/3b3d4cdf88d6) at revision `3b3d4cdf88d6`. License: [openrail](https://huggingface.co/datalab-to/surya-ocr-2).
+- `surya-ocr-2.tsx`: [datalab-to/surya-ocr-2.5](https://huggingface.co/datalab-to/surya-ocr-2.5/tree/4b3f4752bd4d) at revision `4b3f4752bd4d`. License: [openrail](https://huggingface.co/datalab-to/surya-ocr-2.5).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.
