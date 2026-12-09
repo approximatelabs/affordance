@@ -247,6 +247,22 @@ fn main() {
         }
         let mut incl: Vec<_> = incl.into_iter().collect();
         incl.sort_by(|a, b| b.1.cmp(&a.1));
+        // Own time: the leaf of each sample (where the CPU actually was).
+        let mut own: std::collections::HashMap<String, usize> = Default::default();
+        for &(ref names, n) in &samples {
+            if let Some(f) = names.first() {
+                *own.entry(f.clone()).or_default() += n;
+            }
+        }
+        let mut own: Vec<_> = own.into_iter().collect();
+        own.sort_by(|a, b| b.1.cmp(&a.1));
+        for (name, n) in own.iter().take(40) {
+            eprintln!(
+                "self {:5.1}% {}",
+                100.0 * *n as f64 / total as f64,
+                name.chars().take(140).collect::<String>()
+            );
+        }
         let mut alloc: std::collections::HashMap<String, usize> = Default::default();
         for &(ref names, n) in &samples {
             if names.first().is_some_and(|l| {
