@@ -537,6 +537,10 @@ pub struct RunCache {
     pub enabled: bool,
     /// `memoScan`'s kept scans (an agent's renders only: when `enabled`).
     pub memo: Rc<std::cell::RefCell<crate::memo::MemoStore>>,
+    /// The last tool table a projection made (`asChatTools`), as JSON and as the frozen value
+    /// handed to the app: the same table is the same value every render, so a template's scans
+    /// that depend on it reuse their work without comparing it.
+    pub(crate) tools: Option<(serde_json::Value, crate::value::Value)>,
 }
 
 impl RunCache {

@@ -480,8 +480,7 @@ export default function Main() {
   return <GLM53App><TurnStrategy strategy="unrolled" log={log.records}>{app}</TurnStrategy></GLM53App>;
 }"#;
     let (mut rig, _) = Rig::new(APP, "ref_quiet");
-    let evaluations = rig.agent.render_stats.evaluations;
-    for _ in 0..3 {
+    let ping = |rig: &mut Rig| {
         let clock = rig.clock + 10;
         rig.feed(Input::Event {
             name: "ping".into(),
@@ -489,8 +488,15 @@ export default function Main() {
             id: None,
             clock_ms: clock,
         });
+    };
+    // The first delivery evaluates the page once (its first render mounted hooks, so it was not
+    // kept); the writes after it keep the evaluated document current.
+    ping(&mut rig);
+    let evaluations = rig.agent.render_stats.evaluations;
+    for _ in 0..3 {
+        ping(&mut rig);
     }
-    assert_eq!(rig.agent.state()["__ui"]["~pings"], json!(3), "the writes are kept");
+    assert_eq!(rig.agent.state()["__ui"]["~pings"], json!(4), "the writes are kept");
     assert_eq!(
         rig.agent.render_stats.evaluations, evaluations,
         "no evaluation for them"

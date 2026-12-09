@@ -80,9 +80,11 @@ fn render_reuse_observes_fields_escapes_dates_and_fresh_handler_globals() {
         agent.handle(&view, &enc, Input::Tick { clock_ms: 10_000 }).unwrap();
         agent.handle(&view, &enc, event("finish", 20_000)).unwrap();
         assert_eq!(agent.stopped(), Some(&json!({"clock":20_000})), "{body}");
+        // The tick needs no page (the app has no child to reconcile); the event's delivery reads
+        // it, evaluated afresh only if the page read what the clock changed.
         assert_eq!(
             agent.render_stats.evaluations - evaluations,
-            if observing { 2 } else { 0 },
+            if observing { 1 } else { 0 },
             "{body}"
         );
     }
@@ -99,14 +101,15 @@ fn render_reuse_observes_fields_escapes_dates_and_fresh_handler_globals() {
     assert_eq!(agent.stopped(), Some(&json!(true)));
 }
 
-/// A page that prints the minute is rendered again on the first input after the minute changes,
-/// and not before (the start clock is 0: minute 00:00 ends at 60,000 ms).
+/// A page that prints the minute is rendered again on the first input after the minute changes
+/// that reads it (an event's delivery), and not before (the start clock is 0: minute 00:00 ends
+/// at 60,000 ms).
 #[test]
 fn a_page_that_prints_the_minute_renders_again_when_the_minute_changes() {
     let enc = tokenizer::encoder();
     let files = Files::new();
     let view = files.view(
-        "export default function Main(){useEvent('finish',()=>harness.stop('done'));return 'It is '+formatNow('%H:%M');}",
+        "export default function Main(){useEvent('ping',()=>{});return 'It is '+formatNow('%H:%M');}",
         &enc,
     );
     let mut agent = Instance::new(config()).unwrap();
@@ -114,7 +117,7 @@ fn a_page_that_prints_the_minute_renders_again_when_the_minute_changes() {
     let mut evaluations = vec![];
     for clock_ms in [30_000, 59_999, 60_000, 61_000, 119_999, 120_000] {
         let before = agent.render_stats.evaluations;
-        agent.handle(&view, &enc, Input::Tick { clock_ms }).unwrap();
+        agent.handle(&view, &enc, event("ping", clock_ms)).unwrap();
         evaluations.push(agent.render_stats.evaluations - before);
     }
     assert_eq!(evaluations, [0, 0, 1, 0, 0, 1]);

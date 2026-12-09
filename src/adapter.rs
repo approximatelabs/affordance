@@ -127,7 +127,19 @@ pub fn project(
     }
     let mut result = Map::default();
     result.insert(Rc::from("tree"), Value::tokens(ids.into(), spans.into()));
-    result.insert(Rc::from("tools"), Value::from_json(&J::Array(tools)));
+    let tools = J::Array(tools);
+    let tools = match &cache.tools {
+        Some((kept, value)) if cache.enabled && *kept == tools => value.clone(),
+        _ => {
+            let value = Value::from_json(&tools);
+            crate::value::freeze(&value);
+            if cache.enabled {
+                cache.tools = Some((tools, value.clone()));
+            }
+            value
+        }
+    };
+    result.insert(Rc::from("tools"), tools);
     if !callable {
         result.insert(Rc::from("callable"), Value::Bool(false));
     }

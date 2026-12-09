@@ -1125,6 +1125,11 @@ impl Instance {
     /// stopped instance has no children.
     fn reconcile(&mut self, view: &View, enc: &Encoder) -> Result<Vec<Command>, String> {
         let mut declared: BTreeMap<String, J> = BTreeMap::new();
+        // An app that cannot declare a child, with none mounted, has nothing to reconcile: no
+        // evaluation (it would only read an empty list of mounts).
+        if !view.may_mount && self.children.is_empty() {
+            return Ok(vec![]);
+        }
         if self.stopped.is_none() {
             let prepared = self.evaluate(view, enc)?;
             for meta in &prepared.mounts {

@@ -103,6 +103,9 @@ pub struct View {
     pub source_hash: String,
     /// The `harness` a render outside a run reads (`for_model`): the model binding's choice.
     model: Option<Value>,
+    /// Whether the app can declare a child instance (`<Mount>` anywhere in its code, or a module
+    /// it loads at run time). One that cannot needs no evaluation to reconcile its children.
+    pub(crate) may_mount: bool,
 }
 
 /// An affordance the harness invokes, not a tool the model calls: timers, event callbacks, the
@@ -257,6 +260,15 @@ impl View {
         }
         let tok_ns = Value::map(ns);
         value::freeze(&tok_ns);
+        // Conservative: the program's whole syntax tree, arrow bodies included, as text. A false
+        // "may" only costs the evaluation every app had before.
+        // Loading code at run time (`loadModule`) is importing it from `affordance:compiler`, which
+        // every program has.
+        let tree = format!("{:?}{:?}", prog.funcs, prog.consts);
+        let loads_code = prog.modules.iter().any(|(module, scope)| {
+            &**module != "affordance:compiler" && scope.bindings.values().any(|b| &*b.module == "affordance:compiler")
+        });
+        let may_mount = tree.contains("tag: \"mount\"") || loads_code;
         Ok(View {
             prog,
             specials: Rc::new(sp),
@@ -264,6 +276,7 @@ impl View {
             projection_cache: RefCell::new(RunCache::new(false)),
             source_hash,
             model: None,
+            may_mount,
         })
     }
 
