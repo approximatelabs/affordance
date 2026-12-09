@@ -202,7 +202,8 @@ fn a_listener_runs_while_a_tool_waits() {
     // A message while the tool's call is out: its listener runs now (the hook moves), its push waits.
     rig.message("also: hurry");
     assert_eq!(rig.agent.state()["__ui"]["@heard"], 2);
-    assert_eq!(rig.kinds(), vec!["input", "screen", "model"]);
+    // The loop's step writes its reply with the tool's result (nothing renders between them).
+    assert_eq!(rig.kinds(), vec!["input"]);
     // The tool's result closes the fire; the push follows the action, and the model is called again.
     let clock = rig.clock + 10;
     let out = rig.feed(Input::Result {

@@ -49,6 +49,12 @@
   conversation on every render. An app with no `<Mount>` is not evaluated just to look for
   children. A fleet of 2,000 agents on DeepSeek V4.1 went from 9.7 to 5.2 CPU ms per turn at
   20k tokens (3.1 renders per turn to 2.1).
+- `log.step()` (and so `useLoop` and `useConversation`) writes a model's reply together with
+  its tools' results, in the same order as before: the page is no longer rendered between them.
+  An app that reads `log.records` while its tools run sees the reply once they finish; `log.call()`
+  still writes the reply at once. A fleet of 2,000 agents on DeepSeek V4.1 renders 1.1 times per
+  turn instead of 2.1 (4.8 to 3.5 CPU ms per turn at 20k tokens). The fast tokenizer also skips
+  its CJK-only split on ASCII text, and each thread uses its own copy of its regexes.
 - A hosted chat reply with status 200 whose body is not JSON is tried again: a body of only
   whitespace (a gateway's keep-alive newlines, then its upstream dropped) is an interrupted
   exchange, and any other a server failure. Both were refused, so the call failed at once. A
