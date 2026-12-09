@@ -356,13 +356,13 @@ fn a_cyclic_value_a_huge_indent_and_a_bad_date_format_are_errors() {
     let text = render(
         &dir,
         "export default function Main() { const a = [1]; a.push(a); const said = []; \
-         for (const f of [() => formatJSON(a), () => formatJSON({a: 1}, {indent: 4000000000000}), () => formatNow('%Q %')]) \
+         for (const f of [() => formatJSON(a), () => formatJSON({a: 1}, {indent: 4000000000000}), () => formatNow('%Q %'), () => formatNow('%H:%M %z')]) \
          { try { f(); said.push('no error'); } catch (e) { said.push(e.message); } } return said.join(' | '); }",
         "{}",
     );
     assert_eq!(
         text,
-        "Converting circular structure to JSON | formatJSON indent is at most 64 | formatNow: `%Q %` is not a strftime format"
+        "Converting circular structure to JSON | formatJSON indent is at most 64 | formatNow: `%Q %` is not a strftime format | formatNow: `%H:%M %z` cannot be printed (the render clock is UTC with no time zone)"
     );
 }
 

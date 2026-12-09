@@ -109,7 +109,7 @@ struct Entry {
 struct State {
     /// The epoch new lines join.
     open: u64,
-    /// The epoch of the latest line written.
+    /// The epoch of the latest line written (or journal registered).
     written: u64,
     /// Every line of this epoch or earlier is durable.
     committed: u64,
@@ -184,13 +184,13 @@ impl Durable {
         Ok(self.mark(journal, None))
     }
 
-    /// A journal created by this run: the next commit records it (and syncs its directory).
+    /// A journal created by this run: the next commit records it (and syncs its directory), and
+    /// what the new instance does first waits for that commit.
     pub(super) fn register(&self, journal: &Journal, dir: &Path) {
         self.mark(journal, Some(dir.to_path_buf()));
     }
 
     fn mark(&self, journal: &Journal, dir: Option<PathBuf>) -> u64 {
-        let line = dir.is_none();
         let mut st = self.state.lock().unwrap();
         let e = st.open;
         st.put(
@@ -203,10 +203,10 @@ impl Durable {
                 dir,
             },
         );
-        // A registration is no line: nothing waits on it.
-        if line {
-            st.written = e;
-        }
+        // A registration counts as written too: the new instance's first calls (from its start,
+        // before it has a line) wait for the commit that makes its directory durable, so a power
+        // loss cannot bring it back under another id after a machine call it made.
+        st.written = e;
         if st.since.is_none() {
             st.since = Some(Instant::now());
             self.work.notify_one();
@@ -235,7 +235,8 @@ impl Durable {
         }
     }
 
-    /// The epoch of the latest line written anywhere: its commit covers everything before now.
+    /// The epoch of the latest line written (or journal registered) anywhere: its commit covers
+    /// everything before now.
     pub(super) fn written(&self) -> u64 {
         self.state.lock().unwrap().written
     }
@@ -282,12 +283,21 @@ impl Durable {
         }
     }
 
-    /// Sync the blob and store files written so far, on this thread.
+    /// Sync the blob and store files written so far, on this thread. A failure fails the run,
+    /// as a failed commit does: the kernel may report a lost write once, so a later sync of
+    /// the same file can succeed with the data gone.
     pub(super) fn sync_files(&self) -> Result<(), String> {
         let unsynced = self.unsynced.lock().unwrap().clone();
-        unsynced.map_or(Ok(()), |u| {
-            u.sync_now().map_err(|e| format!("syncing blob and store files: {e}"))
-        })
+        let Some(Err(error)) = unsynced.map(|u| u.sync_now()) else {
+            return Ok(());
+        };
+        let error = format!("journal durability failed: syncing blob and store files: {error}");
+        eprintln!("affordance: {error}");
+        let mut st = self.state.lock().unwrap();
+        st.failed.get_or_insert(error.clone());
+        self.failed.store(true, Ordering::Release);
+        self.done.notify_all();
+        Err(error)
     }
 
     /// A worker has nothing queued: commit what it wrote now rather than after `GROUP`.
@@ -443,22 +453,33 @@ impl Log {
             .sync_now()
             .map_err(|e| format!("syncing blob and store files: {e}"))?;
         let file = self.file.as_mut().expect("the commit log is open");
-        file.write_all(b"{\"closed\":true}\n")
-            .and_then(|_| file.sync_data())
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+        let done = file.write_all(b"{\"closed\":true}\n").and_then(|_| file.sync_data());
+        if done.is_err() {
+            // Not closed: a restore must cut the journals to the last commit, not trust them.
+            let _ = file.set_len(self.bytes).and_then(|_| file.sync_all());
+        }
+        done.map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
     fn commit(&mut self, epoch: u64, batch: HashMap<(Kind, String), Entry>) -> Result<(), String> {
         // Every blob a line in this epoch refers to was added before the line was written, so
         // before the epoch closed: it is in this set, synced with the journals and stores,
         // before the record that commits them.
-        let (files, dirs) = self.unsynced.take();
-        let mut jobs: Vec<Sync> = batch.values().map(Sync::Journal).collect();
-        jobs.extend(files.iter().map(|p| Sync::Path(p)));
-        sync(&jobs).map_err(|e| e.to_string())?;
-        dirs.iter()
-            .try_for_each(|d| super::super::blobs::sync_path(d))
-            .map_err(|e| e.to_string())?;
+        // (A worker writing a recovery image may be syncing some of them now: this waits for it.)
+        self.unsynced.sync_now().map_err(|e| e.to_string())?;
+        // The files, then the directory entries of the journals created in this epoch: each
+        // directory once (every new instance's entry is in `instances/`).
+        let files: Vec<&Entry> = batch.values().collect();
+        parallel(&files, |e| sync_data(e)).map_err(|e| e.to_string())?;
+        let dirs: Vec<&Path> = files
+            .iter()
+            .filter_map(|e| e.dir.as_deref())
+            .flat_map(|d| [Some(d), d.parent()])
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        parallel(&dirs, |d| File::open(d)?.sync_all()).map_err(|e| e.to_string())?;
         let mut changes = Cut::default();
         for ((kind, id), e) in &batch {
             changes.of_mut(*kind).insert(id.clone(), (e.incarnation, e.len));
@@ -470,6 +491,13 @@ impl Log {
             let line = record(epoch, &changes);
             let file = self.file.as_mut().expect("the commit log is open");
             let done = file.write_all(line.as_bytes()).and_then(|_| file.sync_data());
+            if done.is_err() {
+                // The run fails and reports this commit as not made: its record must not stay
+                // in the file (or the page cache) for a restore to read as committed. Best
+                // effort; if this fails too, the error already ends the run.
+                let _ = file.set_len(self.bytes).and_then(|_| file.sync_all());
+                return done.map_err(|e| format!("{}: {e}", self.path.display()));
+            }
             self.bytes += line.len() as u64;
             done
         };
@@ -477,12 +505,16 @@ impl Log {
     }
 }
 
-fn sync_one(e: &Entry) -> std::io::Result<()> {
+fn sync_data(e: &Entry) -> std::io::Result<()> {
     match &e.file {
-        Ok(file) => file.sync_data()?,
-        Err(path) => File::open(path)?.sync_data()?,
+        Ok(file) => file.sync_data(),
+        Err(path) => File::open(path)?.sync_data(),
     }
-    // A journal this run created: its directory entry, and its directory's, are made durable too.
+}
+
+/// A file and, for a journal this run created, its directory entry and its directory's.
+fn sync_one(e: &Entry) -> std::io::Result<()> {
+    sync_data(e)?;
     if let Some(dir) = &e.dir {
         File::open(dir)?.sync_all()?;
         if let Some(parent) = dir.parent() {
@@ -492,28 +524,21 @@ fn sync_one(e: &Entry) -> std::io::Result<()> {
     Ok(())
 }
 
-enum Sync<'a> {
-    Journal(&'a Entry),
-    Path(&'a Path),
-}
-impl Sync<'_> {
-    fn run(&self) -> std::io::Result<()> {
-        match self {
-            Sync::Journal(e) => sync_one(e),
-            Sync::Path(p) => super::super::blobs::sync_path(p),
-        }
+/// Run `f` on every item, on up to `PARALLEL` threads (syncs run together share the file
+/// system's commits).
+fn parallel<T: std::marker::Sync>(
+    items: &[T],
+    f: impl Fn(&T) -> std::io::Result<()> + std::marker::Sync,
+) -> std::io::Result<()> {
+    if items.len() <= 1 {
+        return items.iter().try_for_each(&f);
     }
-}
-
-fn sync(jobs: &[Sync]) -> std::io::Result<()> {
-    if jobs.len() <= 1 {
-        return jobs.iter().try_for_each(Sync::run);
-    }
-    let chunk = jobs.len().div_ceil(PARALLEL);
+    let chunk = items.len().div_ceil(PARALLEL);
+    let f = &f;
     std::thread::scope(|s| {
-        let handles: Vec<_> = jobs
+        let handles: Vec<_> = items
             .chunks(chunk)
-            .map(|part| s.spawn(move || part.iter().try_for_each(Sync::run)))
+            .map(|part| s.spawn(move || part.iter().try_for_each(f)))
             .collect();
         handles.into_iter().try_for_each(|h| {
             h.join()
@@ -882,6 +907,35 @@ mod tests {
         drop(owner);
         let again = own(&d).unwrap();
         drop((forked, again));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A new instance's first calls come before it has written a line. They wait for the commit
+    /// that makes its journal's directory durable: registering it is a write they wait on.
+    #[test]
+    fn a_new_instances_first_calls_wait_for_its_registration() {
+        let d = dir("register");
+        let durable = Arc::new(Durable::new());
+        let cut = recover(&d).unwrap();
+        // Created after recovery, as a new instance is: only its registration names it.
+        instance(&d, "a", 1, "");
+        assert!(!cut.journals.contains_key("a"));
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(at(&d, "a").join("journal.jsonl"))
+            .unwrap();
+        let journal = Journal::new(file, "a", 1).unwrap();
+        // Registered before any commit can run: its first call is held, not issued.
+        durable.register(&journal, &at(&d, "a"));
+        let e = durable.written();
+        assert!(e > 0, "the registration is something to wait for");
+        assert!(matches!(durable.watch(0, "a", e), Ready::Later));
+        // The commit that records it releases the call.
+        durable.start(&d, cut, Default::default(), Weak::new()).unwrap();
+        durable.wait(e).unwrap();
+        assert!(matches!(durable.watch(0, "a", e), Ready::Now));
+        durable.finish(false).unwrap();
+        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 0));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -27,6 +27,19 @@
 
 - A converted template's `dict(pairs)` builds the dict from its key-value pairs (it read the list
   as a mapping), and `dict.from_keys(pairs)` works as it does in Hugging Face's template sandbox.
+- A page that prints the time with `formatNow` is rebuilt when the printed text changes, not on
+  every input. A page that printed the date was rebuilt for every message an agent received.
+- A hosted model's history limit counts each message's tokens once. Every rebuild counted the
+  whole conversation again (a reply over 1,000 messages went from about 65 ms to 10 ms).
+- `formatNow` with a time zone (`%z`, `%Z`, `%+`) is an error an app can catch. It ended the
+  worker.
+- A commit waits for blob files that a recovery image's save is still syncing, and a failed blob
+  sync fails the run instead of passing on a later retry.
+- A new instance's first model or machine call waits until its directory is durable.
+- A commit record whose write or sync failed is removed from the commit log, so a restore does
+  not treat it as committed.
+- `affordance run --fresh` refuses a run directory a runtime is still running in.
+- A commit syncs each new instance's directory once.
 
 ## 0.2.0 (beta)
 

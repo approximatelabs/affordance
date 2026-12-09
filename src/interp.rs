@@ -2736,14 +2736,24 @@ impl<'p> Interp<'p> {
                 if self.acting && self.effects.is_some() {
                     return err("window handlers read time through harness.now() only");
                 }
-                crate::observe::clock();
                 // An unknown specifier is an error here; chrono panics when asked to print one.
                 let format = a0.as_str().unwrap_or("");
                 let items: Vec<_> = chrono::format::StrftimeItems::new(format).collect();
                 if items.iter().any(|item| matches!(item, chrono::format::Item::Error)) {
+                    crate::observe::clock();
                     return err(format!("formatNow: `{format}` is not a strftime format"));
                 }
-                Value::string(self.now.format_with_items(items.iter()).to_string())
+                // A time zone (`%z`, `%Z`, `%+`) cannot be printed: the render clock has none.
+                use std::fmt::Write as _;
+                let mut text = String::new();
+                if write!(text, "{}", self.now.format_with_items(items.iter())).is_err() {
+                    crate::observe::clock();
+                    return err(format!(
+                        "formatNow: `{format}` cannot be printed (the render clock is UTC with no time zone)"
+                    ));
+                }
+                crate::observe::clock_format(format);
+                Value::string(text)
             }
             // Promise combinators (JavaScript semantics: `race` settles and does not cancel).
             "Promise.all" | "Promise.race" | "Promise.any" | "Promise.allSettled" => {
