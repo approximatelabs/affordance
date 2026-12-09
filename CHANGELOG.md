@@ -44,6 +44,9 @@
 - A commit record whose write or sync failed is removed from the commit log, so a restore does
   not treat it as committed.
 - `affordance run --fresh` refuses a run directory a runtime is still running in.
+- A `harness.store.put` made again on restore (its record committed, its result not) returns the
+  key it already got instead of writing a second entry: each record names the call that wrote
+  it.
 - A commit syncs each new instance's directory once.
 
 ## 0.2.0 (beta)

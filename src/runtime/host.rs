@@ -3179,7 +3179,10 @@ fn dispatch_now(
                 }
                 n if n.starts_with("store.") => {
                     let before = (n == "store.put").then(|| shared.store.file_len(&id)).flatten();
-                    let outcome = shared.store.call(&id, n, &args);
+                    // Identified by the call (the incarnation's task), which a restore issues again
+                    // with the same id: a put made again returns the key it already got.
+                    let request = format!("{incarnation}:{task}");
+                    let outcome = shared.store.call_for(&id, n, &args, Some(&request));
                     // A put's record is committed with the journals: synced and recorded in the
                     // cut before any line that learns its key, and cut back with them.
                     if let Some((path, was)) = before

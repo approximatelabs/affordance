@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex};
 #[derive(serde::Deserialize)]
 struct Record {
     key: String,
+    /// The request that wrote it (`call_for`), so the same request after a restore gets this key.
+    #[serde(default)]
+    req: Option<String>,
     text: String,
     next: u64,
 }
@@ -33,6 +36,9 @@ struct Space {
     order: Vec<String>,
     next: u64,
     write_error: Option<String>,
+    /// The key each request wrote: a request made again (a restore issues a put whose result
+    /// was not committed) is answered with it, not given a second key.
+    requests: std::collections::HashMap<String, String>,
 }
 
 /// Blob texts are kept as given: a large one arrives as a blob reference (`blobs.rs`) and stays
@@ -155,6 +161,9 @@ impl Store {
                 if !space.blobs.contains_key(&record.key) {
                     space.order.push(record.key.clone());
                 }
+                if let Some(req) = record.req {
+                    space.requests.insert(req, record.key.clone());
+                }
                 space.blobs.insert(record.key, At::Line(row.offset, row.len));
                 space.next = record.next;
             }
@@ -165,12 +174,23 @@ impl Store {
 
     /// Serve one `harness.store.*` call (`put`, `get`, `search`, `list`) for `agent`.
     pub fn call(&self, agent: &str, op: &str, args: &J) -> Result<J, String> {
+        self.call_for(agent, op, args, None)
+    }
+
+    /// Serve a call made by `request` (an id that stays the same when the call is made again,
+    /// as the runtime's instance incarnation and task are on restore). A put whose request
+    /// already wrote a record returns that record's key and writes nothing: the same put after a
+    /// crash, its record committed and its result not, does not make a second entry.
+    pub fn call_for(&self, agent: &str, op: &str, args: &J, request: Option<&str>) -> Result<J, String> {
         let handle = self.space(agent);
         let mut space = handle.lock().unwrap();
         match op {
             "store.put" => {
                 if let Some(error) = &space.write_error {
                     return Err(format!("store writes disabled until reload: {error}"));
+                }
+                if let Some(key) = request.and_then(|r| space.requests.get(r)) {
+                    return Ok(json!({"key": key}));
                 }
                 let text = args["text"].as_str().ok_or("store.put needs text")?.to_string();
                 let mut next = space.next;
@@ -195,7 +215,11 @@ impl Store {
                             .append(true)
                             .open(&path)
                             .map_err(|e| e.to_string())?;
-                        let mut line = json!({"key": key, "text": text, "next": next}).to_string();
+                        let mut record = json!({"key": key, "text": text, "next": next});
+                        if let Some(req) = request {
+                            record["req"] = json!(req);
+                        }
+                        let mut line = record.to_string();
                         line.push('\n');
                         let deferred = self.deferred;
                         let offset = append_or_rollback(&mut f, |f| {
@@ -222,6 +246,9 @@ impl Store {
                 }
                 space.blobs.insert(key.clone(), at);
                 space.next = next;
+                if let Some(req) = request {
+                    space.requests.insert(req.to_string(), key.clone());
+                }
                 Ok(json!({"key": key}))
             }
             "store.get" => {
@@ -346,6 +373,30 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    /// A put made again by the same request (a restore issues a put whose result was not
+    /// committed) gets the key it already got, and writes nothing; another request gets the next.
+    #[test]
+    fn the_same_put_made_again_after_a_restore_gets_the_same_key() {
+        let dir = Scratch::new();
+        let store = Store::new(Some(dir.0.clone()));
+        let put = |s: &Store, req: &str| {
+            s.call_for("a", "store.put", &json!({"text": "note"}), Some(req))
+                .unwrap()["key"]
+                .clone()
+        };
+        assert_eq!(put(&store, "1:7"), "b1");
+        let restored = Store::new(Some(dir.0.clone()));
+        restored.load("a").unwrap();
+        let file = restored.file_len("a").unwrap();
+        assert_eq!(put(&restored, "1:7"), "b1");
+        assert_eq!(restored.file_len("a").unwrap(), file, "nothing written");
+        assert_eq!(
+            restored.call("a", "store.list", &json!({})).unwrap()["keys"],
+            json!(["b1"])
+        );
+        assert_eq!(put(&restored, "1:8"), "b2");
+    }
+
     #[test]
     fn an_interrupted_append_can_be_followed_by_a_put_and_reload() {
         let record = "{\"key\":\"b2\",\"text\":\"😀payload\",\"next\":2}\n".as_bytes();

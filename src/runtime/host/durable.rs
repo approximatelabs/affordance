@@ -9,9 +9,10 @@
 //! passed through. A line survives only together with every line written before it in any
 //! journal, and so with everything that caused it.
 //!
-//! What waits for a commit is what leaves the process: model requests, machine calls, store
-//! operations, a fresh mount's archiving of an old directory, the answer to an embedder's post and
-//! the clock record. A delivery to another instance does not wait. Its line in the receiver's journal is
+//! What waits for a commit is what leaves the process: model requests, machine calls, a fresh
+//! mount's archiving of an old directory, the answer to an embedder's post and the clock record.
+//! A store put does not wait: its record is committed with the lines after it, and a put made
+//! again on restore returns the key it already got (`Store::call_for`). A delivery to another instance does not wait. Its line in the receiver's journal is
 //! written after the sender's line that caused it, so no cut has the delivery without its cause,
 //! and none has the sender's acknowledgement without the delivery.
 use super::super::blobs::Unsynced;
