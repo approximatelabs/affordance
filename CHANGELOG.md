@@ -48,6 +48,14 @@
   key it already got instead of writing a second entry: each record names the call that wrote
   it.
 - A commit syncs each new instance's directory once.
+- A commit of 16 or more files syncs the run's file system at once (`syncfs`) on Linux 5.17+
+  with ext4, btrfs or f2fs (`syncfs: false` turns it off), and a new instance's
+  `instance.json` is synced by the commit that registers it. With 10,000 instances on a disk
+  whose flushes take 35 ms, start-up went from 57 s to 3 s and the run from 490 s to 160 s.
+- An instance whose start no commit recorded starts anew on restore instead of being restored
+  from files that may never have reached the disk.
+- A remount right after the remounted tree started children no longer fails the run with "No
+  such file or directory": the old tree's files are committed before they move.
 
 ## 0.2.0 (beta)
 

@@ -34,6 +34,9 @@ pub const DEFAULT_MIN_BYTES: usize = 64 << 10;
 #[derive(Debug, Default)]
 pub struct Unsynced {
     pending: Mutex<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>,
+    /// Files written through a descriptor that is kept open until they are synced: a sync through
+    /// the descriptor that wrote is told of a write that failed, which one opened later may not be.
+    open: Mutex<Vec<(PathBuf, std::fs::File)>>,
     /// Held while files taken from `pending` are being synced: a commit that finds `pending`
     /// empty must still wait for those, or it records lines whose files are not on disk yet.
     /// After a failed sync it holds that failure, and every later sync fails with it.
@@ -49,35 +52,70 @@ impl Unsynced {
             p.1.insert(dir.to_path_buf());
         }
     }
+    /// Note a file written through `file`, kept open to be synced (and its directory).
+    pub fn add_open(&self, path: &Path, file: std::fs::File, dir: Option<&Path>) {
+        self.open.lock().unwrap().push((path.to_path_buf(), file));
+        if let Some(dir) = dir {
+            self.pending.lock().unwrap().1.insert(dir.to_path_buf());
+        }
+    }
     /// Whether nothing waits to be synced.
     pub fn is_empty(&self) -> bool {
         let p = self.pending.lock().unwrap();
-        p.0.is_empty() && p.1.is_empty()
+        p.0.is_empty() && p.1.is_empty() && self.open.lock().unwrap().is_empty()
     }
-    /// Sync everything added before this call (files in parallel, then directories). Another
-    /// thread syncing files it took first is waited for, so when this returns `Ok` every file
-    /// added before the call is on disk, whoever synced it. A sync that fails is final: the
+    /// How many files and directories wait to be synced.
+    pub fn len(&self) -> usize {
+        let p = self.pending.lock().unwrap();
+        p.0.len() + self.open.lock().unwrap().len()
+    }
+    /// Sync everything added before this call (files, then directories, each in parallel).
+    pub fn sync_now(&self) -> std::io::Result<()> {
+        self.sync_with(|files, dirs, open| {
+            sync_open(open)?;
+            sync_all_paths(files).and_then(|()| sync_all_paths(dirs))
+        })
+    }
+    /// Sync everything added before this call with `sync` (given the files and the directories).
+    /// Another thread syncing files it took first is waited for, so when this returns `Ok` every
+    /// file added before the call is on disk, whoever synced it. A sync that fails is final: the
     /// kernel may report a lost write once, after which syncing the same file again succeeds
     /// with the data gone, so this and every later call fail with that error.
-    pub fn sync_now(&self) -> std::io::Result<()> {
-        let mut syncing = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn sync_with(
+        &self,
+        sync: impl FnOnce(&BTreeSet<PathBuf>, &BTreeSet<PathBuf>, &[(PathBuf, std::fs::File)]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        // A sync that panicked left its files neither synced nor pending: that is a failure too.
+        let Ok(mut syncing) = self.syncing.lock() else {
+            return Err(std::io::Error::other("a blob sync panicked"));
+        };
         if let Some(error) = &*syncing {
             return Err(std::io::Error::other(error.clone()));
         }
         let (files, dirs) = std::mem::take(&mut *self.pending.lock().unwrap());
-        let synced = sync_all_paths(&files).and_then(|()| dirs.iter().try_for_each(|d| sync_path(d)));
+        let open = std::mem::take(&mut *self.open.lock().unwrap());
+        let synced = sync(&files, &dirs, &open);
         if let Err(error) = &synced {
             *syncing = Some(error.to_string());
             let mut p = self.pending.lock().unwrap();
             p.0.extend(files);
             p.1.extend(dirs);
+            self.open.lock().unwrap().extend(open);
         }
         synced
     }
 }
 
+/// Sync files through the descriptors that wrote them (named in any error).
+pub(crate) fn sync_open(open: &[(PathBuf, std::fs::File)]) -> std::io::Result<()> {
+    open.iter().try_for_each(|(path, file)| {
+        file.sync_data()
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    })
+}
+
 /// Sync files on up to 32 threads (their syncs share the file system's commits).
-fn sync_all_paths(files: &BTreeSet<PathBuf>) -> std::io::Result<()> {
+pub(crate) fn sync_all_paths(files: &BTreeSet<PathBuf>) -> std::io::Result<()> {
     let files: Vec<&PathBuf> = files.iter().collect();
     if files.len() <= 1 {
         return files.iter().try_for_each(|p| sync_path(p));
@@ -97,12 +135,15 @@ fn sync_all_paths(files: &BTreeSet<PathBuf>) -> std::io::Result<()> {
 
 /// `fdatasync` a file (or `fsync` a directory) by path.
 pub fn sync_path(path: &Path) -> std::io::Result<()> {
-    let f = std::fs::File::open(path)?;
-    if f.metadata()?.is_dir() {
-        f.sync_all()
-    } else {
-        f.sync_data()
-    }
+    let sync = || {
+        let f = std::fs::File::open(path)?;
+        if f.metadata()?.is_dir() {
+            f.sync_all()
+        } else {
+            f.sync_data()
+        }
+    };
+    sync().map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
 #[derive(Debug)]

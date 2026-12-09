@@ -16,6 +16,11 @@ pub struct RuntimeConfig {
     /// input was queued, writes a `long_input` trace record saying where the time went, as a
     /// browser reports a long task. `None`: never.
     pub long_input_ms: Option<u64>,
+    /// A commit of many files syncs the run's file system at once (`syncfs`), where that is
+    /// known to make them durable and report their errors (Linux 5.17+, ext4, btrfs, f2fs).
+    /// It also writes out everything else waiting on that file system; on a disk shared with
+    /// other busy programs, `false` syncs each file instead.
+    pub syncfs: bool,
     /// Threads that make model calls.
     pub model_threads: usize,
     /// Threads that run machine commands and other host calls.
@@ -137,6 +142,7 @@ impl RuntimeConfig {
             workers: 4,
             input_batch: 1,
             long_input_ms: Some(50),
+            syncfs: true,
             model_threads: 64,
             exec_threads: 64,
             model_inflight: None,
