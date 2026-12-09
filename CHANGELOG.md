@@ -44,6 +44,11 @@
   checks past replies does not tokenize the whole conversation again on every render: a turn of
   one agent on DeepSeek V4.1 went from 17 to 12 ms at 5k tokens and from 31 to 20 ms at 20k.
   Cycles are collected once per input instead of at every render and handler.
+- A template app that rewrites past replies (DeepSeek V4.1 drops past thinking) keeps each
+  rewritten reply between renders, so its scans redo only what is new: they redid the whole
+  conversation on every render. An app with no `<Mount>` is not evaluated just to look for
+  children. A fleet of 2,000 agents on DeepSeek V4.1 went from 9.7 to 5.2 CPU ms per turn at
+  20k tokens (3.1 renders per turn to 2.1).
 - `formatNow` with a time zone (`%z`, `%Z`, `%+`) is an error an app can catch. It ended the
   worker.
 - A commit waits for blob files that a recovery image's save is still syncing, and a failed blob

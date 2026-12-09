@@ -42,7 +42,10 @@ export function said(m) {
 // message, when the next user message arrives. Earlier turns do not change, so a check is kept.
 export function publisherTurns(turns, keep_replies, write) {
   if (keep_replies || !turns.some(m => m.generated)) return turns;
-  const written = turns.map(said);
+  // Each reply as written, kept between renders: the format's scans downstream recognize the
+  // conversation's unchanged prefix by identity, so a new object per reply per render would make
+  // them redo the whole history every render.
+  const written = memoScan(turns, null, (s, m) => [null, said(m)], null).outs;
   // Reply `i` is written as generated in the conversation's first `end` turns: as the last turn,
   // or (with a newer user message) in the prompt that message asks for, generation prompt and all.
   const asGenerated = (i, end) => {
