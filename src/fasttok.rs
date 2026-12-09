@@ -83,7 +83,25 @@ impl FastPreTok {
         }
         let stages = match &self.plan {
             Plan::Stages(s) => s,
-            Plan::Fallback => return None,
+            // GPT-2's own pre-tokenizer (a `ByteLevel` that splits on its built-in pattern):
+            // the same split and byte map, for ASCII text only.
+            Plan::Fallback => {
+                let PreTokenizerWrapper::ByteLevel(bl) = &self.inner else {
+                    return None;
+                };
+                if !bl.use_regex || bl.add_prefix_space || std::env::var_os("AFFORDANCE_NO_FASTTOK").is_some() {
+                    return None;
+                }
+                let tail = r"\s+(?!\S)|\s+";
+                let re = regex::Regex::new(&format!("{}\\s+", GPT2_PATTERN.strip_suffix(tail)?)).ok()?;
+                return Some(Direct {
+                    splits: vec![re],
+                    identity: identity_norm,
+                    newline_alternative: false,
+                    ascii_only: true,
+                    id: NEXT_DIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                });
+            }
         };
         let mut splits = Vec::new();
         for (i, stage) in stages.iter().enumerate() {
@@ -102,6 +120,8 @@ impl FastPreTok {
         Some(Direct {
             splits,
             identity: identity_norm,
+            newline_alternative: true,
+            ascii_only: false,
             id: NEXT_DIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
@@ -135,6 +155,9 @@ impl<'de> Deserialize<'de> for FastPreTok {
         Ok(FastPreTok::new(inner))
     }
 }
+
+/// The split `ByteLevel` makes with `use_regex` (GPT-2's pattern, as `tokenizers` writes it).
+const GPT2_PATTERN: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
 fn build_plan(inner: &PreTokenizerWrapper) -> Option<Plan> {
     let seq = match inner {
@@ -211,7 +234,7 @@ impl PreTokenizer for FastPreTok {
 fn fast_split(n: &NormalizedString, re: &regex::Regex) -> Vec<NormalizedString> {
     let s = n.get();
     let mut ranges = Vec::with_capacity(8);
-    split_ranges(s, re, &mut ranges);
+    split_ranges(s, re, true, &mut ranges);
     ranges
         .into_iter()
         .filter_map(|(a, b)| n.slice(Range::Normalized(a..b)))
@@ -224,12 +247,15 @@ fn fast_split(n: &NormalizedString, re: &regex::Regex) -> Vec<NormalizedString> 
 /// The scan is manual (rather than `find_iter`) because a whitespace match may be
 /// shortened to emulate onig's `\s+(?!\S)`; the regex then has to be re-run from the
 /// shortened end so the last space can be absorbed by the *next* match.
-fn split_ranges(s: &str, re: &regex::Regex, out: &mut Vec<(usize, usize)>) {
-    each_range(s, re, &mut |a, b| out.push((a, b)));
+fn split_ranges(s: &str, re: &regex::Regex, newline_alternative: bool, out: &mut Vec<(usize, usize)>) {
+    each_range(s, re, newline_alternative, &mut |a, b| out.push((a, b)));
 }
 
 /// `split_ranges` without collecting: `f` sees each piece in order.
-fn each_range(s: &str, re: &regex::Regex, f: &mut dyn FnMut(usize, usize)) {
+/// `newline_alternative`: the pattern has an earlier alternative that takes a whitespace run
+/// with a newline whole (`\s*[\r\n]+`), so only a run without one gives its last character back.
+/// GPT-2's pattern has none: any run gives it back.
+fn each_range(s: &str, re: &regex::Regex, newline_alternative: bool, f: &mut dyn FnMut(usize, usize)) {
     if s.is_empty() {
         return;
     }
@@ -243,7 +269,7 @@ fn each_range(s: &str, re: &regex::Regex, f: &mut dyn FnMut(usize, usize)) {
         if pos < a {
             f(pos, a);
         }
-        if b > a && shorten_whitespace(s, a, b) {
+        if b > a && shorten_whitespace(s, a, b, newline_alternative) {
             b = last_char_start(s, b);
         }
         f(a, b);
@@ -258,14 +284,14 @@ fn each_range(s: &str, re: &regex::Regex, f: &mut dyn FnMut(usize, usize)) {
 /// character early: the match is all whitespace, has no newline (a newline run is
 /// taken by the earlier `\s*[\r\n]+` alternative), is not at end of input, and has at
 /// least two characters.
-fn shorten_whitespace(s: &str, a: usize, b: usize) -> bool {
+fn shorten_whitespace(s: &str, a: usize, b: usize, newline_alternative: bool) -> bool {
     if b >= s.len() {
         return false;
     }
     let mut chars = 0usize;
     for c in s[a..b].chars() {
         chars += 1;
-        if c == '\n' || c == '\r' || !c.is_whitespace() {
+        if (newline_alternative && (c == '\n' || c == '\r')) || !c.is_whitespace() {
             return false;
         }
     }
@@ -308,6 +334,11 @@ fn byte_to_char() -> &'static [char; 256] {
 pub struct Direct {
     splits: Vec<regex::Regex>,
     identity: bool,
+    /// See `each_range`.
+    newline_alternative: bool,
+    /// Only ASCII text takes this path (GPT-2's pattern: proven equal there, not on every
+    /// Unicode whitespace); other text is the tokenizer's.
+    ascii_only: bool,
     /// Names this encoder's entries in the piece cache (`PIECES`).
     id: u64,
 }
@@ -329,6 +360,9 @@ impl Direct {
     /// Encode an already-normalized string to ids. `model` is the tokenizer's own BPE
     /// model, so merges and the vocabulary are unchanged.
     pub fn encode(&self, model: &ModelWrapper, text: &str) -> Result<Vec<u32>> {
+        if self.ascii_only && !text.is_ascii() {
+            return Err("not ASCII: the tokenizer encodes it".into());
+        }
         let mut ranges: Vec<(usize, usize)> = vec![(0, text.len())];
         for re in &self.splits {
             let mut next = Vec::with_capacity(ranges.len() + 4);
@@ -338,7 +372,7 @@ impl Direct {
                 }
                 // Work on the piece's own sub-slice so matches cannot cross pieces.
                 let mut local = Vec::with_capacity(4);
-                split_ranges(&text[a..b], re, &mut local);
+                split_ranges(&text[a..b], re, self.newline_alternative, &mut local);
                 next.extend(local.into_iter().map(|(x, y)| (a + x, a + y)));
             }
             ranges = next;
@@ -363,6 +397,9 @@ impl Direct {
     /// `encode(..).len()` without building the ids or the piece list: each final piece is
     /// tokenized as it is found, so memory stays at one piece however long `text` is.
     pub fn count(&self, model: &ModelWrapper, text: &str) -> Result<usize> {
+        if self.ascii_only && !text.is_ascii() {
+            return Err("not ASCII: the tokenizer counts it".into());
+        }
         let (mut n, mut buf, mut failed) = (0usize, String::new(), None);
         self.with_cache(|cache| {
             self.pieces(text, 0, &mut |piece| {
@@ -384,7 +421,7 @@ impl Direct {
         if depth == self.splits.len() {
             return f(text);
         }
-        each_range(text, &self.splits[depth], &mut |a, b| {
+        each_range(text, &self.splits[depth], self.newline_alternative, &mut |a, b| {
             if a < b {
                 self.pieces(&text[a..b], depth + 1, f)
             }

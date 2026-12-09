@@ -2309,7 +2309,21 @@ impl Chat {
         let resp: J = match serde_json::from_slice(&data) {
             Ok(value) => value,
             Err(_) if !success => J::String(String::from_utf8_lossy(&data).into_owned()),
-            Err(e) => return Err(format!("{}: reply is not JSON ({e})", self.kind()).into()),
+            // A success whose body is not JSON is the exchange failing, not the request: a body of
+            // only whitespace is no answer (a gateway that sent keep-alive newlines while it
+            // waited, then ended the response when its upstream dropped), and any other came from
+            // a server in trouble. Either may pass on another attempt.
+            Err(e) => {
+                let kind = if data.iter().all(u8::is_ascii_whitespace) {
+                    FailureKind::Interrupted
+                } else {
+                    FailureKind::Server
+                };
+                return Err(ModelError::of(
+                    kind,
+                    format!("{}: reply is not JSON ({e})", self.kind()),
+                ));
+            }
         };
         Ok((status, resp, retry_after, false))
     }

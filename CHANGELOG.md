@@ -49,6 +49,13 @@
   conversation on every render. An app with no `<Mount>` is not evaluated just to look for
   children. A fleet of 2,000 agents on DeepSeek V4.1 went from 9.7 to 5.2 CPU ms per turn at
   20k tokens (3.1 renders per turn to 2.1).
+- A hosted chat reply with status 200 whose body is not JSON is tried again: a body of only
+  whitespace (a gateway's keep-alive newlines, then its upstream dropped) is an interrupted
+  exchange, and any other a server failure. Both were refused, so the call failed at once. A
+  native server's whitespace-only body is an interrupted exchange too.
+- The bundled GPT-2 tokenizer, which hosted bindings count prompts with, encodes ASCII text on the
+  fast path (it fell back to the tokenizer library for everything): laying out a hosted prompt of
+  200 messages went from 8.2 to 0.9 ms. Other text still takes the tokenizer's path.
 - `formatNow` with a time zone (`%z`, `%Z`, `%+`) is an error an app can catch. It ended the
   worker.
 - A commit waits for blob files that a recovery image's save is still syncing, and a failed blob

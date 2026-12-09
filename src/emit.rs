@@ -252,7 +252,12 @@ impl Encoder {
                 serde_json::Value::Null => true,
                 n => n["type"] == "Sequence" && n["normalizers"].as_array().is_some_and(|a| a.is_empty()),
             };
-            (identity, j["normalizer"]["type"] == "NFC", j["model"]["type"] == "BPE")
+            // BPE as the loaded model is (an older file, GPT-2's, names no type).
+            (
+                identity,
+                j["normalizer"]["type"] == "NFC",
+                matches!(tok.get_model(), tokenizers::models::ModelWrapper::BPE(_)),
+            )
         };
         let mut added = HashMap::new();
         let mut flags = HashMap::new();

@@ -489,6 +489,15 @@ fn json_request(
     let json = match serde_json::from_slice(&data) {
         Ok(json) => json,
         Err(_) if status != 200 => J::String(String::from_utf8_lossy(&data).into_owned()),
+        // A body of only whitespace is no answer: a gateway that sent keep-alive newlines while it
+        // waited, then ended the response when its upstream dropped. The exchange failed (it may
+        // pass on another attempt). Any other body that is not JSON breaks the protocol.
+        Err(e) if data.iter().all(u8::is_ascii_whitespace) => {
+            return Err(HttpError::new(
+                Failure::Transport,
+                format!("HTTP {status}, response has no JSON, only whitespace ({e})"),
+            ));
+        }
         Err(e) => {
             return Err(HttpError::protocol(format!(
                 "HTTP {status}, response is not JSON ({e}): {}",
@@ -966,6 +975,35 @@ mod tests {
         assert_eq!(e.failure, super::Failure::Protocol, "{e}");
         assert!(e.message.starts_with("TLS: "), "{e}");
         server.join().unwrap();
+    }
+
+    /// A 200 whose body ends before its JSON does (a gateway's keep-alive newlines, then the
+    /// connection closed) is a broken exchange, tried again; a complete body that is not JSON
+    /// breaks the protocol.
+    #[test]
+    fn a_cut_json_body_is_a_broken_exchange() {
+        use std::io::{Read, Write};
+        for (body, failure) in [
+            ("\n\n\n", super::Failure::Transport),
+            ("not json", super::Failure::Protocol),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut [0; 4096]);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+            });
+            let e = super::get_json(
+                &format!("http://127.0.0.1:{port}/v1/models"),
+                &[],
+                std::time::Duration::from_secs(5),
+                &super::CancelToken::new(),
+            )
+            .unwrap_err();
+            assert_eq!(e.failure, failure, "{body:?}: {e}");
+            server.join().unwrap();
+        }
     }
 
     /// A real hosted server over TLS (needs the network): `cargo test -- --ignored https_reaches`.
