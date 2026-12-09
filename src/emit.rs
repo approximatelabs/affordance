@@ -541,6 +541,9 @@ pub struct RunCache {
     /// handed to the app: the same table is the same value every render, so a template's scans
     /// that depend on it reuse their work without comparing it.
     pub(crate) tools: Option<(serde_json::Value, crate::value::Value)>,
+    /// Overflow markers (`more`, filled in) as encoded, by text and safe-text mode: a clipped
+    /// box's marker is the same text every render.
+    markers: HashMap<(Box<str>, bool), Rc<[u32]>, ahash::RandomState>,
 }
 
 impl RunCache {
@@ -1094,12 +1097,25 @@ impl<'e> Out for Live<'e> {
                 let limit = tok_size.or(cap);
                 // The `more` marker for `hidden` hidden tokens (`{hidden}` and `{id}` filled in),
                 // never longer than the limit.
-                let marker = |this: &Self, hidden: usize, lim: usize| -> Vec<u32> {
+                let marker = |this: &mut Self, hidden: usize, lim: usize| -> Vec<u32> {
                     let Some(m) = more.as_ref() else { return vec![] };
                     let text = m
                         .replace("{hidden}", &hidden.to_string())
                         .replace("{id}", &o.spec.label);
-                    let mut ids = this.enc.encode_run(&text, false, this.safe);
+                    let key = (Box::<str>::from(text.as_str()), this.safe);
+                    let mut ids = match this.cache.markers.get(&key) {
+                        Some(ids) if this.cache.enabled => ids.to_vec(),
+                        _ => {
+                            let ids = this.enc.encode_run(&text, false, this.safe);
+                            if this.cache.enabled {
+                                if this.cache.markers.len() > 50_000 {
+                                    this.cache.markers.clear();
+                                }
+                                this.cache.markers.insert(key, ids.as_slice().into());
+                            }
+                            ids
+                        }
+                    };
                     ids.truncate(lim);
                     ids
                 };
