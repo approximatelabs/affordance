@@ -299,6 +299,7 @@ mod model_gate_tests {
             inflight: AtomicI64::new(0),
             status: Mutex::new(HashMap::new()),
             gauges: Vec::new(),
+            tsx_profile: Default::default(),
             registered: Default::default(),
             cancels: Mutex::new(HashMap::new()),
             model_pool: Pool::new(1, "gate-test"),

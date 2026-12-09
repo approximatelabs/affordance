@@ -93,21 +93,91 @@ fn grow_in_place(name: &Sym, items: &[Expr]) -> Option<usize> {
 }
 
 thread_local! {
-    /// A per-function profile of TSX (`profile_start` / `profile_take`): calls and inclusive time.
-    static PROFILE: std::cell::RefCell<Option<HashMap<String, (u64, u64)>>> = const { std::cell::RefCell::new(None) };
+    static COLLECT_AT_INPUT_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Start profiling named TSX functions on this thread (calls and inclusive time).
+/// Run `f` (an instance's input) with cycle collection deferred to its end: the renders and
+/// handlers it runs would each walk the same structures again.
+pub(crate) fn collect_at_input_end<T>(f: impl FnOnce() -> T) -> T {
+    let was = COLLECT_AT_INPUT_END.with(|c| c.replace(true));
+    let out = f();
+    COLLECT_AT_INPUT_END.with(|c| c.set(was));
+    if !was {
+        crate::value::sweep();
+    }
+    out
+}
+
+/// One TSX function's profile (`profile_start` / `profile_take`).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct FunctionProfile {
+    /// Calls (a component's are its renders).
+    pub calls: u64,
+    /// Time in it and what it called, in nanoseconds.
+    pub inclusive_ns: u64,
+    /// Time in its own code, not counting the TSX functions it called.
+    pub self_ns: u64,
+    /// Renders of a component whose props were the same (each prop `Object.is` the last render's
+    /// at the same place in the document) as its previous render there: what `React.memo` would
+    /// skip.
+    pub same_props: u64,
+}
+
+thread_local! {
+    /// A per-function profile of TSX on this thread, by function name.
+    static PROFILE: std::cell::RefCell<Option<HashMap<String, FunctionProfile>>> = const { std::cell::RefCell::new(None) };
+    /// While profiling: the time each open call has spent in the calls it made.
+    static PROFILE_CHILDREN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// While profiling: each component's last props, by its place in the document.
+    static PROFILE_PROPS: std::cell::RefCell<HashMap<(String, String), Value>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Start profiling named TSX functions on this thread.
 pub(crate) fn profile_start() {
     PROFILE.with(|p| *p.borrow_mut() = Some(HashMap::new()));
+    PROFILE_CHILDREN.with(|c| c.borrow_mut().clear());
+    PROFILE_PROPS.with(|c| c.borrow_mut().clear());
 }
 
-/// Stop profiling: `(function, calls, inclusive ms)`, the slowest first.
-pub(crate) fn profile_take() -> Vec<(String, u64, f64)> {
+/// Stop profiling: each function's profile, the most self time first.
+pub(crate) fn profile_take() -> Vec<(String, FunctionProfile)> {
     let m = PROFILE.with(|p| p.borrow_mut().take()).unwrap_or_default();
-    let mut v: Vec<_> = m.into_iter().map(|(k, (n, ns))| (k, n, ns as f64 / 1e6)).collect();
-    v.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+    PROFILE_PROPS.with(|c| c.borrow_mut().clear());
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.self_ns.cmp(&a.1.self_ns));
     v
+}
+
+fn profiling() -> bool {
+    PROFILE.with(|p| p.borrow().is_some())
+}
+
+/// A component rendered at `place` with `props`: counted as a repeat if every prop is the same
+/// value as at its last render there.
+fn profile_props(name: &str, place: String, props: &Value) {
+    let same = PROFILE_PROPS.with(|c| {
+        let mut c = c.borrow_mut();
+        let key = (name.to_string(), place);
+        let same = match (c.get(&key), props) {
+            (Some(Value::Map(old)), Value::Map(new)) => {
+                let (old, new) = (old.read(), new.read());
+                old.len() == new.len()
+                    && old
+                        .iter()
+                        .all(|(k, v)| new.get(k).is_some_and(|w| crate::jsvalue::same_value(v, w)))
+            }
+            _ => false,
+        };
+        c.insert(key, props.clone());
+        same
+    });
+    if same {
+        PROFILE.with(|p| {
+            if let Some(m) = p.borrow_mut().as_mut() {
+                m.entry(name.to_string()).or_default().same_props += 1;
+            }
+        });
+    }
 }
 
 /// See `Interp::snapshot`.
@@ -385,8 +455,11 @@ impl<'p> Interp<'p> {
     }
 
     pub fn new(prog: &'p Program, globals: Rc<Map>, specials: Rc<Map>, now: chrono::NaiveDateTime) -> RResult<Self> {
-        // A new run: free the cycles earlier runs left.
-        crate::value::sweep();
+        // A new run: free the cycles earlier runs left. Inside an instance's input that is done
+        // once, when the input ends (`collect_at_input_end`), not by every render and handler.
+        if !COLLECT_AT_INPUT_END.with(|c| c.get()) {
+            crate::value::sweep();
+        }
         let mut it = Interp {
             prog,
             temps: vec![],
@@ -1548,15 +1621,25 @@ impl<'p> Interp<'p> {
         pos: Vec<Value>,
         entry: Option<Rc<crate::effects::Promise>>,
     ) -> RResult<Value> {
-        if PROFILE.with(|p| p.borrow().is_some()) {
+        if profiling() {
+            PROFILE_CHILDREN.with(|c| c.borrow_mut().push(0));
             let started = std::time::Instant::now();
             let r = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.invoke_body_inner(f, pos, entry));
             let ns = started.elapsed().as_nanos() as u64;
+            let children = PROFILE_CHILDREN.with(|c| {
+                let mut c = c.borrow_mut();
+                let mine = c.pop().unwrap_or(0);
+                if let Some(parent) = c.last_mut() {
+                    *parent += ns;
+                }
+                mine
+            });
             PROFILE.with(|p| {
                 if let Some(m) = p.borrow_mut().as_mut() {
                     let e = m.entry(f.name.to_string()).or_default();
-                    e.0 += 1;
-                    e.1 += ns;
+                    e.calls += 1;
+                    e.inclusive_ns += ns;
+                    e.self_ns += ns.saturating_sub(children);
                 }
             });
             return r;
@@ -2704,19 +2787,39 @@ impl<'p> Interp<'p> {
             }
             // textContent(content): the text laid-out content stands for, as the browser's
             // Node.textContent reads a node: for a template whose model tokenizes one whole string.
-            "textContent" => crate::turns::flatten(
-                &a0,
-                self.encoder.ok_or("textContent requires a bound encoder")?,
-                self.window.map(crate::emit::Window::tokens),
-                &mut None,
-            )?,
-            "messagesJson" => crate::turns::messages_json(
-                &a0,
-                self.encoder.ok_or("messagesJson requires a bound encoder")?,
-                self.window.map(crate::emit::Window::tokens),
-                &self.prog.styles,
-                &self.ancestry,
-            )?,
+            // Both lay content out with the view's run cache during an agent's renders (text
+            // tokenized once across renders), else a fresh one.
+            "textContent" => {
+                let enc = self.encoder.ok_or("textContent requires a bound encoder")?;
+                let window = self.window.map(crate::emit::Window::tokens);
+                match self.projection_cache {
+                    Some((cache, enabled)) => {
+                        let mut cache = cache.borrow_mut();
+                        cache.enabled = enabled;
+                        crate::turns::flatten(&a0, enc, window, &mut None, &mut cache)?
+                    }
+                    None => crate::turns::flatten(&a0, enc, window, &mut None, &mut crate::emit::RunCache::new(false))?,
+                }
+            }
+            "messagesJson" => {
+                let enc = self.encoder.ok_or("messagesJson requires a bound encoder")?;
+                let window = self.window.map(crate::emit::Window::tokens);
+                match self.projection_cache {
+                    Some((cache, enabled)) => {
+                        let mut cache = cache.borrow_mut();
+                        cache.enabled = enabled;
+                        crate::turns::messages_json(&a0, enc, window, &self.prog.styles, &self.ancestry, &mut cache)?
+                    }
+                    None => crate::turns::messages_json(
+                        &a0,
+                        enc,
+                        window,
+                        &self.prog.styles,
+                        &self.ancestry,
+                        &mut crate::emit::RunCache::new(false),
+                    )?,
+                }
+            }
             // A protocol's textual content coercion, with a native-fragment arm.
             "asContent" => {
                 if matches!(a0, Value::Frag(_)) {

@@ -24,6 +24,10 @@
   long it waited and ran, and how much was rendering, layout and the rest. The run's status shows
   each worker's current turn (`busy_ms`, `current`), its queue (`queued`, `last_wait_ms`) and
   `long_turns`, and recent commit times (`commits`), so a stall is visible while it lasts.
+- `AFFORDANCE_TSX_PROFILE=1` profiles the TSX every worker runs and prints, when the run ends,
+  each function's calls, its own time, its time with what it called, and how many renders of a
+  component had the same props as its last render at the same place.
+  `affordance::profile::tsx_take` returns the same per function (`FunctionProfile`).
 - `tools/check_templates.py` also watches the encoder and tokenizer files of models that render
   in Python, so a publisher's change to Qwen4's, Kimi K3's, ERNIE 5.5's or DeepSeek V4's encoder
   fails the weekly check like a template change does.
@@ -36,6 +40,10 @@
   every input. A page that printed the date was rebuilt for every message an agent received.
 - A hosted model's history limit counts each message's tokens once. Every rebuild counted the
   whole conversation again (a reply over 1,000 messages went from about 65 ms to 10 ms).
+- `textContent` and `messagesJson` tokenize with the agent's run cache, so a template that
+  checks past replies does not tokenize the whole conversation again on every render: a turn of
+  one agent on DeepSeek V4.1 went from 17 to 12 ms at 5k tokens and from 31 to 20 ms at 20k.
+  Cycles are collected once per input instead of at every render and handler.
 - `formatNow` with a time zone (`%z`, `%Z`, `%+`) is an error an app can catch. It ended the
   worker.
 - A commit waits for blob files that a recovery image's save is still syncing, and a failed blob

@@ -197,8 +197,15 @@ fn main() {
                     }
                     if turn_ms.len() == 12 {
                         if std::env::var("AFFORDANCE_TSX_PROFILE").is_ok() {
-                            for (f, n, ms) in affordance::profile::tsx_take().into_iter().take(25) {
-                                eprintln!("tsx {:8.2} ms/turn {:6} calls/turn  {f}", ms / 11.0, n / 11);
+                            eprintln!("tsx  self ms/turn  incl ms/turn  calls/turn  same-props/turn  function");
+                            for (f, p) in affordance::profile::tsx_take().into_iter().take(25) {
+                                eprintln!(
+                                    "tsx {:13.2} {:13.2} {:11} {:16}  {f}",
+                                    p.self_ns as f64 / 1e6 / 11.0,
+                                    p.inclusive_ns as f64 / 1e6 / 11.0,
+                                    p.calls / 11,
+                                    p.same_props / 11
+                                );
                             }
                         }
                         let (target, mut t, mut e, b, c, mut r) = measuring.take().unwrap();
