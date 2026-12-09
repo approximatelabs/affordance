@@ -34,6 +34,10 @@ pub const DEFAULT_MIN_BYTES: usize = 64 << 10;
 #[derive(Debug, Default)]
 pub struct Unsynced {
     pending: Mutex<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)>,
+    /// Held while files taken from `pending` are being synced: a commit that finds `pending`
+    /// empty must still wait for those, or it records lines whose files are not on disk yet.
+    /// After a failed sync it holds that failure, and every later sync fails with it.
+    syncing: Mutex<Option<String>>,
 }
 
 impl Unsynced {
@@ -50,17 +54,45 @@ impl Unsynced {
         let p = self.pending.lock().unwrap();
         p.0.is_empty() && p.1.is_empty()
     }
-    /// What was added so far, to be synced (files, then directories).
-    pub fn take(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let mut p = self.pending.lock().unwrap();
-        let (files, dirs) = std::mem::take(&mut *p);
-        (files.into_iter().collect(), dirs.into_iter().collect())
-    }
-    /// Sync everything added so far, on this thread.
+    /// Sync everything added before this call (files in parallel, then directories). Another
+    /// thread syncing files it took first is waited for, so when this returns `Ok` every file
+    /// added before the call is on disk, whoever synced it. A sync that fails is final: the
+    /// kernel may report a lost write once, after which syncing the same file again succeeds
+    /// with the data gone, so this and every later call fail with that error.
     pub fn sync_now(&self) -> std::io::Result<()> {
-        let (files, dirs) = self.take();
-        files.iter().chain(&dirs).try_for_each(|p| sync_path(p))
+        let mut syncing = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = &*syncing {
+            return Err(std::io::Error::other(error.clone()));
+        }
+        let (files, dirs) = std::mem::take(&mut *self.pending.lock().unwrap());
+        let synced = sync_all_paths(&files).and_then(|()| dirs.iter().try_for_each(|d| sync_path(d)));
+        if let Err(error) = &synced {
+            *syncing = Some(error.to_string());
+            let mut p = self.pending.lock().unwrap();
+            p.0.extend(files);
+            p.1.extend(dirs);
+        }
+        synced
     }
+}
+
+/// Sync files on up to 32 threads (their syncs share the file system's commits).
+fn sync_all_paths(files: &BTreeSet<PathBuf>) -> std::io::Result<()> {
+    let files: Vec<&PathBuf> = files.iter().collect();
+    if files.len() <= 1 {
+        return files.iter().try_for_each(|p| sync_path(p));
+    }
+    let chunk = files.len().div_ceil(32);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| s.spawn(move || part.iter().try_for_each(|p| sync_path(p))))
+            .collect();
+        handles.into_iter().try_for_each(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("a blob sync panicked")))
+        })
+    })
 }
 
 /// `fdatasync` a file (or `fsync` a directory) by path.
@@ -131,18 +163,18 @@ impl Blobs {
     }
 
     /// The file for `hash` is in place: sync it now, or record it for the next commit.
-    fn placed(&self, path: &Path, new_entry: bool) -> std::io::Result<()> {
+    /// A blob file is in place: it and the directory entry naming it are synced (now, or by the
+    /// commit). The directory is synced even for a file that was already there: another worker
+    /// may have just renamed it in and not yet queued its entry.
+    fn placed(&self, path: &Path) -> std::io::Result<()> {
         match &self.unsynced {
             Some(u) => {
-                u.add(path, new_entry.then_some(self.dir.as_path()));
+                u.add(path, Some(self.dir.as_path()));
                 Ok(())
             }
             None => {
                 sync_path(path)?;
-                if new_entry {
-                    sync_path(&self.dir)?;
-                }
-                Ok(())
+                sync_path(&self.dir)
             }
         }
     }
@@ -201,10 +233,10 @@ impl Blobs {
             let _ = std::fs::remove_file(tmp);
         } else if self.holds(&path, bytes) {
             let _ = std::fs::remove_file(tmp);
-            self.placed(&path, false).map_err(err)?;
+            self.placed(&path).map_err(err)?;
         } else {
             std::fs::rename(tmp, &path).map_err(err)?;
-            self.placed(&path, true).map_err(err)?;
+            self.placed(&path).map_err(err)?;
         }
         self.known.lock().unwrap().insert(hash.clone());
         Ok(Some(format!("{PREFIX}{hash}:{len}:{chars}")))
@@ -220,7 +252,7 @@ impl Blobs {
         if !self.known.lock().unwrap().contains(&hash) {
             let err = |e: std::io::Error| format!("blob {}: {e}", path.display());
             if self.holds(&path, text.as_bytes()) {
-                self.placed(&path, false).map_err(err)?;
+                self.placed(&path).map_err(err)?;
             } else {
                 let tmp = self.temp_path();
                 let write = || -> std::io::Result<()> {
@@ -232,7 +264,7 @@ impl Blobs {
                     let _ = std::fs::remove_file(&tmp);
                     err(e)
                 })?;
-                self.placed(&path, true).map_err(err)?;
+                self.placed(&path).map_err(err)?;
             }
             self.known.lock().unwrap().insert(hash.clone());
         }
@@ -445,5 +477,52 @@ impl Blobs {
             open.insert(s.to_owned(), Rc::downgrade(&m));
             Some(m as Rc<dyn HostText>)
         })
+    }
+}
+
+#[cfg(test)]
+mod unsynced_tests {
+    use super::Unsynced;
+    use std::path::Path;
+
+    /// A commit that finds nothing pending still waits while another thread (a worker writing a
+    /// recovery image) is syncing files it took: it cannot record lines before they are on disk.
+    #[test]
+    fn a_commit_waits_for_files_another_thread_is_syncing() {
+        let unsynced = std::sync::Arc::new(Unsynced::default());
+        let syncing = unsynced.syncing.lock().unwrap();
+        let (sent, synced) = std::sync::mpsc::channel();
+        let other = unsynced.clone();
+        let commit = std::thread::spawn(move || sent.send(other.sync_now().is_ok()).unwrap());
+        assert!(
+            synced.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+            "the commit went ahead while another thread was syncing"
+        );
+        drop(syncing);
+        assert!(synced.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        commit.join().unwrap();
+    }
+
+    /// A sync that fails leaves what it took to be synced, and fails every later sync: nothing
+    /// that refers to those files is recorded as if they were on disk (a lost write is reported once).
+    #[test]
+    fn a_failed_sync_leaves_its_files_to_be_synced() {
+        let unsynced = Unsynced::default();
+        unsynced.add(Path::new("/nonexistent/blob"), Some(Path::new("/nonexistent")));
+        assert!(unsynced.sync_now().is_err());
+        assert!(!unsynced.is_empty());
+        // And later syncs fail too, even of files that would sync: the failure is not retried.
+        let file = std::env::temp_dir().join(format!("aff-unsynced-after-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        unsynced.add(&file, None);
+        assert!(unsynced.sync_now().is_err());
+        let _ = std::fs::remove_file(&file);
+        let file = std::env::temp_dir().join(format!("aff-unsynced-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let ok = Unsynced::default();
+        ok.add(&file, None);
+        ok.sync_now().unwrap();
+        assert!(ok.is_empty());
+        let _ = std::fs::remove_file(&file);
     }
 }

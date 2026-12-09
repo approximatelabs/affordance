@@ -66,6 +66,10 @@ fn render_reuse_observes_fields_escapes_dates_and_fresh_handler_globals() {
         ("const context=harness;return String(context.clock_ms);", true),
         ("return JSON.stringify(harness);", true),
         ("return formatNow('%S');", true),
+        // A page that prints the date or the minute is the same page until that text changes:
+        // inputs ten seconds apart reuse it.
+        ("return formatNow('%Y-%m-%d %H:%M');", false),
+        ("return formatNow('%H:%M')+formatNow('%S');", true),
         ("return String(harness.instance);", false),
     ] {
         let files = Files::new();
@@ -93,6 +97,27 @@ fn render_reuse_observes_fields_escapes_dates_and_fresh_handler_globals() {
     agent.start(&view, &enc).unwrap();
     agent.handle(&view, &enc, event("finish", 20_000)).unwrap();
     assert_eq!(agent.stopped(), Some(&json!(true)));
+}
+
+/// A page that prints the minute is rendered again on the first input after the minute changes,
+/// and not before (the start clock is 0: minute 00:00 ends at 60,000 ms).
+#[test]
+fn a_page_that_prints_the_minute_renders_again_when_the_minute_changes() {
+    let enc = tokenizer::encoder();
+    let files = Files::new();
+    let view = files.view(
+        "export default function Main(){useEvent('finish',()=>harness.stop('done'));return 'It is '+formatNow('%H:%M');}",
+        &enc,
+    );
+    let mut agent = Instance::new(config()).unwrap();
+    agent.start(&view, &enc).unwrap();
+    let mut evaluations = vec![];
+    for clock_ms in [30_000, 59_999, 60_000, 61_000, 119_999, 120_000] {
+        let before = agent.render_stats.evaluations;
+        agent.handle(&view, &enc, Input::Tick { clock_ms }).unwrap();
+        evaluations.push(agent.render_stats.evaluations - before);
+    }
+    assert_eq!(evaluations, [0, 0, 1, 0, 0, 1]);
 }
 
 #[test]

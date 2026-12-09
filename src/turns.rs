@@ -629,6 +629,36 @@ pub(crate) fn token_content(ids: &[u32], spans: &[Span], enc: &crate::emit::Enco
     }
 }
 
+/// A message's size in tokens, as `drop_history` measures it. Each render measures the whole
+/// history, and past messages do not change: each is tokenized once per thread (and tokenizer),
+/// keyed by its SHA-256, so a render tokenizes only the messages that are new (it still writes
+/// and hashes each one, which costs far less).
+fn message_tokens(enc: &crate::emit::Encoder, text: &str) -> usize {
+    use sha2::Digest;
+    use std::collections::HashMap;
+    /// Counts kept before the cache starts over (about 10 MB).
+    const ENTRIES: usize = 1 << 17;
+    type Counts = (usize, HashMap<String, HashMap<[u8; 32], usize>>);
+    thread_local! {
+        static COUNTS: std::cell::RefCell<Counts> = Default::default();
+    }
+    let digest = <[u8; 32]>::from(sha2::Sha256::digest(text.as_bytes()));
+    let known = COUNTS.with(|c| c.borrow().1.get(&enc.identity).and_then(|m| m.get(&digest)).copied());
+    if let Some(n) = known {
+        return n;
+    }
+    let n = enc.encode_run(text, false, false).len();
+    COUNTS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 >= ENTRIES {
+            *c = Default::default();
+        }
+        c.0 += 1;
+        c.1.entry(enc.identity.clone()).or_default().insert(digest, n);
+    });
+    n
+}
+
 /// The hosted history after its `history` rule (see `messages_json`).
 fn drop_history(
     mut messages: Vec<serde_json::Value>,
@@ -662,10 +692,7 @@ fn drop_history(
     }
     let mut bounds = vec![0usize];
     for &(a, b) in &units {
-        let tokens: usize = messages[a..b]
-            .iter()
-            .map(|m| enc.encode_run(&m.to_string(), false, false).len())
-            .sum();
+        let tokens: usize = messages[a..b].iter().map(|m| message_tokens(enc, &m.to_string())).sum();
         bounds.push(bounds.last().unwrap() + tokens);
     }
     if units.is_empty() || *bounds.last().unwrap() <= lim {

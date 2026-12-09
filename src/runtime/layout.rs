@@ -42,7 +42,15 @@ impl Layout {
         if let Some(d) = by_name.get(name) {
             return Ok(d.clone());
         }
-        let d = self.root.join(INSTANCES).join(uuid_v7());
+        // The first instance of a run creates `instances/`: its entry in the run directory is
+        // made durable now (a new instance's commit syncs its own directory and `instances/`).
+        let parent = self.root.join(INSTANCES);
+        if !parent.exists() {
+            std::fs::create_dir_all(&parent)
+                .and_then(|()| std::fs::File::open(&self.root)?.sync_all())
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let d = parent.join(uuid_v7());
         std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         // Named from the start: a directory a crash leaves before its full record (the runtime
         // writes that next) is still found by its name.
@@ -146,16 +154,37 @@ pub fn set_aside(root: &Path) -> Result<(), String> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Ok(());
     };
+    // Not while a runtime runs over it: its files would move out from under it, and the next
+    // runtime would start beside it. The runtime's own lock says so (`durable::own`).
+    let lock = root.join(LOCK);
+    let held = match std::fs::OpenOptions::new().write(true).open(&lock) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "{}: the run directory is in use by another runtime; stop it before starting over",
+                    root.display()
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", lock.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", lock.display())),
+    };
     let to = root
         .join(RETIRED)
         .join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string());
-    for entry in entries.flatten() {
-        if entry.file_name() == RETIRED {
-            continue;
-        }
+    let mut names: Vec<std::ffi::OsString> = entries.flatten().map(|e| e.file_name()).collect();
+    names.retain(|n| n != RETIRED);
+    // The lock moves last, still held: a runtime that starts during the move finds it taken.
+    names.sort_by_key(|n| n == LOCK);
+    for name in names {
         std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
-        std::fs::rename(entry.path(), to.join(entry.file_name()))
-            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        std::fs::rename(root.join(&name), to.join(&name))
+            .map_err(|e| format!("{}: {e}", root.join(&name).display()))?;
+    }
+    if let Some(file) = held {
+        let _ = file.unlock();
     }
     Ok(())
 }
@@ -214,6 +243,28 @@ mod tests {
         assert!(!root.join("blobs").exists());
         let found: Vec<String> = super::scan(&root).into_iter().map(|(n, _)| n).collect();
         assert_eq!(found.len(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--fresh` sets a run aside only when no runtime runs over it: with the lock held its files
+    /// stay where they are; once it is released they move under `retired/`.
+    #[test]
+    fn starting_over_refuses_a_run_directory_a_runtime_holds() {
+        let root = std::env::temp_dir().join(format!("aff-layout-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("commit.jsonl"), "{}\n").unwrap();
+        let lock = std::fs::File::create(root.join("runtime.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let error = super::set_aside(&root).unwrap_err();
+        assert!(error.contains("in use by another runtime"), "{error}");
+        assert!(root.join("commit.jsonl").exists());
+        lock.unlock().unwrap();
+        drop(lock);
+        super::set_aside(&root).unwrap();
+        assert!(!root.join("commit.jsonl").exists());
+        // A directory set aside holds no run (`holds`), lock file included.
+        assert_eq!(super::holds(&root, 9).unwrap(), super::Holds::Nothing);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
