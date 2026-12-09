@@ -442,7 +442,10 @@ keys skip keys already present, including explicit keys. Recovery requires strin
 JSON value with an invalid record shape is an error; only a syntactically torn final append is
 recovered as a torn suffix. With a run
 directory the store keeps each key's byte range in that file, not its text, and reads it back on
-`get` and `search`.
+`get` and `search`. Each record names the call that wrote it (`req`: the instance's incarnation and the
+call's task). A put whose call already wrote a record returns that record's key and writes
+nothing, so a put a restore issues again (its record committed, its result not) does not make a
+second entry.
 
 **Memory.** Large strings are stored as mapped blobs, journals are streamed from disk on
 recovery, and render caches retain recent work. These reduce resident payload memory; they do

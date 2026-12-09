@@ -365,6 +365,9 @@ fn a_crash_between_commits_keeps_every_blob_and_store_entry_a_committed_line_ref
             .collect();
         let keys = state(&dir, &id)["@keys"].as_array().unwrap().clone();
         assert_eq!(keys.len(), N);
+        // One record per put: a put made again on restore (its record committed, its result not)
+        // got the key it already had rather than a second entry.
+        assert_eq!(records.len(), N, "{id}: one store record per put");
         for pair in keys {
             let (key, k) = (pair[0].as_str().unwrap(), pair[1].as_u64().unwrap());
             let text = records
