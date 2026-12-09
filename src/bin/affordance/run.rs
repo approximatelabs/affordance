@@ -321,6 +321,9 @@ pub fn run(
     if cfg.get("keep_running").is_some_and(|v| !v.is_boolean()) {
         return Err("keep_running must be a boolean".into());
     }
+    if cfg.get("syncfs").is_some_and(|v| !v.is_boolean()) {
+        return Err("syncfs must be a boolean".into());
+    }
     for key in ["app", "models", "machines", "env"] {
         if cfg.get(key).is_some_and(|v| !v.is_object()) {
             return Err(format!("{key} must be an object"));
@@ -375,6 +378,7 @@ pub fn run(
     {
         return Err("input_batch must be an integer from 1 to 64".into());
     }
+    rc.syncfs = cfg["syncfs"].as_bool().unwrap_or(true);
     // 0 turns long-input records off.
     if let Some(ms) = cfg["long_input_ms"].as_u64() {
         rc.long_input_ms = (ms > 0).then_some(ms);

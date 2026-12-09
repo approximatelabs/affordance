@@ -320,8 +320,17 @@ to run it.
   process waits for the commit of the input that caused it: model requests, machine calls,
   and the answer to an embedder's post. A `harness.send` to another instance, timers, the
   instance tree and `store.*` operations do not wait. Store records and blob files are written
-  without a sync too. A commit syncs them with the journals, before the record that commits
-  any line referring to them, and the commit records each store's length beside its journal's. A model-free round trip between two instances costs a fraction of a millisecond instead
+  without a sync too, and so is a new instance's `instance.json`. A commit syncs them with the
+  journals, before the record that commits any line referring to them (a new instance's first
+  calls wait for the commit that registers it), and the commit records each store's length beside
+  its journal's. A commit of 16 or more files on the run directory's file system syncs that file
+  system at once (`syncfs`) instead of each file, on Linux 5.17 and later with ext4, btrfs or
+  f2fs (ext2 and ext3 too), where that both writes everything out and reports any write error on
+  the file system since the run started (and one no program had collected before it).
+  With 10,000 instances on a disk whose flushes take 35 ms, that made a run three times faster.
+  It also writes out everything else waiting on that file system, and a write error there from
+  another program fails the run: on a disk shared with other busy programs, `syncfs: false` in
+  the deployment syncs each file instead. A model-free round trip between two instances costs a fraction of a millisecond instead
   of four disk syncs. This is the browser's IndexedDB with relaxed durability: a transaction
   completes before it reaches the disk, and the platform flushes in the background. Here,
   though, nothing outside the process sees a result before it is durable.
@@ -341,7 +350,9 @@ to run it.
   refuses it (naming its byte offset) rather than cut every journal back. Each truncation is
   printed with the instance id and byte counts.
 - **Restore.** `--restore` rebuilds every instance from its journal (same renders, same state) and
-  resubmits its outstanding work. External work in flight at the crash is submitted again, so
+  resubmits its outstanding work. An instance whose start no commit recorded did nothing that
+  left the process; it starts anew, in a new directory (the old one is set aside under
+  `retired/`). External work in flight at the crash is submitted again, so
   a machine doing something that cannot be undone (a payment, an email) should remember the
   `(client.id, call)` pairs it has done: a call sent again after a restore carries the same pair.
 
@@ -489,7 +500,7 @@ handle, over whichever channel it has. It never writes files into the run direct
 |---|---|
 | `event {target?, name, payload?, key?}` | Posts an event, as `postMessage` does. The answer comes once the target's journal line is committed, or says why the event was not delivered (no such instance, the run is closing). With a `key`, a second post of the same key is journaled but not taken again, so a controller can post again after a lost answer or a restore. |
 | `close {timeout_ms?}` | Closes the run. The clock stops and no new model or machine call starts. Calls still running get `timeout_ms` to finish (default 0), then are cancelled. The journals are committed and the run can be restored with `--restore`. |
-| `status` | The run's `state` (`starting`, `running`, `closing`, `closed`), its `clock_ms`, each instance's state, the model bindings' windows, the model queue, each worker's `busy_ms` (how long its current turn has run, 0 while it waits for input), `current` (that turn's instance), `queued` (inputs waiting for it), `last_wait_ms` (how long its latest turn waited to start) and `long_turns`, and `commits` (`count`, and the `p50_ms`, `p99_ms` and `max_ms` of recent commits). A stall shows in `busy_ms` and `last_wait_ms` while it lasts. |
+| `status` | The run's `state` (`starting`, `running`, `closing`, `closed`), its `clock_ms`, each instance's state, the model bindings' windows, the model queue, each worker's `busy_ms` (how long its current turn has run, 0 while it waits for input), `current` (that turn's instance), `queued` (inputs waiting for it), `last_wait_ms` (how long its latest turn waited to start) and `long_turns`, and `commits` (`count`, how many synced the file system at once as `syncfs`, and the `p50_ms`, `p99_ms` and `max_ms` of recent commits). A stall shows in `busy_ms` and `last_wait_ms` while it lasts. |
 | `set_model_limit {limit}` | How many model calls may run at once. 0 holds every model call while the rest of the run goes on. |
 | `subscribe {streams: ["status"]}` | Pushes `{type: "status", value}` each time the status changes. |
 

@@ -1089,3 +1089,109 @@ export default function Main() {
     assert_eq!(seen["changed"], true);
     assert_eq!(seen["changes"], json!([{"key":"n","set":2}]));
 }
+
+/// A new instance's record is made durable by the commit that registers it, not when it is
+/// written. A crash before that commit can leave a directory whose record is empty: the restore
+/// does not mistake it for the instance (or fail on it), and restores the real one.
+#[test]
+fn a_directory_left_by_a_crash_before_its_first_commit_is_not_an_instance() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        "export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{setN(1)},[]); return String(n); }",
+    );
+    let mut cfg = config(&app);
+    cfg.dir = Some(dir.0.join("run"));
+    let mut rt = Runtime::new(cfg.clone(), encoder(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let first = rt.run().unwrap();
+    assert!(first.instances[0].error.is_none(), "{:?}", first.instances[0].error);
+    // What a power loss before a new instance's first commit can leave: its directory, its
+    // record empty, a journal line nothing committed.
+    let left = dir.0.join("run/instances/0190aaaa-0000-7000-8000-00000000dead");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("instance.json"), "").unwrap();
+    std::fs::write(left.join("journal.jsonl"), "{\"input\":\"tick\",\"clock_ms\":1}\n").unwrap();
+    let restored = Runtime::restore(cfg, encoder(), model()).unwrap().run().unwrap();
+    assert_eq!(restored.instances.len(), 1);
+    let a = &restored.instances[0];
+    assert!(a.error.is_none(), "{:?}", a.error);
+    assert_eq!(a.state["__ui"]["@n"], 1);
+}
+
+/// A fresh mount over a child retires the child's whole tree, which moves its files. Files the
+/// child wrote since the last commit (its store records, the records and journals of children it
+/// started) are synced by the commit by path: the remount waits for everything written so far, so
+/// the commit never opens a file that has moved (that failed the whole run with "No such file or
+/// directory").
+#[test]
+fn a_remount_right_after_its_tree_grew_does_not_fail_the_run() {
+    // (From a review: the child keeps writing to its store, each put after some work, so a put
+    // is in flight when the remount lands.)
+    let source = r#"
+function Kid() {
+  useEffect(() => {
+    const step = () => {
+      let s = 0; for (let i = 0; i < 100000; i++) { s += i % 7; }
+      harness.store.put({text: 'note ' + s}).then(step);
+    };
+    harness.wait({ms: 5}).then(() => { step(); step(); });
+  }, []);
+  return "kid";
+}
+export default function Main() {
+  const [phase, setPhase] = useState(0, "phase");
+  useEffect(() => { (async () => {
+    await harness.wait({ms: 40}); setPhase(1);
+    await harness.wait({ms: 1}); setPhase(2);
+    await harness.wait({ms: 150}); harness.stop({done: true});
+  })(); }, []);
+  return phase === 1 ? "off" : <Mount key="kid"><Kid/></Mount>;
+}"#;
+    for _ in 0..10 {
+        let dir = Scratch::new();
+        let app = dir.app(source);
+        let mut cfg = config(&app);
+        cfg.dir = Some(dir.0.join("run"));
+        let mut rt = Runtime::new(cfg, encoder(), model());
+        rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+        let report = rt.run().unwrap();
+        for i in &report.instances {
+            assert!(i.error.is_none(), "{}: {:?}", i.id, i.error);
+        }
+        let a = report.instances.iter().find(|i| i.id == "a").unwrap();
+        assert_eq!(a.stopped, Some(json!({"done": true})));
+    }
+}
+
+/// An instance whose start the commit log never named did nothing committed, and its record
+/// may never have reached the disk: a restore starts it anew (its old directory set aside) rather
+/// than restoring it.
+#[test]
+fn an_instance_whose_start_was_never_committed_starts_anew() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        "export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{setN(k=>k+1)},[]); return String(n); }",
+    );
+    let mut cfg = config(&app);
+    cfg.dir = Some(dir.0.join("run"));
+    let mut rt = Runtime::new(cfg.clone(), encoder(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    assert!(rt.run().unwrap().instances[0].error.is_none());
+    let before = crate::shared::instance_dir(&dir.0.join("run"), "a");
+    // As if the process died before the commit that would have named it.
+    std::fs::write(
+        dir.0.join("run/commit.jsonl"),
+        "{\"epoch\":0,\"journals\":{},\"stores\":{}}\n",
+    )
+    .unwrap();
+    let mut rt = Runtime::restore(cfg, encoder(), model()).unwrap();
+    // Not restored: added again from the deployment, as `affordance run` adds missing roots.
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let report = rt.run().unwrap();
+    let a = report.instances.iter().find(|i| i.id == "a").unwrap();
+    assert!(a.error.is_none(), "{:?}", a.error);
+    assert_eq!(a.state["__ui"]["@n"], 1, "started anew, its effect run once");
+    let after = crate::shared::instance_dir(&dir.0.join("run"), "a");
+    assert_ne!(before, after, "a new directory");
+    assert!(!before.exists(), "the old one set aside");
+}

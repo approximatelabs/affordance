@@ -2,8 +2,9 @@
 //! together, by a barrier.
 //!
 //! A barrier closes the open epoch, syncs every journal written in it (in parallel, so their
-//! syncs share the file system's commits), and then appends the cut, each such journal's
-//! length, to `<dir>/commit.jsonl`. Stores (`store.jsonl`) are cut the same way, and blob files
+//! syncs share the file system's commits; with many of them on a file system whose `syncfs` is
+//! trusted, that one call instead), and then appends the cut, each such journal's length, to
+//! `<dir>/commit.jsonl`. Stores (`store.jsonl`) are cut the same way, and blob files
 //! are synced in the commit before the record covering the first line that refers to them. Only then is the epoch committed. Recovery truncates every
 //! journal to the last committed cut. A crash therefore leaves the journals in a state the run
 //! passed through. A line survives only together with every line written before it in any
@@ -41,6 +42,10 @@ pub(super) struct Cut {
     /// Instances whose files are shorter than their last commit says (bytes the commit made
     /// durable are gone), with what is missing: each fails its own restore (`recover`).
     pub damaged: BTreeMap<String, String>,
+    /// Instances whose journal the commit log names, in the incarnation their record names: their
+    /// start was committed, so they are restored. Any other is started anew (nothing it did was
+    /// committed, and its record may not be durable).
+    pub registered: BTreeSet<String>,
 }
 
 /// The append-only files a cut covers, and their names in an instance's directory.
@@ -84,16 +89,19 @@ pub(super) struct Journal {
     id: String,
     incarnation: u64,
     len: u64,
+    /// The file system it is on (a commit can sync the run's file system at once: `syncfs`).
+    dev: Option<u64>,
 }
 
 impl Journal {
     pub(super) fn new(file: File, id: &str, incarnation: u64) -> Result<Journal, String> {
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let meta = file.metadata().map_err(|e| e.to_string())?;
         Ok(Journal {
+            dev: device(&meta),
             file: Arc::new(file),
             id: id.into(),
             incarnation,
-            len,
+            len: meta.len(),
         })
     }
 }
@@ -104,6 +112,7 @@ struct Entry {
     incarnation: u64,
     len: u64,
     dir: Option<PathBuf>,
+    dev: Option<u64>,
 }
 
 #[derive(Default)]
@@ -163,7 +172,7 @@ pub(super) struct Durable {
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     unsynced: Mutex<Option<Arc<Unsynced>>>,
     /// How long recent commits took (microseconds, the latest `TIMINGS`) and how many there were.
-    timings: Mutex<(VecDeque<u64>, u64)>,
+    timings: Mutex<(VecDeque<u64>, u64, u64)>,
 }
 
 /// Commit durations kept for the run's status.
@@ -207,6 +216,7 @@ impl Durable {
                 incarnation: journal.incarnation,
                 len: journal.len,
                 dir,
+                dev: journal.dev,
             },
         );
         // A registration counts as written too: the new instance's first calls (from its start,
@@ -223,7 +233,11 @@ impl Durable {
     /// An instance's store file (`path`) now ends at `len`: the next commit syncs it and records
     /// the length, which recovery truncates the store to. `created`: its directory entry is new.
     pub(super) fn stored(&self, id: &str, incarnation: u64, path: &Path, len: u64, created: bool) {
+        let dev = std::fs::metadata(path).ok().as_ref().and_then(device);
         let mut st = self.state.lock().unwrap();
+        // A store record is written too: a wait for everything written (before a remount moves
+        // its file) covers it.
+        st.written = st.open;
         let dir = created.then(|| path.parent().unwrap().to_path_buf());
         st.put(
             Kind::Store,
@@ -233,6 +247,7 @@ impl Durable {
                 incarnation,
                 len,
                 dir,
+                dev,
             },
         );
         if st.since.is_none() {
@@ -270,12 +285,12 @@ impl Durable {
         Ready::Later
     }
 
-    /// How long commits take: the count so far, and the median, 99th percentile and longest of
-    /// the latest ones, in milliseconds (for the run's status).
+    /// How long commits take: the count so far, how many synced the file system at once, and the
+    /// median, 99th percentile and longest of the latest ones, in milliseconds (for the status).
     pub(super) fn commit_times(&self) -> J {
-        let (mut recent, count) = {
+        let (mut recent, count, syncfs) = {
             let t = self.timings.lock().unwrap();
-            (t.0.iter().copied().collect::<Vec<u64>>(), t.1)
+            (t.0.iter().copied().collect::<Vec<u64>>(), t.1, t.2)
         };
         recent.sort_unstable();
         let at = |q: f64| {
@@ -283,7 +298,7 @@ impl Durable {
                 .get(((recent.len().saturating_sub(1)) as f64 * q).round() as usize)
                 .map_or(0.0, |us| *us as f64 / 1000.0)
         };
-        json!({"count": count, "p50_ms": at(0.5), "p99_ms": at(0.99), "max_ms": at(1.0)})
+        json!({"count": count, "syncfs": syncfs, "p50_ms": at(0.5), "p99_ms": at(0.99), "max_ms": at(1.0)})
     }
 
     /// Wait until epoch `e` is committed.
@@ -302,6 +317,15 @@ impl Durable {
             st.requested = true;
             self.work.notify_one();
             st = self.done.wait(st).unwrap();
+        }
+    }
+
+    /// A file written without a sync through `file`, made durable by the next commit through that
+    /// descriptor (with its directory entry, when `dir` is given): what waits for that commit waits
+    /// for it too. Without a run directory, nothing.
+    pub(super) fn defer(&self, path: &Path, file: File, dir: Option<&Path>) {
+        if let Some(u) = self.unsynced.lock().unwrap().as_ref() {
+            u.add_open(path, file, dir);
         }
     }
 
@@ -338,8 +362,17 @@ impl Durable {
         cut: Cut,
         unsynced: Arc<Unsynced>,
         shared: Weak<Shared>,
+        syncfs: bool,
     ) -> Result<(), String> {
         *self.unsynced.lock().unwrap() = Some(unsynced.clone());
+        let fs = if syncfs {
+            File::open(dir)
+                .ok()
+                .filter(syncfs_is_trusted)
+                .and_then(|f| f.metadata().ok().as_ref().and_then(device).map(|dev| (f, dev)))
+        } else {
+            None
+        };
         let mut log = Log {
             path: dir.join(LOG),
             dir: dir.to_path_buf(),
@@ -347,6 +380,7 @@ impl Durable {
             bytes: 0,
             cut,
             unsynced,
+            fs,
         };
         log.snapshot(0).map_err(|e| format!("{}: {e}", log.path.display()))?;
         let me = self.clone();
@@ -419,7 +453,9 @@ impl Durable {
                 }
                 t.0.push_back(started.elapsed().as_micros() as u64);
                 t.1 += 1;
+                t.2 += u64::from(matches!(result, Ok(true)));
             }
+            let result = result.map(|_| ());
             let failed = result.is_err();
             let waiting = {
                 let mut st = self.state.lock().unwrap();
@@ -455,6 +491,10 @@ struct Log {
     bytes: u64,
     cut: Cut,
     unsynced: Arc<Unsynced>,
+    /// The run directory, open for the whole run, and its file system: a commit of many files
+    /// syncs that file system through it (`syncfs`). Opened once, so a write error anywhere on
+    /// the file system since the run started is reported to it.
+    fs: Option<(File, u64)>,
 }
 
 fn record(epoch: u64, cut: &Cut) -> String {
@@ -492,17 +532,20 @@ impl Log {
         done.map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
-    fn commit(&mut self, epoch: u64, batch: HashMap<(Kind, String), Entry>) -> Result<(), String> {
+    /// Make the epoch's files durable and record the cut. `Ok(true)`: the file system was synced
+    /// at once.
+    fn commit(&mut self, epoch: u64, batch: HashMap<(Kind, String), Entry>) -> Result<bool, String> {
         // Every blob a line in this epoch refers to was added before the line was written, so
         // before the epoch closed: it is in this set, synced with the journals and stores,
         // before the record that commits them.
         // (A worker writing a recovery image may be syncing some of them now: this waits for it.)
-        self.unsynced.sync_now().map_err(|e| e.to_string())?;
         // The files, then the directory entries of the journals created in this epoch: each
         // directory once (every new instance's entry is in `instances/`).
-        let files: Vec<&Entry> = batch.values().collect();
-        parallel(&files, |e| sync_data(e)).map_err(|e| e.to_string())?;
-        let dirs: Vec<&Path> = files
+        let mut files: Vec<&Entry> = batch.values().collect();
+        let mut whole = false;
+        // The directory entries of the journals created in this epoch: each directory once (every
+        // new instance's entry is in `instances/`).
+        let mut dirs: Vec<&Path> = files
             .iter()
             .filter_map(|e| e.dir.as_deref())
             .flat_map(|d| [Some(d), d.parent()])
@@ -510,7 +553,45 @@ impl Log {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        parallel(&dirs, |d| File::open(d)?.sync_all()).map_err(|e| e.to_string())?;
+        // Many files on the run's file system: one `syncfs` makes all of them durable, with every
+        // directory entry on that file system and the blob and record files waiting to be synced
+        // there, where one sync per file grows with the fleet. Files and directories elsewhere,
+        // and a commit of few files, are synced one by one.
+        let on_fs = |p: &Path, dev: u64| std::fs::metadata(p).ok().as_ref().and_then(device) == Some(dev);
+        match &self.fs {
+            Some((fs, dev))
+                if files.iter().filter(|e| e.dev == Some(*dev)).count() + self.unsynced.len() >= SYNCFS_FROM =>
+            {
+                self.unsynced
+                    .sync_with(|pending_files, pending_dirs, open| {
+                        sync_file_system(fs).map_err(std::io::Error::other)?;
+                        // Files written through a kept descriptor elsewhere are synced through it.
+                        let open_elsewhere: Vec<&(PathBuf, File)> =
+                            open.iter().filter(|(p, _)| !on_fs(p, *dev)).collect();
+                        open_elsewhere.iter().try_for_each(|(p, f)| {
+                            f.sync_data()
+                                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", p.display())))
+                        })?;
+                        let elsewhere = |set: &BTreeSet<PathBuf>| -> BTreeSet<PathBuf> {
+                            set.iter().filter(|p| !on_fs(p, *dev)).cloned().collect()
+                        };
+                        super::super::blobs::sync_all_paths(&elsewhere(pending_files))?;
+                        super::super::blobs::sync_all_paths(&elsewhere(pending_dirs))
+                    })
+                    .map_err(|e| e.to_string())?;
+                whole = true;
+                files.retain(|e| e.dev != Some(*dev));
+                dirs.retain(|d| !on_fs(d, *dev));
+            }
+            _ => self.unsynced.sync_now().map_err(|e| e.to_string())?,
+        }
+        parallel(&files, |e| sync_data(e)).map_err(|e| e.to_string())?;
+        parallel(&dirs, |d| {
+            File::open(d)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", d.display())))
+        })
+        .map_err(|e| e.to_string())?;
         let mut changes = Cut::default();
         for ((kind, id), e) in &batch {
             changes.of_mut(*kind).insert(id.clone(), (e.incarnation, e.len));
@@ -527,19 +608,24 @@ impl Log {
                 // in the file (or the page cache) for a restore to read as committed. Best
                 // effort; if this fails too, the error already ends the run.
                 let _ = file.set_len(self.bytes).and_then(|_| file.sync_all());
-                return done.map_err(|e| format!("{}: {e}", self.path.display()));
+                return done
+                    .map(|()| false)
+                    .map_err(|e| format!("{}: {e}", self.path.display()));
             }
             self.bytes += line.len() as u64;
             done
         };
-        written.map_err(|e| format!("{}: {e}", self.path.display()))
+        written.map_err(|e| format!("{}: {e}", self.path.display()))?;
+        Ok(whole)
     }
 }
 
 fn sync_data(e: &Entry) -> std::io::Result<()> {
     match &e.file {
         Ok(file) => file.sync_data(),
-        Err(path) => File::open(path)?.sync_data(),
+        Err(path) => File::open(path)
+            .and_then(|f| f.sync_data())
+            .map_err(|err| std::io::Error::new(err.kind(), format!("{}: {err}", path.display()))),
     }
 }
 
@@ -576,6 +662,81 @@ fn parallel<T: std::marker::Sync>(
                 .unwrap_or_else(|_| Err(std::io::Error::other("a journal sync panicked")))
         })
     })
+}
+
+/// A commit covering at least this many files on the run's file system syncs it at once.
+const SYNCFS_FROM: usize = 16;
+
+fn device(meta: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Whether one `syncfs` on the run directory makes its files durable and reports their write
+/// errors, as syncing each one would. Only on Linux 5.17 and later (earlier, a failed journal
+/// commit of the file system is not reported) and on file systems whose sync writes everything
+/// out: ext4, btrfs and f2fs. Not on FUSE (a sync the server is never asked for), overlayfs
+/// (errors of the layer below are not reported), network or memory file systems.
+fn syncfs_is_trusted(dir: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut parts = release.trim().split(|c: char| !c.is_ascii_digit());
+        let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        if (major, minor) < (5, 17) {
+            return false;
+        }
+        unsafe extern "C" {
+            fn fstatfs(fd: i32, buf: *mut u64) -> i32;
+        }
+        // `struct statfs` begins with `f_type` (a long) on Linux; 32 words hold all of it.
+        let mut buf = [0u64; 32];
+        // Safety: `dir` is open and `buf` is larger than `struct statfs`.
+        if unsafe { fstatfs(dir.as_raw_fd(), buf.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // ext4's magic is ext2's and ext3's too; their sync writes everything out as well. XFS is
+        // left out: a file on its realtime device is flushed by the file's sync, not the file
+        // system's.
+        const EXT4: u64 = 0xEF53;
+        const BTRFS: u64 = 0x9123_683E;
+        const F2FS: u64 = 0xF2F5_2010;
+        matches!(buf[0], EXT4 | BTRFS | F2FS)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_file_system(fs: &File) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn syncfs(fd: i32) -> i32;
+    }
+    // Safety: `fs` is an open descriptor for the whole call.
+    if unsafe { syncfs(fs.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(format!("syncfs: {}", std::io::Error::last_os_error()))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_file_system(_: &File) -> Result<(), String> {
+    unreachable!("syncfs is used only on Linux")
 }
 
 /// The last committed cut in a commit log (`None`: there is no log), and whether the run that
@@ -672,7 +833,9 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
         None => (None, false),
     };
     let mut cut = Cut::default();
+    let mut scanned = BTreeSet::new();
     for (id, path) in instances(dir) {
+        scanned.insert(id.clone());
         let saved = std::fs::read(path.join("instance.json"))
             .map_err(|e| e.to_string())
             .and_then(|b| serde_json::from_slice::<J>(&b).map_err(|e| e.to_string()));
@@ -688,6 +851,17 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
                 continue;
             }
         };
+        // Its start was committed: the log names its journal in this incarnation. One that is
+        // not registered is started anew: its files are cut back here and left out of the cut,
+        // so the next commit log does not name it either (a second crash must not promote it).
+        let registered = committed.is_none()
+            || committed
+                .as_ref()
+                .and_then(|c| c.journals.get(&id))
+                .is_some_and(|&(i, _)| i == incarnation);
+        if registered {
+            cut.registered.insert(id.clone());
+        }
         for kind in [Kind::Journal, Kind::Store] {
             let file = path.join(kind.file());
             let len = std::fs::metadata(&file).map(|m| m.len()).ok();
@@ -718,7 +892,9 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             // Closed cleanly: the files stand as they are (lines added since are taken); the
             // baseline stays what was committed.
             if closed {
-                cut.of_mut(kind).insert(id.clone(), (incarnation, keep.min(len)));
+                if registered {
+                    cut.of_mut(kind).insert(id.clone(), (incarnation, keep.min(len)));
+                }
                 continue;
             }
             if keep < len {
@@ -728,14 +904,16 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
                     kind.file()
                 );
             }
-            cut.of_mut(kind).insert(id.clone(), (incarnation, keep));
+            if registered {
+                cut.of_mut(kind).insert(id.clone(), (incarnation, keep));
+            }
         }
     }
     // What the log says of an instance not found (its record unreadable, so its name unknown) is
     // kept as it is: its files stay untouched, and a later recovery still knows their commit.
     if let Some(c) = &committed {
         for kind in [Kind::Journal, Kind::Store] {
-            for (id, at) in c.of(kind) {
+            for (id, at) in c.of(kind).iter().filter(|(id, _)| !scanned.contains(*id)) {
                 cut.of_mut(kind).entry(id.clone()).or_insert(*at);
             }
         }
@@ -824,15 +1002,13 @@ mod tests {
         )
         .unwrap();
         let cut = recover(&d).unwrap();
+        // `b` (another incarnation than the one committed) and `c` (never committed) are cut to
+        // nothing and left out: their starts were not committed, so they start anew.
         assert_eq!(
             cut.journals,
-            Files::from([
-                ("a".into(), (7, 4)),
-                ("a/kid".into(), (8, 3)),
-                ("b".into(), (9, 0)),
-                ("c".into(), (3, 0))
-            ])
+            Files::from([("a".into(), (7, 4)), ("a/kid".into(), (8, 3))])
         );
+        assert_eq!(cut.registered, BTreeSet::from(["a".into(), "a/kid".into()]));
         assert_eq!(cut.stores, Files::from([("a".into(), (7, 3))]));
         assert_eq!(
             std::fs::read_to_string(at(&d, "a").join("store.jsonl")).unwrap(),
@@ -893,10 +1069,7 @@ mod tests {
         assert!(recover(&d).is_err());
         // The same bad bytes as the last line are a torn barrier: the cut before them holds.
         std::fs::write(d.join(LOG), format!("{first}{{\"epoch\":1,\"jour\n")).unwrap();
-        assert_eq!(
-            recover(&d).unwrap().journals,
-            Files::from([("a".into(), (7, 2)), ("b".into(), (9, 0))])
-        );
+        assert_eq!(recover(&d).unwrap().journals, Files::from([("a".into(), (7, 2))]));
         assert_eq!(
             std::fs::read_to_string(at(&d, "a").join("journal.jsonl")).unwrap(),
             "1\n"
@@ -941,6 +1114,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// An instance whose start was never committed stays unregistered across crashes: the cut a
+    /// restarted run writes first does not name it, so a second crash does not promote it to a
+    /// restored instance.
+    #[test]
+    fn an_uncommitted_start_stays_uncommitted_after_a_second_crash() {
+        let d = dir("twice");
+        instance(&d, "a", 1, "1\n");
+        instance(&d, "x", 5, "never committed\n");
+        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[1,2]}}\n").unwrap();
+        let first = recover(&d).unwrap();
+        assert!(first.registered.contains("a") && !first.registered.contains("x"));
+        // The restarted run writes its first log (the recovered cut), then dies.
+        let durable = Arc::new(Durable::new());
+        durable.start(&d, first, Default::default(), Weak::new(), true).unwrap();
+        durable.finish(false).unwrap();
+        let second = recover(&d).unwrap();
+        assert!(second.registered.contains("a"));
+        assert!(
+            !second.registered.contains("x"),
+            "x was promoted by the restarted run's log"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A new instance's first calls come before it has written a line. They wait for the commit
     /// that makes its journal's directory durable: registering it is a write they wait on.
     #[test]
@@ -962,12 +1159,61 @@ mod tests {
         assert!(e > 0, "the registration is something to wait for");
         assert!(matches!(durable.watch(0, "a", e), Ready::Later));
         // The commit that records it releases the call.
-        durable.start(&d, cut, Default::default(), Weak::new()).unwrap();
+        durable.start(&d, cut, Default::default(), Weak::new(), true).unwrap();
         durable.wait(e).unwrap();
         assert!(matches!(durable.watch(0, "a", e), Ready::Now));
         durable.finish(false).unwrap();
         assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 0));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A commit of many new journals syncs the run's file system once (where that is trusted to
+    /// make them durable) and records each one; a commit of fewer files syncs them one by one.
+    /// On a real disk (under `target/`): `/tmp` may be a memory file system, where syncs do
+    /// nothing and `syncfs` is not used.
+    #[test]
+    fn a_commit_of_many_journals_syncs_the_file_system_once_and_records_them_all() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("aff-durable-syncfs-{}", std::process::id()));
+        for (n, whole) in [(SYNCFS_FROM - 1, false), (SYNCFS_FROM + 4, true)] {
+            let d = root.join(n.to_string());
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            let trusted = syncfs_is_trusted(&File::open(&d).unwrap());
+            let durable = Arc::new(Durable::new());
+            let cut = recover(&d).unwrap();
+            let ids: Vec<String> = (0..n).map(|i| format!("i{i}")).collect();
+            let mut journals = vec![];
+            for id in &ids {
+                instance(&d, id, 1, "");
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(at(&d, id).join("journal.jsonl"))
+                    .unwrap();
+                let journal = Journal::new(file, id, 1).unwrap();
+                // New journals: the commit makes their directory entries durable too.
+                durable.register(&journal, &at(&d, id));
+                journals.push(journal);
+            }
+            // Written before the commit thread starts, so one commit covers them all.
+            let e = journals
+                .iter_mut()
+                .map(|j| durable.append(j, b"line\n").unwrap())
+                .max()
+                .unwrap();
+            durable.start(&d, cut, Default::default(), Weak::new(), true).unwrap();
+            durable.wait(e).unwrap();
+            let times = durable.commit_times();
+            durable.finish(false).unwrap();
+            assert_eq!(times["count"], 1, "{times}");
+            assert_eq!(times["syncfs"], u64::from(whole && trusted), "{n} files: {times}");
+            let cut = read_log(&d.join(LOG)).unwrap().unwrap().0;
+            for id in &ids {
+                assert_eq!(cut.journals[id], (1, 5), "{id}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Lines join the open epoch; a commit covers them, wakes the waiting instances' workers
@@ -978,7 +1224,7 @@ mod tests {
         instance(&d, "a", 1, "");
         let durable = Arc::new(Durable::new());
         durable
-            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new())
+            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new(), true)
             .unwrap();
         let file = std::fs::OpenOptions::new()
             .append(true)
@@ -997,7 +1243,7 @@ mod tests {
         // A clean shutdown closes the log: the journals are complete as they stand.
         let durable = Arc::new(Durable::new());
         durable
-            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new())
+            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new(), true)
             .unwrap();
         durable.finish(true).unwrap();
         assert!(read_log(&d.join(LOG)).unwrap().unwrap().1, "closed");

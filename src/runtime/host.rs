@@ -365,6 +365,8 @@ struct Shared {
     status: Mutex<HashMap<String, Status>>,
     /// What each worker is doing now, for the run's status (`Gauge`).
     gauges: Vec<Gauge>,
+    /// Instances whose start the recovered commit log names (`Cut::registered`): restored.
+    registered: HashSet<String>,
     /// Live work, by (agent, incarnation, task): one record a call (`Live`), listed when the call
     /// is issued and removed when it is answered (`done`). "Nothing is live" is this map empty.
     cancels: Mutex<HashMap<(String, u64, u64), Live>>,
@@ -824,9 +826,15 @@ impl Runtime {
                 eprintln!("{}: journal clock unreadable: {e}", spec.id);
                 None
             });
-            if file.exists() {
-                rt.journals.insert(spec.id.clone(), last_clock.unwrap_or(0));
+            // Restored if its start was committed (a committed journal that is missing is then
+            // damage, which fails its restore). Otherwise nothing it did left the process and
+            // its record may not be what it was started with: it is not restored, and a
+            // deployment that names it starts it anew (`affordance run` adds missing roots).
+            if !rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id)) {
+                eprintln!("{}: its start was never committed; not restored", spec.id);
+                continue;
             }
+            rt.journals.insert(spec.id.clone(), last_clock.unwrap_or(0));
             rt.specs.push(spec);
         }
         Ok(rt)
@@ -942,6 +950,10 @@ impl Runtime {
             inflight: AtomicI64::new(0),
             status: Mutex::new(HashMap::new()),
             gauges: (0..n_workers).map(|_| Gauge::default()).collect(),
+            registered: cut
+                .as_ref()
+                .map(|c| c.registered.iter().cloned().collect())
+                .unwrap_or_default(),
             cancels: Mutex::new(HashMap::new()),
             // One lane a rank of every binding, each binding's lanes after the previous one's
             // (`lane_of`): two bindings never share a lane.
@@ -964,7 +976,17 @@ impl Runtime {
             ),
         });
         if let (Some(dir), Some(cut)) = (&self.cfg.dir, cut) {
-            durable.start(dir, cut, unsynced.clone(), Arc::downgrade(&shared))?;
+            durable.start(dir, cut, unsynced.clone(), Arc::downgrade(&shared), self.cfg.syncfs)?;
+            // Instances whose start no commit named start anew: their old files go aside now, at
+            // once, not one by one as each starts.
+            if let Some(layout) = shared.store.layout() {
+                let gone = layout.retire_unregistered(&shared.registered)?;
+                if gone > 0 {
+                    eprintln!(
+                        "affordance: {gone} instances whose start was never committed start anew (their files are under retired/)"
+                    );
+                }
+            }
         }
         // However the run ends, what was written is committed and the barrier thread stops.
         struct Committing(Arc<Durable>, bool);
@@ -1220,6 +1242,18 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
 
 pub(super) fn atomic_value(path: &std::path::Path, value: &J) -> Result<(), String> {
     atomic_bytes(path, value.to_string().as_bytes())
+}
+/// Replace a file's contents through a temporary file and a rename, without syncing. Returns the
+/// descriptor that wrote it, for the caller to sync through.
+fn write_unsynced(path: &std::path::Path, bytes: &[u8]) -> Result<std::fs::File, String> {
+    let temp = path.with_extension("tmp");
+    let write = || -> std::io::Result<std::fs::File> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        std::fs::rename(&temp, path)?;
+        Ok(file)
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))
 }
 pub(super) fn atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -1747,7 +1781,11 @@ fn start_instance(
     // mount over an instance retires the old one's files (and its children's).
     let inst: Option<PathBuf> = match shared.store.layout() {
         Some(layout) => {
-            if !restored {
+            if !restored && layout.has_tree(&spec.id) {
+                // The tree's newest files (a child started since the last commit) are registered
+                // by path, and the commit syncs them by that path: they are committed before they
+                // move.
+                shared.durable.wait(shared.durable.written())?;
                 layout.retire_tree(&spec.id)?;
             }
             Some(layout.dir_or_new(&spec.id)?)
@@ -1828,7 +1866,17 @@ fn start_instance(
         }
         .into();
         let clean = redact(stored_json, &secrets);
-        atomic_value(&d.join("instance.json"), &clean)?;
+        let record = d.join("instance.json");
+        if !restored {
+            // A new instance's record is made durable by the commit that registers its journal,
+            // which its first calls wait for: no sync per instance here. A crash before that
+            // commit can leave the record unreadable; the directory is then not found by name
+            // (`layout::scan`) and the instance starts fresh, having done nothing committed.
+            let written = write_unsynced(&record, clean.to_string().as_bytes())?;
+            shared.durable.defer(&record, written, Some(d));
+        } else if before.as_ref() != Some(&clean) {
+            atomic_value(&record, &clean)?;
+        }
         let open = |name: &str| {
             std::fs::OpenOptions::new()
                 .create(true)
@@ -2281,10 +2329,9 @@ fn feed(
             spec.capabilities = p.spec.capabilities.clone();
             spec.inspectable = p.spec.inspectable;
             let env = p.agent.cfg.env.clone();
-            let restored = restore
-                && shared
-                    .instance_dir(id)
-                    .is_some_and(|d| d.join("journal.jsonl").exists());
+            // Restored if its start was committed (`Cut::registered`); a committed journal that is
+            // missing is then damage, which fails its restore rather than starting it anew.
+            let restored = restore && shared.registered.contains(id) && shared.instance_dir(id).is_some();
             // A restored child replays from the props it started with; the parent's current props,
             // if different, are then one more input.
             let current = spec.props.clone();

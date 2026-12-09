@@ -61,6 +61,16 @@ impl Layout {
         Ok(d)
     }
 
+    /// Whether an instance or any of its descendants has a directory (what `retire_tree` moves).
+    pub(crate) fn has_tree(&self, name: &str) -> bool {
+        let prefix = format!("{name}/");
+        self.by_name
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|k| k == name || k.starts_with(&prefix))
+    }
+
     /// Move an instance's files, and its descendants', to `retired/<id>/` (a fresh mount over
     /// it): the names are free for new instances.
     pub(crate) fn retire_tree(&self, name: &str) -> Result<(), String> {
@@ -88,6 +98,31 @@ impl Layout {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Set aside, in one pass, every instance not in `registered` (its start was never committed:
+    /// it starts anew). Before any worker runs, so a fleet a crash caught while starting restores
+    /// as fast as it started, rather than each instance waiting for a commit to move its files.
+    pub(crate) fn retire_unregistered(&self, registered: &std::collections::HashSet<String>) -> Result<usize, String> {
+        let gone: Vec<PathBuf> = {
+            let mut by_name = self.by_name.lock().unwrap();
+            let names: Vec<String> = by_name.keys().filter(|n| !registered.contains(*n)).cloned().collect();
+            names.iter().filter_map(|n| by_name.remove(n)).collect()
+        };
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        std::fs::create_dir_all(self.root.join(RETIRED)).map_err(|e| e.to_string())?;
+        for d in &gone {
+            let to = self.root.join(RETIRED).join(d.file_name().unwrap_or_default());
+            std::fs::rename(d, &to).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        for dir in [self.root.join(INSTANCES), self.root.join(RETIRED)] {
+            std::fs::File::open(&dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        Ok(gone.len())
     }
 }
 

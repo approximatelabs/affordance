@@ -28,6 +28,7 @@ pub const TOP: &[Field] = &[
     f("workers"),
     f("input_batch"),
     f("long_input_ms"),
+    f("syncfs"),
     f("model_threads"),
     f("exec_threads"),
     f("model_inflight"),
