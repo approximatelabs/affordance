@@ -722,8 +722,9 @@ pub(crate) fn flatten(
     enc: &crate::emit::Encoder,
     window: Option<usize>,
     position: &mut Option<(usize, usize)>,
+    cache: &mut crate::emit::RunCache,
 ) -> Result<Value, String> {
-    use crate::emit::{Live, Out, RunCache};
+    use crate::emit::{Live, Out};
     Ok(match v {
         Value::Frag(_) => {
             let mut cap = Capture::default();
@@ -736,8 +737,9 @@ pub(crate) fn flatten(
             if let Some(text) = written_text(&cap.items, enc)? {
                 return Ok(Value::string(text));
             }
-            let mut cache = RunCache::new(false);
-            let mut live = Live::new(enc, &mut cache);
+            // The agent's run cache when it has one: a history's text is the same every render,
+            // so its runs are encoded once, not on every render.
+            let mut live = Live::new(enc, cache);
             live.window = window;
             // Graded results count across the history's messages (see `messages_json`).
             if let Some(p) = *position {
@@ -823,6 +825,7 @@ pub fn messages_json(
     window: Option<usize>,
     rules: &[crate::style::Rule],
     ancestry: &crate::style::Ancestry,
+    cache: &mut crate::emit::RunCache,
 ) -> Result<Value, String> {
     let Value::Map(m) = input else {
         return Err("messagesJson needs templateInput output".into());
@@ -867,7 +870,7 @@ pub fn messages_json(
         let position = if j < history { &mut running } else { &mut none };
         let mut n = Map::default();
         for (k, v) in t.read().iter() {
-            n.insert(k.clone(), flatten(v, enc, window, position)?);
+            n.insert(k.clone(), flatten(v, enc, window, position, cache)?);
         }
         out.push(Value::map(n));
     }

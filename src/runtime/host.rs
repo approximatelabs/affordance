@@ -365,6 +365,8 @@ struct Shared {
     status: Mutex<HashMap<String, Status>>,
     /// What each worker is doing now, for the run's status (`Gauge`).
     gauges: Vec<Gauge>,
+    /// With `AFFORDANCE_TSX_PROFILE` set, each worker's TSX profile, merged as workers finish.
+    tsx_profile: Mutex<HashMap<String, crate::profile::FunctionProfile>>,
     /// Instances whose start the recovered commit log names (`Cut::registered`): restored.
     registered: HashSet<String>,
     /// Live work, by (agent, incarnation, task): one record a call (`Live`), listed when the call
@@ -950,6 +952,7 @@ impl Runtime {
             inflight: AtomicI64::new(0),
             status: Mutex::new(HashMap::new()),
             gauges: (0..n_workers).map(|_| Gauge::default()).collect(),
+            tsx_profile: Mutex::new(HashMap::new()),
             registered: cut
                 .as_ref()
                 .map(|c| c.registered.iter().cloned().collect())
@@ -1192,6 +1195,7 @@ impl Runtime {
             *control.status.lock().unwrap() = status;
         }
         agents.sort_by(|a, b| a.id.cmp(&b.id));
+        print_tsx_profile(&shared);
         Ok(Report {
             instances: agents,
             wall_s: started.elapsed().as_secs_f64(),
@@ -1243,6 +1247,31 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
 pub(super) fn atomic_value(path: &std::path::Path, value: &J) -> Result<(), String> {
     atomic_bytes(path, value.to_string().as_bytes())
 }
+/// With `AFFORDANCE_TSX_PROFILE` set, the run's TSX profile on stderr when it ends: each
+/// function's calls, its own time and the time with what it called, and how many renders of a
+/// component had the same props as its last render at the same place (what `React.memo` would
+/// skip), the most own time first.
+fn print_tsx_profile(shared: &Shared) {
+    let merged = std::mem::take(&mut *shared.tsx_profile.lock().unwrap());
+    if merged.is_empty() {
+        return;
+    }
+    let total: u64 = merged.values().map(|p| p.self_ns).sum::<u64>().max(1);
+    let mut rows: Vec<_> = merged.into_iter().collect();
+    rows.sort_by(|a, b| b.1.self_ns.cmp(&a.1.self_ns));
+    eprintln!("affordance: TSX profile (all workers)\n  self %    self ms    incl ms      calls  same props  function");
+    for (name, p) in rows.iter().take(40) {
+        eprintln!(
+            "  {:5.1}% {:10.1} {:10.1} {:10} {:11}  {name}",
+            100.0 * p.self_ns as f64 / total as f64,
+            p.self_ns as f64 / 1e6,
+            p.inclusive_ns as f64 / 1e6,
+            p.calls,
+            p.same_props
+        );
+    }
+}
+
 /// Replace a file's contents through a temporary file and a rename, without syncing. Returns the
 /// descriptor that wrote it, for the caller to sync through.
 fn write_unsynced(path: &std::path::Path, bytes: &[u8]) -> Result<std::fs::File, String> {
@@ -2045,6 +2074,11 @@ fn worker(
     let mut timers = Timers::default();
     let mut local: VecDeque<Msg> = VecDeque::new();
     let mut pending: VecDeque<Msg> = VecDeque::new();
+    // A profile of the TSX this worker runs, merged into the run's when the worker ends.
+    let profiling = std::env::var_os("AFFORDANCE_TSX_PROFILE").is_some();
+    if profiling {
+        crate::profile::tsx_start();
+    }
     // The boot's own time, from the runtime's start to the last worker's last agent started. A
     // worker counts down however its boot ends, a panic included, so the runtime can finish.
     struct Booting<'a>(&'a Shared);
@@ -2191,6 +2225,16 @@ fn worker(
             }
             Some(Msg::Shutdown) => break,
             None => {}
+        }
+    }
+    if profiling {
+        let mut merged = shared.tsx_profile.lock().unwrap();
+        for (name, p) in crate::profile::tsx_take() {
+            let e = merged.entry(name).or_default();
+            e.calls += p.calls;
+            e.inclusive_ns += p.inclusive_ns;
+            e.self_ns += p.self_ns;
+            e.same_props += p.same_props;
         }
     }
     // Images and snapshots are of committed journals.

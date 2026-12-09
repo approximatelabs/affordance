@@ -4,13 +4,16 @@
 //! reviews. It writes SVG from its own samples and parses nothing. Callers summarize the samples
 //! as plain names.
 
-/// Start profiling named TSX functions on this thread: calls and inclusive time.
+pub use crate::interp::FunctionProfile;
+
+/// Start profiling named TSX functions on this thread: calls, time in each (with and without what
+/// it called), and renders of a component with the same props as its last render there.
 pub fn tsx_start() {
     crate::interp::profile_start()
 }
 
-/// Stop profiling TSX functions: `(function, calls, inclusive ms)`, the slowest first.
-pub fn tsx_take() -> Vec<(String, u64, f64)> {
+/// Stop profiling TSX functions: each one's profile, the most self time first.
+pub fn tsx_take() -> Vec<(String, FunctionProfile)> {
     crate::interp::profile_take()
 }
 

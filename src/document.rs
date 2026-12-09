@@ -922,8 +922,14 @@ impl<'p> Interp<'p> {
             if let Some(children) = children {
                 props.insert(Rc::from("children"), children);
             }
+            let props = Value::map(props);
+            if super::profiling()
+                && let Value::Func(function) = &f
+            {
+                super::profile_props(&function.name, self.path.join("/"), &props);
+            }
             self.template_actions.push(vec![]);
-            let value = self.call_value(&f, vec![Value::map(props)]);
+            let value = self.call_value(&f, vec![props]);
             let actions = self.template_actions.pop().unwrap_or_default();
             let value = value?;
             match &value {

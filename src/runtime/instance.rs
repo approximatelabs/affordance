@@ -1212,13 +1212,16 @@ impl Instance {
 
     fn handle_scoped(&mut self, view: &View, enc: &Encoder, input: Input) -> Result<Vec<Command>, String> {
         let _heap = self.heap.scope();
-        with_host_text(self.resolver.clone(), || {
-            self.realm.borrow_mut().fuel = 0;
-            crate::microtasks::within(self.realm.clone(), || {
-                let mut out = self.handle_inner(view, enc, input)?;
-                out.extend(self.checkpoint(view, enc)?);
-                self.finish_commands(&mut out);
-                Ok(out)
+        // The cycles this input left are freed once, at its end.
+        crate::interp::collect_at_input_end(|| {
+            with_host_text(self.resolver.clone(), || {
+                self.realm.borrow_mut().fuel = 0;
+                crate::microtasks::within(self.realm.clone(), || {
+                    let mut out = self.handle_inner(view, enc, input)?;
+                    out.extend(self.checkpoint(view, enc)?);
+                    self.finish_commands(&mut out);
+                    Ok(out)
+                })
             })
         })
     }
