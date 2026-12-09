@@ -308,8 +308,15 @@ impl Candidate {
         }
     }
 }
+/// Whether writing `value` somewhere can close a cycle: it must reach other values. A fragment
+/// and a regex hold none (their children are always empty), so a container they are written into
+/// need not be checked for them.
+fn may_close_cycle(value: &Value) -> bool {
+    !matches!(value, Value::Frag(_) | Value::Regex(_)) && Node::of(value).is_some()
+}
+
 pub(crate) fn note_write(target: &Value, value: &Value) {
-    if Node::of(value).is_none() {
+    if !may_close_cycle(value) {
         return;
     }
     let candidate = match target {
@@ -321,12 +328,12 @@ pub(crate) fn note_write(target: &Value, value: &Value) {
     written(|w| w.push(candidate));
 }
 pub(crate) fn note_module_write(module: &Rc<crate::modules::Instance>, value: &Value) {
-    if Node::of(value).is_some() {
+    if may_close_cycle(value) {
         written(|w| w.push(Candidate::Module(Rc::downgrade(module))));
     }
 }
 pub(crate) fn note_cell_write(cell: &Rc<VarCell>, value: &Value) {
-    if Node::of(value).is_some() {
+    if may_close_cycle(value) {
         written(|w| w.push(Candidate::Cell(Rc::downgrade(cell))));
     }
 }

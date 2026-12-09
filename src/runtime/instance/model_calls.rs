@@ -124,12 +124,21 @@ impl Instance {
         if last_len > 0 {
             render["shared"] = json!(common);
         }
-        // The prompt's hash: over what is new when it is an exact append, else over all of it.
-        let (mut hasher, from) = match self.last_hasher.take() {
-            Some(h) if exact => (h, last_len),
-            _ => (sha2::Sha256::default(), 0),
+        // The prompt's hash: over what is new when it is an exact append; else from the last
+        // hasher state kept inside the prefix it shares with the previous prompt (a rewrite near
+        // the end: a past reply's thinking dropped); else over all of it.
+        let marks = std::mem::take(&mut self.last_marks);
+        let (mut hasher, from, mut marks) = match self.last_hasher.take() {
+            Some(h) if exact => (h, last_len, marks),
+            _ => match marks.iter().rposition(|(at, _)| *at <= common) {
+                Some(i) => {
+                    let (at, h) = marks[i].clone();
+                    (h, at, marks[..=i].to_vec())
+                }
+                None => (sha2::Sha256::default(), 0, vec![]),
+            },
         };
-        sha_ids(&mut hasher, &r.ids[from..]);
+        hash_from(&mut hasher, &r.ids, from, &mut marks);
         let hash = hex_digest(&hasher);
         let usage = json!({"prompt_tokens": r.ids.len(), "cached_tokens": common, "exact": exact});
         let ids: Arc<[u32]> = r.ids[..].into();
@@ -171,6 +180,7 @@ impl Instance {
             no,
             hash,
             hasher,
+            marks,
             prompt: ids,
             actions,
             syntax,
@@ -219,6 +229,7 @@ impl Instance {
         sha_ids(&mut hasher, ids);
         self.last_full = Some((call.prompt.clone(), ids.to_vec()));
         self.last_hasher = Some(hasher);
+        self.last_marks = call.marks.clone();
         let body = match ids.last() {
             Some(last) if call.stop.contains(last) => &ids[..ids.len() - 1],
             _ => ids,

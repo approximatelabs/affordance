@@ -373,6 +373,8 @@ struct ModelCall {
     /// checks a page call's prompt against it.
     hash: String,
     hasher: sha2::Sha256,
+    /// The hasher's state at every `HASH_MARK` ids of the prompt (`hash_from`).
+    marks: Vec<(usize, sha2::Sha256)>,
     prompt: Arc<[u32]>,
     actions: ActionSet,
     syntax: Syntax,
@@ -572,6 +574,9 @@ pub struct Instance {
     last_full: Option<(Arc<[u32]>, Vec<u32>)>,
     /// A hasher over `last_full`'s ids: the next prompt's hash continues it when that prompt is an exact append.
     last_hasher: Option<sha2::Sha256>,
+    /// The hasher's states inside `last_full`'s prompt (`ModelCall::marks`): a prompt that
+    /// shares a prefix with it but rewrites what follows resumes from the last one in the prefix.
+    last_marks: Vec<(usize, sha2::Sha256)>,
     /// Effect outcomes applied so far (each one's `settled` number).
     /// Token length of the last page prompt sent to the model (`harness.prompt_tokens`).
     last_prompt: usize,
@@ -728,6 +733,7 @@ impl Instance {
             stopped: None,
             last_full: None,
             last_hasher: None,
+            last_marks: vec![],
             last_prompt: 0,
             metrics: Metrics::default(),
             render_stats: RenderStats::default(),
@@ -2420,6 +2426,24 @@ pub fn prompt_hash(ids: &[u32]) -> String {
     hex_digest(&h)
 }
 
+/// Ids between the hasher states a prompt's hash keeps (`hash_from`).
+const HASH_MARK: usize = 4096;
+
+/// Hash `ids[from..]` into `h` (which holds `ids[..from]`), keeping the state at each multiple
+/// of `HASH_MARK` ids it passes, after those in `marks` (positions before `from`).
+fn hash_from(h: &mut sha2::Sha256, ids: &[u32], from: usize, marks: &mut Vec<(usize, sha2::Sha256)>) {
+    let mut at = from;
+    while at < ids.len() {
+        let next = ((at / HASH_MARK) + 1) * HASH_MARK;
+        let end = next.min(ids.len());
+        sha_ids(h, &ids[at..end]);
+        at = end;
+        if at == next {
+            marks.push((at, h.clone()));
+        }
+    }
+}
+
 fn sha_ids(h: &mut sha2::Sha256, ids: &[u32]) {
     use sha2::Digest;
     for chunk in ids.chunks(4096) {
@@ -2443,3 +2467,28 @@ fn sent_tokens(ids: usize, spans: &[crate::emit::Span]) -> usize {
 
 #[cfg(test)]
 mod tests {}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    /// A prompt's hash is the same however it was reached: from nothing, or resumed from a state
+    /// kept inside a prefix it shares with the previous prompt (`hash_from`).
+    #[test]
+    fn a_resumed_prompt_hash_equals_the_whole_one() {
+        let old: Vec<u32> = (0..10_000).collect();
+        let mut marks = vec![];
+        let mut h = sha2::Sha256::default();
+        hash_from(&mut h, &old, 0, &mut marks);
+        assert_eq!(hex_digest(&h), prompt_hash(&old));
+        assert_eq!(marks.iter().map(|(at, _)| *at).collect::<Vec<_>>(), vec![4096, 8192]);
+        // The next prompt keeps the first 9,000 ids and rewrites the rest.
+        let new: Vec<u32> = (0..9_000).chain(50_000..53_000).collect();
+        let i = marks.iter().rposition(|(at, _)| *at <= 9_000).unwrap();
+        let (at, mut resumed) = marks[i].clone();
+        let mut kept = marks[..=i].to_vec();
+        hash_from(&mut resumed, &new, at, &mut kept);
+        assert_eq!(hex_digest(&resumed), prompt_hash(&new));
+        assert_eq!(kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), vec![4096, 8192]);
+    }
+}
