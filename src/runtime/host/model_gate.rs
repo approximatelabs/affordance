@@ -298,6 +298,7 @@ mod model_gate_tests {
             workers: Vec::new(),
             inflight: AtomicI64::new(0),
             status: Mutex::new(HashMap::new()),
+            gauges: Vec::new(),
             cancels: Mutex::new(HashMap::new()),
             model_pool: Pool::new(1, "gate-test"),
             exec_pool: Pool::new(1, "gate-test-exec"),

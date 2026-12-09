@@ -293,6 +293,10 @@ to run it.
     problems; handler errors (a handler that threw, and a promise that rejected with nothing awaiting or
     catching it, such as an async function called and not awaited: `unhandled_rejection`); model errors;
     each machine call a tool makes (`call`: its task, tool and call id, so live output can be put under its tool call);
+    and each turn that took longer than `long_input_ms` (default 50; `0` turns it off), counted
+    from when its first input was queued: `long_input` with `queued_ms`, `turn_ms`, and the
+    `render_ms`, `layout_ms` and `other_ms` (handlers and the journal write) it spent, as a
+    browser reports a long task;
   - `store.jsonl`;
   - optional `checkpoint.json` (a verified recovery image; full journal retained);
   - `<dir>/blobs/<sha256>`: large strings (below);
@@ -485,7 +489,7 @@ handle, over whichever channel it has. It never writes files into the run direct
 |---|---|
 | `event {target?, name, payload?, key?}` | Posts an event, as `postMessage` does. The answer comes once the target's journal line is committed, or says why the event was not delivered (no such instance, the run is closing). With a `key`, a second post of the same key is journaled but not taken again, so a controller can post again after a lost answer or a restore. |
 | `close {timeout_ms?}` | Closes the run. The clock stops and no new model or machine call starts. Calls still running get `timeout_ms` to finish (default 0), then are cancelled. The journals are committed and the run can be restored with `--restore`. |
-| `status` | The run's `state` (`starting`, `running`, `closing`, `closed`), its `clock_ms`, each instance's state, the model bindings' windows, and the model queue. |
+| `status` | The run's `state` (`starting`, `running`, `closing`, `closed`), its `clock_ms`, each instance's state, the model bindings' windows, the model queue, each worker's `busy_ms` (how long its current turn has run, 0 while it waits for input), `current` (that turn's instance), `queued` (inputs waiting for it), `last_wait_ms` (how long its latest turn waited to start) and `long_turns`, and `commits` (`count`, and the `p50_ms`, `p99_ms` and `max_ms` of recent commits). A stall shows in `busy_ms` and `last_wait_ms` while it lasts. |
 | `set_model_limit {limit}` | How many model calls may run at once. 0 holds every model call while the rest of the run goes on. |
 | `subscribe {streams: ["status"]}` | Pushes `{type: "status", value}` each time the status changes. |
 

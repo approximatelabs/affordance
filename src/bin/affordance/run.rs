@@ -306,6 +306,7 @@ pub fn run(
     for key in [
         "workers",
         "input_batch",
+        "long_input_ms",
         "model_threads",
         "exec_threads",
         "model_inflight",
@@ -373,6 +374,10 @@ pub fn run(
         .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=64).contains(&n)))
     {
         return Err("input_batch must be an integer from 1 to 64".into());
+    }
+    // 0 turns long-input records off.
+    if let Some(ms) = cfg["long_input_ms"].as_u64() {
+        rc.long_input_ms = (ms > 0).then_some(ms);
     }
     rc.model_threads = cfg["model_threads"].as_u64().unwrap_or(256) as usize;
     rc.exec_threads = cfg["exec_threads"].as_u64().unwrap_or(256) as usize;

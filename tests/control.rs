@@ -369,3 +369,60 @@ fn names_like_the_runs_own_files_are_only_names() {
     assert!(dir.join("run/blobs").is_dir() && dir.join("run/commit.jsonl").is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A turn that runs long is visible while it runs and reported after: the status shows the worker
+/// busy on that instance, and the instance's trace gets a `long_input` record saying where the
+/// time went (here, its handler). Commit times are in the status too.
+#[test]
+fn a_long_turn_shows_in_the_status_while_it_runs_and_in_the_trace_after() {
+    const SPIN: &str = r#"export function Main() {
+  const [n, setN] = useState(0, "n");
+  useEvent("spin", () => { let x = 0; for (let i = 0; i < 3000000; i++) x += i; setN(k => k + 1); });
+  return <box>{`n=${n}`}</box>;
+}"#;
+    let dir = deployment("long-turn", SPIN, None);
+    let child = start(&dir, false);
+    let mut c = Controller::connect(&dir.join("control.sock"));
+    wait_for("the run starts", || {
+        c.call(json!({"type": "status"}))["value"]["state"] == "running"
+    });
+    let sock = dir.join("control.sock");
+    let poster = std::thread::spawn(move || {
+        let mut p = Controller::connect(&sock);
+        for _ in 0..8 {
+            assert_eq!(p.call(json!({"type": "event", "name": "spin"}))["type"], "result");
+        }
+    });
+    let mut seen = None;
+    while !poster.is_finished() && seen.is_none() {
+        let status = c.call(json!({"type": "status"}))["value"].clone();
+        seen = status["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["busy_ms"].as_u64() > Some(0))
+            .cloned();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    poster.join().unwrap();
+    let busy = seen.expect("a status read during a spinning turn shows its worker busy");
+    assert_eq!(busy["current"], "a", "{busy}");
+    let status = c.call(json!({"type": "status"}))["value"].clone();
+    assert!(status["commits"]["count"].as_u64() > Some(0), "{status}");
+    assert!(status["workers"][0]["long_turns"].as_u64() >= Some(1), "{status}");
+    c.close(0);
+    summary(child);
+    let trace = std::fs::read_to_string(crate::shared::inst(&dir, "run/a/trace.jsonl")).unwrap();
+    let long: Vec<J> = trace
+        .lines()
+        .map(|l| serde_json::from_str::<J>(l).unwrap())
+        .filter(|r| r["t"] == "long_input")
+        .collect();
+    assert!(!long.is_empty(), "no long_input record in {trace}");
+    let r = &long[0];
+    assert_eq!(r["inputs"], 1, "{r}");
+    // The spin is in the handler, not in rendering: most of the turn is `other_ms`.
+    let (turn, other) = (r["turn_ms"].as_f64().unwrap(), r["other_ms"].as_f64().unwrap());
+    assert!(turn > 50.0 && other > turn / 2.0, "{r}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

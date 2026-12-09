@@ -161,7 +161,12 @@ pub(super) struct Durable {
     failed: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     unsynced: Mutex<Option<Arc<Unsynced>>>,
+    /// How long recent commits took (microseconds, the latest `TIMINGS`) and how many there were.
+    timings: Mutex<(VecDeque<u64>, u64)>,
 }
+
+/// Commit durations kept for the run's status.
+const TIMINGS: usize = 1024;
 
 impl Durable {
     pub(super) fn new() -> Durable {
@@ -262,6 +267,22 @@ impl Durable {
         st.requested = true;
         self.work.notify_one();
         Ready::Later
+    }
+
+    /// How long commits take: the count so far, and the median, 99th percentile and longest of
+    /// the latest ones, in milliseconds (for the run's status).
+    pub(super) fn commit_times(&self) -> J {
+        let (mut recent, count) = {
+            let t = self.timings.lock().unwrap();
+            (t.0.iter().copied().collect::<Vec<u64>>(), t.1)
+        };
+        recent.sort_unstable();
+        let at = |q: f64| {
+            recent
+                .get(((recent.len().saturating_sub(1)) as f64 * q).round() as usize)
+                .map_or(0.0, |us| *us as f64 / 1000.0)
+        };
+        json!({"count": count, "p50_ms": at(0.5), "p99_ms": at(0.99), "max_ms": at(1.0)})
     }
 
     /// Wait until epoch `e` is committed.
@@ -388,7 +409,16 @@ impl Durable {
                 st.since = None;
                 (e, std::mem::take(&mut st.dirty))
             };
+            let started = Instant::now();
             let result = log.commit(epoch, batch);
+            {
+                let mut t = self.timings.lock().unwrap();
+                if t.0.len() == TIMINGS {
+                    t.0.pop_front();
+                }
+                t.0.push_back(started.elapsed().as_micros() as u64);
+                t.1 += 1;
+            }
             let failed = result.is_err();
             let waiting = {
                 let mut st = self.state.lock().unwrap();
