@@ -64,15 +64,33 @@ fn arbitrary_apps_can_have_their_own_tools_state() {
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn fast_unicode_and_whitespace_match_official_tokenizer() {
     let mut seen = std::collections::HashSet::new();
-    for name in [
-        "Qwen__Qwen3-8B",
-        "zai-org__GLM-5.3",
-        "deepseek-ai__DeepSeek-V4.1-Flash",
-        "meta-llama__Llama-3.3-70B-Instruct",
-        "Aleph-Alpha__Kolibri-1",
-        "openai__gpt-oss-20b",
+    // Real prompts too: every case text of three models' reference outputs.
+    let mut prompts: Vec<String> = vec![];
+    for model in ["Qwen__Qwen3-8B", "deepseek-ai__DeepSeek-V4.1-Flash", "zai-org__GLM-5.3"] {
+        let out: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root().join(format!("ref/out/dev/{model}.json"))).unwrap())
+                .unwrap();
+        prompts.extend(
+            out.as_object()
+                .unwrap()
+                .values()
+                .filter_map(|c| c["text"].as_str().map(str::to_string)),
+        );
+    }
+    assert!(prompts.len() > 100, "{} prompts", prompts.len());
+    for path in [
+        "ref/tokenizers/Qwen__Qwen3-8B.json",
+        "ref/tokenizers/zai-org__GLM-5.3.json",
+        "ref/tokenizers/deepseek-ai__DeepSeek-V4.1-Flash.json",
+        "ref/tokenizers/meta-llama__Llama-3.3-70B-Instruct.json",
+        "ref/tokenizers/Aleph-Alpha__Kolibri-1.json",
+        "ref/tokenizers/openai__gpt-oss-20b.json",
+        // GPT-2's pre-tokenizer is a ByteLevel that splits on its own pattern (the bundled
+        // tokenizer hosted bindings count with): the fast path must be on, and equal.
+        "assets/gpt2-tokenizer.json",
     ] {
-        let path = root().join(format!("ref/tokenizers/{name}.json"));
+        let name = path;
+        let path = root().join(path);
         let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
         let orig = tokenizers::Tokenizer::from_file(&path).unwrap();
         let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -112,6 +130,15 @@ fn fast_unicode_and_whitespace_match_official_tokenizer() {
                 .encode_direct(&text)
                 .unwrap_or_else(|| enc.encode_run(&text, true, false));
             assert_eq!(got, want, "{name}: {text:?}");
+        }
+        if name.starts_with("assets/gpt2") {
+            assert!(enc.encode_direct("hello world").is_some(), "GPT-2 takes the fast path");
+        }
+        for text in &prompts {
+            if let Some(got) = enc.encode_direct(text) {
+                let want = orig.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+                assert_eq!(got, want, "{name}: a prompt of {} bytes", text.len());
+            }
         }
     }
 }
@@ -180,4 +207,57 @@ export default function Main({ messages, budget }) {
         assert!(r.ids.is_empty(), "whole children, no partial turn at budget {budget}");
         assert_eq!(r.spans[0].meta["dropped_items"], 2);
     }
+}
+
+/// GPT-2's tokenizer (bundled; hosted bindings count prompts with it) encodes ASCII on the fast
+/// path, exactly as the official tokenizer does: random ASCII built from what its pattern treats
+/// specially (every ASCII whitespace, runs of it before letters, digits and punctuation,
+/// contractions, JSON), and every ASCII prompt of three models' reference outputs.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn gpt2_encodes_ascii_on_the_fast_path_as_the_official_tokenizer_does() {
+    let path = root().join("assets/gpt2-tokenizer.json");
+    let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
+    let orig = tokenizers::Tokenizer::from_file(&path).unwrap();
+    assert!(
+        enc.encode_direct("hello world").is_some(),
+        "the fast path is on for ASCII"
+    );
+    assert!(enc.encode_direct("caf\u{e9}").is_none(), "and off for other text");
+    let pieces = [
+        " ", "  ", "\t", "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\n\n", " \n", "\t ", "a", "B", "word", "Hello", "7",
+        "42", "'s", "'t", "'re", "'ve", "'m", "'ll", "'d", "'S", "'", "\"", "{", "}", ":", ",", ".", "-", "!!", "()",
+        "[1,2]", "\\n", "_x", "#", "$9.99", "e.g.",
+    ];
+    let mut seed = 41u64;
+    let mut checked = 0;
+    for _ in 0..20_000 {
+        let mut text = String::new();
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let n = 1 + (seed >> 59) as usize;
+        for _ in 0..n {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            text.push_str(pieces[(seed >> 33) as usize % pieces.len()]);
+        }
+        let want = orig.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+        assert_eq!(enc.encode_direct(&text).unwrap(), want, "{text:?}");
+        assert_eq!(enc.count_run(&text), want.len(), "{text:?}");
+        checked += 1;
+    }
+    for model in ["Qwen__Qwen3-8B", "deepseek-ai__DeepSeek-V4.1-Flash", "zai-org__GLM-5.3"] {
+        let out: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root().join(format!("ref/out/dev/{model}.json"))).unwrap())
+                .unwrap();
+        for text in out.as_object().unwrap().values().filter_map(|c| c["text"].as_str()) {
+            if let Some(got) = enc.encode_direct(text) {
+                assert_eq!(
+                    got,
+                    orig.encode(text, false).unwrap().get_ids().to_vec(),
+                    "{model}: a prompt"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 20_050, "{checked}");
 }

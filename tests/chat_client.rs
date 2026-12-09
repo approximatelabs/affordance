@@ -160,6 +160,31 @@ fn malformed_success_is_an_error_and_http_status_sets_retryability() {
         peer.join().unwrap();
     }
 }
+/// A 200 whose body is not JSON is the exchange failing, so the call may be tried again: only
+/// keep-alive newlines before the connection closed (a gateway whose upstream dropped) is a cut
+/// exchange, and a complete body that is not JSON (a proxy's error page) is a server failure.
+#[test]
+fn a_success_whose_body_is_not_json_is_tried_again() {
+    use affordance::runtime::model::FailureKind;
+    let fixture = Fixture::new();
+    for (body, kind) in [
+        ("\n\n\n", FailureKind::Interrupted),
+        ("<html>bad gateway</html>", FailureKind::Server),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            receive(&mut stream);
+            write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").unwrap();
+        });
+        let error = fixture.chat(&url).generate(&fixture.request()).unwrap_err();
+        assert_eq!(error.kind, kind, "{body:?}: {error}");
+        assert!(error.kind.may_pass(), "{body:?}: {error}");
+        peer.join().unwrap();
+    }
+}
+
 #[test]
 fn usage_is_preserved_without_requiring_provider_accounting() {
     let fixture = Fixture::new();
