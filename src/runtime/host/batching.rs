@@ -14,7 +14,7 @@ pub(super) fn fill(queue: &mut VecDeque<Msg>, rx: &Receiver<Msg>, limit: usize) 
     let window = if limit == 1 { 1 } else { WINDOW };
     while queue.len() < window {
         let Ok(message) = rx.try_recv() else { break };
-        let barrier = !matches!(&message,Msg::Input(_,kind) if eligible(kind));
+        let barrier = !matches!(&message, Msg::Input(_, kind, _) if eligible(kind));
         queue.push_back(message);
         if barrier {
             break;
@@ -29,12 +29,12 @@ pub(super) fn collect(queue: &mut VecDeque<Msg>, id: &str, first: InputKind, lim
     let count = queue
         .iter()
         .take(WINDOW - 1)
-        .take_while(|msg| matches!(msg,Msg::Input(_,kind) if eligible(kind)))
+        .take_while(|msg| matches!(msg, Msg::Input(_, kind, _) if eligible(kind)))
         .count();
     let mut rest = Vec::with_capacity(count);
     for _ in 0..count {
         match queue.pop_front().unwrap() {
-            Msg::Input(other, kind) if other == id && inputs.len() < limit => inputs.push(kind),
+            Msg::Input(other, kind, _) if other == id && inputs.len() < limit => inputs.push(kind),
             other => rest.push(other),
         }
     }

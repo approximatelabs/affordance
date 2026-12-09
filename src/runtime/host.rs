@@ -114,7 +114,9 @@ pub enum Ended {
 }
 
 enum Msg {
-    Input(String, InputKind),
+    /// An input for an instance, and when it was queued (how long it waited is reported, never
+    /// journaled).
+    Input(String, InputKind, Instant),
     /// Copy these instances (on this worker) for an `inspect` call.
     Inspect(Arc<Gather>, Vec<String>),
     /// A journal commit: these instances' held effects may be released.
@@ -210,6 +212,7 @@ fn answer_inspect(shared: &Shared, g: &Gather) {
                     outcome: Outcome::Ok(value),
                 }),
             },
+            Instant::now(),
         ),
     );
 }
@@ -327,6 +330,22 @@ struct Status {
     retrying: Option<(u32, &'static str)>,
 }
 
+/// What a worker is doing, read by the run's status while it runs: a turn that stalls shows here
+/// while it lasts (its `long_input` record is written only when it ends). Never journaled.
+#[derive(Default)]
+struct Gauge {
+    /// When the current turn began (Unix milliseconds), or 0 while the worker waits for input.
+    busy_since_ms: AtomicI64,
+    /// The instance the current turn is for.
+    current: Mutex<String>,
+    /// Inputs sent to this worker and not yet started.
+    queued: AtomicI64,
+    /// How long the latest turn's first input waited to start, in milliseconds.
+    last_wait_ms: AtomicU64,
+    /// Turns longer than `long_input_ms`, counted from when their first input was queued.
+    long_turns: AtomicU64,
+}
+
 /// A model binding: the tokenizer its prompts are rendered with and the server that runs them.
 type ModelBinding = (Arc<Encoder>, Arc<dyn Model>);
 
@@ -344,6 +363,8 @@ struct Shared {
     /// Jobs submitted plus messages not yet processed.
     inflight: AtomicI64,
     status: Mutex<HashMap<String, Status>>,
+    /// What each worker is doing now, for the run's status (`Gauge`).
+    gauges: Vec<Gauge>,
     /// Live work, by (agent, incarnation, task): one record a call (`Live`), listed when the call
     /// is issued and removed when it is answered (`done`). "Nothing is live" is this map empty.
     cancels: Mutex<HashMap<(String, u64, u64), Live>>,
@@ -526,15 +547,18 @@ impl Shared {
     /// Send a job's reply: the job's unit in flight becomes the message's, or is released if the
     /// worker is gone (nothing would consume it).
     fn answer(&self, worker: usize, msg: Msg) {
+        let input = matches!(msg, Msg::Input(..));
         if self.workers[worker].send(msg).is_err() {
             self.inflight.fetch_sub(1, Ordering::SeqCst);
+        } else if input {
+            self.gauges[worker].queued.fetch_add(1, Ordering::Relaxed);
         }
     }
     fn post_to(&self, agent: &str, kind: InputKind) -> bool {
         let w = self.route.read().unwrap().get(agent).copied();
         match w {
             Some(w) => {
-                self.post(w, Msg::Input(agent.into(), kind));
+                self.post(w, Msg::Input(agent.into(), kind, Instant::now()));
                 true
             }
             None => false,
@@ -917,6 +941,7 @@ impl Runtime {
             workers: txs,
             inflight: AtomicI64::new(0),
             status: Mutex::new(HashMap::new()),
+            gauges: (0..n_workers).map(|_| Gauge::default()).collect(),
             cancels: Mutex::new(HashMap::new()),
             // One lane a rank of every binding, each binding's lanes after the previous one's
             // (`lane_of`): two bindings never share a lane.
@@ -1172,8 +1197,25 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
     let agents: Vec<J> = statuses.iter().map(|(id,s)| json!({"id":id,"state":if s.failed {"failed"} else if s.stopped {"stopped"} else if s.last_activity_ms == 0 {"starting"} else if s.retrying.is_some() {"retrying"} else {s.phase}, "healthy":!s.failed && !s.stopped && s.last_activity_ms > 0,
         "retrying":s.retrying.map(|(failures, error)| json!({"failures":failures,"error":error})),"turns":s.turns,"generated_tokens":s.generated_tokens,"handler_errors":s.handler_errors,"last_activity_ms":s.last_activity_ms,"outstanding":s.outstanding})).collect();
     let (model_active, model_queued) = shared.model_gate.counts();
-    json!({"state": state, "clock_ms": shared.clock_ms(), "wall_ms": now_ms(), "instances": agents, "models": windows,
-        "model_active": model_active, "model_queued": model_queued, "capture_errors": shared.diagnostics.capture_errors()})
+    // Each worker now: how long its current turn has run (0: waiting for input), which instance it
+    // is for, the inputs queued behind it, how long the latest turn waited to start, and its turns
+    // over `long_input_ms`. A stall shows here while it lasts.
+    let now = now_ms();
+    let workers: Vec<J> = shared
+        .gauges
+        .iter()
+        .enumerate()
+        .map(|(w, g)| {
+            let since = g.busy_since_ms.load(Ordering::Relaxed);
+            let busy = if since == 0 { 0 } else { (now - since).max(0) };
+            json!({"worker": w, "busy_ms": busy, "current": if busy > 0 { J::String(g.current.lock().unwrap().clone()) } else { J::Null },
+                "queued": g.queued.load(Ordering::Relaxed).max(0), "last_wait_ms": g.last_wait_ms.load(Ordering::Relaxed),
+                "long_turns": g.long_turns.load(Ordering::Relaxed)})
+        })
+        .collect();
+    json!({"state": state, "clock_ms": shared.clock_ms(), "wall_ms": now, "instances": agents, "models": windows,
+        "model_active": model_active, "model_queued": model_queued, "capture_errors": shared.diagnostics.capture_errors(),
+        "workers": workers, "commits": shared.durable.commit_times()})
 }
 
 pub(super) fn atomic_value(path: &std::path::Path, value: &J) -> Result<(), String> {
@@ -1940,7 +1982,7 @@ fn start_instance(
 /// coordinator never sees an idle runtime with work still queued here.
 fn push_local(shared: &Shared, local: &mut VecDeque<Msg>, item: (String, InputKind)) {
     shared.inflight.fetch_add(1, Ordering::SeqCst);
-    local.push_back(Msg::Input(item.0, item.1));
+    local.push_back(Msg::Input(item.0, item.1, Instant::now()));
 }
 
 fn worker(
@@ -2019,10 +2061,20 @@ fn worker(
     loop {
         // Give each source a turn: local completions cannot starve timers or control.
         let mut progressed = false;
-        if let Some(Msg::Input(id, kind)) = local.pop_front() {
+        if let Some(Msg::Input(id, kind, queued)) = local.pop_front() {
             let inputs = batching::collect(&mut local, &id, kind, shared.cfg.input_batch);
             let count = inputs.len() as i64;
-            batching::feed_group(&shared, w, &mut views, &mut slots, &id, inputs, &mut timers, &mut local);
+            take_turn(
+                &shared,
+                w,
+                &mut views,
+                &mut slots,
+                &id,
+                inputs,
+                queued,
+                &mut timers,
+                &mut local,
+            );
             shared.inflight.fetch_sub(count, Ordering::SeqCst);
             progressed = true;
         }
@@ -2060,10 +2112,21 @@ fn worker(
             }
         }
         match pending.pop_front() {
-            Some(Msg::Input(id, kind)) => {
+            Some(Msg::Input(id, kind, queued)) => {
                 let inputs = batching::collect(&mut pending, &id, kind, shared.cfg.input_batch);
                 let count = inputs.len() as i64;
-                batching::feed_group(&shared, w, &mut views, &mut slots, &id, inputs, &mut timers, &mut local);
+                shared.gauges[w].queued.fetch_sub(count, Ordering::Relaxed);
+                take_turn(
+                    &shared,
+                    w,
+                    &mut views,
+                    &mut slots,
+                    &id,
+                    inputs,
+                    queued,
+                    &mut timers,
+                    &mut local,
+                );
                 shared.inflight.fetch_sub(count, Ordering::SeqCst);
             }
             Some(Msg::Inspect(g, ids)) => {
@@ -2518,6 +2581,56 @@ impl Timers {
     }
 }
 
+/// One turn of a worker: a group of inputs to one instance. The worker's gauge shows it while it
+/// runs. A turn longer than `long_input_ms`, counted from when its first input was queued, writes
+/// a `long_input` trace record: how long it waited, how long it ran, and how much of that was
+/// rendering and layout (the rest is handlers and writing the journal), as a browser reports a
+/// long task.
+#[allow(clippy::too_many_arguments)]
+fn take_turn(
+    shared: &Arc<Shared>,
+    w: usize,
+    views: &mut Views,
+    slots: &mut BTreeMap<String, Slot>,
+    id: &str,
+    inputs: Vec<InputKind>,
+    queued: Instant,
+    timers: &mut Timers,
+    local: &mut VecDeque<Msg>,
+) {
+    let gauge = &shared.gauges[w];
+    let started = Instant::now();
+    let count = inputs.len();
+    *gauge.current.lock().unwrap() = id.to_string();
+    gauge.busy_since_ms.store(now_ms(), Ordering::Relaxed);
+    let before = slots
+        .get(id)
+        .map(|s| (s.agent.render_stats.render_us, s.agent.render_stats.layout_us));
+    batching::feed_group(shared, w, views, slots, id, inputs, timers, local);
+    gauge.busy_since_ms.store(0, Ordering::Relaxed);
+    let (wait, ran) = (started.duration_since(queued), started.elapsed());
+    gauge.last_wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
+    let Some(limit) = shared.cfg.long_input_ms else { return };
+    if (wait + ran).as_millis() as u64 <= limit {
+        return;
+    }
+    gauge.long_turns.fetch_add(1, Ordering::Relaxed);
+    let (Some(slot), Some((render0, layout0))) = (slots.get_mut(id), before) else {
+        return;
+    };
+    let ms = |us: u64| us as f64 / 1000.0;
+    let render = slot.agent.render_stats.render_us.saturating_sub(render0);
+    let layout = slot.agent.render_stats.layout_us.saturating_sub(layout0);
+    let ran_us = ran.as_micros() as u64;
+    let entry = json!({"t": "long_input", "worker": w, "inputs": count, "queued_ms": ms(wait.as_micros() as u64),
+        "turn_ms": ms(ran_us), "render_ms": ms(render), "layout_ms": ms(layout),
+        "other_ms": ms(ran_us.saturating_sub(render + layout))});
+    if let Some(f) = &shared.cfg.observer {
+        (f.0)(id, 0, Observed::Trace(&redact(entry.clone(), &slot.secrets)));
+    }
+    trace(slot, entry);
+}
+
 /// Run `item` once the input that caused it is committed: now if it is, otherwise after the
 /// effects held before it.
 fn hold(shared: &Arc<Shared>, w: usize, slot: &mut Slot, item: Held, timers: &mut Timers, local: &mut VecDeque<Msg>) {
@@ -2950,6 +3063,7 @@ fn dispatch_now(
                                     incarnation,
                                     input: Box::new(kind),
                                 },
+                                Instant::now(),
                             ),
                         )
                     };
@@ -3145,6 +3259,7 @@ fn dispatch_now(
                                         incarnation,
                                         input: Box::new(InputKind::Result { task, outcome }),
                                     },
+                                    Instant::now(),
                                 ),
                             );
                         }));

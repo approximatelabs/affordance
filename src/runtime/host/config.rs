@@ -12,6 +12,10 @@ pub struct RuntimeConfig {
     pub workers: usize,
     /// Maximum event/result members in a committed input frame (1..64); 1 disables grouping.
     pub input_batch: usize,
+    /// A turn (one or more inputs to one instance) longer than this, counted from when its first
+    /// input was queued, writes a `long_input` trace record saying where the time went, as a
+    /// browser reports a long task. `None`: never.
+    pub long_input_ms: Option<u64>,
     /// Threads that make model calls.
     pub model_threads: usize,
     /// Threads that run machine commands and other host calls.
@@ -132,6 +136,7 @@ impl RuntimeConfig {
             entry: "Main".into(),
             workers: 4,
             input_batch: 1,
+            long_input_ms: Some(50),
             model_threads: 64,
             exec_threads: 64,
             model_inflight: None,

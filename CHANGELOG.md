@@ -19,6 +19,11 @@
   sandbox: a user who types a control token such as `<think>` gets text, as with the encoder.
 - Two reply syntaxes: `xtml` reads Kimi K3's tool calls (typed `argument` tags) and `ernie` reads
   ERNIE 5.5's (`<invoke>` with `<parameter>` tags).
+- A turn that takes longer than `long_input_ms` (default 50; `0` turns it off), counted from
+  when its first input was queued, writes a `long_input` record to the instance's trace: how
+  long it waited and ran, and how much was rendering, layout and the rest. The run's status shows
+  each worker's current turn (`busy_ms`, `current`), its queue (`queued`, `last_wait_ms`) and
+  `long_turns`, and recent commit times (`commits`), so a stall is visible while it lasts.
 - `tools/check_templates.py` also watches the encoder and tokenizer files of models that render
   in Python, so a publisher's change to Qwen4's, Kimi K3's, ERNIE 5.5's or DeepSeek V4's encoder
   fails the weekly check like a template change does.
