@@ -1,14 +1,12 @@
 import { contentText } from "../lib/log.tsx";
-// The adapter creates a system turn and a JSON tool table every render. Keep those derived
-// values stable so transcript scans can reuse their unchanged prefix by identity.
+// The adapter creates a system turn every render. Keep it stable so transcript scans can reuse
+// their unchanged prefix by identity. (The tool table is already the same value while it is the
+// same table.)
 export function prepareTemplateInput(children, system, generated) {
   const input = templateInput(children, system, generated);
   const head = memoScan(system === null ? [] : [system], null,
     (s, content) => [null, {role: "system", content}], null).outs;
-  // asChatTools produces JSON schemas: their serialized data is the dependency, without handlers.
-  const tools = memoScan([JSON.stringify(input.tools)], null,
-    (s, json) => [null, JSON.parse(json)], null).outs[0];
-  return {turns: system === null ? input.turns : [...head, ...input.turns.slice(1)], tools};
+  return {turns: system === null ? input.turns : [...head, ...input.turns.slice(1)], tools: input.tools};
 }
 
 // A text-only template reads a message's `content` as a string. Content parts (a tool result that
