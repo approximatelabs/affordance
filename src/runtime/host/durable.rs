@@ -342,6 +342,11 @@ impl Durable {
         }
     }
 
+    /// Whether a commit is syncing blob and store files now: a sync started here would wait for it.
+    pub(super) fn files_busy(&self) -> bool {
+        self.unsynced.lock().unwrap().as_ref().is_some_and(|u| u.busy())
+    }
+
     /// Sync the blob and store files written so far, on this thread. A failure fails the run,
     /// as a failed commit does: the kernel may report a lost write once, so a later sync of
     /// the same file can succeed with the data gone.

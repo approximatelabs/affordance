@@ -92,6 +92,8 @@
 - `textContent` lays out only the boxes in a conversation and keeps the rest as written (a box is
   encoded on its own in layout): one agent on DeepSeek V4.1 at 100k tokens went from 9.8 to 8.2
   ms per turn.
+- A worker no longer waits for a commit's file system sync to save an agent's recovery image
+  between inputs: the image is saved after a later input instead.
 - A turn started by a timer is measured like any other: it shows in a worker's status and writes
   a `long_input` record when it runs long.
 - The bundled GPT-2 tokenizer, which hosted bindings count prompts with, encodes ASCII text on the

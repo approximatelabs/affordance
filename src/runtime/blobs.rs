@@ -62,6 +62,10 @@ impl Unsynced {
             p.1.insert(dir.to_path_buf());
         }
     }
+    /// Whether a sync is running now (a commit's, which may be a whole file system's).
+    pub fn busy(&self) -> bool {
+        matches!(self.syncing.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
     /// Whether nothing waits to be synced.
     pub fn is_empty(&self) -> bool {
         let p = self.pending.lock().unwrap();

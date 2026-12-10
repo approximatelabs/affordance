@@ -1661,6 +1661,11 @@ fn save_checkpoint(shared: &Shared, slot: &mut Slot, view: &View, force: bool) {
     if slot.error.is_some() {
         return;
     }
+    // A recovery image only shortens a restore: one that would wait for a commit's sync (a whole
+    // file system's, on a slow disk) is saved after a later input instead, unless it must be now.
+    if !force && shared.durable.files_busy() {
+        return;
+    }
     if let Some(cache) = &mut slot.checkpoint {
         // An image is synced when written, and may refer to blobs no committed line refers to yet.
         match cache.save(&slot.agent, view, force, &|| shared.durable.sync_files()) {
