@@ -140,6 +140,15 @@ impl Instance {
         };
         hash_from(&mut hasher, &r.ids, from, &mut marks);
         let hash = hex_digest(&hasher);
+        // Resumed or not, the hash is the whole prompt's (checked with render verification on).
+        static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *VERIFY.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some()) {
+            assert_eq!(
+                hash,
+                prompt_hash(&r.ids),
+                "a resumed prompt hash differs from the whole prompt's"
+            );
+        }
         let usage = json!({"prompt_tokens": r.ids.len(), "cached_tokens": common, "exact": exact});
         let ids: Arc<[u32]> = r.ids[..].into();
         // The call's own retry policy, if it states one, over its binding's.
