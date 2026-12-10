@@ -310,6 +310,7 @@ mod model_gate_tests {
             clock: Clock::new(0),
             diagnostics: Default::default(),
             damaged: Default::default(),
+            lost: Default::default(),
             retired: Default::default(),
             booting: Default::default(),
             durable: Default::default(),

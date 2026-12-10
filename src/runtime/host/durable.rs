@@ -46,6 +46,10 @@ pub(super) struct Cut {
     /// start was committed, so they are restored. Any other is started anew (nothing it did was
     /// committed, and its record may not be durable).
     pub registered: BTreeSet<String>,
+    /// Roots whose start the commit log names but whose `instance.json` recovery could not read
+    /// (missing or damaged), with why: one declared again fails its start instead of starting
+    /// anew, which would issue its committed calls again under a new identity.
+    pub lost: BTreeMap<String, String>,
 }
 
 /// The append-only files a cut covers, and their names in an instance's directory.
@@ -921,6 +925,18 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             for (id, at) in c.of(kind).iter().filter(|(id, _)| !scanned.contains(*id)) {
                 cut.of_mut(kind).entry(id.clone()).or_insert(*at);
             }
+        }
+        // (A child's name is also left behind when its parent is mounted anew and its tree set
+        // aside: only a root's is a loss.)
+        for id in c
+            .of(Kind::Journal)
+            .keys()
+            .filter(|id| !scanned.contains(*id) && !id.contains('/'))
+        {
+            cut.lost.insert(
+                id.clone(),
+                "its start was committed but its instance.json is missing or unreadable, so it is not started anew (restore its files from a copy, or start over with --fresh)".into(),
+            );
         }
     }
     Ok(cut)

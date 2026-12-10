@@ -316,6 +316,82 @@ export default function Main() { const [phase,setPhase]=useState(0,'phase'); use
     assert!(dir.0.join("run/retired").is_dir());
 }
 
+/// A crash after a parent replaced a child (the input that did it committed) and before the old
+/// child's files were set aside leaves the old files under the key. On restore the parent's replay
+/// mounts the new child, and the old files, from another mount of the key, are not restored as
+/// it: they go aside and the child starts anew. Its own files are restored.
+#[test]
+fn a_restored_child_is_not_given_the_files_of_an_earlier_mount_of_its_key() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+function Kid({initial}) { const [n,setN]=useState(initial,'n'); useEffect(()=>{setN(initial+1)},[]); return String(n); }
+export default function Main() { return <Mount key="kid"><Kid initial={10}/></Mount>; }
+"#,
+    );
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    let enc = encoder();
+    let mut rt = Runtime::new(cfg.clone(), enc.clone(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    rt.run().unwrap();
+    let first = crate::shared::instance_dir(&run, "a/kid");
+    // Its own files: restored where they are.
+    Runtime::restore(cfg.clone(), enc.clone(), model())
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(crate::shared::instance_dir(&run, "a/kid"), first);
+    // The files of an earlier mount of the key: set aside, and the child starts anew.
+    let record = first.join("instance.json");
+    let mut written: J = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert!(written["mount"].is_u64(), "{written}");
+    written["mount"] = json!(written["mount"].as_u64().unwrap() + 1);
+    std::fs::write(&record, written.to_string()).unwrap();
+    let report = Runtime::restore(cfg, enc, model()).unwrap().run().unwrap();
+    let kid = report.instances.iter().find(|a| a.id == "a/kid").unwrap();
+    assert!(kid.error.is_none(), "{:?}", kid.error);
+    assert_eq!(kid.state["__ui"]["@n"], 11);
+    assert_ne!(crate::shared::instance_dir(&run, "a/kid"), first);
+    assert!(run.join("retired").is_dir());
+}
+
+/// A root whose start was committed and whose `instance.json` is then lost (damaged storage) is
+/// not started anew when its deployment declares it again: that would issue its committed calls
+/// again under a new identity. It fails its start, saying why, and its files stay as they are.
+#[test]
+fn a_committed_root_whose_record_is_lost_fails_instead_of_starting_anew() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{setN(1)},[]); return String(n); }
+"#,
+    );
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    let enc = encoder();
+    let mut rt = Runtime::new(cfg.clone(), enc.clone(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    rt.run().unwrap();
+    let files = crate::shared::instance_dir(&run, "a");
+    std::fs::write(files.join("instance.json"), "{not json").unwrap();
+    let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
+    rt.set_instances(vec![InstanceSpec::new("a", json!({}))]).unwrap();
+    let report = rt.run().unwrap();
+    let a = report.instances.iter().find(|i| i.id == "a").unwrap();
+    assert!(
+        a.error.as_deref().is_some_and(|e| e.contains("instance.json")),
+        "{:?}",
+        a.error
+    );
+    assert_eq!(
+        std::fs::read_to_string(files.join("instance.json")).unwrap(),
+        "{not json"
+    );
+}
+
 #[test]
 fn old_model_results_cannot_resolve_a_new_childs_task() {
     let dir = Scratch::new();

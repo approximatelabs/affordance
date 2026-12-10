@@ -241,6 +241,10 @@ pub enum Command {
         model: Option<String>,
         /// The machine roles it may use.
         machines: Vec<String>,
+        /// Which mount of `key` this is, from this instance's journal (`reconcile`): the same on
+        /// replay, different for a later mount under the same key. A restore of the child checks
+        /// it, so a crash before a replaced child's files were retired restores the new one.
+        mount: u64,
     },
     /// The child `key`'s props changed.
     Props { key: String, props: J },
@@ -1171,10 +1175,11 @@ impl Instance {
             }
         }
         let mut out = vec![];
+        let mut mounted = 0u64;
         for key in self.children.keys().filter(|k| !declared.contains_key(*k)) {
             out.push(Command::Unmount { key: key.clone() });
         }
-        for (key, d) in &declared {
+        for (key, d) in declared.iter_mut() {
             match self.children.get(key) {
                 Some(old)
                     if old["app"] == d["app"]
@@ -1182,6 +1187,7 @@ impl Instance {
                         && old["model"] == d["model"]
                         && old["machines"] == d["machines"] =>
                 {
+                    d["mount"] = old["mount"].clone();
                     if old["props"] != d["props"] {
                         out.push(Command::Props {
                             key: key.clone(),
@@ -1199,6 +1205,10 @@ impl Instance {
                         .flatten()
                         .filter_map(|m| m.as_str().map(str::to_owned))
                         .collect();
+                    // This input's number and the mount's place in it.
+                    mounted += 1;
+                    let mount = ((self.journaled as u64) << 16) | mounted;
+                    d["mount"] = json!(mount);
                     out.push(Command::Mount {
                         key: key.clone(),
                         app: d["app"].as_str().unwrap_or_default().into(),
@@ -1206,6 +1216,7 @@ impl Instance {
                         props: d["props"].clone(),
                         model: d["model"].as_str().map(str::to_owned),
                         machines,
+                        mount,
                     });
                 }
             }
