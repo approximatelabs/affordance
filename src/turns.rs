@@ -730,7 +730,42 @@ pub(crate) fn flatten(
             // would lose what the tokenizer cannot write (a private-use character a template app
             // marks held content with), and the model's own template hands its tokenizer the
             // raw string too.
-            if let Some(text) = written_text(&cap.items, enc)? {
+            // A box (a limit, a drop) is laid out on its own and the rest kept as written: a box
+            // is a hard tokenization boundary in layout, encoded on its own, so its ids are the
+            // same as in the whole. A conversation with one limited screen is not laid out whole.
+            // (Graded results count across a history's messages: with a position, a box is laid
+            // out with the whole.)
+            let graded = position.is_some();
+            let boxes = |sub: &[crate::emit::Item], cache: &mut crate::emit::RunCache| -> Result<Vec<u32>, String> {
+                if graded {
+                    return Err(String::new());
+                }
+                let mut live = Live::new(enc, cache);
+                live.window = window;
+                live.start_in_prompt();
+                live.replay(sub)?;
+                let (ids, spans) = live.finish()?;
+                if spans.iter().any(|s| s.meta.get("img").is_some()) {
+                    return Err(String::new());
+                }
+                Ok(ids)
+            };
+            if let Some(text) = written_text(&cap.items, enc, &mut |sub| boxes(sub, cache))? {
+                if *VERIFY_TEXT.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some())
+                    && cap.items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance)))
+                {
+                    let mut live = Live::new(enc, cache);
+                    live.window = window;
+                    live.start_in_prompt();
+                    live.replay(&cap.items)?;
+                    let (ids, spans) = live.finish()?;
+                    let whole = token_content(&ids, &spans, enc)?;
+                    assert_eq!(
+                        whole.as_str().map(|s| s.to_string()),
+                        Some(text.clone()),
+                        "textContent with its boxes laid out alone differs from the whole laid out"
+                    );
+                }
                 return Ok(Value::string(text));
             }
             // The agent's run cache when it has one: a history's text is the same every render,
@@ -755,14 +790,45 @@ pub(crate) fn flatten(
 
 /// The text a fragment is written as, or `None` when something in it is laid out differently
 /// from its text: a box (a limit, a size, a drop), something hidden, a picture, a turn plan.
-fn written_text(items: &[crate::emit::Item], enc: &crate::emit::Encoder) -> Result<Option<String>, String> {
+static VERIFY_TEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `boxes` lays out a box's items (its open to its close) and gives its ids; an error with no
+/// message: it holds something that is not text (a picture).
+fn written_text(
+    items: &[crate::emit::Item],
+    enc: &crate::emit::Encoder,
+    boxes: &mut dyn FnMut(&[crate::emit::Item]) -> Result<Vec<u32>, String>,
+) -> Result<Option<String>, String> {
     use crate::emit::{Item, SpanKind};
     let decode = |ids: &[u32]| enc.decode(ids);
     let mut out = String::new();
-    for item in items {
+    let mut at = 0;
+    while at < items.len() {
+        let item = &items[at];
+        at += 1;
         match item {
             Item::Text(t) => out.push_str(t),
             Item::Tok(id) => out.push_str(&decode(&[*id])?),
+            Item::Open(spec) if matches!(spec.kind, SpanKind::Box { .. }) && spec.meta.get("img").is_none() => {
+                let start = at - 1;
+                let mut depth = 1;
+                while depth > 0 && at < items.len() {
+                    match &items[at] {
+                        Item::Open(_) => depth += 1,
+                        Item::Close => depth -= 1,
+                        _ => {}
+                    }
+                    at += 1;
+                }
+                if depth > 0 {
+                    return Ok(None);
+                }
+                match boxes(&items[start..at]) {
+                    Ok(ids) => out.push_str(&decode(&ids)?),
+                    Err(e) if e.is_empty() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
             Item::Open(spec) => {
                 if !matches!(spec.kind, SpanKind::Label | SpanKind::Affordance) || spec.meta.get("img").is_some() {
                     return Ok(None);
