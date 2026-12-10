@@ -121,6 +121,10 @@ fn main() {
     }
     let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let (agents, context_k, workers, model_threads) = (arg(1, 100), arg(2, 100), arg(3, 16), arg(4, 512));
+    // `exact`: replies the template writes back as generated, so every prompt extends the last
+    // (the common case); otherwise a trailing space before `</think>` makes the template rewrite
+    // each past reply.
+    let exact = args.get(5).is_some_and(|a| a == "exact");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let enc = Arc::new(
         Encoder::from_file(
@@ -136,6 +140,11 @@ fn main() {
     let reasoning: String = (0..40)
         .map(|i| format!("Step {i}: check the build output for regressions and compare timings. "))
         .collect();
+    let reasoning = if exact {
+        reasoning.trim_end().to_string()
+    } else {
+        reasoning
+    };
     let call = format!(
         "{reasoning}</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"shell\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">make -j8 test</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
     );
@@ -214,12 +223,14 @@ fn main() {
             let mut peak = (0, 0);
             while !done.load(Ordering::Relaxed) {
                 // Turns so far: the run's status (refreshed every 100 ms).
-                let turns: u64 = control.status()["agents"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|a| a["turns"].as_u64())
-                    .sum();
+                let status = control.status();
+                let turns: u64 = match &status["instances"] {
+                    J::Array(a) => a.iter().filter_map(|a| a["turns"].as_u64()).sum(),
+                    J::Object(m) => m.values().filter_map(|a| a["turns"].as_u64()).sum(),
+                    // No status yet (it is refreshed every 100 ms).
+                    J::Null => 0,
+                    other => panic!("the run's status lists its instances as {other}"),
+                };
                 samples
                     .lock()
                     .unwrap()
@@ -247,6 +258,22 @@ fn main() {
         }
         let mut incl: Vec<_> = incl.into_iter().collect();
         incl.sort_by(|a, b| b.1.cmp(&a.1));
+        // Own time: the leaf of each sample (where the CPU actually was).
+        let mut own: std::collections::HashMap<String, usize> = Default::default();
+        for &(ref names, n) in &samples {
+            if let Some(f) = names.first() {
+                *own.entry(f.clone()).or_default() += n;
+            }
+        }
+        let mut own: Vec<_> = own.into_iter().collect();
+        own.sort_by(|a, b| b.1.cmp(&a.1));
+        for (name, n) in own.iter().take(40) {
+            eprintln!(
+                "self {:5.1}% {}",
+                100.0 * *n as f64 / total as f64,
+                name.chars().take(140).collect::<String>()
+            );
+        }
         let mut alloc: std::collections::HashMap<String, usize> = Default::default();
         for &(ref names, n) in &samples {
             if names.first().is_some_and(|l| {
@@ -303,9 +330,19 @@ fn main() {
     let (t1, n1, c1) = samples.last().copied().unwrap_or((wall, total, cpu));
     // Per-turn costs from the traces of a sample of agents.
     let (mut render, mut queue, mut http) = (vec![], vec![], vec![]);
+    // Each instance's directory, by name (`instances/<id>/instance.json` names it).
+    let dirs: std::collections::HashMap<String, PathBuf> = std::fs::read_dir(dir.join("instances"))
+        .expect("the run has an instances directory")
+        .flatten()
+        .filter_map(|e| {
+            let v: J = serde_json::from_slice(&std::fs::read(e.path().join("instance.json")).ok()?).ok()?;
+            Some((v["id"].as_str()?.to_string(), e.path()))
+        })
+        .collect();
     for a in report.instances.iter().take(64) {
-        for l in std::fs::read_to_string(dir.join(&a.id).join("trace.jsonl"))
-            .unwrap_or_default()
+        let trace = dirs.get(&a.id).expect("each agent has a directory").join("trace.jsonl");
+        for l in std::fs::read_to_string(&trace)
+            .unwrap_or_else(|e| panic!("{}: {e}", trace.display()))
             .lines()
         {
             let Ok(v) = serde_json::from_str::<J>(l) else { continue };
@@ -336,7 +373,9 @@ fn main() {
     println!(
         "{}",
         json!({
-            "agents": agents, "context_k": context_k, "workers": workers, "turns": total, "errors": report.instances.iter().filter(|a| a.error.is_some()).count(),
+            "agents": agents, "context_k": context_k, "workers": workers, "turns": total,
+            "exact_appends": report.instances.iter().map(|a| a.metrics.exact_appends).sum::<u64>(),
+            "rewrites": report.instances.iter().map(|a| a.metrics.rewrites).sum::<u64>(), "errors": report.instances.iter().filter(|a| a.error.is_some()).count(),
             "wall_s": r2(wall), "turns_per_s": r2(total as f64 / wall), "turns_per_s_at_context": r2((n1 - n0) as f64 / (t1 - t0).max(1e-9)),
             "cores": r2(cpu / wall), "cores_at_context": r2((c1 - c0) / (t1 - t0).max(1e-9)), "cpu_ms_per_turn": r2(cpu * 1000.0 / total as f64),
             "cpu_ms_per_turn_at_context": r2((c1 - c0) * 1000.0 / ((n1 - n0).max(1)) as f64),

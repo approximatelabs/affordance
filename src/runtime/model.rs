@@ -2017,7 +2017,7 @@ impl Chat {
         self.check()?;
         self.validate_hosted_options(&req.sampling)?;
         req.cancel.check().map_err(ModelError::cancelled)?;
-        let text = self.enc.tok.decode(&req.ids, false).map_err(|e| e.to_string())?;
+        let text = self.enc.decode(&req.ids)?;
         let mut doc: J = serde_json::from_str(text.lines().next().unwrap_or(""))
             .map_err(|e| format!("chat: the prompt is not MessagesApp JSON ({e})"))?;
         if !doc["messages"].is_array() {
@@ -2192,7 +2192,7 @@ impl Chat {
             .map_err(|e| e.to_string())?
             .get_ids()
             .to_vec();
-        if self.enc.tok.decode(&ids, false).map_err(|e| e.to_string())? != wire {
+        if self.enc.decode(&ids)? != wire {
             return Err(ModelError::fatal(
                 "hosted reply tokenizer is lossy; use a tokenizer with an exact text roundtrip to preserve provider state",
             ));
@@ -2309,15 +2309,16 @@ impl Chat {
         let resp: J = match serde_json::from_slice(&data) {
             Ok(value) => value,
             Err(_) if !success => J::String(String::from_utf8_lossy(&data).into_owned()),
-            // A success whose body is not JSON is the exchange failing, not the request: a body of
-            // only whitespace is no answer (a gateway that sent keep-alive newlines while it
-            // waited, then ended the response when its upstream dropped), and any other came from
-            // a server in trouble. Either may pass on another attempt.
+            // A success whose body is only whitespace is no answer: a gateway sent keep-alive
+            // newlines while it waited, then ended the response when its upstream dropped. It
+            // may pass on another attempt. Any other body that is not JSON breaks the protocol
+            // (an HTML page from a wrong base URL or a login portal), as on the native clients:
+            // `refused`, tried again only as often as the policy's `refused` allows.
             Err(e) => {
                 let kind = if data.iter().all(u8::is_ascii_whitespace) {
                     FailureKind::Interrupted
                 } else {
-                    FailureKind::Server
+                    FailureKind::Refused
                 };
                 return Err(ModelError::of(
                     kind,

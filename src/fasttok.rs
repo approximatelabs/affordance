@@ -96,6 +96,7 @@ impl FastPreTok {
                 let re = regex::Regex::new(&format!("{}\\s+", GPT2_PATTERN.strip_suffix(tail)?)).ok()?;
                 return Some(Direct {
                     splits: vec![re],
+                    skip_ascii: vec![false],
                     identity: identity_norm,
                     newline_alternative: false,
                     ascii_only: true,
@@ -118,6 +119,7 @@ impl FastPreTok {
             return None;
         }
         Some(Direct {
+            skip_ascii: splits.iter().map(|re| re.as_str() == CJK_PATTERN).collect(),
             splits,
             identity: identity_norm,
             newline_alternative: true,
@@ -339,6 +341,9 @@ pub struct Direct {
     /// Only ASCII text takes this path (GPT-2's pattern: proven equal there, not on every
     /// Unicode whitespace); other text is the tokenizer's.
     ascii_only: bool,
+    /// Per split: it cannot match ASCII (a class of CJK characters), so ASCII text skips it (an
+    /// unmatched split leaves its piece whole).
+    skip_ascii: Vec<bool>,
     /// Names this encoder's entries in the piece cache (`PIECES`).
     id: u64,
 }
@@ -350,6 +355,8 @@ thread_local! {
     /// A piece's ids, by encoder and piece text: BPE of a piece depends on the piece alone, so a
     /// repeated piece skips the byte mapping and the model (whose tokens carry their strings).
     static PIECES: std::cell::RefCell<std::collections::HashMap<u64, Pieces>> = Default::default();
+    /// Each encoder's splits, copied for this thread (`Direct::splits_here`).
+    static REGEXES: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Vec<regex::Regex>>>> = Default::default();
 }
 
 type Pieces = std::collections::HashMap<Box<str>, Box<[u32]>, ahash::RandomState>;
@@ -364,7 +371,12 @@ impl Direct {
             return Err("not ASCII: the tokenizer encodes it".into());
         }
         let mut ranges: Vec<(usize, usize)> = vec![(0, text.len())];
-        for re in &self.splits {
+        let ascii = text.is_ascii();
+        let splits = self.splits_here();
+        for (re, skip) in splits.iter().zip(&self.skip_ascii) {
+            if ascii && *skip {
+                continue;
+            }
             let mut next = Vec::with_capacity(ranges.len() + 4);
             for &(a, b) in &ranges {
                 if a >= b {
@@ -418,14 +430,33 @@ impl Direct {
     }
 
     fn pieces(&self, text: &str, depth: usize, f: &mut dyn FnMut(&str)) {
-        if depth == self.splits.len() {
+        let splits = self.splits_here();
+        self.pieces_with(&splits, text, depth, f)
+    }
+
+    fn pieces_with(&self, splits: &[regex::Regex], text: &str, depth: usize, f: &mut dyn FnMut(&str)) {
+        if depth == splits.len() {
             return f(text);
         }
-        each_range(text, &self.splits[depth], self.newline_alternative, &mut |a, b| {
+        if self.skip_ascii[depth] && text.is_ascii() {
+            return self.pieces_with(splits, text, depth + 1, f);
+        }
+        each_range(text, &splits[depth], self.newline_alternative, &mut |a, b| {
             if a < b {
-                self.pieces(&text[a..b], depth + 1, f)
+                self.pieces_with(splits, &text[a..b], depth + 1, f)
             }
         });
+    }
+
+    /// This thread's copies of the splits: a regex's scratch space is a pool its users share,
+    /// and a copy has its own, so workers do not queue for it.
+    fn splits_here(&self) -> std::rc::Rc<Vec<regex::Regex>> {
+        REGEXES.with(|r| {
+            r.borrow_mut()
+                .entry(self.id)
+                .or_insert_with(|| std::rc::Rc::new(self.splits.clone()))
+                .clone()
+        })
     }
 
     /// True when the tokenizer's normalizer is the identity (so no normalization pass
@@ -475,12 +506,15 @@ pub(crate) fn split_pieces(pre: &dyn PreTokenizer, text: &str) -> Vec<String> {
 
 // Official Split patterns audited for the supported model families. Unknown patterns
 // retain the original onig pipeline. These are syntax rules, never token answers.
+/// The audited split that matches only CJK characters.
+const CJK_PATTERN: &str = "[一-龥぀-ゟ゠-ヿ]+";
+
 const AUDITED_PATTERNS: &[&str] = &[
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
     "\\p{N}{1,3}",
-    "[一-龥぀-ゟ゠-ヿ]+",
+    CJK_PATTERN,
     "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",

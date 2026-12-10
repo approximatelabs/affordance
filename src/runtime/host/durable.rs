@@ -46,6 +46,10 @@ pub(super) struct Cut {
     /// start was committed, so they are restored. Any other is started anew (nothing it did was
     /// committed, and its record may not be durable).
     pub registered: BTreeSet<String>,
+    /// Roots whose start the commit log names but whose `instance.json` recovery could not read
+    /// (missing or damaged), with why: one declared again fails its start instead of starting
+    /// anew, which would issue its committed calls again under a new identity.
+    pub lost: BTreeMap<String, String>,
 }
 
 /// The append-only files a cut covers, and their names in an instance's directory.
@@ -232,7 +236,16 @@ impl Durable {
 
     /// An instance's store file (`path`) now ends at `len`: the next commit syncs it and records
     /// the length, which recovery truncates the store to. `created`: its directory entry is new.
-    pub(super) fn stored(&self, id: &str, incarnation: u64, path: &Path, len: u64, created: bool) {
+    /// `writer`: the descriptor that wrote it, which the commit syncs it through.
+    pub(super) fn stored(
+        &self,
+        id: &str,
+        incarnation: u64,
+        path: &Path,
+        writer: Option<File>,
+        len: u64,
+        created: bool,
+    ) {
         let dev = std::fs::metadata(path).ok().as_ref().and_then(device);
         let mut st = self.state.lock().unwrap();
         // A store record is written too: a wait for everything written (before a remount moves
@@ -243,7 +256,7 @@ impl Durable {
             Kind::Store,
             id,
             Entry {
-                file: Err(path.to_path_buf()),
+                file: writer.map(std::sync::Arc::new).ok_or_else(|| path.to_path_buf()),
                 incarnation,
                 len,
                 dir,
@@ -327,6 +340,11 @@ impl Durable {
         if let Some(u) = self.unsynced.lock().unwrap().as_ref() {
             u.add_open(path, file, dir);
         }
+    }
+
+    /// Whether a commit is syncing blob and store files now: a sync started here would wait for it.
+    pub(super) fn files_busy(&self) -> bool {
+        self.unsynced.lock().unwrap().as_ref().is_some_and(|u| u.busy())
     }
 
     /// Sync the blob and store files written so far, on this thread. A failure fails the run,
@@ -512,10 +530,14 @@ impl Log {
         let mut file = File::create(&temp)?;
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
+        // The log's next appends go through a handle opened before the rename publishes it (it
+        // follows the file): nothing that can fail on its own comes after the new log is in place
+        // but its directory's sync.
+        let append = std::fs::OpenOptions::new().append(true).open(&temp)?;
         std::fs::rename(&temp, &self.path)?;
-        File::open(&self.dir)?.sync_all()?;
-        self.file = Some(std::fs::OpenOptions::new().append(true).open(&self.path)?);
+        self.file = Some(append);
         self.bytes = line.len() as u64;
+        File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
@@ -576,7 +598,7 @@ impl Log {
                             set.iter().filter(|p| !on_fs(p, *dev)).cloned().collect()
                         };
                         super::super::blobs::sync_all_paths(&elsewhere(pending_files))?;
-                        super::super::blobs::sync_all_paths(&elsewhere(pending_dirs))
+                        super::super::blobs::sync_all_dirs(&elsewhere(pending_dirs))
                     })
                     .map_err(|e| e.to_string())?;
                 whole = true;
@@ -790,20 +812,12 @@ pub(super) struct Owner(File);
 
 /// Own the run directory: an exclusive lock on `<dir>/runtime.lock`.
 pub(super) fn own(dir: &Path) -> Result<Owner, String> {
-    let path = dir.join("runtime.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Owner(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+    match crate::runtime::layout::lock(dir)? {
+        Some(file) => Ok(Owner(file)),
+        None => Err(format!(
             "{}: the run directory is in use by another runtime",
             dir.display()
         )),
-        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -916,6 +930,18 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             for (id, at) in c.of(kind).iter().filter(|(id, _)| !scanned.contains(*id)) {
                 cut.of_mut(kind).entry(id.clone()).or_insert(*at);
             }
+        }
+        // (A child's name is also left behind when its parent is mounted anew and its tree set
+        // aside: only a root's is a loss.)
+        for id in c
+            .of(Kind::Journal)
+            .keys()
+            .filter(|id| !scanned.contains(*id) && !id.contains('/'))
+        {
+            cut.lost.insert(
+                id.clone(),
+                "its start was committed but its instance.json is missing or unreadable, so it is not started anew (restore its files from a copy, or start over with --fresh)".into(),
+            );
         }
     }
     Ok(cut)

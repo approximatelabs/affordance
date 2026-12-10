@@ -335,6 +335,7 @@ impl View {
         // same values for the messages it has passed before, pays for what is new.
         if cache.enabled {
             it.bind_memo(cache.memo.clone());
+            it.bind_tools(cache.tools.clone());
         }
         it.set_const("tok", self.tok_ns.clone());
         if let Some(harness) = &self.model {
@@ -686,6 +687,7 @@ impl View {
         it.bind_projection_cache(&self.projection_cache, cache.enabled);
         if cache.enabled {
             it.bind_memo(cache.memo.clone());
+            it.bind_tools(cache.tools.clone());
         }
         it.set_const("tok", self.tok_ns.clone());
         if let Ok(Value::Str(owner)) = interp::get_attr(&harness, "owner") {
@@ -1079,6 +1081,33 @@ pub fn error_message(e: &str) -> &str {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+
+    /// An app that can declare a child is known to (a `<Mount>` anywhere: in an arrow, in an
+    /// imported module), and one that cannot is not evaluated for children. `may_mount` reads
+    /// the syntax tree's text, so a change to how it prints must keep this.
+    #[test]
+    fn an_app_that_can_mount_a_child_is_known_to() {
+        let enc = Encoder::from_file(test_support::path().to_str().unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("aff-mount-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("helper.tsx"),
+            "export const kids = names => names.map(n => <Mount key={n}><>{n}</></Mount>);",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mounts.tsx"),
+            "import { kids } from './helper.tsx'; export default function Main(){ return <>{kids(['a'])}</>; }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plain.tsx"),
+            "export default function Main(){ return <>{'no children'}</>; }",
+        )
+        .unwrap();
+        assert!(View::load(&dir.join("mounts.tsx"), "Main", &enc).unwrap().may_mount);
+        assert!(!View::load(&dir.join("plain.tsx"), "Main", &enc).unwrap().may_mount);
+    }
 
     /// A module's class definitions are freed with the program that holds them.
     #[test]

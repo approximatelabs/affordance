@@ -33,11 +33,17 @@ fn base_name(raw: &str) -> String {
     format!("{prefix}__id_{hash:016x}")
 }
 
+/// An agent's last tool table (`RunCache::tools`): its JSON text and its frozen value.
+pub type KeptTools = Rc<std::cell::RefCell<Option<(String, Value)>>>;
+
+/// `kept`: the agent's last table, when the projection runs in its renders; the same table
+/// (byte for byte, key order included) is handed back as the same value.
 pub fn project(
     children: &Value,
     enc: &Encoder,
     safe: bool,
     cache: &mut RunCache,
+    kept: Option<&KeptTools>,
     callable: bool,
     window: Option<usize>,
 ) -> Result<Value, String> {
@@ -128,13 +134,18 @@ pub fn project(
     let mut result = Map::default();
     result.insert(Rc::from("tree"), Value::tokens(ids.into(), spans.into()));
     let tools = J::Array(tools);
-    let tools = match &cache.tools {
-        Some((kept, value)) if cache.enabled && *kept == tools => value.clone(),
-        _ => {
+    let text = tools.to_string();
+    let reused = kept.and_then(|k| match &*k.borrow() {
+        Some((t, value)) if *t == text => Some(value.clone()),
+        _ => None,
+    });
+    let tools = match reused {
+        Some(value) => value,
+        None => {
             let value = Value::from_json(&tools);
             crate::value::freeze(&value);
-            if cache.enabled {
-                cache.tools = Some((tools, value.clone()));
+            if let Some(k) = kept {
+                *k.borrow_mut() = Some((text, value.clone()));
             }
             value
         }

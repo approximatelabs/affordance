@@ -186,26 +186,23 @@ pub fn holds(root: &Path, contract: u32) -> Result<Holds, String> {
 /// Set everything in `root` aside, under `retired/<time>/`, whatever version wrote it: a fresh
 /// run starts in an empty directory, and nothing of the old one is lost.
 pub fn set_aside(root: &Path) -> Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(root) else {
+    if !root.is_dir() {
         return Ok(());
-    };
+    }
     // Not while a runtime runs over it: its files would move out from under it, and the next
-    // runtime would start beside it. The runtime's own lock says so (`durable::own`).
-    let lock = root.join(LOCK);
-    let held = match std::fs::OpenOptions::new().write(true).open(&lock) {
-        Ok(file) => match file.try_lock() {
-            Ok(()) => Some(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "{}: the run directory is in use by another runtime; stop it before starting over",
-                    root.display()
-                ));
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", lock.display())),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", lock.display())),
+    // runtime would start beside it. The runtime's own lock says so (`durable::own`); it is
+    // taken (made, if there is none) before the directory is read, so no runtime starts or
+    // writes a file while the run is moved.
+    let held = match lock(root)? {
+        Some(file) => file,
+        None => {
+            return Err(format!(
+                "{}: the run directory is in use by another runtime; stop it before starting over",
+                root.display()
+            ));
+        }
     };
+    let entries = std::fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let to = root
         .join(RETIRED)
         .join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string());
@@ -218,10 +215,38 @@ pub fn set_aside(root: &Path) -> Result<(), String> {
         std::fs::rename(root.join(&name), to.join(&name))
             .map_err(|e| format!("{}: {e}", root.join(&name).display()))?;
     }
-    if let Some(file) = held {
+    let _ = held.unlock();
+    Ok(())
+}
+
+/// Lock `<root>/runtime.lock` (made if there is none) for this process: `None` when another
+/// holds it. The lock is on the file now at that path: one that `set_aside` moved away after it
+/// was opened and before it was locked is let go and the path opened again, so two runtimes
+/// never hold locks on different files for the same directory.
+pub(crate) fn lock(root: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = root.join(LOCK);
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", path.display())),
+        }
+        let held = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        match std::fs::metadata(&path) {
+            Ok(now) if (now.dev(), now.ino()) == (held.dev(), held.ino()) => return Ok(Some(file)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
         let _ = file.unlock();
     }
-    Ok(())
 }
 
 /// A UUIDv7: 48 bits of Unix milliseconds, then random bits (RFC 9562), as lowercase hex.

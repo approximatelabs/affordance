@@ -212,6 +212,9 @@ pub struct InstanceSpec {
     /// The app's entry component; `None`: the runtime's `entry`.
     #[serde(default)]
     pub entry: Option<String>,
+    /// A child's mount under its key (`Command::Mount::mount`), recorded in its `instance.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<u64>,
     /// The model binding it takes turns on; `null`: none (it only reacts, e.g. a root app).
     #[serde(default = "default_model")]
     pub model: Option<String>,
@@ -249,6 +252,7 @@ impl InstanceSpec {
             seed: 1,
             app: None,
             entry: None,
+            mount: None,
             model: default_model(),
         }
     }

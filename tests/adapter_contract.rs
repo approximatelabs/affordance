@@ -240,3 +240,36 @@ export default function Main({callable}) {
         assert!(render(&v, &e, &json!({"callable":bad})).is_err());
     }
 }
+
+/// A tool whose schema changes only in key order is printed in its new order, on an agent's
+/// cache that kept the earlier table (JSON maps compare equal without their order).
+#[test]
+#[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
+fn a_tool_schema_reordered_between_renders_is_printed_in_its_new_order() {
+    let e = enc();
+    let v = view(
+        "reordered",
+        r#"
+export default function Main({ flip }) {
+  const props = flip ? {b: {type: "string"}, a: {type: "string"}} : {a: {type: "string"}, b: {type: "string"}};
+  const app = asChatTools(<aff tool_name="t" description="d" args_schema={{type: "object", properties: props}} onRun={() => "x"}>{"[t]\n"}</aff>);
+  return <>{JSON.stringify(app.tools)}{"\n"}</>;
+}"#,
+        &e,
+    );
+    let mut cache = RunCache::new(true);
+    let keys = |r: &Rendered| -> Vec<String> {
+        let line = e.tok.decode(&r.ids, false).unwrap();
+        let t: J = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        t[0]["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let first = v.render(&e, state(&json!({"flip": false})), &mut cache, now()).unwrap();
+    assert_eq!(keys(&first), vec!["a", "b"]);
+    let second = v.render(&e, state(&json!({"flip": true})), &mut cache, now()).unwrap();
+    assert_eq!(keys(&second), vec!["b", "a"]);
+}

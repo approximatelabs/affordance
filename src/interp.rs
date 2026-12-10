@@ -98,14 +98,35 @@ thread_local! {
 
 /// Run `f` (an instance's input) with cycle collection deferred to its end: the renders and
 /// handlers it runs would each walk the same structures again.
+/// The flag is put back however `f` ends: a panic the host contains must not leave the worker's
+/// thread with collection deferred for good.
 pub(crate) fn collect_at_input_end<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COLLECT_AT_INPUT_END.with(|c| c.set(self.0));
+        }
+    }
     let was = COLLECT_AT_INPUT_END.with(|c| c.replace(true));
+    let restore = Restore(was);
     let out = f();
-    COLLECT_AT_INPUT_END.with(|c| c.set(was));
+    drop(restore);
     if !was {
         crate::value::sweep();
     }
     out
+}
+
+#[cfg(test)]
+mod collect_tests {
+    /// A panic inside an input (the host catches it and the worker goes on) does not leave
+    /// collection deferred on the thread.
+    #[test]
+    fn a_panic_in_an_input_does_not_leave_collection_deferred() {
+        let r = std::panic::catch_unwind(|| super::collect_at_input_end(|| panic!("an input panicked")));
+        assert!(r.is_err());
+        assert!(!super::COLLECT_AT_INPUT_END.with(|c| c.get()));
+    }
 }
 
 /// One TSX function's profile (`profile_start` / `profile_take`).
@@ -128,8 +149,18 @@ thread_local! {
     static PROFILE: std::cell::RefCell<Option<HashMap<String, FunctionProfile>>> = const { std::cell::RefCell::new(None) };
     /// While profiling: the time each open call has spent in the calls it made.
     static PROFILE_CHILDREN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// While profiling: each component's last props, by its place in the document.
-    static PROFILE_PROPS: std::cell::RefCell<HashMap<(String, String), Value>> = std::cell::RefCell::new(HashMap::new());
+    /// While profiling: each component's last props, by the instance rendering it and its place
+    /// in that instance's document (a worker interleaves many instances' renders).
+    static PROFILE_PROPS: std::cell::RefCell<HashMap<(Rc<str>, String, String), Value>> = std::cell::RefCell::new(HashMap::new());
+    /// The instance whose input this thread is running (`profile_owner`).
+    static PROFILE_OWNER: std::cell::RefCell<Rc<str>> = std::cell::RefCell::new(Rc::from(""));
+}
+
+/// Name the instance whose input runs on this thread now, for the profile's same-props count.
+pub(crate) fn profile_owner(id: &str) {
+    if profiling() {
+        PROFILE_OWNER.with(|o| *o.borrow_mut() = Rc::from(id));
+    }
 }
 
 /// Start profiling named TSX functions on this thread.
@@ -157,7 +188,7 @@ fn profiling() -> bool {
 fn profile_props(name: &str, place: String, props: &Value) {
     let same = PROFILE_PROPS.with(|c| {
         let mut c = c.borrow_mut();
-        let key = (name.to_string(), place);
+        let key = (PROFILE_OWNER.with(|o| o.borrow().clone()), name.to_string(), place);
         let same = match (c.get(&key), props) {
             (Some(Value::Map(old)), Value::Map(new)) => {
                 let (old, new) = (old.read(), new.read());
@@ -302,6 +333,8 @@ pub struct Interp<'p> {
     pub(crate) thrown_text: String,
     /// `memoScan`'s store (an agent's renders), and this render's count of calls per scan site.
     memo: Option<Rc<std::cell::RefCell<crate::memo::MemoStore>>>,
+    /// The agent's last tool table (`RunCache::tools`), bound with its memo store.
+    tools: Option<crate::adapter::KeptTools>,
     memo_counts: HashMap<(usize, String), usize>,
     /// This run's id (see `VarCell`): closures share the variables they capture within a run.
     pub(crate) run: u64,
@@ -510,6 +543,7 @@ impl<'p> Interp<'p> {
             pending_this: None,
             pending_super: None,
             memo: None,
+            tools: None,
             memo_counts: HashMap::new(),
             run: next_run(),
         };
@@ -594,6 +628,11 @@ impl<'p> Interp<'p> {
     /// Keep `memoScan`s in `store` between renders (see `memo.rs`).
     pub fn bind_memo(&mut self, store: Rc<std::cell::RefCell<crate::memo::MemoStore>>) {
         self.memo = Some(store);
+    }
+
+    /// Keep the tool table `asChatTools` makes in the agent's cache (`RunCache::tools`).
+    pub fn bind_tools(&mut self, kept: crate::adapter::KeptTools) {
+        self.tools = Some(kept);
     }
 
     pub fn bind_encoder(&mut self, enc: &'p crate::emit::Encoder) {
@@ -2675,6 +2714,7 @@ impl<'p> Interp<'p> {
                         enc,
                         safe,
                         &mut cache,
+                        self.tools.as_ref(),
                         callable,
                         self.window.map(crate::emit::Window::tokens),
                     )?
@@ -2684,6 +2724,7 @@ impl<'p> Interp<'p> {
                         enc,
                         safe,
                         &mut crate::emit::RunCache::new(false),
+                        self.tools.as_ref(),
                         callable,
                         self.window.map(crate::emit::Window::tokens),
                     )?

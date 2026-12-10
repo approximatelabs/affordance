@@ -24,8 +24,7 @@ export function useLoop(log, options) {
     const run = async () => {
       try {
         if (before) await before();
-        const out = await log.call();
-        await log.dispatch(out, options && options.dispatch);
+        const {out} = await log.step(undefined, undefined, options && options.dispatch);
         if (out.calls.length === 0 && !(idle && await idle(out))) {
           harness.stop(out.cut_off ? {reason: "cut_off", text: out.text} : {answer: out.text});
           return;

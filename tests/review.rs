@@ -261,3 +261,48 @@ fn gpt2_encodes_ascii_on_the_fast_path_as_the_official_tokenizer_does() {
     }
     assert!(checked > 20_050, "{checked}");
 }
+
+/// Decoding ids to text gives what the official tokenizer's decode gives (special tokens kept):
+/// every id alone, and random runs of ids (a character's bytes split across ids, added tokens,
+/// ids the tokenizer does not know) on byte-level models and on one with another decoder.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn decoding_ids_gives_the_official_tokenizers_text() {
+    for path in [
+        "ref/tokenizers/Qwen__Qwen3-8B.json",
+        "ref/tokenizers/zai-org__GLM-5.3.json",
+        "ref/tokenizers/deepseek-ai__DeepSeek-V4.1-Flash.json",
+        "ref/tokenizers/meta-llama__Llama-3.3-70B-Instruct.json",
+        "ref/tokenizers/openai__gpt-oss-20b.json",
+        "ref/tokenizers/Aleph-Alpha__Kolibri-1.json",
+        "assets/gpt2-tokenizer.json",
+    ] {
+        let path = root().join(path);
+        let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
+        let orig = tokenizers::Tokenizer::from_file(&path).unwrap();
+        let top = orig.get_vocab(true).values().copied().max().unwrap() + 1;
+        for id in 0..top + 3 {
+            assert_eq!(
+                enc.decode(&[id]).unwrap(),
+                orig.decode(&[id], false).unwrap(),
+                "{path:?} id {id}"
+            );
+        }
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..20_000 {
+            let n = (next() % 48) as usize + 1;
+            let ids: Vec<u32> = (0..n).map(|_| (next() % (top as u64 + 2)) as u32).collect();
+            assert_eq!(
+                enc.decode(&ids).unwrap(),
+                orig.decode(&ids, false).unwrap(),
+                "{path:?} {ids:?}"
+            );
+        }
+    }
+}

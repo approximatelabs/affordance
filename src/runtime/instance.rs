@@ -241,6 +241,10 @@ pub enum Command {
         model: Option<String>,
         /// The machine roles it may use.
         machines: Vec<String>,
+        /// Which mount of `key` this is, from this instance's journal (`reconcile`): the same on
+        /// replay, different for a later mount under the same key. A restore of the child checks
+        /// it, so a crash before a replaced child's files were retired restores the new one.
+        mount: u64,
     },
     /// The child `key`'s props changed.
     Props { key: String, props: J },
@@ -373,6 +377,8 @@ struct ModelCall {
     /// checks a page call's prompt against it.
     hash: String,
     hasher: sha2::Sha256,
+    /// The hasher's state at every `HASH_MARK` ids of the prompt (`hash_from`).
+    marks: Vec<(usize, sha2::Sha256)>,
     prompt: Arc<[u32]>,
     actions: ActionSet,
     syntax: Syntax,
@@ -572,6 +578,9 @@ pub struct Instance {
     last_full: Option<(Arc<[u32]>, Vec<u32>)>,
     /// A hasher over `last_full`'s ids: the next prompt's hash continues it when that prompt is an exact append.
     last_hasher: Option<sha2::Sha256>,
+    /// The hasher's states inside `last_full`'s prompt (`ModelCall::marks`): a prompt that
+    /// shares a prefix with it but rewrites what follows resumes from the last one in the prefix.
+    last_marks: Vec<(usize, sha2::Sha256)>,
     /// Effect outcomes applied so far (each one's `settled` number).
     /// Token length of the last page prompt sent to the model (`harness.prompt_tokens`).
     last_prompt: usize,
@@ -728,6 +737,7 @@ impl Instance {
             stopped: None,
             last_full: None,
             last_hasher: None,
+            last_marks: vec![],
             last_prompt: 0,
             metrics: Metrics::default(),
             render_stats: RenderStats::default(),
@@ -901,6 +911,7 @@ impl Instance {
 
     /// The first commands (the first turn, the first children).
     pub fn start(&mut self, view: &View, enc: &Encoder) -> Result<Vec<Command>, String> {
+        crate::interp::profile_owner(&self.cfg.id);
         let result = self.start_scoped(view, enc);
         self.keep_console_of_a_failure(&result);
         result
@@ -937,12 +948,12 @@ impl Instance {
     fn drain_jobs(&mut self, view: &View, enc: &Encoder) -> Result<Vec<Command>, String> {
         let mut out = vec![];
         loop {
+            // After a stop the jobs already queued still run (a page that calls `window.close()`
+            // finishes its task and microtasks): a loop's `await dispatch(...)` writes the
+            // result of the tool that stopped it. Nothing they ask for is issued (below).
             let Some(owner) = self.realm.borrow_mut().next_task() else {
                 break;
             };
-            if self.stopped.is_some() {
-                break;
-            }
             if owner == crate::microtasks::DOCUMENT {
                 crate::microtasks::Queue::native(&self.realm, owner)?;
                 continue;
@@ -1165,10 +1176,11 @@ impl Instance {
             }
         }
         let mut out = vec![];
+        let mut mounted = 0u64;
         for key in self.children.keys().filter(|k| !declared.contains_key(*k)) {
             out.push(Command::Unmount { key: key.clone() });
         }
-        for (key, d) in &declared {
+        for (key, d) in declared.iter_mut() {
             match self.children.get(key) {
                 Some(old)
                     if old["app"] == d["app"]
@@ -1176,6 +1188,7 @@ impl Instance {
                         && old["model"] == d["model"]
                         && old["machines"] == d["machines"] =>
                 {
+                    d["mount"] = old["mount"].clone();
                     if old["props"] != d["props"] {
                         out.push(Command::Props {
                             key: key.clone(),
@@ -1193,6 +1206,10 @@ impl Instance {
                         .flatten()
                         .filter_map(|m| m.as_str().map(str::to_owned))
                         .collect();
+                    // This input's number and the mount's place in it.
+                    mounted += 1;
+                    let mount = ((self.journaled as u64) << 16) | mounted;
+                    d["mount"] = json!(mount);
                     out.push(Command::Mount {
                         key: key.clone(),
                         app: d["app"].as_str().unwrap_or_default().into(),
@@ -1200,6 +1217,7 @@ impl Instance {
                         props: d["props"].clone(),
                         model: d["model"].as_str().map(str::to_owned),
                         machines,
+                        mount,
                     });
                 }
             }
@@ -1217,6 +1235,7 @@ impl Instance {
 
     fn handle_scoped(&mut self, view: &View, enc: &Encoder, input: Input) -> Result<Vec<Command>, String> {
         let _heap = self.heap.scope();
+        crate::interp::profile_owner(&self.cfg.id);
         // The cycles this input left are freed once, at its end.
         crate::interp::collect_at_input_end(|| {
             with_host_text(self.resolver.clone(), || {
@@ -2057,6 +2076,13 @@ impl Instance {
                 let handler = self.handlers.get_mut(&id).unwrap();
                 let i = handler.next_effect;
                 handler.next_effect += 1;
+                // A stopped instance issues nothing more: a request made after the stop (the
+                // loop's next model call) stays pending, as a closed page's would.
+                if self.stopped.is_some()
+                    && !matches!(effect.request, Request::Now | Request::Random | Request::Stop { .. })
+                {
+                    continue;
+                }
                 handler.effects.insert(i, effect.request.clone());
                 let signal = match &effect.request {
                     Request::Call { signal, .. } => *signal,
@@ -2420,6 +2446,24 @@ pub fn prompt_hash(ids: &[u32]) -> String {
     hex_digest(&h)
 }
 
+/// Ids between the hasher states a prompt's hash keeps (`hash_from`).
+const HASH_MARK: usize = 4096;
+
+/// Hash `ids[from..]` into `h` (which holds `ids[..from]`), keeping the state at each multiple
+/// of `HASH_MARK` ids it passes, after those in `marks` (positions before `from`).
+fn hash_from(h: &mut sha2::Sha256, ids: &[u32], from: usize, marks: &mut Vec<(usize, sha2::Sha256)>) {
+    let mut at = from;
+    while at < ids.len() {
+        let next = ((at / HASH_MARK) + 1) * HASH_MARK;
+        let end = next.min(ids.len());
+        sha_ids(h, &ids[at..end]);
+        at = end;
+        if at == next {
+            marks.push((at, h.clone()));
+        }
+    }
+}
+
 fn sha_ids(h: &mut sha2::Sha256, ids: &[u32]) {
     use sha2::Digest;
     for chunk in ids.chunks(4096) {
@@ -2443,3 +2487,28 @@ fn sent_tokens(ids: usize, spans: &[crate::emit::Span]) -> usize {
 
 #[cfg(test)]
 mod tests {}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    /// A prompt's hash is the same however it was reached: from nothing, or resumed from a state
+    /// kept inside a prefix it shares with the previous prompt (`hash_from`).
+    #[test]
+    fn a_resumed_prompt_hash_equals_the_whole_one() {
+        let old: Vec<u32> = (0..10_000).collect();
+        let mut marks = vec![];
+        let mut h = sha2::Sha256::default();
+        hash_from(&mut h, &old, 0, &mut marks);
+        assert_eq!(hex_digest(&h), prompt_hash(&old));
+        assert_eq!(marks.iter().map(|(at, _)| *at).collect::<Vec<_>>(), vec![4096, 8192]);
+        // The next prompt keeps the first 9,000 ids and rewrites the rest.
+        let new: Vec<u32> = (0..9_000).chain(50_000..53_000).collect();
+        let i = marks.iter().rposition(|(at, _)| *at <= 9_000).unwrap();
+        let (at, mut resumed) = marks[i].clone();
+        let mut kept = marks[..=i].to_vec();
+        hash_from(&mut resumed, &new, at, &mut kept);
+        assert_eq!(hex_digest(&resumed), prompt_hash(&new));
+        assert_eq!(kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), vec![4096, 8192]);
+    }
+}

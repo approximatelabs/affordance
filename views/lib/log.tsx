@@ -124,12 +124,13 @@ export function useLog(name) {
     else setLog(l => ({...l, records: commit(key, l.records, records)}));
   };
 
-  // Close `turn` with its records, then the ones held while it was open.
+  // Close `turn` with its records (after its reply, if `step` held it), then the ones held while
+  // it was open.
   const finish = (turn, records) => {
     const b = book();
     if (b.turn !== turn || b.phase === "closed") return;
-    setLog(l => ({...l, records: commit(key, l.records, [...records, ...b.held])}));
-    setBook({...b, phase: "closed", held: []});
+    setLog(l => ({...l, records: commit(key, l.records, [...(b.reply || []), ...records, ...b.held])}));
+    setBook({...b, phase: "closed", held: [], reply: undefined});
   };
   const owner = out => {
     if (!out || !out.__logTurn || out.__logTurn.key !== key) throw new Error("InvalidStateError: output does not belong to this log");
@@ -142,7 +143,9 @@ export function useLog(name) {
 
   // One resolved output owns each turn through dispatch/close. This local ticket
   // stays with the suspended call until the output resolves.
-  const call = async (view, opts) => {
+  // `hold`: the reply's records wait in the turn and are written with its results (`step`): the
+  // same records in the same order, without a render between the reply and its tools' results.
+  const open = async (view, opts, hold) => {
     const b = book();
     if (b.phase !== "closed") throw new Error("This log already has an open turn; dispatch or close it before calling again");
     const turn = b.turn + 1;
@@ -150,14 +153,19 @@ export function useLog(name) {
     try {
       const out = await model(view, opts);
       requireTurn(turn, "calling");
-      setLog(l => ({...l, records: commit(key, l.records, turnRecords(out))}));
-      setBook(x => ({...x, phase: "ready"}));
+      if (hold) setBook(x => ({...x, phase: "ready", reply: turnRecords(out)}));
+      else {
+        setLog(l => ({...l, records: commit(key, l.records, turnRecords(out))}));
+        setBook(x => ({...x, phase: "ready"}));
+      }
       return {...out, __logTurn: {key, turn}};
     } catch (e) {
       finish(turn, []);
       throw e;
     }
   };
+  // The reply is in the log at once (a frontend shows it while its tools run).
+  const call = (view, opts) => open(view, opts, false);
 
   // Run the output's calls and write their results. `order`: "sequential" (the default, as most
   // harnesses do: each call starts when the one before it has answered, so a call sees what the
@@ -167,9 +175,14 @@ export function useLog(name) {
   const run = async (out, options) => {
     const order = (options && options.order) || "sequential";
     const stopOnError = !!(options && options.stop_on_error);
-    if (order !== "sequential" && order !== "parallel") throw new TypeError(`dispatch order must be "sequential" or "parallel", not ${JSON.stringify(order)}`);
     const turn = owner(out);
     requireTurn(turn, "ready");
+    // A bad option runs nothing: the turn closes with its reply and `not run` results.
+    if (order !== "sequential" && order !== "parallel") {
+      const message = `dispatch order must be "sequential" or "parallel", not ${JSON.stringify(order)}`;
+      finish(turn, notRun(out, message));
+      throw new TypeError(message);
+    }
     setBook(x => ({...x, phase: "dispatching"}));
     try {
       let records;
@@ -209,9 +222,10 @@ export function useLog(name) {
     finish(turn, notRun(out, why || "not dispatched"));
   };
 
-  // One step: call, then dispatch (with `dispatchOptions`, as `dispatch` takes them).
+  // One step: call, then dispatch (with `dispatchOptions`, as `dispatch` takes them). The reply is
+  // written with its results, so nothing renders while the tools run.
   const step = async (view, opts, dispatchOptions) => {
-    const out = await call(view, opts);
+    const out = await open(view, opts, true);
     const results = await run(out, dispatchOptions);
     return {out, results};
   };

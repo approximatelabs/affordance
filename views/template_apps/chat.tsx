@@ -190,7 +190,8 @@ function heldReply(m) {
 
 // The prompt for `turns`, ending where the model writes next.
 export function chatPrompt(Format, turns, tools, options, stop, keep_replies = false) {
-  const given = publisherTurns(turns, keep_replies, (messages, generate) => written(Format, messages, tools, options, generate).text);
+  const given = publisherTurns(turns, keep_replies, (messages, generate) => written(Format, messages, tools, options, generate).text,
+    [Format, tools, JSON.stringify(options ?? null)]);
   return given.some(m => m.generated) ? keeping(Format, given, tools, options, stop) : emit(written(Format, given, tools, options, true));
 }
 
@@ -253,6 +254,9 @@ export function callProbe(Format, options, tools, stop, id_name) {
 // format reads content as a list of parts. `id_name`: the text before and after a tool's name in
 // a call id, for a format that writes ids and no names. `media`: the token the format writes
 // where an image, an audio clip or a video goes.
+// No tools, one value for every render (`publisherTurns` keeps its checks while it is the same).
+const NO_TOOLS = Object.freeze([]);
+
 export function ChatApp({ children, system = "Use the available tools to interact with the app.", format, text = true, stop = [],
                           syntax = null, in_think = false, alternate = false, system_role = true, tools = true, parts = false, id_name = null, media = null, media_metrics = null, special = {}, keep_replies = false, options = {} }) {
   const input = templateInput(children, system_role ? system : null, true, alternate);
@@ -263,8 +267,8 @@ export function ChatApp({ children, system = "Use the available tools to interac
     if (first >= 0) turns = turns.map((m, i) => i === first ? {...m, content: [system + "\n\n", m.content]} : m);
   }
   const all = {...special, ...options, content_parts: parts, media, media_metrics};
-  const prompt = text ? chatPrompt(Format, turns, tools ? input.tools : [], all, stop, keep_replies)
-    : <Format {...all} messages={turns} tools={tools ? input.tools : []} add_generation_prompt={true}/>;
+  const prompt = text ? chatPrompt(Format, turns, tools ? input.tools : NO_TOOLS, all, stop, keep_replies)
+    : <Format {...all} messages={turns} tools={tools ? input.tools : NO_TOOLS} add_generation_prompt={true}/>;
   const stops = stop.map(s => tok[s]?.id).filter(id => id !== undefined);
   // A format with no way to write a tool call: its reply is text.
   if (syntax !== "pattern") return [prompt, <span label="protocol" syntax={syntax ?? "text"} stop={stops} in_think={in_think}/>];

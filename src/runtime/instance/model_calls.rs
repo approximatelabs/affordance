@@ -124,13 +124,31 @@ impl Instance {
         if last_len > 0 {
             render["shared"] = json!(common);
         }
-        // The prompt's hash: over what is new when it is an exact append, else over all of it.
-        let (mut hasher, from) = match self.last_hasher.take() {
-            Some(h) if exact => (h, last_len),
-            _ => (sha2::Sha256::default(), 0),
+        // The prompt's hash: over what is new when it is an exact append; else from the last
+        // hasher state kept inside the prefix it shares with the previous prompt (a rewrite near
+        // the end: a past reply's thinking dropped); else over all of it.
+        let marks = std::mem::take(&mut self.last_marks);
+        let (mut hasher, from, mut marks) = match self.last_hasher.take() {
+            Some(h) if exact => (h, last_len, marks),
+            _ => match marks.iter().rposition(|(at, _)| *at <= common) {
+                Some(i) => {
+                    let (at, h) = marks[i].clone();
+                    (h, at, marks[..=i].to_vec())
+                }
+                None => (sha2::Sha256::default(), 0, vec![]),
+            },
         };
-        sha_ids(&mut hasher, &r.ids[from..]);
+        hash_from(&mut hasher, &r.ids, from, &mut marks);
         let hash = hex_digest(&hasher);
+        // Resumed or not, the hash is the whole prompt's (checked with render verification on).
+        static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *VERIFY.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some()) {
+            assert_eq!(
+                hash,
+                prompt_hash(&r.ids),
+                "a resumed prompt hash differs from the whole prompt's"
+            );
+        }
         let usage = json!({"prompt_tokens": r.ids.len(), "cached_tokens": common, "exact": exact});
         let ids: Arc<[u32]> = r.ids[..].into();
         // The call's own retry policy, if it states one, over its binding's.
@@ -171,6 +189,7 @@ impl Instance {
             no,
             hash,
             hasher,
+            marks,
             prompt: ids,
             actions,
             syntax,
@@ -219,11 +238,12 @@ impl Instance {
         sha_ids(&mut hasher, ids);
         self.last_full = Some((call.prompt.clone(), ids.to_vec()));
         self.last_hasher = Some(hasher);
+        self.last_marks = call.marks.clone();
         let body = match ids.last() {
             Some(last) if call.stop.contains(last) => &ids[..ids.len() - 1],
             _ => ids,
         };
-        let text = match enc.tok.decode(body, false) {
+        let text = match enc.decode(body) {
             Ok(t) => t,
             Err(e) => return Outcome::Error(e.to_string()),
         };
@@ -527,7 +547,7 @@ impl Instance {
                 Some(last) if stop.contains(last) => &ids[..ids.len() - 1],
                 _ => ids,
             };
-            let text = enc.tok.decode(body, false).map_err(|e| e.to_string())?;
+            let text = enc.decode(body)?;
             let reply = parse_reply_typed(
                 &text,
                 syntax,

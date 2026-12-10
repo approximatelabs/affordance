@@ -202,7 +202,8 @@ fn a_listener_runs_while_a_tool_waits() {
     // A message while the tool's call is out: its listener runs now (the hook moves), its push waits.
     rig.message("also: hurry");
     assert_eq!(rig.agent.state()["__ui"]["@heard"], 2);
-    assert_eq!(rig.kinds(), vec!["input", "screen", "model"]);
+    // The loop's step writes its reply with the tool's result (nothing renders between them).
+    assert_eq!(rig.kinds(), vec!["input"]);
     // The tool's result closes the fire; the push follows the action, and the model is called again.
     let clock = rig.clock + 10;
     let out = rig.feed(Input::Result {
@@ -212,6 +213,29 @@ fn a_listener_runs_while_a_tool_waits() {
     });
     assert_eq!(rig.kinds(), vec!["input", "screen", "model", "action", "input"]);
     assert_eq!(generates(&out).len(), 1);
+}
+
+/// A tool that stops the agent ends the loop with its turn in the log: the reply the model gave
+/// and the tool's result, as the model would see them on a next turn.
+#[test]
+#[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
+fn a_tool_that_stops_the_agent_leaves_its_turn_in_the_log() {
+    let body = r#"
+export default function Main() {
+  const log = useLog();
+  useLoop(log);
+  const app = <aff tool_name="answer" description="Answer and finish." args_schema={{type: "object", properties: {text: {type: "string"}}, required: ["text"]}}
+                   onAnswer={({ text }) => { harness.stop(text); return "done"; }}>{"[answer]\n"}</aff>;
+  return <GLM53App><TurnStrategy strategy="unrolled" log={[{kind: "input", content: "go"}, ...log.records]}>{app}</TurnStrategy></GLM53App>;
+}"#;
+    let (mut rig, out) = Rig::new(body, "stop_tool");
+    let g = generates(&out);
+    rig.reply(
+        g[0].0,
+        "Done.</think><tool_call>answer<arg_key>text</arg_key><arg_value>42</arg_value></tool_call>",
+    );
+    assert!(rig.agent.stopped().is_some());
+    assert_eq!(rig.kinds(), vec!["screen", "model", "action"]);
 }
 
 /// An output that is never dispatched runs none of its calls; the log closes the turn with

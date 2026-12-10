@@ -256,6 +256,8 @@ enum InputKind {
         model: Option<String>,
         machines: Vec<String>,
         restore: bool,
+        /// Which mount of its key this is (`Command::Mount::mount`).
+        mount: u64,
     },
     /// Stop an instance and its descendants (their journals stay).
     Unmount,
@@ -386,6 +388,8 @@ struct Shared {
     diagnostics: super::model::Diagnostics,
     /// Instances whose committed files recovery found short (`durable::Cut::damaged`).
     damaged: BTreeMap<String, String>,
+    /// Roots recovery found committed without a readable `instance.json` (`Cut::lost`).
+    lost: BTreeSet<String>,
     /// Instances no worker holds: unmounted ones as they were when they left, and lost ones
     /// (`lost`). The run's report includes them.
     retired: Mutex<BTreeMap<String, InstanceReport>>,
@@ -968,7 +972,14 @@ impl Runtime {
             started,
             clock: Clock::new(clock_base),
             diagnostics: super::model::Diagnostics::new(self.cfg.capture_dir.clone()),
-            damaged: cut.as_ref().map(|c| c.damaged.clone()).unwrap_or_default(),
+            damaged: cut
+                .as_ref()
+                .map(|c| c.damaged.clone().into_iter().chain(c.lost.clone()).collect())
+                .unwrap_or_default(),
+            lost: cut
+                .as_ref()
+                .map(|c| c.lost.keys().cloned().collect())
+                .unwrap_or_default(),
             retired: Default::default(),
             booting: Default::default(),
             durable: durable.clone(),
@@ -978,6 +989,15 @@ impl Runtime {
                     .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get())),
             ),
         });
+        // However the run ends (a start that fails after the barrier thread started too), what
+        // was written is committed and the barrier thread stops.
+        struct Committing(Arc<Durable>, bool);
+        impl Drop for Committing {
+            fn drop(&mut self) {
+                let _ = self.0.finish(self.1);
+            }
+        }
+        let mut committing = Committing(durable.clone(), false);
         if let (Some(dir), Some(cut)) = (&self.cfg.dir, cut) {
             durable.start(dir, cut, unsynced.clone(), Arc::downgrade(&shared), self.cfg.syncfs)?;
             // Instances whose start no commit named start anew: their old files go aside now, at
@@ -991,14 +1011,6 @@ impl Runtime {
                 }
             }
         }
-        // However the run ends, what was written is committed and the barrier thread stops.
-        struct Committing(Arc<Durable>, bool);
-        impl Drop for Committing {
-            fn drop(&mut self) {
-                let _ = self.0.finish(self.1);
-            }
-        }
-        let mut committing = Committing(durable.clone(), false);
         shared.booting.store(n_workers, Ordering::SeqCst);
         let mut handles = vec![];
         for (w, (rx, specs)) in rxs.into_iter().zip(per_worker).enumerate() {
@@ -1649,6 +1661,11 @@ fn save_checkpoint(shared: &Shared, slot: &mut Slot, view: &View, force: bool) {
     if slot.error.is_some() {
         return;
     }
+    // A recovery image only shortens a restore: one that would wait for a commit's sync (a whole
+    // file system's, on a slow disk) is saved after a later input instead, unless it must be now.
+    if !force && shared.durable.files_busy() {
+        return;
+    }
     if let Some(cache) = &mut slot.checkpoint {
         // An image is synced when written, and may refer to blobs no committed line refers to yet.
         match cache.save(&slot.agent, view, force, &|| shared.durable.sync_files()) {
@@ -1785,7 +1802,11 @@ fn start_instance(
         slots.insert(id, slot);
         Ok(())
     };
-    if let Some(why) = shared.damaged.get(&spec.id).filter(|_| restored) {
+    if let Some(why) = shared
+        .damaged
+        .get(&spec.id)
+        .filter(|_| restored || shared.lost.contains(&spec.id))
+    {
         return fail(slots, cfg, spec, app, why.clone());
     }
     if let Some((k, _)) = secrets.iter().find(|(_, v)| v.len() < MIN_SECRET) {
@@ -2046,6 +2067,7 @@ fn start_instance(
                     model: d["model"].as_str().map(str::to_owned),
                     machines,
                     restore: true,
+                    mount: d["mount"].as_u64().unwrap_or(0),
                 },
             ),
         );
@@ -2162,13 +2184,15 @@ fn worker(
         }
         let now = shared.clock_ms();
         if let Some(id) = timers.pop_due(now) {
-            feed(
+            // A timer's turn is measured as any input's: the worker's gauge and `long_input`.
+            take_turn(
                 &shared,
                 w,
                 &mut views,
                 &mut slots,
                 &id,
-                InputKind::Tick,
+                vec![InputKind::Tick],
+                Instant::now(),
                 &mut timers,
                 &mut local,
             );
@@ -2345,6 +2369,7 @@ fn feed(
             model,
             machines,
             restore,
+            mount,
         } => {
             let Some((parent, _)) = id.rsplit_once('/') else { return };
             let Some(p) = slots.get(parent) else { return };
@@ -2367,6 +2392,7 @@ fn feed(
             spec.model = model;
             spec.app = Some(base.display().to_string());
             spec.entry = Some(entry);
+            spec.mount = Some(mount);
             spec.rank = p.spec.rank;
             spec.max_turns = p.spec.max_turns;
             spec.max_prompt = p.spec.max_prompt;
@@ -2375,17 +2401,22 @@ fn feed(
             let env = p.agent.cfg.env.clone();
             // Restored if its start was committed (`Cut::registered`); a committed journal that is
             // missing is then damage, which fails its restore rather than starting it anew.
-            let restored = restore && shared.registered.contains(id) && shared.instance_dir(id).is_some();
+            let started = shared
+                .instance_dir(id)
+                .and_then(|d| std::fs::read(d.join("instance.json")).ok())
+                .and_then(|b| serde_json::from_slice::<J>(&b).ok());
+            // The files under this name are this mount's: a crash after the parent replaced the
+            // child (its input committed) and before the old one's files were retired leaves the
+            // old one's, which start anew (their files go aside) instead of being restored.
+            let same_mount = started
+                .as_ref()
+                .and_then(|v| v["mount"].as_u64())
+                .is_none_or(|m| m == mount);
+            let restored = restore && same_mount && shared.registered.contains(id) && shared.instance_dir(id).is_some();
             // A restored child replays from the props it started with; the parent's current props,
             // if different, are then one more input.
             let current = spec.props.clone();
-            if restored
-                && let Some(first) = shared
-                    .instance_dir(id)
-                    .and_then(|d| std::fs::read(d.join("instance.json")).ok())
-                    .and_then(|b| serde_json::from_slice::<J>(&b).ok())
-                    .map(|v| v["props"].clone())
-            {
+            if restored && let Some(first) = started.map(|v| v["props"].clone()) {
                 spec.props = first;
             }
             if let Err(e) = start_instance(shared, w, views, slots, spec, base, env, restored, timers, local) {
@@ -2904,6 +2935,7 @@ fn dispatch_now(
             props,
             model,
             machines,
+            mount,
         } => push_local(
             shared,
             local,
@@ -2916,6 +2948,7 @@ fn dispatch_now(
                     model,
                     machines,
                     restore: false,
+                    mount,
                 },
             ),
         ),
@@ -3280,7 +3313,8 @@ fn dispatch_now(
                         && let Some((_, len)) = shared.store.file_len(&id)
                         && len != was
                     {
-                        shared.durable.stored(&id, incarnation, &path, len, was == 0);
+                        let writer = shared.store.writer(&id);
+                        shared.durable.stored(&id, incarnation, &path, writer, len, was == 0);
                     }
                     reply(local, outcome.map_or_else(Outcome::Error, Outcome::Ok))
                 }

@@ -942,13 +942,18 @@ impl<'p> Interp<'p> {
                 _ => emit_child(&value, out)?,
             }
             // A template app offers its screen's actions however it wrote the screen: those its
-            // output does not carry follow it, zero-width (`turns::screen_actions`).
-            let mut carried = std::collections::HashSet::new();
-            crate::turns::handlers_in(&value, &mut carried);
-            let missing: Vec<_> = actions
-                .into_iter()
-                .filter(|s| carried.insert(s.meta["handler"].as_u64().unwrap_or(u64::MAX)))
-                .collect();
+            // output does not carry follow it, zero-width (`turns::screen_actions`). A component
+            // that offered none has nothing to look for in its output.
+            let missing: Vec<_> = if actions.is_empty() {
+                vec![]
+            } else {
+                let mut carried = std::collections::HashSet::new();
+                crate::turns::handlers_in(&value, &mut carried);
+                actions
+                    .into_iter()
+                    .filter(|s| carried.insert(s.meta["handler"].as_u64().unwrap_or(u64::MAX)))
+                    .collect()
+            };
             if !missing.is_empty() {
                 let marks = Value::Frag(Rc::new(vec![Item::Tokens(
                     Rc::from(Vec::<u32>::new()),

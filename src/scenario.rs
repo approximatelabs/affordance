@@ -166,7 +166,7 @@ impl<'a> Run<'a> {
     }
 
     fn prompt(&self, i: usize) -> String {
-        self.enc.tok.decode(&self.model[i].1, false).unwrap_or_default()
+        self.enc.decode(&self.model[i].1).unwrap_or_default()
     }
 
     /// The open model call a step means: the one open, or the oldest whose prompt has `where`.

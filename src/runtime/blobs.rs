@@ -53,11 +53,18 @@ impl Unsynced {
         }
     }
     /// Note a file written through `file`, kept open to be synced (and its directory).
+    /// The file and its directory are added together (under `pending`, then `open`, the order
+    /// every reader takes them in): a sync never takes the file without its directory entry.
     pub fn add_open(&self, path: &Path, file: std::fs::File, dir: Option<&Path>) {
+        let mut p = self.pending.lock().unwrap();
         self.open.lock().unwrap().push((path.to_path_buf(), file));
         if let Some(dir) = dir {
-            self.pending.lock().unwrap().1.insert(dir.to_path_buf());
+            p.1.insert(dir.to_path_buf());
         }
+    }
+    /// Whether a sync is running now (a commit's, which may be a whole file system's).
+    pub fn busy(&self) -> bool {
+        matches!(self.syncing.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
     /// Whether nothing waits to be synced.
     pub fn is_empty(&self) -> bool {
@@ -73,7 +80,7 @@ impl Unsynced {
     pub fn sync_now(&self) -> std::io::Result<()> {
         self.sync_with(|files, dirs, open| {
             sync_open(open)?;
-            sync_all_paths(files).and_then(|()| sync_all_paths(dirs))
+            sync_all_paths(files).and_then(|()| sync_all_dirs(dirs))
         })
     }
     /// Sync everything added before this call with `sync` (given the files and the directories).
@@ -92,8 +99,10 @@ impl Unsynced {
         if let Some(error) = &*syncing {
             return Err(std::io::Error::other(error.clone()));
         }
-        let (files, dirs) = std::mem::take(&mut *self.pending.lock().unwrap());
-        let open = std::mem::take(&mut *self.open.lock().unwrap());
+        let ((files, dirs), open) = {
+            let mut p = self.pending.lock().unwrap();
+            (std::mem::take(&mut *p), std::mem::take(&mut *self.open.lock().unwrap()))
+        };
         let synced = sync(&files, &dirs, &open);
         if let Err(error) = &synced {
             *syncing = Some(error.to_string());
@@ -112,6 +121,13 @@ pub(crate) fn sync_open(open: &[(PathBuf, std::fs::File)]) -> std::io::Result<()
         file.sync_data()
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
     })
+}
+
+/// Sync directories whose entries changed. One that is gone (an instance whose start failed,
+/// its directory since retired) has no entries left to make durable: it is skipped.
+pub(crate) fn sync_all_dirs(dirs: &BTreeSet<PathBuf>) -> std::io::Result<()> {
+    let present: BTreeSet<PathBuf> = dirs.iter().filter(|d| d.exists()).cloned().collect();
+    sync_all_paths(&present)
 }
 
 /// Sync files on up to 32 threads (their syncs share the file system's commits).
@@ -207,6 +223,34 @@ impl Blobs {
     /// A blob file is in place: it and the directory entry naming it are synced (now, or by the
     /// commit). The directory is synced even for a file that was already there: another worker
     /// may have just renamed it in and not yet queued its entry.
+    /// Publish the written file `tmp` (holding `bytes`) as the blob at `path`, synced (by the
+    /// next commit, when syncs are deferred) through `writer`, the descriptor that wrote it. A
+    /// link, not a rename: two puts of the same new text may both find no blob, and the second
+    /// must not replace a file the first already had synced with one that is not; it syncs the
+    /// one that is there. A file there that does not hold `bytes` (a crash left the name without
+    /// its content) is replaced.
+    fn publish(&self, tmp: &Path, path: &Path, writer: std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        match std::fs::hard_link(tmp, path) {
+            Ok(()) => std::fs::remove_file(tmp)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && self.holds(path, bytes) => {
+                std::fs::remove_file(tmp)?;
+                return self.placed(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::rename(tmp, path)?,
+            Err(e) => return Err(e),
+        }
+        match &self.unsynced {
+            Some(u) => {
+                u.add_open(path, writer, Some(self.dir.as_path()));
+                Ok(())
+            }
+            None => {
+                writer.sync_all()?;
+                sync_path(&self.dir)
+            }
+        }
+    }
+
     fn placed(&self, path: &Path) -> std::io::Result<()> {
         match &self.unsynced {
             Some(u) => {
@@ -276,8 +320,8 @@ impl Blobs {
             let _ = std::fs::remove_file(tmp);
             self.placed(&path).map_err(err)?;
         } else {
-            std::fs::rename(tmp, &path).map_err(err)?;
-            self.placed(&path).map_err(err)?;
+            let writer = file.try_clone().map_err(err)?;
+            self.publish(tmp, &path, writer, bytes).map_err(err)?;
         }
         self.known.lock().unwrap().insert(hash.clone());
         Ok(Some(format!("{PREFIX}{hash}:{len}:{chars}")))
@@ -299,13 +343,12 @@ impl Blobs {
                 let write = || -> std::io::Result<()> {
                     let mut f = std::fs::File::create(&tmp)?;
                     f.write_all(text.as_bytes())?;
-                    std::fs::rename(&tmp, &path)
+                    self.publish(&tmp, &path, f, text.as_bytes())
                 };
                 write().map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
                     err(e)
                 })?;
-                self.placed(&path).map_err(err)?;
             }
             self.known.lock().unwrap().insert(hash.clone());
         }

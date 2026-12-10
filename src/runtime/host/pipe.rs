@@ -128,7 +128,7 @@ impl Pipe {
     fn decode(&mut self, ids: &[u32]) -> Option<String> {
         let enc = self.enc.as_ref()?;
         self.pending.extend_from_slice(ids);
-        let text = enc.tok.decode(&self.pending, false).ok()?;
+        let text = enc.decode(&self.pending).ok()?;
         if text.ends_with('\u{FFFD}') && self.pending.len() < 16 {
             return None;
         }
