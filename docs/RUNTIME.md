@@ -327,7 +327,8 @@ to run it.
   system at once (`syncfs`) instead of each file, on Linux 5.17 and later with ext4, btrfs or
   f2fs (ext2 and ext3 too), where that both writes everything out and reports any write error on
   the file system since the run started (and one no program had collected before it).
-  With 10,000 instances on a disk whose flushes take 35 ms, that made a run three times faster.
+  With 10,000 instances on a disk whose flushes take 35 ms, a run takes 160 s this way and 490 s
+  with a sync for each file.
   It also writes out everything else waiting on that file system, and a write error there from
   another program fails the run: on a disk shared with other busy programs, `syncfs: false` in
   the deployment syncs each file instead. A model-free round trip between two instances costs a fraction of a millisecond instead
