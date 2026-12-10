@@ -149,8 +149,18 @@ thread_local! {
     static PROFILE: std::cell::RefCell<Option<HashMap<String, FunctionProfile>>> = const { std::cell::RefCell::new(None) };
     /// While profiling: the time each open call has spent in the calls it made.
     static PROFILE_CHILDREN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// While profiling: each component's last props, by its place in the document.
-    static PROFILE_PROPS: std::cell::RefCell<HashMap<(String, String), Value>> = std::cell::RefCell::new(HashMap::new());
+    /// While profiling: each component's last props, by the instance rendering it and its place
+    /// in that instance's document (a worker interleaves many instances' renders).
+    static PROFILE_PROPS: std::cell::RefCell<HashMap<(Rc<str>, String, String), Value>> = std::cell::RefCell::new(HashMap::new());
+    /// The instance whose input this thread is running (`profile_owner`).
+    static PROFILE_OWNER: std::cell::RefCell<Rc<str>> = std::cell::RefCell::new(Rc::from(""));
+}
+
+/// Name the instance whose input runs on this thread now, for the profile's same-props count.
+pub(crate) fn profile_owner(id: &str) {
+    if profiling() {
+        PROFILE_OWNER.with(|o| *o.borrow_mut() = Rc::from(id));
+    }
 }
 
 /// Start profiling named TSX functions on this thread.
@@ -178,7 +188,7 @@ fn profiling() -> bool {
 fn profile_props(name: &str, place: String, props: &Value) {
     let same = PROFILE_PROPS.with(|c| {
         let mut c = c.borrow_mut();
-        let key = (name.to_string(), place);
+        let key = (PROFILE_OWNER.with(|o| o.borrow().clone()), name.to_string(), place);
         let same = match (c.get(&key), props) {
             (Some(Value::Map(old)), Value::Map(new)) => {
                 let (old, new) = (old.read(), new.read());

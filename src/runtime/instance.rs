@@ -911,6 +911,7 @@ impl Instance {
 
     /// The first commands (the first turn, the first children).
     pub fn start(&mut self, view: &View, enc: &Encoder) -> Result<Vec<Command>, String> {
+        crate::interp::profile_owner(&self.cfg.id);
         let result = self.start_scoped(view, enc);
         self.keep_console_of_a_failure(&result);
         result
@@ -1234,6 +1235,7 @@ impl Instance {
 
     fn handle_scoped(&mut self, view: &View, enc: &Encoder, input: Input) -> Result<Vec<Command>, String> {
         let _heap = self.heap.scope();
+        crate::interp::profile_owner(&self.cfg.id);
         // The cycles this input left are freed once, at its end.
         crate::interp::collect_at_input_end(|| {
             with_host_text(self.resolver.clone(), || {
