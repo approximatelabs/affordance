@@ -54,12 +54,12 @@ answers() { # answers LABEL --set...
   local label=$1; shift
   for _ in 1 2; do
     agent a "$@"
-    if grep -q '"answer"' "$WORK/a.out" && grep -q '"t":"tool"\|"t":"exec"\|"t":"call"' "$WORK/a/.affordance/first/trace.jsonl"; then
+    if grep -q '"answer"' "$WORK/a.out" && grep -q '"t":"tool"\|"t":"exec"\|"t":"call"' "$WORK"/a/.affordance/instances/*/trace.jsonl; then
       ok "the first agent runs a command and answers: $label"; return
     fi
   done
   bad "the first agent runs a command and answers: $label"; tail -5 "$WORK/a.err"; grep -A3 '"stopped"' "$WORK/a.out" | head -5
-  grep -o '"problems":\[[^]]*\]' "$WORK/a/.affordance/first/trace.jsonl" 2>/dev/null | sort | uniq -c
+  grep -o '"problems":\[[^]]*\]' "$WORK"/a/.affordance/instances/*/trace.jsonl 2>/dev/null | sort | uniq -c
 }
 
 V=http://127.0.0.1:8181; S=http://127.0.0.1:8182
@@ -72,7 +72,7 @@ answers "SGLang, chat completions"          --set model.url=$S/v1
 answers "SGLang, token ids (generate)"      --set model.kind=sglang --set model.url=$S --set model.model=null --set model.template=qwen3 --set model.tokenizer=$TOK
 
 # "If the server does not parse tool calls, the run says so."
-agent n --set model.url=http://127.0.0.1:8183/v1 --set 'agents[0].max_turns=2'
+agent n --set model.url=http://127.0.0.1:8183/v1 --set 'instances[0].max_turns=2'
 if grep -q "wrote a tool call as text" "$WORK/n.err"; then ok "a server without its tool-call parser is reported"; else bad "a server without its tool-call parser is reported"; tail -3 "$WORK/n.err"; fi
 
 # "If no server is running, the run says so and stops when its retry time has passed."
