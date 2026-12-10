@@ -160,16 +160,17 @@ fn malformed_success_is_an_error_and_http_status_sets_retryability() {
         peer.join().unwrap();
     }
 }
-/// A 200 whose body is not JSON is the exchange failing, so the call may be tried again: only
-/// keep-alive newlines before the connection closed (a gateway whose upstream dropped) is a cut
-/// exchange, and a complete body that is not JSON (a proxy's error page) is a server failure.
+/// A 200 of only keep-alive newlines before the connection closed (a gateway whose upstream
+/// dropped) is a cut exchange and is tried again. A 200 whose body is some other text (an HTML
+/// page from a wrong base URL) breaks the protocol: it is refused, tried again only as often as
+/// the policy's `refused` count allows (none by default), so a wrong URL fails at once.
 #[test]
-fn a_success_whose_body_is_not_json_is_tried_again() {
+fn a_success_whose_body_is_not_json_is_tried_again_only_when_it_is_empty() {
     use affordance::runtime::model::FailureKind;
     let fixture = Fixture::new();
-    for (body, kind) in [
-        ("\n\n\n", FailureKind::Interrupted),
-        ("<html>bad gateway</html>", FailureKind::Server),
+    for (body, kind, may_pass) in [
+        ("\n\n\n", FailureKind::Interrupted, true),
+        ("<html>bad gateway</html>", FailureKind::Refused, false),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -180,7 +181,7 @@ fn a_success_whose_body_is_not_json_is_tried_again() {
         });
         let error = fixture.chat(&url).generate(&fixture.request()).unwrap_err();
         assert_eq!(error.kind, kind, "{body:?}: {error}");
-        assert!(error.kind.may_pass(), "{body:?}: {error}");
+        assert_eq!(error.kind.may_pass(), may_pass, "{body:?}: {error}");
         peer.join().unwrap();
     }
 }

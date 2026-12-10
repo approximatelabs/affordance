@@ -108,7 +108,7 @@ struct Conversation<M> {
     /// The tool list of its last request, with the value the view was given for it: the same
     /// list is given as the same value, since a view's kept turns depend on the tools they were
     /// rendered with.
-    tools: Option<(J, Value)>,
+    tools: Option<(String, Value)>,
 }
 
 struct Worker<M> {
@@ -156,13 +156,15 @@ impl<M: PartialEq> Worker<M> {
         let mut state: Map = (*state_from_json(rest, &self.special)).clone();
         state.insert(Rc::from("messages"), Value::list(values));
         if !rest["tools"].is_null() {
+            // The same table byte for byte, key order included (JSON maps compare without it).
+            let text = rest["tools"].to_string();
             match &conversation.tools {
-                Some((kept, value)) if *kept == rest["tools"] => {
+                Some((kept, value)) if *kept == text => {
                     state.insert(Rc::from("tools"), value.clone());
                 }
                 _ => {
                     if let Some(value) = state.get("tools") {
-                        conversation.tools = Some((rest["tools"].clone(), value.clone()));
+                        conversation.tools = Some((text, value.clone()));
                     }
                 }
             }

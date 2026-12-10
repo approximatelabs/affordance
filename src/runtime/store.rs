@@ -39,6 +39,9 @@ struct Space {
     /// The key each request wrote: a request made again (a restore issues a put whose result
     /// was not committed) is answered with it, not given a second key.
     requests: std::collections::HashMap<String, String>,
+    /// The descriptor the last deferred put wrote through: the commit syncs the file through it
+    /// (`writer`), so a write error the kernel reports once reaches the commit.
+    writer: Option<std::fs::File>,
 }
 
 /// Blob texts are kept as given: a large one arrives as a blob reference (`blobs.rs`) and stays
@@ -79,6 +82,12 @@ impl Store {
         self
     }
     /// The store file of `agent`, and its length (0 when absent).
+    /// A descriptor that wrote `agent`'s store file in a deferred put, for the commit's sync.
+    pub fn writer(&self, agent: &str) -> Option<std::fs::File> {
+        let space = self.spaces.lock().unwrap().get(agent).cloned()?;
+        let space = space.lock().unwrap();
+        space.writer.as_ref().and_then(|f| f.try_clone().ok())
+    }
     pub fn file_len(&self, agent: &str) -> Option<(PathBuf, u64)> {
         self.file(agent).map(|path| {
             let len = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -237,6 +246,9 @@ impl Store {
                             }
                             error
                         })?;
+                        if deferred {
+                            space.writer = Some(f);
+                        }
                         At::Line(offset, line.len() - 1)
                     }
                     None => At::Heap(text),

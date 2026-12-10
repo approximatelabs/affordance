@@ -578,11 +578,7 @@ fn content_items(v: Option<&Value>) -> Option<Vec<Item>> {
 
 /// Hosted content from already-laid-out tokens; also used to save the screen verbatim.
 pub(crate) fn token_content(ids: &[u32], spans: &[Span], enc: &crate::emit::Encoder) -> Result<Value, String> {
-    let dec = |a: usize, b: usize| {
-        enc.tok
-            .decode(ids.get(a..b).ok_or("an <img> span lies outside its turn")?, false)
-            .map_err(|e| e.to_string())
-    };
+    let dec = |a: usize, b: usize| enc.decode(ids.get(a..b).ok_or("an <img> span lies outside its turn")?);
     let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
     if imgs.is_empty() {
         Ok(Value::string(dec(0, ids.len())?))
@@ -761,7 +757,7 @@ pub(crate) fn flatten(
 /// from its text: a box (a limit, a size, a drop), something hidden, a picture, a turn plan.
 fn written_text(items: &[crate::emit::Item], enc: &crate::emit::Encoder) -> Result<Option<String>, String> {
     use crate::emit::{Item, SpanKind};
-    let decode = |ids: &[u32]| enc.tok.decode(ids, false).map_err(|e| e.to_string());
+    let decode = |ids: &[u32]| enc.decode(ids);
     let mut out = String::new();
     for item in items {
         match item {

@@ -335,6 +335,7 @@ impl View {
         // same values for the messages it has passed before, pays for what is new.
         if cache.enabled {
             it.bind_memo(cache.memo.clone());
+            it.bind_tools(cache.tools.clone());
         }
         it.set_const("tok", self.tok_ns.clone());
         if let Some(harness) = &self.model {
@@ -686,6 +687,7 @@ impl View {
         it.bind_projection_cache(&self.projection_cache, cache.enabled);
         if cache.enabled {
             it.bind_memo(cache.memo.clone());
+            it.bind_tools(cache.tools.clone());
         }
         it.set_const("tok", self.tok_ns.clone());
         if let Ok(Value::Str(owner)) = interp::get_attr(&harness, "owner") {

@@ -943,12 +943,12 @@ impl Instance {
     fn drain_jobs(&mut self, view: &View, enc: &Encoder) -> Result<Vec<Command>, String> {
         let mut out = vec![];
         loop {
+            // After a stop the jobs already queued still run (a page that calls `window.close()`
+            // finishes its task and microtasks): a loop's `await dispatch(...)` writes the
+            // result of the tool that stopped it. Nothing they ask for is issued (below).
             let Some(owner) = self.realm.borrow_mut().next_task() else {
                 break;
             };
-            if self.stopped.is_some() {
-                break;
-            }
             if owner == crate::microtasks::DOCUMENT {
                 crate::microtasks::Queue::native(&self.realm, owner)?;
                 continue;
@@ -2063,6 +2063,13 @@ impl Instance {
                 let handler = self.handlers.get_mut(&id).unwrap();
                 let i = handler.next_effect;
                 handler.next_effect += 1;
+                // A stopped instance issues nothing more: a request made after the stop (the
+                // loop's next model call) stays pending, as a closed page's would.
+                if self.stopped.is_some()
+                    && !matches!(effect.request, Request::Now | Request::Random | Request::Stop { .. })
+                {
+                    continue;
+                }
                 handler.effects.insert(i, effect.request.clone());
                 let signal = match &effect.request {
                     Request::Call { signal, .. } => *signal,

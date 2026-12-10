@@ -978,6 +978,15 @@ impl Runtime {
                     .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get())),
             ),
         });
+        // However the run ends (a start that fails after the barrier thread started too), what
+        // was written is committed and the barrier thread stops.
+        struct Committing(Arc<Durable>, bool);
+        impl Drop for Committing {
+            fn drop(&mut self) {
+                let _ = self.0.finish(self.1);
+            }
+        }
+        let mut committing = Committing(durable.clone(), false);
         if let (Some(dir), Some(cut)) = (&self.cfg.dir, cut) {
             durable.start(dir, cut, unsynced.clone(), Arc::downgrade(&shared), self.cfg.syncfs)?;
             // Instances whose start no commit named start anew: their old files go aside now, at
@@ -991,14 +1000,6 @@ impl Runtime {
                 }
             }
         }
-        // However the run ends, what was written is committed and the barrier thread stops.
-        struct Committing(Arc<Durable>, bool);
-        impl Drop for Committing {
-            fn drop(&mut self) {
-                let _ = self.0.finish(self.1);
-            }
-        }
-        let mut committing = Committing(durable.clone(), false);
         shared.booting.store(n_workers, Ordering::SeqCst);
         let mut handles = vec![];
         for (w, (rx, specs)) in rxs.into_iter().zip(per_worker).enumerate() {
@@ -2162,13 +2163,15 @@ fn worker(
         }
         let now = shared.clock_ms();
         if let Some(id) = timers.pop_due(now) {
-            feed(
+            // A timer's turn is measured as any input's: the worker's gauge and `long_input`.
+            take_turn(
                 &shared,
                 w,
                 &mut views,
                 &mut slots,
                 &id,
-                InputKind::Tick,
+                vec![InputKind::Tick],
+                Instant::now(),
                 &mut timers,
                 &mut local,
             );
@@ -3280,7 +3283,8 @@ fn dispatch_now(
                         && let Some((_, len)) = shared.store.file_len(&id)
                         && len != was
                     {
-                        shared.durable.stored(&id, incarnation, &path, len, was == 0);
+                        let writer = shared.store.writer(&id);
+                        shared.durable.stored(&id, incarnation, &path, writer, len, was == 0);
                     }
                     reply(local, outcome.map_or_else(Outcome::Error, Outcome::Ok))
                 }

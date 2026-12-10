@@ -175,9 +175,14 @@ export function useLog(name) {
   const run = async (out, options) => {
     const order = (options && options.order) || "sequential";
     const stopOnError = !!(options && options.stop_on_error);
-    if (order !== "sequential" && order !== "parallel") throw new TypeError(`dispatch order must be "sequential" or "parallel", not ${JSON.stringify(order)}`);
     const turn = owner(out);
     requireTurn(turn, "ready");
+    // A bad option runs nothing: the turn closes with its reply and `not run` results.
+    if (order !== "sequential" && order !== "parallel") {
+      const message = `dispatch order must be "sequential" or "parallel", not ${JSON.stringify(order)}`;
+      finish(turn, notRun(out, message));
+      throw new TypeError(message);
+    }
     setBook(x => ({...x, phase: "dispatching"}));
     try {
       let records;

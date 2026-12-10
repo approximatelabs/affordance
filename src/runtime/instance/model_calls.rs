@@ -234,7 +234,7 @@ impl Instance {
             Some(last) if call.stop.contains(last) => &ids[..ids.len() - 1],
             _ => ids,
         };
-        let text = match enc.tok.decode(body, false) {
+        let text = match enc.decode(body) {
             Ok(t) => t,
             Err(e) => return Outcome::Error(e.to_string()),
         };
@@ -538,7 +538,7 @@ impl Instance {
                 Some(last) if stop.contains(last) => &ids[..ids.len() - 1],
                 _ => ids,
             };
-            let text = enc.tok.decode(body, false).map_err(|e| e.to_string())?;
+            let text = enc.decode(body)?;
             let reply = parse_reply_typed(
                 &text,
                 syntax,

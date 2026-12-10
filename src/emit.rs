@@ -225,9 +225,95 @@ pub struct Encoder {
     /// Pipeline-free exact encoder for recognized byte-level BPE models. `None` for
     /// everything else, which then uses `tok`/`encode_run`.
     pub direct: Option<Direct>,
+    /// Each id's bytes, for a tokenizer whose decoder is byte-level alone (`decode`): built on
+    /// the first decode. `None` inside: another decoder, which `tok` runs.
+    decode_table: std::sync::OnceLock<Option<DecodeTable>>,
+}
+
+/// Every id's bytes as the byte-level decoder writes them, back to back (`ends[id]` is where an
+/// id's bytes end). An id the tokenizer does not know has none: its decode drops it.
+struct DecodeTable {
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl DecodeTable {
+    /// The table for `tok`, when its decoder is `ByteLevel` alone: its decode is then, token by
+    /// token, the bytes each character of the token's string stands for (or the string's own
+    /// bytes when one does not stand for a byte), joined and read as UTF-8 with replacement.
+    fn of(tok: &FastTokenizer) -> Option<DecodeTable> {
+        if !matches!(tok.get_decoder(), Some(tokenizers::DecoderWrapper::ByteLevel(_))) {
+            return None;
+        }
+        let chars = byte_level_chars();
+        let top = tok
+            .get_vocab(true)
+            .values()
+            .copied()
+            .max()
+            .map_or(0, |m| m as usize + 1);
+        let mut bytes = Vec::new();
+        let mut ends = Vec::with_capacity(top);
+        for id in 0..top as u32 {
+            if let Some(t) = tok.id_to_token(id) {
+                match t.chars().map(|c| chars.get(&c).copied()).collect::<Option<Vec<u8>>>() {
+                    Some(b) => bytes.extend_from_slice(&b),
+                    None => bytes.extend_from_slice(t.as_bytes()),
+                }
+            }
+            ends.push(u32::try_from(bytes.len()).ok()?);
+        }
+        Some(DecodeTable { bytes, ends })
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        let mut out = Vec::with_capacity(ids.len() * 4);
+        for &id in ids {
+            let id = id as usize;
+            if id < self.ends.len() {
+                let start = if id == 0 { 0 } else { self.ends[id - 1] as usize };
+                out.extend_from_slice(&self.bytes[start..self.ends[id] as usize]);
+            }
+        }
+        match String::from_utf8(out) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }
+    }
+}
+
+/// The byte-level alphabet: the character each byte is written as (GPT-2's `bytes_to_unicode`),
+/// read back to its byte.
+fn byte_level_chars() -> HashMap<char, u8> {
+    let mut printable: Vec<u32> = (b'!' as u32..=b'~' as u32)
+        .chain(0xA1..=0xAC)
+        .chain(0xAE..=0xFF)
+        .collect();
+    let mut chars: Vec<u32> = printable.clone();
+    let mut n = 0;
+    for b in 0..256u32 {
+        if !printable.contains(&b) {
+            printable.push(b);
+            chars.push(256 + n);
+            n += 1;
+        }
+    }
+    printable
+        .into_iter()
+        .zip(chars)
+        .map(|(b, c)| (char::from_u32(c).unwrap(), b as u8))
+        .collect()
 }
 
 impl Encoder {
+    /// The text `ids` stand for, as `tok.decode(ids, false)` writes it (special tokens kept).
+    pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
+        match self.decode_table.get_or_init(|| DecodeTable::of(&self.tok)) {
+            Some(t) => Ok(t.decode(ids)),
+            None => self.tok.decode(ids, false).map_err(|e| e.to_string()),
+        }
+    }
+
     /// Load a `tokenizer.json`.
     pub fn from_file(path: &str) -> Result<Encoder, String> {
         let mut tok = FastTokenizer::from_file(path).map_err(|e| format!("{}: {}", path, e))?;
@@ -316,6 +402,7 @@ impl Encoder {
             identity,
             special_ac,
             direct,
+            decode_table: std::sync::OnceLock::new(),
         };
         // Detect whether a run's position (first in prompt or not) changes its encoding.
         if let Some((p, pid)) = prefix_cand {
@@ -534,6 +621,10 @@ pub struct RunCache {
     maps: [[HashMap<Box<str>, Rc<[u32]>, ahash::RandomState>; 2]; 2],
     /// The previous generation: an entry found here moves to `maps`.
     old: [[HashMap<Box<str>, Rc<[u32]>, ahash::RandomState>; 2]; 2],
+    /// The bytes of the runs in `maps` (text and ids): past `RUN_CACHE_BYTES` a new generation
+    /// starts, so a cache that is not rotated per layout (a view's, shared by a worker's agents
+    /// for `textContent` and `messagesJson`) keeps the runs in use and drops the rest.
+    bytes: usize,
     /// Runs found in the cache.
     pub hits: usize,
     /// Runs that had to be encoded.
@@ -542,10 +633,11 @@ pub struct RunCache {
     pub enabled: bool,
     /// `memoScan`'s kept scans (an agent's renders only: when `enabled`).
     pub memo: Rc<std::cell::RefCell<crate::memo::MemoStore>>,
-    /// The last tool table a projection made (`asChatTools`), as JSON and as the frozen value
-    /// handed to the app: the same table is the same value every render, so a template's scans
-    /// that depend on it reuse their work without comparing it.
-    pub(crate) tools: Option<(serde_json::Value, crate::value::Value)>,
+    /// The last tool table this agent's projections made (`asChatTools`), as its JSON text (key
+    /// order included) and as the frozen value handed to the app: the same table is the same
+    /// value every render, so a template's scans that depend on it reuse their work without
+    /// comparing it. Each agent keeps its own: the value's identity follows only its own renders.
+    pub tools: crate::adapter::KeptTools,
     /// Overflow markers (`more`, filled in) as encoded, by text and safe-text mode: a clipped
     /// box's marker is the same text every render.
     markers: HashMap<(Box<str>, bool), Rc<[u32]>, ahash::RandomState>,
@@ -571,8 +663,12 @@ impl RunCache {
     /// Advanced per layout, so an evaluation that is not laid out keeps the runs alive.
     pub fn next_run_generation(&mut self) {
         self.old = std::mem::take(&mut self.maps);
+        self.bytes = 0;
     }
 }
+
+/// The most a run cache's current generation holds (`RunCache::bytes`).
+const RUN_CACHE_BYTES: usize = 64 << 20;
 
 /// Output sink. `Capture` records items (component children); `Live` produces ids.
 pub(crate) trait Out {
@@ -786,6 +882,7 @@ impl<'e> Live<'e> {
             let (s, f) = (self.safe as usize, first as usize);
             // A run from the last generation moves over with its key (no reallocation).
             if let Some((k, v)) = self.cache.old[s][f].remove_entry(self.run.as_str()) {
+                self.cache.bytes += k.len() + 4 * v.len();
                 self.cache.maps[s][f].insert(k, v);
             }
             let map = &mut self.cache.maps[s][f];
@@ -797,10 +894,11 @@ impl<'e> Live<'e> {
                 let ids = enc_one(self.enc, &self.run, first, self.safe, self.piecewise);
                 let v: Rc<[u32]> = ids.into();
                 self.ids.extend_from_slice(&v);
-                if map.len() > 200_000 {
-                    map.clear();
+                self.cache.bytes += self.run.len() + 4 * v.len();
+                if self.cache.bytes > RUN_CACHE_BYTES {
+                    self.cache.next_run_generation();
                 }
-                map.insert(Box::from(self.run.as_str()), v);
+                self.cache.maps[s][f].insert(Box::from(self.run.as_str()), v);
             }
         } else {
             let v = enc_one(self.enc, &self.run, first, self.safe, self.piecewise);

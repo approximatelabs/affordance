@@ -55,10 +55,37 @@
   still writes the reply at once. A fleet of 2,000 agents on DeepSeek V4.1 renders 1.1 times per
   turn instead of 2.1 (4.8 to 3.5 CPU ms per turn at 20k tokens). The fast tokenizer also skips
   its CJK-only split on ASCII text, and each thread uses its own copy of its regexes.
-- A hosted chat reply with status 200 whose body is not JSON is tried again: a body of only
-  whitespace (a gateway's keep-alive newlines, then its upstream dropped) is an interrupted
-  exchange, and any other a server failure. Both were refused, so the call failed at once. A
-  native server's whitespace-only body is an interrupted exchange too.
+- A model reply with status 200 whose body is only whitespace (a gateway's keep-alive newlines,
+  then its upstream dropped) is an interrupted exchange and is tried again; it was refused, so
+  the call failed at once. Any other body that is not JSON, such as an HTML page from a wrong base
+  URL, is still refused, on hosted and native servers alike.
+- Decoding token ids to text uses a table of each token's bytes for tokenizers whose decoder is
+  byte-level (DeepSeek, Qwen, GLM, Llama 3, GPT-2), with the same text as the tokenizer library.
+  The template check that keeps past replies as generated decodes the conversation on every
+  reply: a turn of one agent on DeepSeek V4.1 went from 21.7 to 3.8 ms at 20k tokens, and a fleet
+  of 600 agents whose prompts extend the last went from 16.2 to 5.7 CPU ms per turn.
+- A tool that stops the agent (`harness.stop`) no longer loses its turn from the log: the jobs
+  already queued when the agent stops still run, as a page's script finishes after
+  `window.close()`, so the loop writes the reply and the tool's result. Nothing they ask for is
+  sent. `log.step` with a bad `order` writes the reply and `not run` results before it throws.
+- Each agent keeps its own tool table between renders, compared by its exact JSON text: a schema
+  whose keys changed only in order is printed in its new order, and agents with different tools
+  on one worker no longer make each other's templates redo their whole history.
+- A template's check of past replies is done again when its tools or options change (thinking
+  mode, reasoning effort): it kept the answer for the old ones.
+- The run cache that `textContent` and `messagesJson` share on a worker keeps at most 64 MiB of
+  runs in use, dropping the rest; it grew with every conversation the worker had rendered.
+- A panic in one agent's input no longer turns off cycle collection on its worker.
+- Two runtimes can no longer own one run directory: a runtime that locked `runtime.lock` just as
+  `--fresh` moved it aside locks the new one instead, and `--fresh` holds the lock before it
+  reads the directory.
+- A blob put by two agents at once is published without replacing a file the first already
+  synced, and blob and store files are synced through the descriptors that wrote them, so a
+  write error the disk reports once reaches the commit.
+- A commit no longer fails the run when a directory it was to sync has been retired since (an
+  instance whose start failed), and a run whose start fails stops its commit thread.
+- A turn started by a timer is measured like any other: it shows in a worker's status and writes
+  a `long_input` record when it runs long.
 - The bundled GPT-2 tokenizer, which hosted bindings count prompts with, encodes ASCII text on the
   fast path (it fell back to the tokenizer library for everything): laying out a hosted prompt of
   200 messages went from 8.2 to 0.9 ms. Other text still takes the tokenizer's path.
