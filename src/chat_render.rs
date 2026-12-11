@@ -116,6 +116,8 @@ struct Worker<M> {
     view: View,
     special: J,
     convert: Convert<M>,
+    /// Whether a kept message is the request's message: what the view reads of it is the same.
+    same: fn(&M, &M) -> bool,
     conversations: Vec<Conversation<M>>,
     clock: u64,
     kept_conversations: usize,
@@ -143,7 +145,11 @@ impl<M: PartialEq> Worker<M> {
         conversation.used = self.clock;
         let mut values = Vec::with_capacity(messages.len());
         for (i, message) in messages.into_iter().enumerate() {
-            if conversation.kept.get(i).is_some_and(|(kept, _)| *kept == message) {
+            if conversation
+                .kept
+                .get(i)
+                .is_some_and(|(kept, _)| (self.same)(kept, &message))
+            {
                 values.push(conversation.kept[i].1.clone());
                 continue;
             }
@@ -203,6 +209,23 @@ impl<M: PartialEq> Worker<M> {
     }
 }
 
+/// Two JSON values with the same keys in the same order and the same values: equal as a
+/// template prints them.
+fn same_json(a: &J, b: &J) -> bool {
+    match (a, b) {
+        (J::Object(a), J::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((ka, va), (kb, vb))| ka == kb && same_json(va, vb))
+        }
+        (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(a, b)),
+        // As printed: 0.0 and -0.0 are equal numbers and different text.
+        (J::Number(a), J::Number(b)) => a.to_string() == b.to_string(),
+        _ => a == b,
+    }
+}
+
 /// Renders chat requests to token ids with a template view. See the module's description.
 pub struct ChatRenderer<M = J> {
     workers: Vec<mpsc::Sender<Job<M>>>,
@@ -211,7 +234,9 @@ pub struct ChatRenderer<M = J> {
 impl ChatRenderer<J> {
     /// A renderer whose messages are already the JSON a chat template reads.
     pub fn json(options: Options) -> Result<Self, String> {
-        Self::new(options, |message| Ok(message.clone()))
+        // A template reads a message's maps in order (a tool call's arguments are printed so),
+        // and JSON values compare without it.
+        Self::with(options, |message| Ok(message.clone()), same_json)
     }
 }
 
@@ -220,6 +245,10 @@ impl<M: PartialEq + Clone + std::fmt::Debug + Send + 'static> ChatRenderer<M> {
     /// thread loads the view. A view or tokenizer that does not load is an error here, not at the
     /// first request.
     pub fn new(options: Options, convert: Convert<M>) -> Result<Self, String> {
+        Self::with(options, convert, |a, b| a == b)
+    }
+
+    fn with(options: Options, convert: Convert<M>, same: fn(&M, &M) -> bool) -> Result<Self, String> {
         let enc = Arc::new(Encoder::from_file(&options.tokenizer.to_string_lossy())?);
         let mut workers = Vec::new();
         let mut loading = Vec::new();
@@ -243,6 +272,7 @@ impl<M: PartialEq + Clone + std::fmt::Debug + Send + 'static> ChatRenderer<M> {
                         view,
                         special: options.special,
                         convert,
+                        same,
                         conversations: Vec::new(),
                         clock: 0,
                         kept_conversations: options.kept_conversations.max(1),

@@ -583,7 +583,7 @@ pub struct Runtime {
     specs: Vec<InstanceSpec>,
     /// The agents `restore` found journals for, with each journal's last clock (journals are
     /// streamed from disk when the agents start, never held here).
-    journals: HashMap<String, i64>,
+    journals: HashMap<String, Option<i64>>,
     /// The journals' committed cut, recovered by `restore` (`run` recovers it otherwise).
     cut: Option<durable::Cut>,
     /// The lock on the run directory, taken by `restore` (`run` takes it otherwise).
@@ -840,7 +840,7 @@ impl Runtime {
                 eprintln!("{}: its start was never committed; not restored", spec.id);
                 continue;
             }
-            rt.journals.insert(spec.id.clone(), last_clock.unwrap_or(0));
+            rt.journals.insert(spec.id.clone(), last_clock);
             rt.specs.push(spec);
         }
         Ok(rt)
@@ -877,7 +877,9 @@ impl Runtime {
             .and_then(|d| std::fs::read_to_string(d.join("clock.json")).ok())
             .and_then(|s| serde_json::from_str::<J>(&s).ok())
             .and_then(|v| v["clock_ms"].as_i64());
-        let journal_clock = self.journals.values().copied().max();
+        // A journal with no clock yet (a root restored before its first input) says nothing
+        // about the time: with no other clock, the run's clock starts at the present.
+        let journal_clock = self.journals.values().flatten().copied().max();
         let clock_base = saved_clock
             .into_iter()
             .chain(journal_clock)
@@ -1616,29 +1618,36 @@ fn restore_instance(
             },
         ))
     } else {
-        // The complete validation pass above guarantees the iterator contains only valid inputs.
+        // The validation pass above read every record; a record that cannot be read now (an
+        // I/O error since) fails the restore after the replay, not a replay that stops early.
         // Where the latest step boundary falls is noted, so the next image need not wait for a new one.
         // Each line's end, by the inputs applied through it (a batch line holds several).
         let ends = std::cell::RefCell::new(std::collections::HashMap::new());
         let count = std::cell::Cell::new(0usize);
+        let unread = std::cell::RefCell::new(None);
         let full = Instant::now();
         let (agent, commands) = Instance::restore_with(
             cfg,
-            journal.map_while(Result::ok).map(|row| {
-                count.set(
-                    count.get()
-                        + match &row.value {
-                            Input::Batch { inputs } => inputs.len(),
-                            _ => 1,
-                        },
-                );
-                ends.borrow_mut().insert(count.get(), row.end);
-                row.value
-            }),
+            journal
+                .map_while(|row| row.map_err(|e| *unread.borrow_mut() = Some(e)).ok())
+                .map(|row| {
+                    count.set(
+                        count.get()
+                            + match &row.value {
+                                Input::Batch { inputs } => inputs.len(),
+                                _ => 1,
+                            },
+                    );
+                    ends.borrow_mut().insert(count.get(), row.end);
+                    row.value
+                }),
             view,
             enc,
             setup,
         )?;
+        if let Some(e) = unread.into_inner() {
+            return Err(format!("the journal could not be read during replay: {e}"));
+        }
         PHASES[6].fetch_add(full.elapsed().as_micros() as u64, Ordering::Relaxed);
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let boundary = agent

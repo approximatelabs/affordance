@@ -776,9 +776,28 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
     let mut lines = bytes.split_inclusive(|&b| b == b'\n').peekable();
     let mut at = 0;
     while let Some(line) = lines.next() {
+        // A record is a cut (an epoch with its journals and stores) or the closing record; any
+        // other shape is damage, as a line that is not JSON is.
+        let record = |v: &J| {
+            let Some(o) = v.as_object() else { return false };
+            if o.len() == 1 && v["closed"] == true {
+                return true;
+            }
+            o.len() == 3
+                && v["epoch"].is_u64()
+                && [Kind::Journal, Kind::Store].iter().all(|k| {
+                    v[k.key()].as_object().is_some_and(|files| {
+                        files
+                            .values()
+                            .all(|f| f.as_array().is_some_and(|f| f.len() == 2 && f.iter().all(J::is_u64)))
+                    })
+                })
+        };
+        // A line that ends in a newline was written whole: if it is not a record, it is damage,
+        // even as the last line. Only a last line without its newline can be a torn write.
         let Some(value) = serde_json::from_slice::<J>(line)
             .ok()
-            .filter(|v| v.is_object() && line.ends_with(b"\n"))
+            .filter(|_| line.ends_with(b"\n"))
         else {
             if lines.peek().is_none() {
                 break;
@@ -788,7 +807,19 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
                 path.display()
             ));
         };
+        if !record(&value) {
+            return Err(format!(
+                "{}: byte {at}: a commit record of the wrong shape; refusing to cut the journals",
+                path.display()
+            ));
+        }
         if value["closed"] == true {
+            if lines.peek().is_some() {
+                return Err(format!(
+                    "{}: byte {at}: a closing record with lines after it; refusing to cut the journals",
+                    path.display()
+                ));
+            }
             return Ok(Some((cut, true)));
         }
         for kind in [Kind::Journal, Kind::Store] {
@@ -1021,7 +1052,7 @@ mod tests {
         std::fs::write(
             d.join(LOG),
             concat!(
-                "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[5,2]}}\n",
+                "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[5,2]},\"stores\":{}}\n",
                 "{\"epoch\":1,\"journals\":{\"a\":[7,4],\"a/kid\":[8,3]},\"stores\":{\"a\":[7,3]}}\n",
                 "{\"epoch\":2,\"journals\":{\"a\":[7,6]"
             ),
@@ -1074,7 +1105,7 @@ mod tests {
         let d = dir("corrupt");
         instance(&d, "a", 7, "1\n2\n3\n");
         instance(&d, "b", 9, "x\ny\n");
-        let first = "{\"epoch\":0,\"journals\":{\"a\":[7,2]}}\n";
+        let first = "{\"epoch\":0,\"journals\":{\"a\":[7,2]},\"stores\":{}}\n";
         std::fs::write(
             d.join(LOG),
             format!("{first}{{\"epoch\":1,\"jour\n{{\"epoch\":2,\"journals\":{{\"a\":[7,6],\"b\":[9,4]}}}}\n"),
@@ -1111,7 +1142,11 @@ mod tests {
         instance(&d, "a", 7, "1\n2\n3\n");
         instance(&d, "b", 9, "x\ny\n");
         std::fs::write(at(&d, "a").join("instance.json"), "{\"id\":\"a\",\"incarn").unwrap();
-        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[9,2]}}\n").unwrap();
+        std::fs::write(
+            d.join(LOG),
+            "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[9,2]},\"stores\":{}}\n",
+        )
+        .unwrap();
         let cut = recover(&d).unwrap();
         assert_eq!(cut.journals, Files::from([("a".into(), (7, 2)), ("b".into(), (9, 2))]));
         assert_eq!(
@@ -1148,7 +1183,7 @@ mod tests {
         let d = dir("twice");
         instance(&d, "a", 1, "1\n");
         instance(&d, "x", 5, "never committed\n");
-        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[1,2]}}\n").unwrap();
+        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[1,2]},\"stores\":{}}\n").unwrap();
         let first = recover(&d).unwrap();
         assert!(first.registered.contains("a") && !first.registered.contains("x"));
         // The restarted run writes its first log (the recovered cut), then dies.
@@ -1273,6 +1308,35 @@ mod tests {
             .unwrap();
         durable.finish(true).unwrap();
         assert!(read_log(&d.join(LOG)).unwrap().unwrap().1, "closed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A commit record of the wrong shape before the last line is damage, as a line that is not
+    /// JSON is: the journals are not cut by what is left.
+    #[test]
+    fn a_record_of_the_wrong_shape_is_refused() {
+        let d = dir("shape");
+        let good = r#"{"epoch":1,"journals":{"a":[1,100]},"stores":{}}"#;
+        for bad in [
+            r#"{"epoch":2,"journalx":{"a":[1,200]},"stores":{}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200]},"storex":{}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200]}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200]},"stores":{},"closed":true}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200,3]},"stores":{}}"#,
+            r#"{"closed":true}"#,
+            r#"[1,2]"#,
+        ] {
+            let log = format!("{good}\n{bad}\n{}\n", good.replace("\"epoch\":1", "\"epoch\":3"));
+            std::fs::write(d.join(LOG), log).unwrap();
+            assert!(read_log(&d.join(LOG)).is_err(), "{bad}");
+        }
+        // A whole last line of the wrong shape is damage too.
+        let wrong = r#"{"epoch":1,"journals":{"a":[7,"80"]},"stores":{}}"#;
+        std::fs::write(d.join(LOG), format!("{good}\n{wrong}\n")).unwrap();
+        assert!(read_log(&d.join(LOG)).is_err(), "{wrong}");
+        // The last line may be torn, whatever it holds.
+        std::fs::write(d.join(LOG), format!("{good}\n{{\"epoch\":2,\"jour")).unwrap();
+        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 100));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

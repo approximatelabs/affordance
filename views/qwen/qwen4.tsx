@@ -211,7 +211,7 @@ export default function Qwen4({ messages, tools, add_generation_prompt = true, e
     {all.map((m, i) => {
       // A model turn logged with exact ids: the generation prompt, then what the model wrote.
       if (m.role === "assistant" && m.generated) {
-        return <><box>{tok.im_start + "assistant\n"}</box><box>{tok.think}</box><box>{tokens(m.ids)}</box>
+        return <><box>{tok.im_start + "assistant\n"}</box><box>{tok.think}</box>{effort === "off" && <box>{tok.think_end}</box>}<box>{tokens(m.ids)}</box>
           {m.ids.at(-1) === tok.im_end.id ? "" : <box>{tok.im_end}</box>}<box>{"\n"}</box></>;
       }
       let segs = [];

@@ -5,7 +5,9 @@
 //! render of the next prompt, tokenizing what is new), the SGLang request body (JSON-encoding the
 //! prompt's input_ids), and the bytes each costs.
 //!
-//! `turn_bench [template] [targets_k] [fold|msg]`, e.g. `turn_bench deepseek_v41 24,100,200`. With
+//! `turn_bench [template] [targets_k] [fold|msg]`, e.g. `turn_bench deepseek_v41 24,100,200`; a
+//! registered DeepSeek or GLM model's name (`deepseek-ai/DeepSeek-V4.1-Flash`) runs the chat app with
+//! that model's format (the replies are written in DeepSeek's or GLM's call syntax). With
 //! `fold`, the session folds at the (single) target (c_hi = target, c_lo = half): it reports the
 //! fold turn (the overflow handler, its `measure` probes and the summary render) against a normal
 //! turn, and the turn after it. With `msg`, a message from another agent arrives while each
@@ -31,12 +33,26 @@ fn main() {
         .map(|s| s.split(',').map(|x| x.parse::<usize>().unwrap() * 1000).collect())
         .unwrap_or(vec![24_000, 100_000, 200_000]);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // A registered model (`org/name`) runs on the chat app with the model's own format.
+    let registered = template.replacen('/', "__", 1);
     let model = match template.as_str() {
         "glm53" => "zai-org__GLM-5.3",
+        t if t.contains('/') => registered.as_str(),
         _ => "deepseek-ai__DeepSeek-V4.1-Flash",
     };
     let enc = Encoder::from_file(root.join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
-    let view = View::load(&root.join("views/agents/session.tsx"), "Main", &enc).unwrap();
+    let view = if template.contains('/') {
+        View::load_model(
+            &root.join("views/agents/session.tsx"),
+            "Main",
+            &enc,
+            &template,
+            &json!({}),
+        )
+        .unwrap()
+    } else {
+        View::load(&root.join("views/agents/session.tsx"), "Main", &enc).unwrap()
+    };
     let fold = args.get(3).is_some_and(|a| a == "fold");
     let msg = args.get(3).is_some_and(|a| a == "msg");
     let mut event_ms: Vec<f64> = vec![];
@@ -67,7 +83,7 @@ fn main() {
     let eos = enc
         .token_id("<｜end▁of▁sentence｜>")
         .or_else(|| enc.token_id("<|observation|>"))
-        .unwrap();
+        .expect("turn_bench writes DeepSeek's or GLM's replies: name a DeepSeek or GLM model");
     let reasoning: String = (0..40)
         .map(|i| format!("Step {i}: check the build output for regressions and compare timings. "))
         .collect();

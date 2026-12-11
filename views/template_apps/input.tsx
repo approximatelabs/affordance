@@ -2,8 +2,8 @@ import { contentText } from "../lib/log.tsx";
 // The adapter creates a system turn every render. Keep it stable so transcript scans can reuse
 // their unchanged prefix by identity. (The tool table is already the same value while it is the
 // same table.)
-export function prepareTemplateInput(children, system, generated) {
-  const input = templateInput(children, system, generated);
+export function prepareTemplateInput(children, system, generated, alternate = false) {
+  const input = templateInput(children, system, generated, alternate);
   const head = memoScan(system === null ? [] : [system], null,
     (s, content) => [null, {role: "system", content}], null).outs;
   return {turns: system === null ? input.turns : [...head, ...input.turns.slice(1)], tools: input.tools};
