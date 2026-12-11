@@ -1345,6 +1345,8 @@ impl Instance {
                                             .into(),
                                     );
                                 }
+                                // The turn it came after: the first divergence, as for a turn.
+                                self.diverged_at.get_or_insert(self.metrics.turns);
                                 self.note(json!({"t": "replay_diverged", "task": task}));
                             }
                             self.render_result(enc, h, i, &ids, cut_off)

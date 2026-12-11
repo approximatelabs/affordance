@@ -220,4 +220,17 @@ fn a_call_whose_arguments_are_reordered_is_printed_in_its_new_order() {
         prompts.push(ids);
     }
     assert_ne!(prompts[0], prompts[1], "the order is printed");
+    // A number is printed as written: 0.0 and -0.0 are equal numbers and different text.
+    let mut printed = vec![];
+    for args in ["{\"x\": 0.0}", "{\"x\": -0.0}"] {
+        let messages = [
+            start[0].clone(),
+            start[1].clone(),
+            call(serde_json::from_str(args).unwrap()),
+        ];
+        let ids = renderer.render(&messages, None, &kwargs).unwrap();
+        assert_eq!(ids, fresh(&enc, &view, &options, &messages, &kwargs), "{args}");
+        printed.push(ids);
+    }
+    assert_ne!(printed[0], printed[1], "the sign is printed");
 }

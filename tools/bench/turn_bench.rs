@@ -6,7 +6,8 @@
 //! prompt's input_ids), and the bytes each costs.
 //!
 //! `turn_bench [template] [targets_k] [fold|msg]`, e.g. `turn_bench deepseek_v41 24,100,200`; a
-//! registered model's name (`Qwen/Qwen3.6-27B`) runs the chat app with that model's format. With
+//! registered DeepSeek or GLM model's name (`deepseek-ai/DeepSeek-V4.1-Flash`) runs the chat app with
+//! that model's format (the replies are written in DeepSeek's or GLM's call syntax). With
 //! `fold`, the session folds at the (single) target (c_hi = target, c_lo = half): it reports the
 //! fold turn (the overflow handler, its `measure` probes and the summary render) against a normal
 //! turn, and the turn after it. With `msg`, a message from another agent arrives while each
@@ -82,7 +83,7 @@ fn main() {
     let eos = enc
         .token_id("<｜end▁of▁sentence｜>")
         .or_else(|| enc.token_id("<|observation|>"))
-        .unwrap();
+        .expect("turn_bench writes DeepSeek's or GLM's replies: name a DeepSeek or GLM model");
     let reasoning: String = (0..40)
         .map(|i| format!("Step {i}: check the build output for regressions and compare timings. "))
         .collect();

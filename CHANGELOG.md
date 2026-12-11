@@ -38,25 +38,33 @@
   Kimi K3 and K3.1-Pro, ERNIE 5.5, Mistral-Small-3.2 and Magistral-Small) were given their
   control tokens as plain text. Their formats are now laid out as written. A test renders the
   first prompt of every registered model through its template and compares it with the format's.
-- With `enable_thinking: false`, a registered model whose format closes the thinking in its
-  generation prompt (Qwen3.5, Qwen3.6, Qwen4) has its reply read as the answer. It was read as
-  unfinished thinking, so the answer was empty.
+  Their past replies are written as the publisher writes them (or kept as generated, as for other
+  models), and Qwen4 with thinking off writes a generated reply after the closed thinking it was
+  given. A picture, sound or video in their conversations is written as text (`[image]`), not sent.
+- A registered model's reply starts in its thinking exactly when its generation prompt leaves the
+  thinking open. With `enable_thinking: false`, Qwen3.5, Qwen3.6, Qwen4 and Intern-S1 replies were
+  read as unfinished thinking (an empty answer), as were Kimi K3's with `thinking: false`; DeepSeek
+  V4 with `enable_thinking: true` was read as an answer. A journal from before this replays with
+  the replies read the new way.
 - A message holding the private-use characters the chat app marks held content with keeps them.
   Before, such a message lost its text or made the render run out of steps.
+- A sound or video in a registered model's conversation that its format has no placeholder for is
+  written as `[audio]` or `[video]`. Its data was written into the prompt as JSON.
 - The chat app for registered models, and the qwen3, qwen36, qwen3_base, nemotron3, mimo25 and
   llama31 template apps, keep their turns between renders. Every render had redone the reply
   checks for the whole conversation: a registered DeepSeek V4.1 agent at 20k tokens went from 130
-  to 24 ms per turn. Each past reply's piece of the prompt is kept too, so a long conversation no
-  longer runs out of steps.
+  to 24 ms per turn. Each past reply's piece of the prompt is kept too, and redone when what the
+  format writes changes (a date it prints).
 - `textContent` of a history under positional result rules (`result:nth-last`) is laid out whole,
   so it shows the same results elided as the prompt. Token ids next to each other are decoded
   together, so a character split across two tokens is not lost.
 - `ChatRenderer::json` compares messages with their keys in order. A tool call whose arguments
   were reordered between requests reused the earlier order.
 - A strict restore refuses an ad-hoc `model(<View/>)` call whose prompt changed, as it refuses a
-  changed turn.
+  changed turn; a restore that is not strict reports it in `diverged_at`.
 - A full replay that cannot read a journal record fails the restore. It stopped at that record.
-- A commit record of the wrong shape before the log's last line is refused as damage.
+- A commit record of the wrong shape before the log's last line (a missing or unknown field, an
+  entry that is not two numbers, a closing record with lines after it) is refused as damage.
 - A root restored before its first input, with no saved run clock, starts the clock at the
   present. The clock started at 1970, so the agent's timers never fired.
 - A converted template's `dict(pairs)` builds the dict from its key-value pairs (it read the list

@@ -808,6 +808,7 @@ fn written_text(
         let item = &items[at];
         at += 1;
         match item {
+            Item::Text(t) if t.is_empty() => {}
             Item::Text(t) => {
                 if !ids.is_empty() {
                     out.push_str(&enc.decode(&ids)?);

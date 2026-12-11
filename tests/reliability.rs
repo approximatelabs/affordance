@@ -71,6 +71,20 @@ fn render(source: &str) -> String {
     enc.tok.decode(&r.ids, false).unwrap()
 }
 
+/// "A character written as two token ids reads as itself in `textContent`." The ids of one
+/// character, split across two `tokens` with empty text between them, decode together.
+#[test]
+fn a_character_split_across_token_runs_reads_whole_in_text_content() {
+    let enc = encoder();
+    let ids = enc.tok.encode("\u{1f389}", false).unwrap().get_ids().to_vec();
+    assert!(ids.len() >= 2, "{ids:?}");
+    let (a, b) = ids.split_at(1);
+    let text = render(&format!(
+        r#"export default function Main() {{ return textContent(<>{{tokens({a:?})}}{{""}}{{tokens({b:?})}}<box>{{"!"}}</box></>); }}"#
+    ));
+    assert_eq!(text, "\u{1f389}!");
+}
+
 #[test]
 fn log_release_reads_current_state_and_commits_only_persisted_prefixes() {
     let dir = Scratch::new();
@@ -392,9 +406,10 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     );
 }
 
-/// "An agent restored before its first input still wakes on time." A crash can leave a root
-/// whose start was committed with an empty journal and no saved run clock; its one-second wait
-/// fires a second after the restore, as the clock starts at the present.
+/// "An agent restored before its first input still wakes." A crash can leave a root whose start
+/// was committed with an empty journal and no saved run clock; the run's clock starts at the
+/// present, so its one-second wait fires when it is due (at once, if that time passed while the
+/// run was down), not decades later.
 #[test]
 fn a_root_restored_before_its_first_input_wakes_on_time() {
     let dir = Scratch::new();
@@ -460,7 +475,10 @@ export default function Main() { const [v,setV]=useState('','v'); useEffect(()=>
     assert!(same.instances[0].error.is_none(), "{:?}", same.instances[0].error);
     let _ = std::fs::remove_file(files.join("checkpoint.json"));
     dir.app(&source("Summarize B."));
-    let changed = Runtime::restore(cfg, enc, model()).unwrap().run().unwrap();
+    let changed = Runtime::restore(cfg.clone(), enc.clone(), model())
+        .unwrap()
+        .run()
+        .unwrap();
     assert!(
         changed.instances[0]
             .error
@@ -469,6 +487,12 @@ export default function Main() { const [v,setV]=useState('','v'); useEffect(()=>
         "{:?}",
         changed.instances[0].error
     );
+    // Without strict replay it restores, and reports where it diverged.
+    let _ = std::fs::remove_file(files.join("checkpoint.json"));
+    cfg.strict_replay = false;
+    let warned = Runtime::restore(cfg, enc, model()).unwrap().run().unwrap();
+    assert!(warned.instances[0].error.is_none(), "{:?}", warned.instances[0].error);
+    assert!(warned.instances[0].diverged_at.is_some());
 }
 
 #[test]

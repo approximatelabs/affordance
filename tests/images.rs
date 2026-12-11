@@ -434,3 +434,90 @@ fn an_image_source_is_data_never_a_url_or_a_path() {
         );
     }
 }
+
+/// "A picture's placeholder token is only sent with the picture." On every registered model with
+/// a media placeholder, a message and a tool result holding pictures (and a sound) give a prompt
+/// where each placeholder token is inside the picture laid out (its file goes with the request),
+/// or none is written, and no file's data is written as text.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_pictures_placeholder_is_only_sent_with_the_picture_on_every_registered_model() {
+    use affordance::emit::RunCache;
+    use affordance::value::Value;
+    let index: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root().join("views/index.json")).unwrap()).unwrap();
+    let all = std::env::var_os("AFFORDANCE_ALL_MODELS").is_some();
+    let models: Vec<(&String, &serde_json::Value)> = index
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, e)| e["agent"]["media"]["image"].is_string())
+        .enumerate()
+        .filter(|(i, (_, e))| all || i % 8 == 0 || e["converted"] != true)
+        .map(|(_, m)| m)
+        .collect();
+    assert!(models.len() >= 10, "{} models", models.len());
+    let log = json!([
+        {"kind": "input", "content": [{"type": "text", "text": "Look at this."}, {"type": "image_url", "image_url": {"url": PNG}}]},
+        {"kind": "model", "content": "", "calls": [{"id": "c1", "type": "function", "function": {"name": "shell", "arguments": {"command": "show"}}}]},
+        {"kind": "action", "name": "shell", "tool_call_id": "c1", "result": [
+            {"type": "text", "text": "A picture."},
+            {"type": "image_url", "image_url": {"url": PNG}},
+            {"type": "input_audio", "input_audio": {"data": "UklGRgAAAABXQVZF", "format": "wav"}},
+        ]},
+    ]);
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let mut failed = vec![];
+    for (model, e) in models {
+        let check = || -> Result<(), String> {
+            let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+            let view = View::load_model(
+                &root().join("tests/fixtures/any_model_agent.tsx"),
+                "Main",
+                &enc,
+                &model.replacen("__", "/", 1),
+                &json!({}),
+            )?;
+            let Value::Map(state) = Value::from_json(&json!({"log": log})) else {
+                unreachable!()
+            };
+            // A template that refuses a conversation with tool turns says so; nothing is sent.
+            let prompt = match view.render(
+                &enc,
+                std::rc::Rc::new(state.into_data()),
+                &mut RunCache::new(false),
+                now,
+            ) {
+                Ok(prompt) => prompt,
+                Err(e) if affordance::error_message(&e).starts_with("raise: ") => return Ok(()),
+                Err(e) => return Err(affordance::error_message(&e).to_string()),
+            };
+            let Some(pad) = enc.token_id(e["agent"]["media"]["image"].as_str().unwrap()) else {
+                return Ok(());
+            };
+            // A file not sent is not written into the prompt as its data either.
+            if enc
+                .tok
+                .decode(&prompt.ids, false)
+                .map_err(|e| e.to_string())?
+                .contains("UklGRgAAAABXQVZF")
+            {
+                return Err("the sound's data is in the prompt".into());
+            }
+            let pictures: Vec<_> = prompt.spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
+            for (at, id) in prompt.ids.iter().enumerate() {
+                if *id == pad && !pictures.iter().any(|s| s.start <= at && at < s.end) {
+                    return Err(format!("placeholder at {at} with no picture"));
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = check() {
+            failed.push(format!("{model}: {error}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

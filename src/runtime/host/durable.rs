@@ -779,10 +779,19 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
         // A record is a cut (an epoch with its journals and stores) or the closing record; any
         // other shape is damage, as a line that is not JSON is.
         let record = |v: &J| {
-            v["closed"] == true && v.as_object().is_some_and(|o| o.len() == 1)
-                || v["epoch"].is_u64()
-                    && v["journals"].is_object()
-                    && (v["stores"].is_object() || v.get("stores").is_none())
+            let Some(o) = v.as_object() else { return false };
+            if o.len() == 1 && v["closed"] == true {
+                return true;
+            }
+            o.len() == 3
+                && v["epoch"].is_u64()
+                && [Kind::Journal, Kind::Store].iter().all(|k| {
+                    v[k.key()].as_object().is_some_and(|files| {
+                        files
+                            .values()
+                            .all(|f| f.as_array().is_some_and(|f| f.len() == 2 && f.iter().all(J::is_u64)))
+                    })
+                })
         };
         let Some(value) = serde_json::from_slice::<J>(line)
             .ok()
@@ -1035,7 +1044,7 @@ mod tests {
         std::fs::write(
             d.join(LOG),
             concat!(
-                "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[5,2]}}\n",
+                "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[5,2]},\"stores\":{}}\n",
                 "{\"epoch\":1,\"journals\":{\"a\":[7,4],\"a/kid\":[8,3]},\"stores\":{\"a\":[7,3]}}\n",
                 "{\"epoch\":2,\"journals\":{\"a\":[7,6]"
             ),
@@ -1088,7 +1097,7 @@ mod tests {
         let d = dir("corrupt");
         instance(&d, "a", 7, "1\n2\n3\n");
         instance(&d, "b", 9, "x\ny\n");
-        let first = "{\"epoch\":0,\"journals\":{\"a\":[7,2]}}\n";
+        let first = "{\"epoch\":0,\"journals\":{\"a\":[7,2]},\"stores\":{}}\n";
         std::fs::write(
             d.join(LOG),
             format!("{first}{{\"epoch\":1,\"jour\n{{\"epoch\":2,\"journals\":{{\"a\":[7,6],\"b\":[9,4]}}}}\n"),
@@ -1125,7 +1134,11 @@ mod tests {
         instance(&d, "a", 7, "1\n2\n3\n");
         instance(&d, "b", 9, "x\ny\n");
         std::fs::write(at(&d, "a").join("instance.json"), "{\"id\":\"a\",\"incarn").unwrap();
-        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[9,2]}}\n").unwrap();
+        std::fs::write(
+            d.join(LOG),
+            "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[9,2]},\"stores\":{}}\n",
+        )
+        .unwrap();
         let cut = recover(&d).unwrap();
         assert_eq!(cut.journals, Files::from([("a".into(), (7, 2)), ("b".into(), (9, 2))]));
         assert_eq!(
@@ -1162,7 +1175,7 @@ mod tests {
         let d = dir("twice");
         instance(&d, "a", 1, "1\n");
         instance(&d, "x", 5, "never committed\n");
-        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[1,2]}}\n").unwrap();
+        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[1,2]},\"stores\":{}}\n").unwrap();
         let first = recover(&d).unwrap();
         assert!(first.registered.contains("a") && !first.registered.contains("x"));
         // The restarted run writes its first log (the recovered cut), then dies.
@@ -1298,6 +1311,10 @@ mod tests {
         let good = r#"{"epoch":1,"journals":{"a":[1,100]},"stores":{}}"#;
         for bad in [
             r#"{"epoch":2,"journalx":{"a":[1,200]},"stores":{}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200]},"storex":{}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200]}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200]},"stores":{},"closed":true}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200,3]},"stores":{}}"#,
             r#"{"closed":true}"#,
             r#"[1,2]"#,
         ] {

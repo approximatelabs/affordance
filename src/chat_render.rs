@@ -220,6 +220,8 @@ fn same_json(a: &J, b: &J) -> bool {
                     .all(|((ka, va), (kb, vb))| ka == kb && same_json(va, vb))
         }
         (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(a, b)),
+        // As printed: 0.0 and -0.0 are equal numbers and different text.
+        (J::Number(a), J::Number(b)) => a.to_string() == b.to_string(),
         _ => a == b,
     }
 }
