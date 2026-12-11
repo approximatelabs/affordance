@@ -34,6 +34,22 @@
 
 ### Fixed
 
+- The qwen3, qwen36, qwen3_base, nemotron3, mimo25 and llama31 template apps keep their turns
+  between renders. They built a new system turn every render, so the checks that keep past replies
+  as generated were redone for the whole conversation on every turn.
+- `textContent` of a history under positional result rules (`result:nth-last`) is laid out whole,
+  so it shows the same results elided as the prompt. Token ids next to each other are decoded
+  together, so a character split across two tokens is not lost.
+- `ChatRenderer::json` compares messages as they are printed: with their keys in order, and `0.0`
+  apart from `-0.0`. A tool call whose arguments changed only in those ways reused the old prompt.
+- A strict restore refuses an ad-hoc `model(<View/>)` call whose prompt changed, as it refuses a
+  changed turn; a restore that is not strict reports it in `diverged_at`.
+- A full replay that cannot read a journal record fails the restore. It stopped at that record.
+- A commit record of the wrong shape (a missing or unknown field, an entry that is not two numbers,
+  a closing record with lines after it) is refused as damage. A last line is read as a torn write
+  only when it has no newline.
+- A root restored before its first input, with no saved run clock, starts the clock at the
+  present. The clock started at 1970, so the agent's timers never fired.
 - A converted template's `dict(pairs)` builds the dict from its key-value pairs (it read the list
   as a mapping), and `dict.from_keys(pairs)` works as it does in Hugging Face's template sandbox.
 - A page that prints the time with `formatNow` is rebuilt when the printed text changes, not on

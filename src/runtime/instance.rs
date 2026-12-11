@@ -1330,7 +1330,27 @@ impl Instance {
                             }
                             self.model_output(enc, call, &ids, cut_off)
                         }
-                        None => self.render_result(enc, h, i, &ids, cut_off),
+                        None => {
+                            // An ad-hoc call (`model(<View/>)`): its prompt is the effect's render.
+                            let rendered = match self.handlers.get(&h).and_then(|x| x.effects.get(&i)) {
+                                Some(Request::Render { ids, .. }) => Some(prompt_hash(ids)),
+                                _ => None,
+                            };
+                            if let (Some(p), Some(now)) = (prompt.as_ref(), rendered)
+                                && *p != now
+                            {
+                                if self.strict_replay {
+                                    return Err(
+                                        "replay diverged at an ad-hoc model call: the app renders a different prompt than the one the model answered"
+                                            .into(),
+                                    );
+                                }
+                                // The turn it came after: the first divergence, as for a turn.
+                                self.diverged_at.get_or_insert(self.metrics.turns);
+                                self.note(json!({"t": "replay_diverged", "task": task}));
+                            }
+                            self.render_result(enc, h, i, &ids, cut_off)
+                        }
                     };
                     let mut outcome = if aborted { marked_aborted(outcome) } else { outcome };
                     if let Outcome::Ok(out) = &mut outcome

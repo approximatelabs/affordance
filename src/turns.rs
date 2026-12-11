@@ -800,15 +800,23 @@ fn written_text(
     boxes: &mut dyn FnMut(&[crate::emit::Item]) -> Result<Vec<u32>, String>,
 ) -> Result<Option<String>, String> {
     use crate::emit::{Item, SpanKind};
-    let decode = |ids: &[u32]| enc.decode(ids);
     let mut out = String::new();
+    // Ids between pieces of text are decoded together: a character can span two tokens.
+    let mut ids: Vec<u32> = vec![];
     let mut at = 0;
     while at < items.len() {
         let item = &items[at];
         at += 1;
         match item {
-            Item::Text(t) => out.push_str(t),
-            Item::Tok(id) => out.push_str(&decode(&[*id])?),
+            Item::Text(t) if t.is_empty() => {}
+            Item::Text(t) => {
+                if !ids.is_empty() {
+                    out.push_str(&enc.decode(&ids)?);
+                    ids.clear();
+                }
+                out.push_str(t)
+            }
+            Item::Tok(id) => ids.push(*id),
             Item::Open(spec) if matches!(spec.kind, SpanKind::Box { .. }) && spec.meta.get("img").is_none() => {
                 let start = at - 1;
                 let mut depth = 1;
@@ -824,25 +832,33 @@ fn written_text(
                     return Ok(None);
                 }
                 match boxes(&items[start..at]) {
-                    Ok(ids) => out.push_str(&decode(&ids)?),
+                    Ok(laid) => ids.extend(laid),
                     Err(e) if e.is_empty() => return Ok(None),
                     Err(e) => return Err(e),
                 }
             }
             Item::Open(spec) => {
-                if !matches!(spec.kind, SpanKind::Label | SpanKind::Affordance) || spec.meta.get("img").is_some() {
+                // A history under positional result rules: its results are graded by their place
+                // in it, which only the whole layout counts.
+                if !matches!(spec.kind, SpanKind::Label | SpanKind::Affordance)
+                    || spec.meta.get("img").is_some()
+                    || spec.meta.get("graded").is_some()
+                {
                     return Ok(None);
                 }
             }
             Item::Close | Item::Segment => {}
-            Item::Tokens(ids, spans) => {
+            Item::Tokens(laid, spans) => {
                 if spans.iter().any(|s| s.meta.get("img").is_some()) {
                     return Ok(None);
                 }
-                out.push_str(&decode(ids)?);
+                ids.extend(laid.iter());
             }
             Item::Turns(_) => return Ok(None),
         }
+    }
+    if !ids.is_empty() {
+        out.push_str(&enc.decode(&ids)?);
     }
     Ok(Some(out))
 }
