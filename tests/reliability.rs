@@ -406,10 +406,10 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     );
 }
 
-/// "An agent restored before its first input still wakes." A crash can leave a root whose start
-/// was committed with an empty journal and no saved run clock; the run's clock starts at the
-/// present, so its one-second wait fires when it is due (at once, if that time passed while the
-/// run was down), not decades later.
+/// "An agent restored before its first input wakes on time." A crash can leave a root whose start
+/// was committed with an empty journal and no saved run clock. The logical clock continues from
+/// the agent's start (time while stopped does not count), so its one-second wait fires about a
+/// second after the restore: not at once, and not decades later.
 #[test]
 fn a_root_restored_before_its_first_input_wakes_on_time() {
     let dir = Scratch::new();
@@ -429,6 +429,8 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     let journal = crate::shared::instance_dir(&run, "a").join("journal.jsonl");
     assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0, "the wait has not fired");
     let _ = std::fs::remove_file(run.join("clock.json"));
+    // Longer than the wait: time while the run is stopped must not count toward it.
+    std::thread::sleep(Duration::from_millis(1_500));
     cfg.max_wall = Some(Duration::from_secs(5));
     let started = std::time::Instant::now();
     let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
@@ -436,7 +438,11 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     let report = rt.run().unwrap();
     let a = report.instances.iter().find(|i| i.id == "a").unwrap();
     assert_eq!(a.state["__ui"]["@n"], 1, "{:?} {}", a.error, a.state);
-    assert!(started.elapsed() < Duration::from_secs(4));
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(600) && waited < Duration::from_secs(4),
+        "{waited:?}"
+    );
 }
 
 /// "A strict restore refuses an app whose ad-hoc prompt changed." A reply to `model(<View/>)`

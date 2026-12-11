@@ -842,7 +842,7 @@ fn written_text(
                 // in it, which only the whole layout counts.
                 if !matches!(spec.kind, SpanKind::Label | SpanKind::Affordance)
                     || spec.meta.get("img").is_some()
-                    || spec.meta.get("graded").is_some()
+                    || spec.meta["graded"] == true
                 {
                     return Ok(None);
                 }
