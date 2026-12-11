@@ -10,7 +10,7 @@ export function GLM53App({ children, system = "Use the available tools to intera
   const input = prepareTemplateInput(children, system, true);
   const format = (messages, generate) => <GLM53 messages={messages} tools={input.tools} add_generation_prompt={generate} reasoning_effort={reasoning_effort} clear_thinking={clear_thinking}/>;
   const turns = publisherTurns(input.turns, keep_replies, (messages, generate) => textContent(format(messages, generate)),
-    ["glm53", input.tools, reasoning_effort, clear_thinking]);
+    [input.tools, reasoning_effort, clear_thinking]);
   return [format(turns, true),
           <span label="protocol" syntax="glm" stop={[tok.user.id, tok.observation.id, tok.endoftext.id]} in_think={true}/>];
 }

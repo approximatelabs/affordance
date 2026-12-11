@@ -2,8 +2,8 @@ import { contentText } from "../lib/log.tsx";
 // The adapter creates a system turn every render. Keep it stable so transcript scans can reuse
 // their unchanged prefix by identity. (The tool table is already the same value while it is the
 // same table.)
-export function prepareTemplateInput(children, system, generated, alternate = false) {
-  const input = templateInput(children, system, generated, alternate);
+export function prepareTemplateInput(children, system, generated) {
+  const input = templateInput(children, system, generated);
   const head = memoScan(system === null ? [] : [system], null,
     (s, content) => [null, {role: "system", content}], null).outs;
   return {turns: system === null ? input.turns : [...head, ...input.turns.slice(1)], tools: input.tools};
@@ -38,9 +38,8 @@ export function said(m) {
 // it once a newer user message follows (Qwen 3.6, DeepSeek V4.1 drop a past reply's thinking
 // then): each reply is checked when it arrives, and again, against the conversation up to that
 // message, when the next user message arrives. Earlier turns do not change, so a check is kept.
-// `deps`: what `write` depends on besides the messages (which format, the tool table, the
-// format's options, as a list of values compared by identity): a change checks every reply again.
-// Name the format: two template apps rendered in turn at one place share the scan.
+// `deps`: what `write` depends on besides the messages (the tool table, the format's options, as
+// a list of values compared by identity): a change checks every reply again.
 export function publisherTurns(turns, keep_replies, write, deps = null) {
   if (keep_replies || !turns.some(m => m.generated)) return turns;
   // Each reply as written, kept between renders: the format's scans downstream recognize the

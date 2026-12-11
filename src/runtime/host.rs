@@ -827,7 +827,14 @@ impl Runtime {
                     .and_then(|b| serde_json::from_slice::<J>(&b).ok())
                     .and_then(|v| v["start_ms"].as_i64());
                 let last = journal_last_clock(&path.join("journal.jsonl")).ok().flatten();
-                if let Some(at) = start.into_iter().chain(last).max() {
+                // The logical clock never runs ahead of the wall clock: a later time is damage,
+                // and does not move the run's clock.
+                if let Some(at) = start
+                    .into_iter()
+                    .chain(last)
+                    .filter(|&t| (0..=now_ms()).contains(&t))
+                    .max()
+                {
                     rt.clock_floor = Some(rt.clock_floor.map_or(at, |f| f.max(at)));
                 }
             }

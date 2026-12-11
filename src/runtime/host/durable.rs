@@ -793,8 +793,9 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
                     })
                 })
         };
-        // A line that ends in a newline was written whole: if it is not a record, it is damage,
-        // even as the last line. Only a last line without its newline can be a torn write.
+        // A last line that is not JSON (or has no newline) is the barrier a crash interrupted:
+        // no effect waited on it. A line that is JSON but not a record was written whole and
+        // damaged since, and is refused wherever it is.
         let Some(value) = serde_json::from_slice::<J>(line).ok().filter(|_| line.ends_with(b"\n")) else {
             if lines.peek().is_none() {
                 break;
