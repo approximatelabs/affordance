@@ -793,9 +793,11 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
                     })
                 })
         };
+        // A line that ends in a newline was written whole: if it is not a record, it is damage,
+        // even as the last line. Only a last line without its newline can be a torn write.
         let Some(value) = serde_json::from_slice::<J>(line)
             .ok()
-            .filter(|v| record(v) && line.ends_with(b"\n"))
+            .filter(|_| line.ends_with(b"\n"))
         else {
             if lines.peek().is_none() {
                 break;
@@ -805,6 +807,12 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
                 path.display()
             ));
         };
+        if !record(&value) {
+            return Err(format!(
+                "{}: byte {at}: a commit record of the wrong shape; refusing to cut the journals",
+                path.display()
+            ));
+        }
         if value["closed"] == true {
             if lines.peek().is_some() {
                 return Err(format!(
@@ -1322,6 +1330,10 @@ mod tests {
             std::fs::write(d.join(LOG), log).unwrap();
             assert!(read_log(&d.join(LOG)).is_err(), "{bad}");
         }
+        // A whole last line of the wrong shape is damage too.
+        let wrong = r#"{"epoch":1,"journals":{"a":[7,"80"]},"stores":{}}"#;
+        std::fs::write(d.join(LOG), format!("{good}\n{wrong}\n")).unwrap();
+        assert!(read_log(&d.join(LOG)).is_err(), "{wrong}");
         // The last line may be torn, whatever it holds.
         std::fs::write(d.join(LOG), format!("{good}\n{{\"epoch\":2,\"jour")).unwrap();
         assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 100));
