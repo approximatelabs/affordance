@@ -34,6 +34,20 @@
 
 ### Fixed
 
+- `textContent` decodes token ids next to each other together, so a character split across two
+  tokens is not lost.
+- `ChatRenderer::json` compares messages as they are printed: with their keys in order, and `0.0`
+  apart from `-0.0`. A tool call whose arguments changed only in those ways reused the old prompt.
+- A strict restore refuses an ad-hoc `model(<View/>)` call that the app issues again with a changed
+  prompt, as it refuses a changed turn; a restore that is not strict reports it in `diverged_at`.
+- A full replay that hits a read error in the journal fails the restore. It stopped at that record.
+- A commit record of the wrong shape (a missing or unknown field, an entry that is not two numbers,
+  a closing record with lines after it) is refused as damage, the last line included. A last line
+  that is not JSON is still read as the barrier a crash interrupted.
+- A restored run's logical clock continues from the latest of its saved clock and, for each
+  committed agent (children too), its journal's last clock or, before its first input, its start.
+  A time later than the present is damage and ignored. A root restored before its first input, with
+  no saved clock, started the clock at 1970, so its timers never fired.
 - A converted template's `dict(pairs)` builds the dict from its key-value pairs (it read the list
   as a mapping), and `dict.from_keys(pairs)` works as it does in Hugging Face's template sandbox.
 - A page that prints the time with `formatNow` is rebuilt when the printed text changes, not on

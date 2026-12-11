@@ -583,7 +583,10 @@ pub struct Runtime {
     specs: Vec<InstanceSpec>,
     /// The agents `restore` found journals for, with each journal's last clock (journals are
     /// streamed from disk when the agents start, never held here).
-    journals: HashMap<String, i64>,
+    journals: HashMap<String, Option<i64>>,
+    /// Where the logical clock stood at least, by what restore found committed: each agent's start
+    /// (children too) and its journal's last clock. Time while the run was stopped is not counted.
+    clock_floor: Option<i64>,
     /// The journals' committed cut, recovered by `restore` (`run` recovers it otherwise).
     cut: Option<durable::Cut>,
     /// The lock on the run directory, taken by `restore` (`run` takes it otherwise).
@@ -686,6 +689,7 @@ impl Runtime {
             machines: BTreeMap::new(),
             specs: vec![],
             journals: HashMap::new(),
+            clock_floor: None,
             cut: None,
             owner: None,
             control: None,
@@ -816,6 +820,20 @@ impl Runtime {
                     continue;
                 }
             };
+            // Every committed agent's start and last clock bound the logical clock from below.
+            if rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id)) {
+                let start = std::fs::read(path.join("instance.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<J>(&b).ok())
+                    .and_then(|v| v["start_ms"].as_i64());
+                let last = journal_last_clock(&path.join("journal.jsonl")).ok().flatten();
+                // Its journal's last clock, or with none yet its start: an input comes after the
+                // start, so a start later than the journal is damage. A time later than the
+                // present is damage too: the logical clock never runs ahead of the wall clock.
+                if let Some(at) = last.or(start).filter(|&t| (0..=now_ms()).contains(&t)) {
+                    rt.clock_floor = Some(rt.clock_floor.map_or(at, |f| f.max(at)));
+                }
+            }
             // A child (`parent/key`) is restored by its parent.
             if spec.id.contains('/') {
                 continue;
@@ -840,7 +858,7 @@ impl Runtime {
                 eprintln!("{}: its start was never committed; not restored", spec.id);
                 continue;
             }
-            rt.journals.insert(spec.id.clone(), last_clock.unwrap_or(0));
+            rt.journals.insert(spec.id.clone(), last_clock);
             rt.specs.push(spec);
         }
         Ok(rt)
@@ -877,12 +895,19 @@ impl Runtime {
             .and_then(|d| std::fs::read_to_string(d.join("clock.json")).ok())
             .and_then(|s| serde_json::from_str::<J>(&s).ok())
             .and_then(|v| v["clock_ms"].as_i64());
-        let journal_clock = self.journals.values().copied().max();
+        // The logical clock continues from where it stood: the saved clock, or what was committed
+        // (an agent's start, its journal's last clock), whichever is later. A run with nothing
+        // committed starts at the present.
+        // A time later than the present is damage and is not one of them.
+        let journal_clock = self.journals.values().flatten().copied().max();
+        let now = now_ms();
         let clock_base = saved_clock
             .into_iter()
             .chain(journal_clock)
+            .chain(self.clock_floor)
+            .filter(|&t| (0..=now).contains(&t))
             .max()
-            .unwrap_or_else(now_ms);
+            .unwrap_or(now);
         let dedicated = self.specs.iter().filter(|spec| spec.dedicated_worker).count();
         let shared_workers = self.cfg.workers.max(1).min(self.specs.len() - dedicated);
         let n_workers = (shared_workers + dedicated).max(1);
@@ -1616,29 +1641,36 @@ fn restore_instance(
             },
         ))
     } else {
-        // The complete validation pass above guarantees the iterator contains only valid inputs.
+        // The validation pass above read every record; a record that cannot be read now (an
+        // I/O error since) fails the restore after the replay, not a replay that stops early.
         // Where the latest step boundary falls is noted, so the next image need not wait for a new one.
         // Each line's end, by the inputs applied through it (a batch line holds several).
         let ends = std::cell::RefCell::new(std::collections::HashMap::new());
         let count = std::cell::Cell::new(0usize);
+        let unread = std::cell::RefCell::new(None);
         let full = Instant::now();
         let (agent, commands) = Instance::restore_with(
             cfg,
-            journal.map_while(Result::ok).map(|row| {
-                count.set(
-                    count.get()
-                        + match &row.value {
-                            Input::Batch { inputs } => inputs.len(),
-                            _ => 1,
-                        },
-                );
-                ends.borrow_mut().insert(count.get(), row.end);
-                row.value
-            }),
+            journal
+                .map_while(|row| row.map_err(|e| *unread.borrow_mut() = Some(e)).ok())
+                .map(|row| {
+                    count.set(
+                        count.get()
+                            + match &row.value {
+                                Input::Batch { inputs } => inputs.len(),
+                                _ => 1,
+                            },
+                    );
+                    ends.borrow_mut().insert(count.get(), row.end);
+                    row.value
+                }),
             view,
             enc,
             setup,
         )?;
+        if let Some(e) = unread.into_inner() {
+            return Err(format!("the journal could not be read during replay: {e}"));
+        }
         PHASES[6].fetch_add(full.elapsed().as_micros() as u64, Ordering::Relaxed);
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let boundary = agent

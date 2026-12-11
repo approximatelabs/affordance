@@ -189,3 +189,48 @@ fn a_conversation_with_tools_renders_as_a_fresh_one() {
         }
     }
 }
+
+/// "A tool call's arguments are printed in the order the request gives them." A conversation
+/// whose call arguments are reordered between requests renders as a fresh one, though the two
+/// messages are equal as JSON.
+#[test]
+#[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
+fn a_call_whose_arguments_are_reordered_is_printed_in_its_new_order() {
+    let kwargs = json!({"add_generation_prompt": true});
+    let options = options("Qwen__Qwen3.6-27B");
+    let renderer = ChatRenderer::json(options.clone()).unwrap();
+    let enc = Encoder::from_file(options.tokenizer.to_str().unwrap()).unwrap();
+    let view = View::load(&options.view, &options.entry, &enc).unwrap();
+    let call = |args: J| {
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function",
+            "function": {"name": "move", "arguments": args}}]})
+    };
+    let start = [
+        json!({"role": "system", "content": "Be brief."}),
+        json!({"role": "user", "content": "move it"}),
+    ];
+    let ab: J = serde_json::from_str(r#"{"a": 1, "b": 2}"#).unwrap();
+    let ba: J = serde_json::from_str(r#"{"b": 2, "a": 1}"#).unwrap();
+    assert_eq!(ab, ba, "equal as JSON");
+    let mut prompts = vec![];
+    for args in [ab, ba] {
+        let messages = [start[0].clone(), start[1].clone(), call(args)];
+        let ids = renderer.render(&messages, None, &kwargs).unwrap();
+        assert_eq!(ids, fresh(&enc, &view, &options, &messages, &kwargs));
+        prompts.push(ids);
+    }
+    assert_ne!(prompts[0], prompts[1], "the order is printed");
+    // A number is printed as written: 0.0 and -0.0 are equal numbers and different text.
+    let mut printed = vec![];
+    for args in ["{\"x\": 0.0}", "{\"x\": -0.0}"] {
+        let messages = [
+            start[0].clone(),
+            start[1].clone(),
+            call(serde_json::from_str(args).unwrap()),
+        ];
+        let ids = renderer.render(&messages, None, &kwargs).unwrap();
+        assert_eq!(ids, fresh(&enc, &view, &options, &messages, &kwargs), "{args}");
+        printed.push(ids);
+    }
+    assert_ne!(printed[0], printed[1], "the sign is printed");
+}

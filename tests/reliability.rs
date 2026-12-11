@@ -71,6 +71,20 @@ fn render(source: &str) -> String {
     enc.tok.decode(&r.ids, false).unwrap()
 }
 
+/// "A character written as two token ids reads as itself in `textContent`." The ids of one
+/// character, split across two `tokens` with empty text between them, decode together.
+#[test]
+fn a_character_split_across_token_runs_reads_whole_in_text_content() {
+    let enc = encoder();
+    let ids = enc.tok.encode("\u{1f389}", false).unwrap().get_ids().to_vec();
+    assert!(ids.len() >= 2, "{ids:?}");
+    let (a, b) = ids.split_at(1);
+    let text = render(&format!(
+        r#"export default function Main() {{ return textContent(<>{{tokens({a:?})}}{{""}}{{tokens({b:?})}}<box>{{"!"}}</box></>); }}"#
+    ));
+    assert_eq!(text, "\u{1f389}!");
+}
+
 #[test]
 fn log_release_reads_current_state_and_commits_only_persisted_prefixes() {
     let dir = Scratch::new();
@@ -390,6 +404,135 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
         std::fs::read_to_string(files.join("instance.json")).unwrap(),
         "{not json"
     );
+}
+
+/// "An agent restored before its first input wakes on time." A crash can leave a root whose start
+/// was committed with an empty journal and no saved run clock. The logical clock continues from
+/// the agent's start (time while stopped does not count), so its one-second wait fires about a
+/// second after the restore: not at once, and not decades later.
+#[test]
+fn a_root_restored_before_its_first_input_wakes_on_time() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{(async()=>{await harness.wait({ms:1000}); setN(1);})()},[]); return String(n); }
+"#,
+    );
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    cfg.max_wall = Some(Duration::from_millis(300));
+    let enc = encoder();
+    let mut rt = Runtime::new(cfg.clone(), enc.clone(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    rt.run().unwrap();
+    let journal = crate::shared::instance_dir(&run, "a").join("journal.jsonl");
+    assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0, "the wait has not fired");
+    let _ = std::fs::remove_file(run.join("clock.json"));
+    // Longer than the wait: time while the run is stopped must not count toward it.
+    std::thread::sleep(Duration::from_millis(1_500));
+    cfg.max_wall = Some(Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
+    rt.set_instances(vec![InstanceSpec::new("a", json!({}))]).unwrap();
+    let report = rt.run().unwrap();
+    let a = report.instances.iter().find(|i| i.id == "a").unwrap();
+    assert_eq!(a.state["__ui"]["@n"], 1, "{:?} {}", a.error, a.state);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(600) && waited < Duration::from_secs(4),
+        "{waited:?}"
+    );
+}
+
+/// "A damaged record does not move the run's clock." A start time in the far future in one
+/// agent's `instance.json`, and a saved run clock in the far future, are ignored when the restored
+/// run's clock is set, so a fresh agent started beside them runs.
+#[test]
+fn a_damaged_start_time_does_not_move_the_runs_clock() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{(async()=>{await harness.wait({ms:1000}); setN(1);})()},[]); return String(n); }
+"#,
+    );
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    cfg.max_wall = Some(Duration::from_millis(300));
+    let enc = encoder();
+    let mut rt = Runtime::new(cfg.clone(), enc.clone(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    rt.run().unwrap();
+    let record = crate::shared::instance_dir(&run, "a").join("instance.json");
+    let mut spec: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    spec["start_ms"] = json!(9_000_000_000_000_000i64);
+    std::fs::write(&record, spec.to_string()).unwrap();
+    // A saved run clock in the far future is damage too.
+    std::fs::write(run.join("clock.json"), r#"{"clock_ms":9000000000000000}"#).unwrap();
+    cfg.max_wall = Some(Duration::from_secs(5));
+    let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
+    rt.set_instances(vec![InstanceSpec::new("b", json!({}))]).unwrap();
+    let report = rt.run().unwrap();
+    let b = report.instances.iter().find(|i| i.id == "b").unwrap();
+    assert!(b.error.is_none(), "{:?}", b.error);
+    assert_eq!(b.state["__ui"]["@n"], 1);
+}
+
+/// "A strict restore refuses an app whose ad-hoc prompt changed." A reply to `model(<View/>)`
+/// is replayed only into the prompt it answered, as a turn's reply is.
+#[test]
+fn a_strict_replay_refuses_a_changed_ad_hoc_prompt() {
+    let dir = Scratch::new();
+    let source = |text: &str| {
+        r#"
+function Ask({ t }) { return <>{t}<span label="protocol" syntax="text"/></>; }
+export default function Main() { const [v,setV]=useState('','v'); useEffect(()=>{(async()=>{const o=await model(<Ask t="TEXT"/>); setV('answered');})()},[]); return v; }
+"#
+        .replace("TEXT", text)
+    };
+    let app = dir.app(&source("Summarize A."));
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    cfg.strict_replay = true;
+    let enc = encoder();
+    let mut rt = Runtime::new(cfg.clone(), enc.clone(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let first = rt.run().unwrap();
+    assert_eq!(
+        first.instances[0].state["__ui"]["@v"], "answered",
+        "{:?}",
+        first.instances[0].error
+    );
+    let files = crate::shared::instance_dir(&run, "a");
+    let _ = std::fs::remove_file(files.join("checkpoint.json"));
+    // The same app replays; one whose prompt changed is refused.
+    let same = Runtime::restore(cfg.clone(), enc.clone(), model())
+        .unwrap()
+        .run()
+        .unwrap();
+    assert!(same.instances[0].error.is_none(), "{:?}", same.instances[0].error);
+    let _ = std::fs::remove_file(files.join("checkpoint.json"));
+    dir.app(&source("Summarize B."));
+    let changed = Runtime::restore(cfg.clone(), enc.clone(), model())
+        .unwrap()
+        .run()
+        .unwrap();
+    assert!(
+        changed.instances[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("diverged")),
+        "{:?}",
+        changed.instances[0].error
+    );
+    // Without strict replay it restores, and reports where it diverged.
+    let _ = std::fs::remove_file(files.join("checkpoint.json"));
+    cfg.strict_replay = false;
+    let warned = Runtime::restore(cfg, enc, model()).unwrap().run().unwrap();
+    assert!(warned.instances[0].error.is_none(), "{:?}", warned.instances[0].error);
+    assert!(warned.instances[0].diverged_at.is_some());
 }
 
 #[test]
