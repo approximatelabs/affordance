@@ -445,9 +445,9 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     );
 }
 
-/// "A damaged agent record does not move the run's clock." A start time in the far future in one
-/// agent's `instance.json` is ignored when the restored run's clock is set, so a fresh agent
-/// started beside it runs.
+/// "A damaged record does not move the run's clock." A start time in the far future in one
+/// agent's `instance.json`, and a saved run clock in the far future, are ignored when the restored
+/// run's clock is set, so a fresh agent started beside them runs.
 #[test]
 fn a_damaged_start_time_does_not_move_the_runs_clock() {
     let dir = Scratch::new();
@@ -468,7 +468,8 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     let mut spec: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     spec["start_ms"] = json!(9_000_000_000_000_000i64);
     std::fs::write(&record, spec.to_string()).unwrap();
-    let _ = std::fs::remove_file(run.join("clock.json"));
+    // A saved run clock in the far future is damage too.
+    std::fs::write(run.join("clock.json"), r#"{"clock_ms":9000000000000000}"#).unwrap();
     cfg.max_wall = Some(Duration::from_secs(5));
     let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
     rt.set_instances(vec![InstanceSpec::new("b", json!({}))]).unwrap();

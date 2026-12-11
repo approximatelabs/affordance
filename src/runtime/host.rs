@@ -827,14 +827,10 @@ impl Runtime {
                     .and_then(|b| serde_json::from_slice::<J>(&b).ok())
                     .and_then(|v| v["start_ms"].as_i64());
                 let last = journal_last_clock(&path.join("journal.jsonl")).ok().flatten();
-                // The logical clock never runs ahead of the wall clock: a later time is damage,
-                // and does not move the run's clock.
-                if let Some(at) = start
-                    .into_iter()
-                    .chain(last)
-                    .filter(|&t| (0..=now_ms()).contains(&t))
-                    .max()
-                {
+                // Its journal's last clock, or with none yet its start: an input comes after the
+                // start, so a start later than the journal is damage. A time later than the
+                // present is damage too: the logical clock never runs ahead of the wall clock.
+                if let Some(at) = last.or(start).filter(|&t| (0..=now_ms()).contains(&t)) {
                     rt.clock_floor = Some(rt.clock_floor.map_or(at, |f| f.max(at)));
                 }
             }
@@ -902,13 +898,16 @@ impl Runtime {
         // The logical clock continues from where it stood: the saved clock, or what was committed
         // (an agent's start, its journal's last clock), whichever is later. A run with nothing
         // committed starts at the present.
+        // A time later than the present is damage and is not one of them.
         let journal_clock = self.journals.values().flatten().copied().max();
+        let now = now_ms();
         let clock_base = saved_clock
             .into_iter()
             .chain(journal_clock)
             .chain(self.clock_floor)
+            .filter(|&t| (0..=now).contains(&t))
             .max()
-            .unwrap_or_else(now_ms);
+            .unwrap_or(now);
         let dedicated = self.specs.iter().filter(|spec| spec.dedicated_worker).count();
         let shared_workers = self.cfg.workers.max(1).min(self.specs.len() - dedicated);
         let n_workers = (shared_workers + dedicated).max(1);
