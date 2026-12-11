@@ -799,3 +799,31 @@ fn a_history_cap_holds_when_old_results_grow() {
     );
     assert!(history > 1000, "the test must fill the box ({history})");
 }
+
+/// "An agent's last reply, kept as it was generated, does not change which old results are
+/// elided." The check that keeps a past reply reads the conversation's text; under positional
+/// result rules that text is the one the whole history's layout gives, with the same results
+/// elided as in the prompt.
+#[test]
+#[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
+fn a_kept_reply_does_not_change_which_results_are_elided() {
+    let tss = r#"result:nth-last(n+2 / 1) { max-tokens: 6tok; overflow: elide; more: "[elided]"; }"#;
+    let (enc, _) = render_app("Qwen3App", "Qwen__Qwen3-8B", graded_log(1), "");
+    let mut log = graded_log(6);
+    let reply = "Shipped.<|im_end|>";
+    let ids = enc.tok.encode(reply, false).unwrap().get_ids().to_vec();
+    let at = log.as_array().unwrap().len() - 1;
+    log.as_array_mut()
+        .unwrap()
+        .insert(at, json!({"kind": "model", "content": "Shipped.", "ids": ids}));
+    let (_, plain) = render_app("Qwen3App", "Qwen__Qwen3-8B", graded_log(6), tss);
+    let (_, kept) = render_app("Qwen3App", "Qwen__Qwen3-8B", log, tss);
+    let text = |ids: &[u32]| enc.tok.decode(ids, false).unwrap();
+    let (plain, kept) = (text(&plain.ids), text(&kept.ids));
+    assert_eq!(
+        plain.matches("[elided]").count(),
+        kept.matches("[elided]").count(),
+        "{kept}"
+    );
+    assert!(kept.contains("Shipped."));
+}

@@ -158,9 +158,16 @@ pub fn model_module(library: &std::path::Path, templates: &[String]) -> Result<S
         // clips and videos become media elements sized by the model's rules and carrying their
         // files. A hand-written format is laid out as its text, as the publisher's template's
         // text is: the string the model's tokenizer reads whole.
-        row["text"] = serde_json::json!(true);
+        // A format whose publisher encodes it in pieces (each a hard boundary, control tokens
+        // recognized only where the format writes them: `"use safe_text"`) is laid out as its
+        // elements; its text alone would lose both.
+        let pieces =
+            !converted && std::fs::read_to_string(library.join(view)).is_ok_and(|s| s.contains("\"use safe_text\""));
+        row["text"] = serde_json::json!(!pieces);
         source += &if converted {
             format!("import F{i} from {};\n", at(view))
+        } else if pieces {
+            format!("import {{ {entry} as F{i} }} from {};\n", at(view))
         } else {
             format!(
                 "import {{ {entry} as H{i} }} from {};\nfunction F{i}(props) {{ return textContent(<>{{H{i}(props)}}</>); }}\n",

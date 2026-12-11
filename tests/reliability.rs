@@ -392,6 +392,85 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     );
 }
 
+/// "An agent restored before its first input still wakes on time." A crash can leave a root
+/// whose start was committed with an empty journal and no saved run clock; its one-second wait
+/// fires a second after the restore, as the clock starts at the present.
+#[test]
+fn a_root_restored_before_its_first_input_wakes_on_time() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{(async()=>{await harness.wait({ms:1000}); setN(1);})()},[]); return String(n); }
+"#,
+    );
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    cfg.max_wall = Some(Duration::from_millis(300));
+    let enc = encoder();
+    let mut rt = Runtime::new(cfg.clone(), enc.clone(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    rt.run().unwrap();
+    let journal = crate::shared::instance_dir(&run, "a").join("journal.jsonl");
+    assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0, "the wait has not fired");
+    let _ = std::fs::remove_file(run.join("clock.json"));
+    cfg.max_wall = Some(Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
+    rt.set_instances(vec![InstanceSpec::new("a", json!({}))]).unwrap();
+    let report = rt.run().unwrap();
+    let a = report.instances.iter().find(|i| i.id == "a").unwrap();
+    assert_eq!(a.state["__ui"]["@n"], 1, "{:?} {}", a.error, a.state);
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+/// "A strict restore refuses an app whose ad-hoc prompt changed." A reply to `model(<View/>)`
+/// is replayed only into the prompt it answered, as a turn's reply is.
+#[test]
+fn a_strict_replay_refuses_a_changed_ad_hoc_prompt() {
+    let dir = Scratch::new();
+    let source = |text: &str| {
+        r#"
+function Ask({ t }) { return <>{t}<span label="protocol" syntax="text"/></>; }
+export default function Main() { const [v,setV]=useState('','v'); useEffect(()=>{(async()=>{const o=await model(<Ask t="TEXT"/>); setV('answered');})()},[]); return v; }
+"#
+        .replace("TEXT", text)
+    };
+    let app = dir.app(&source("Summarize A."));
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    cfg.strict_replay = true;
+    let enc = encoder();
+    let mut rt = Runtime::new(cfg.clone(), enc.clone(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let first = rt.run().unwrap();
+    assert_eq!(
+        first.instances[0].state["__ui"]["@v"], "answered",
+        "{:?}",
+        first.instances[0].error
+    );
+    let files = crate::shared::instance_dir(&run, "a");
+    let _ = std::fs::remove_file(files.join("checkpoint.json"));
+    // The same app replays; one whose prompt changed is refused.
+    let same = Runtime::restore(cfg.clone(), enc.clone(), model())
+        .unwrap()
+        .run()
+        .unwrap();
+    assert!(same.instances[0].error.is_none(), "{:?}", same.instances[0].error);
+    let _ = std::fs::remove_file(files.join("checkpoint.json"));
+    dir.app(&source("Summarize B."));
+    let changed = Runtime::restore(cfg, enc, model()).unwrap().run().unwrap();
+    assert!(
+        changed.instances[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("diverged")),
+        "{:?}",
+        changed.instances[0].error
+    );
+}
+
 #[test]
 fn old_model_results_cannot_resolve_a_new_childs_task() {
     let dir = Scratch::new();

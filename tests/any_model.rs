@@ -131,7 +131,10 @@ fn steps(model: &str, e: &J, keep_replies: bool) -> Result<String, String> {
 
 /// Formats (a view and its entry) whose vendor writes a past turn differently from the prompt that produced it, so the
 /// next prompt is not the last one extended. An agent runs on them; a server recomputes more.
-const REWRITES_HISTORY: [(&str, &str); 0] = [];
+const REWRITES_HISTORY: [(&str, &str); 1] = [(
+    "mistral/mistral_common.tsx::MistralCommon",
+    "mistral_common before tokenizer v13 writes the tool list before the last user message, so it moves every turn",
+)];
 
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
@@ -600,4 +603,161 @@ fn a_past_replys_thinking_is_dropped_where_the_publisher_drops_it() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// "A registered model's agent reads the prompt its publisher writes." The first prompt of a
+/// chat whose message is in its log, rendered through the model's registered template (the chat app given the model's
+/// format), is the format's own prompt for the same messages, which the conformance sets hold
+/// to the publisher's token for token, whatever characters the message holds.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_registered_models_first_prompt_is_its_formats_prompt() {
+    let index = load(root().join("views/index.json"));
+    let protocols = load(root().join("views/reply_protocols.json"));
+    let all = std::env::var_os("AFFORDANCE_ALL_MODELS").is_some();
+    let models: Vec<(&String, &J)> = index
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, e)| !k.starts_with('_') && e["agent"].is_object())
+        .filter(|(_, e)| {
+            let row = protocols
+                .get(format!(
+                    "{}::{}",
+                    e["view"].as_str().unwrap_or(""),
+                    e["entry"].as_str().unwrap_or("")
+                ))
+                .unwrap_or(&e["agent"]);
+            // A format with no system role is given the system text in the first user turn.
+            row["system_role"] != false && e["agent"]["system_role"] != false
+        })
+        .enumerate()
+        .filter(|(i, (_, e))| all || i % 10 == 0 || e["converted"] != true)
+        .map(|(_, m)| m)
+        .collect();
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let results = each::in_parallel(&models, |(model, e)| {
+        let check = || -> Result<(), String> {
+            // The message holds the characters the chat app marks held content with in its
+            // format's text: they are the message's, and stay.
+            let message = "Answer briefly. \u{e000}0\u{e001}";
+            let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+            let app = View::load_model(
+                &root().join("tests/fixtures/log_chat.tsx"),
+                "default",
+                &enc,
+                &model.replacen("__", "/", 1),
+                &json!({}),
+            )?;
+            let Value::Map(state) = Value::from_json(&json!({"log": [{"kind": "input", "content": message}]})) else {
+                unreachable!()
+            };
+            let got = app
+                .render(
+                    &enc,
+                    std::rc::Rc::new(state.into_data()),
+                    &mut RunCache::new(false),
+                    now,
+                )
+                .map_err(|e| affordance::error_message(&e).to_string())?
+                .ids;
+            let format = View::load(
+                &root().join("views").join(e["view"].as_str().unwrap()),
+                e["entry"].as_str().unwrap(),
+                &enc,
+            )?;
+            // A format that reads content as a list of parts is given it so, as the chat app gives it.
+            let content = |text: &str| match e["agent"]["parts"] == true {
+                true => json!([{"type": "text", "text": text}]),
+                false => json!(text),
+            };
+            let case = json!({"messages": [
+                {"role": "system", "content": content("Use the available tools to interact with the app.")},
+                {"role": "user", "content": content(message)}], "tools": null, "kwargs": {"add_generation_prompt": true}});
+            let want = format
+                .render_chat_opts(
+                    &enc,
+                    affordance::state_from_json(&case, &e["agent"]["special"]),
+                    &mut RunCache::new(false),
+                    now,
+                    false,
+                )
+                .map_err(|e| affordance::error_message(&e).to_string())?
+                .ids;
+            if got == want {
+                return Ok(());
+            }
+            let at = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+            Err(format!(
+                "{} ids, the format's {}; they part at {at}: {:?} against {:?}",
+                got.len(),
+                want.len(),
+                &got[at..(at + 6).min(got.len())],
+                &want[at..(at + 6).min(want.len())]
+            ))
+        };
+        (model.to_string(), check())
+    });
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|(m, r)| r.as_ref().err().map(|e| format!("{m}: {e}")))
+        .collect();
+    eprintln!("{} of {} models matched", results.len() - failed.len(), results.len());
+    assert!(
+        failed.is_empty(),
+        "{} models differ:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// "With thinking turned off, the model's answer is read as its answer." A format that thinks by
+/// default closes the thinking in its generation prompt when `enable_thinking` is false; the
+/// reply that follows is the answer, not unfinished thinking.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn with_thinking_off_a_registered_models_reply_is_its_answer() {
+    use affordance::reply::{ActionSet, Syntax, parse_reply_typed};
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    for model in ["Qwen__Qwen3.6-27B", "Qwen__Qwen3.5-9B", "Qwen__Qwen4-35B-A3B"] {
+        for (options, thinks) in [(json!({}), true), (json!({"enable_thinking": false}), false)] {
+            let enc =
+                Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+            let app = View::load_model(
+                &root().join("tests/fixtures/plain_chat.tsx"),
+                "default",
+                &enc,
+                &model.replacen("__", "/", 1),
+                &options,
+            )
+            .unwrap();
+            let Value::Map(state) = Value::from_json(&json!({"log": []})) else {
+                unreachable!()
+            };
+            let prompt = app
+                .render(
+                    &enc,
+                    std::rc::Rc::new(state.into_data()),
+                    &mut RunCache::new(false),
+                    now,
+                )
+                .unwrap();
+            let protocol = prompt.spans.iter().find(|s| s.label == "protocol").unwrap();
+            assert_eq!(protocol.meta["in_think"], thinks, "{model} {options}");
+            let actions = ActionSet::from_spans(&prompt.spans)
+                .unwrap()
+                .with_protocol(&protocol.meta)
+                .unwrap();
+            let syntax = Syntax::parse(protocol.meta["syntax"].as_str().unwrap()).unwrap();
+            let reply = parse_reply_typed("Hello.", syntax, &actions, thinks, false);
+            let answer = if thinks { "" } else { "Hello." };
+            assert_eq!(reply.prose.trim(), answer, "{model} {options}");
+        }
+    }
 }

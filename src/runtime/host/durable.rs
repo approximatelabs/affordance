@@ -776,9 +776,17 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
     let mut lines = bytes.split_inclusive(|&b| b == b'\n').peekable();
     let mut at = 0;
     while let Some(line) = lines.next() {
+        // A record is a cut (an epoch with its journals and stores) or the closing record; any
+        // other shape is damage, as a line that is not JSON is.
+        let record = |v: &J| {
+            v["closed"] == true && v.as_object().is_some_and(|o| o.len() == 1)
+                || v["epoch"].is_u64()
+                    && v["journals"].is_object()
+                    && (v["stores"].is_object() || v.get("stores").is_none())
+        };
         let Some(value) = serde_json::from_slice::<J>(line)
             .ok()
-            .filter(|v| v.is_object() && line.ends_with(b"\n"))
+            .filter(|v| record(v) && line.ends_with(b"\n"))
         else {
             if lines.peek().is_none() {
                 break;
@@ -789,6 +797,12 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
             ));
         };
         if value["closed"] == true {
+            if lines.peek().is_some() {
+                return Err(format!(
+                    "{}: byte {at}: a closing record with lines after it; refusing to cut the journals",
+                    path.display()
+                ));
+            }
             return Ok(Some((cut, true)));
         }
         for kind in [Kind::Journal, Kind::Store] {
@@ -1273,6 +1287,27 @@ mod tests {
             .unwrap();
         durable.finish(true).unwrap();
         assert!(read_log(&d.join(LOG)).unwrap().unwrap().1, "closed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A commit record of the wrong shape before the last line is damage, as a line that is not
+    /// JSON is: the journals are not cut by what is left.
+    #[test]
+    fn a_record_of_the_wrong_shape_is_refused() {
+        let d = dir("shape");
+        let good = r#"{"epoch":1,"journals":{"a":[1,100]},"stores":{}}"#;
+        for bad in [
+            r#"{"epoch":2,"journalx":{"a":[1,200]},"stores":{}}"#,
+            r#"{"closed":true}"#,
+            r#"[1,2]"#,
+        ] {
+            let log = format!("{good}\n{bad}\n{}\n", good.replace("\"epoch\":1", "\"epoch\":3"));
+            std::fs::write(d.join(LOG), log).unwrap();
+            assert!(read_log(&d.join(LOG)).is_err(), "{bad}");
+        }
+        // The last line may be torn, whatever it holds.
+        std::fs::write(d.join(LOG), format!("{good}\n{{\"epoch\":2,\"jour")).unwrap();
+        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 100));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
