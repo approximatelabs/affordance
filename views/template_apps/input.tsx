@@ -46,60 +46,60 @@ export function publisherTurns(turns, keep_replies, write, deps = null) {
   return prefixChecked(turns, write, deps);
 }
 
-// The format's text: `write` gives a string, the format's parts (`{parts, text}`), or content
-// parts (text and laid-out media, from `textContent`; a picture reads as "[image]").
-const textOf = r => typeof r === "string" ? r : Array.isArray(r) ? contentText(r) : r.text;
-const partsOf = r => typeof r === "string" ? [r] : Array.isArray(r) ? r : r.parts;
+// The format's text: `write` gives a string, the format's parts (`{parts, text}`), content parts
+// (text and laid-out media, from `textContent`; a picture reads as "[image]"), or its text with its
+// laid-out content (`{text, content}`, where the format's own tokens are).
+const textOf = r => typeof r === "string" ? r : Array.isArray(r) ? contentText(r) : r.parts ? r.text : textOf(r.text);
+const partsOf = r => typeof r === "string" ? [r]
+  : Array.isArray(r) ? r.map(p => isPlainObject(p) && p.type === "text" && typeof p.text === "string" ? p.text : p)
+  : r.parts ?? partsOf(r.text);
 
-// The conversation as a template app gives it to its format (`given`: the turns, or the turns
-// with past replies written as their publisher writes them), and the publisher's prompt for it:
-// `rendered`, what `write` gave for it, and `publisher`, its length and digest, which a model
-// call records with its reply (`turnRecords`). `kept`, when past replies are kept and the check
-// below ran: the publisher prompt's parts with each reply's span as `{reply: i}` (i counts the
-// generated turns), where its tokens go.
+// The conversation as a template app gives it to its format (`given`: the turns, with each past
+// reply kept as generated or written as its publisher writes it), and the publisher's prompt for
+// it: `rendered`, what `write` gave for it, and `publisher`, its length and digest, which a model
+// call records with its reply (`turnRecords`). `kept`, when the check below ran: the publisher
+// prompt's parts with each kept reply's span as `{reply: i}` (i counts the generated turns).
 //
-// When every past reply recorded the publisher prompt it answered, one render of the conversation
-// checks them all (src/publisher.rs): the publisher's prompt now must start, at each reply, with the
-// prompt that reply answered (its digest), and continue with the reply's text and stop token. A
-// format that rewrites earlier text, drops a past reply's thinking or writes it in its own way
-// fails there. `how`: `stops`, the stop tokens' texts; `allowed`, the control tokens a kept reply
-// may hold (its grammar's, for a format whose message text is safe text), or null for those the
-// reply's text reads as. A reply without a recorded prompt (an older log) is checked as before.
+// When past replies recorded the publisher prompt they answered, one render of the conversation
+// checks them (src/publisher.rs): the publisher's prompt now must start, at a reply, with the
+// prompt that reply answered (its digest), and continue with the reply's text, its control tokens
+// where the publisher writes them (the format's own tokens, when it gives its content) and its
+// stop token. The replies after the last one that fails are kept: a fold that rewrote earlier
+// history, or a reply logged before replies recorded their prompt, costs only the replies before
+// it. `how`: `stops`, the stop tokens' ids; `refuse`, tokens a kept reply may not hold (the
+// model's media placeholders). A conversation whose replies recorded nothing is checked as before.
 export function publisherState(turns, keep_replies, write, deps = null, how = null) {
   const generated = turns.some(m => m.generated);
   const written = generated ? memoScan(turns, null, (s, m) => [null, said(m)], null).outs : turns;
-  const rendered = write(written, true);
-  const publisher = publisherDigest(partsOf(rendered));
-  const base = {rendered, publisher, kept: null};
+  let rendered;
+  try {
+    rendered = write(written, true);
+  } catch (e) {
+    // Kept as generated, a reply is not written by the publisher (which may refuse its text).
+    if (keep_replies) return {rendered: null, publisher: null, kept: null, written, given: turns};
+    throw e;
+  }
+  const parts = partsOf(rendered);
+  const publisher = publisherDigest(parts);
+  const base = {rendered, publisher, kept: null, written};
   if (keep_replies || !generated) return {...base, given: turns};
-  if (how && turns.every(m => !m.generated || m.reply?.prompt)) {
+  if (how && turns.some(m => m.generated && m.reply?.prompt)) {
     const replies = [];
     for (const m of turns) {
       if (!m.generated) continue;
-      const r = keptReply(m, how);
-      if (!r) return {...base, given: written};
-      replies.push(r);
+      const r = m.reply;
+      replies.push(r?.prompt && !r.cut_off && !r.aborted
+        ? {len: r.prompt.len, digest: r.prompt.digest, ids: m.ids, stops: how.stops, refuse: how.refuse ?? []} : {});
     }
-    const check = publisherReplies(partsOf(rendered), replies);
-    return check.kept ? {...base, given: turns, kept: check.parts} : {...base, given: written};
+    const content = isPlainObject(rendered) ? rendered.content ?? null : null;
+    const check = publisherReplies(parts, replies, content ? controlMap(content) : null);
+    const keep = replies.map(() => false);
+    for (const i of check.kept) keep[i] = true;
+    let n = 0;
+    const given = turns.map((m, i) => !m.generated ? m : keep[n++] ? m : written[i]);
+    return {...base, given, kept: check.parts};
   }
   return {...base, given: prefixChecked(turns, write, deps)};
-}
-
-// What a past reply is checked with: its recorded prompt, its text and the stop token that ended
-// it; null when it cannot be kept (cut off, aborted, no stop token, or a control token where the
-// publisher would write text).
-function keptReply(m, how) {
-  if (m.reply?.cut_off || m.reply?.aborted) return null;
-  const all = textContent(m.content);
-  const stop = how.stops.find(s => s && all.endsWith(s));
-  if (stop === undefined) return null;
-  const text = all.slice(0, all.length - stop.length);
-  const controls = controlTokens(m.ids);
-  if (controls.length && controls[controls.length - 1] === stop) controls.pop();
-  const fits = how.allowed ? controls.every(c => how.allowed.includes(c))
-    : JSON.stringify(controls) === JSON.stringify(controlsIn(text));
-  return fits ? {len: m.reply.prompt.len, digest: m.reply.prompt.digest, text, stop} : null;
 }
 
 // The checks for a conversation whose replies recorded no prompt: each reply against renders of

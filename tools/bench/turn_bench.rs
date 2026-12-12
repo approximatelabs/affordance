@@ -155,7 +155,14 @@ fn main() {
         }
         let input = match cmd {
             // A summary render (the fold): answered with a short summary, not counted as a turn.
-            Command::Generate { task, ids, opts, .. } if opts.tag.as_deref() == Some("summary") => {
+            Command::Generate {
+                task,
+                ids,
+                opts,
+                in_think,
+                publisher,
+                ..
+            } if opts.tag.as_deref() == Some("summary") => {
                 summaries += 1;
                 let _ = ids;
                 let mut out = enc
@@ -173,9 +180,17 @@ fn main() {
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think,
+                    publisher,
                 }
             }
-            Command::Generate { task, ids, .. } if fold => {
+            Command::Generate {
+                task,
+                ids,
+                in_think,
+                publisher,
+                ..
+            } if fold => {
                 turn += 1;
                 // A turn whose prompt is shorter than the last one followed a fold.
                 if prev_ctx > 0 {
@@ -196,9 +211,17 @@ fn main() {
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think,
+                    publisher,
                 }
             }
-            Command::Generate { task, ids, .. } => {
+            Command::Generate {
+                task,
+                ids,
+                in_think,
+                publisher,
+                ..
+            } => {
                 turn += 1;
                 // The request body the native client sends (sglang /generate).
                 let t0 = Instant::now();
@@ -278,6 +301,8 @@ fn main() {
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think,
+                    publisher,
                 }
             }
             Command::Call { task, .. } => Input::Result {

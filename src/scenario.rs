@@ -293,6 +293,8 @@ impl<'a> Run<'a> {
                 clock_ms: clock,
                 prompt: None,
                 aborted: step["aborted"].as_bool().unwrap_or(false),
+                in_think: None,
+                publisher: None,
             });
         }
         if !step["result"].is_null() || !step["error"].is_null() {

@@ -348,7 +348,10 @@ export default function KimiK3({ messages, tools, add_generation_prompt = true, 
     openTag(segs, "message", [["role", "assistant"]]);
     openTag(segs, thinking ? "think" : "response");
   }
-  return segs.map(s => "ids" in s ? <box>{tokens(s.ids)}</box> : <box>{s.s}</box>);
+  // Where the reply starts: in its thinking channel, or in its response (a zero-width span the
+  // app reads; it changes no ids).
+  const out = segs.map(s => "ids" in s ? <box>{tokens(s.ids)}</box> : <box>{s.s}</box>);
+  return add_generation_prompt ? [...out, <span label="generation" think={!!thinking}/>] : out;
 }
 
 // Copies of K3.1's first encoder: text parts are pieces of their own; one copy also accepts

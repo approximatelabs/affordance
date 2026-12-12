@@ -170,7 +170,7 @@ pub fn model_module(library: &std::path::Path, templates: &[String]) -> Result<S
             format!("import {{ {entry} as F{i} }} from {};\n", at(view))
         } else {
             format!(
-                "import {{ {entry} as H{i} }} from {};\nfunction F{i}(props) {{ return textContent(<>{{H{i}(props)}}</>); }}\n",
+                "import {{ {entry} as H{i} }} from {};\nfunction F{i}(props) {{ const el = <>{{H{i}(props)}}</>; return {{text: textContent(el), content: el}}; }}\n",
                 at(view)
             )
         };

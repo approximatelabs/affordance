@@ -34,6 +34,11 @@
 
 ### Fixed
 
+- A registered model's reply starts inside its thinking exactly when its prompt leaves it open:
+  as a hand-written format's own tokens leave it (or as it declares it), or as the format's
+  generation prompt does, read when the model is called. With thinking turned off, Qwen3.5, 3.6
+  and 4 read the answer as unfinished thinking. The decision is journaled with the reply
+  (`in_think`); a reply journaled before reads with the registry's flag, as it did then.
 - A template app checks its past replies against one render of the conversation. Each reply
   records the publisher prompt it answered (its length and digest, `publisher` on the protocol
   span, `prompt` in the log), and one pass checks that the publisher writes each reply, and
@@ -41,8 +46,11 @@
   against renders of the conversation's prefixes: a registered model's conversation of 100
   exchanges ran out of steps rendered from scratch; 300 now render. A registered DeepSeek V4.1
   session's turn at 24k tokens went from 68 ms to 8 ms, and the dedicated app's from 4.5 ms to
-  2.8 ms (9.1 ms to 5.1 ms at 100k). A reply logged before this records nothing and is checked as
-  before. A kept reply may hold a control token only where its publisher writes one.
+  2.8 ms (9.1 ms to 5.1 ms at 100k). The replies after the last one that is not written as
+  generated are kept, so a fold or a reply logged before this costs only the replies before it. A
+  kept reply's last token is its stop token, and it holds a control token only where its
+  publisher writes one, and no media placeholder. The prompt a reply answered is journaled with it
+  (`publisher`).
 
 - 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,
   Kimi K3 and K3.1, ERNIE 5.5, Mistral Small 3.2, Magistral) wrote their control tokens as text:

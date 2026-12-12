@@ -222,6 +222,8 @@ fn long_session_agent_is_one_view_file_on_the_generic_runtime() {
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think: None,
+                    publisher: None,
                 }
             }
             Command::Generate {
@@ -447,6 +449,8 @@ fn long_session_agent_is_one_view_file_on_the_generic_runtime() {
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think: None,
+                    publisher: None,
                 }
             }
             Command::Call { name, .. } if name == "__dm" => {

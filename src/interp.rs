@@ -2817,45 +2817,82 @@ impl<'p> Interp<'p> {
                     .collect::<RResult<Vec<u32>>>()?;
                 Value::Frag(Rc::new(vec![Item::Tokens(ids.into(), Rc::from(Vec::new()))]))
             }
-            // controlTokens(ids): the control tokens among exact ids, as their text, in order.
-            "controlTokens" => {
-                let enc = self.encoder.ok_or("controlTokens requires a bound encoder")?;
-                let ids: Vec<u32> = match token_run(&a0) {
-                    Some(run) => run.to_vec(),
-                    None => iterate(&a0)?
-                        .iter()
-                        .filter_map(|v| match v {
-                            Value::Int(n) => Some(*n as u32),
-                            _ => None,
-                        })
-                        .collect(),
-                };
-                let names: std::collections::HashMap<u32, &str> =
-                    enc.special_strings.iter().map(|(s, id)| (*id, s.as_str())).collect();
+            // spanMeta(content, label): the meta of the first span with `label` in laid-out content
+            // (a format's declared generation prompt), or undefined.
+            "spanMeta" => {
+                let label = crate::jsvalue::to_string(a.get(1).unwrap_or(&Value::Undef));
+                match crate::turns::span_meta(&a0, &label)? {
+                    Some(meta) => Value::from_json(&meta),
+                    None => Value::Undef,
+                }
+            }
+            // lastControl(content, ids): the last of `ids` that content writes as a token value
+            // (`tok.x`, never a message's text), or undefined: where a hand-written format left its
+            // thinking (its opener, its close, or a stop before either).
+            "lastControl" => {
+                let ids: Vec<u32> = iterate(a.get(1).unwrap_or(&Value::Undef))?
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Int(n) => Some(*n as u32),
+                        _ => None,
+                    })
+                    .collect();
+                match crate::turns::last_control(&a0, &ids)? {
+                    Some(id) => Value::Int(id as i64),
+                    None => Value::Undef,
+                }
+            }
+            // splitMarked(text, open, close): text cut at held-content markers (`open`, digits,
+            // `close`), as strings and marker numbers, in one pass; null when a marker is malformed
+            // (the format wrote a marker character of its own).
+            "splitMarked" => {
+                let text = crate::jsvalue::to_string(&a0);
+                let open = crate::jsvalue::to_string(a.get(1).unwrap_or(&Value::Undef));
+                let close = crate::jsvalue::to_string(a.get(2).unwrap_or(&Value::Undef));
+                let (mut out, mut rest) = (vec![], text.as_str());
+                let mut ok = !open.is_empty() && !close.is_empty();
+                while ok && let Some(at) = rest.find(open.as_str()) {
+                    out.push(Value::str(&rest[..at]));
+                    let after = &rest[at + open.len()..];
+                    match after.find(close.as_str()) {
+                        Some(end)
+                            if end > 0
+                                && after[..end].bytes().all(|b| b.is_ascii_digit())
+                                && !after[..end].starts_with('0')
+                                || after.get(..end) == Some("0") =>
+                        {
+                            match after[..end].parse::<i64>() {
+                                Ok(n) => out.push(Value::Int(n)),
+                                Err(_) => ok = false,
+                            }
+                            rest = &after[end + close.len()..];
+                        }
+                        _ => ok = false,
+                    }
+                }
+                if !ok {
+                    Value::None
+                } else {
+                    out.push(Value::str(rest));
+                    Value::list(out)
+                }
+            }
+            // controlMap(content): where a format's own tokens are in its text (`src/publisher.rs`).
+            "controlMap" => {
+                let enc = self.encoder.ok_or("controlMap requires a bound encoder")?;
                 Value::list(
-                    ids.iter()
-                        .filter_map(|id| names.get(id).map(|s| Value::str(s)))
+                    crate::publisher::control_map(&a0, enc, self.prog.pragmas.iter().any(|p| p == "safe_text"))?
+                        .into_iter()
+                        .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
                         .collect(),
                 )
-            }
-            // controlsIn(text): the control tokens text holds, as dynamic text without
-            // `"use safe_text"` reads them (the tokenizer's added vocabulary), in order.
-            "controlsIn" => {
-                let enc = self.encoder.ok_or("controlsIn requires a bound encoder")?;
-                let text = crate::jsvalue::to_string(&a0);
-                Value::list(match &enc.special_ac {
-                    Some(ac) => ac
-                        .find_iter(text.as_str())
-                        .map(|m| Value::str(&enc.special_strings[m.pattern().as_usize()].0))
-                        .collect(),
-                    None => vec![],
-                })
             }
             // publisherDigest(parts): a publisher prompt's length and digest, from its parts (text,
             // and held content: one unit each, hashed by what it holds), for a reply to record.
             "publisherDigest" => {
+                let enc = self.encoder.ok_or("publisherDigest requires a bound encoder")?;
                 let parts = iterate(&a0)?;
-                let (len, digest) = crate::publisher::digest(&parts);
+                let (len, digest) = crate::publisher::digest(&parts, enc);
                 let mut m = Map::default();
                 m.insert(Rc::from("len"), Value::Int(len as i64));
                 m.insert(Rc::from("digest"), Value::str(&digest));
@@ -2865,9 +2902,10 @@ impl<'p> Interp<'p> {
             // was generated (`crate::publisher::replies`), and the parts with each reply's span
             // as `{reply: i}`.
             "publisherReplies" => {
+                let enc = self.encoder.ok_or("publisherReplies requires a bound encoder")?;
                 let parts = iterate(&a0)?;
                 let replies = iterate(a.get(1).unwrap_or(&Value::Undef))?;
-                crate::publisher::replies(&parts, &replies)?
+                crate::publisher::replies(&parts, &replies, a.get(2).unwrap_or(&Value::None), enc)?
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {

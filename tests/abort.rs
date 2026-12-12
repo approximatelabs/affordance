@@ -143,6 +143,8 @@ impl Rig {
             clock_ms: self.clock,
             prompt: None,
             aborted,
+            in_think: None,
+            publisher: None,
         })
     }
     fn out(&self) -> J {
@@ -231,6 +233,8 @@ fn an_aborted_call_is_stopped_again_on_restore_not_reissued_whole() {
         clock_ms: rig.clock + 1,
         prompt: None,
         aborted: true,
+        in_think: None,
+        publisher: None,
     };
     restored.handle(&rig.view, &rig.enc, reply).unwrap();
     assert_eq!(restored.state()["__ui"]["@out"]["aborted"], true);

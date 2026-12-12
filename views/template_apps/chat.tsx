@@ -99,22 +99,25 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   // A format that reads content as a list of parts is given each content as one text part.
   const given = options.content_parts ? messages.map(m => typeof m.content === "string" ? {...m, content: [{type: "text", text: m.content}]} : m) : messages;
   const {content_parts, media, media_metrics, held_marks, anything_held, ...kwargs} = options;
-  const text = Format({...kwargs, messages: given, tools: tools.length ? tools : null, add_generation_prompt: generate});
+  // A hand-written format gives its laid-out content too (`content`), where its own tokens are.
+  const wrote = Format({...kwargs, messages: given, tools: tools.length ? tools : null, add_generation_prompt: generate});
+  const text = typeof wrote === "string" ? wrote : wrote.text;
+  const content = typeof wrote === "string" ? null : wrote.content;
+  // Cut where held content goes, in one pass (`splitMarked`): a marker whose number is not one the
+  // app wrote is the format's own text, and the format is asked again with other markers. Each
+  // held part keeps its marker's length (`raw`), where the format's own tokens are counted from.
   const out = [];
-  let at = 0;
-  for (;;) {
-    const open = marks ? text.indexOf(OPEN, at) : -1;
-    if (open < 0) break;
-    const close = text.indexOf(CLOSE, open);
-    // The marker's number, as the app wrote it ("0", "12"): anything else is the format's text.
-    const number = close > open + 1 ? text.slice(open + 1, close) : "";
-    const index = Number(number);
-    if (!(index < held.length) || String(index) !== number) return {clean: false, marks: OPEN + CLOSE};
-    out.push(text.slice(at, open), {held: held[index]});
-    at = close + 1;
+  if (!marks) out.push(text);
+  else {
+    const pieces = splitMarked(text, OPEN, CLOSE);
+    if (pieces === null) return {clean: false, marks: OPEN + CLOSE};
+    for (const x of pieces) {
+      if (typeof x === "string") { out.push(x); continue; }
+      if (!(x < held.length)) return {clean: false, marks: OPEN + CLOSE};
+      out.push({held: held[x], raw: String(x).length + 2});
+    }
   }
-  out.push(text.slice(at));
-  return {clean: true, parts: out, sources, tokens, text, metrics: options.media_metrics ?? {}};
+  return {clean: true, parts: out, sources, tokens, text, content, metrics: options.media_metrics ?? {}};
 }
 
 // A media element: the format's placeholder token, carrying the image or the clip to the
@@ -267,15 +270,20 @@ function elementPrompt(Format, turns, tools, options, keep_replies, stop, syntax
     // does not know).
     return Format(Object.keys(tokens).length ? {...props, media: mediaWriter(shown, tokens, media_metrics ?? {})} : props);
   });
-  // Its text, to compare with what a reply said (a laid-out picture reads as "[image]").
+  // Its text, to compare with what a reply said (a laid-out picture reads as "[image]"), and its
+  // content, where its own tokens are.
   const text = (messages, generate) => {
-    const t = textContent(<>{format(messages, generate)}</>);
-    return typeof t === "string" ? t : contentText(t);
+    const content = <>{format(messages, generate)}</>;
+    return {text: textContent(content), content};
   };
   const state = publisherState(turns, keep_replies, text, [Format, tools, JSON.stringify(options ?? null)],
-    {stops: stop, allowed: GRAMMAR[syntax] ?? []});
+    {stops: stop.map(idOf).filter(id => id !== undefined), refuse: mediaIds(media)});
   // Kept replies are written by the format itself, as their ids (its `generated` turns).
-  return {prompt: format(state.given, true), publisher: state.publisher};
+  const prompt = format(state.given, true);
+  // Where the format leaves the reply's thinking: as it declares it, or by its own tokens.
+  const generation = spanMeta(prompt, "generation");
+  const declared = typeof generation?.think === "boolean" ? generation.think : declaredThinking(prompt, thinkingMarks(syntax), stop);
+  return {prompt, publisher: state.publisher, declared};
 }
 
 // What a format laid out as elements writes for a picture, sound or video part: the media
@@ -302,7 +310,7 @@ function mediaWriter(messages, tokens, metrics) {
 }
 
 // The prompt for `turns`, ending where the model writes next.
-export function chatPrompt(Format, turns, tools, given_options, stop, keep_replies = false) {
+export function chatPrompt(Format, turns, tools, given_options, stop, keep_replies = false, marks = null) {
   // Held-content markers are chosen once, for the whole conversation, not for each prefix a
   // reply check or a kept reply renders.
   // Whether anything is held, and with what markers, is asked once for the conversation, not for
@@ -319,9 +327,9 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   const options = {...given_options, held_marks, anything_held};
   const write = (messages, generate) => written(Format, messages, tools, options, generate);
   // `keep_replies` keeps every reply in the prompt it extends (`keeping`, a render per reply).
-  if (keep_replies && turns.some(m => m.generated)) return {prompt: keeping(Format, turns, tools, options, stop), publisher: null};
+  if (keep_replies && turns.some(m => m.generated)) return {prompt: keeping(Format, turns, tools, options, stop), publisher: null, declared: undefined};
   const state = publisherState(turns, false, write, [Format, tools, JSON.stringify(given_options ?? null)],
-    {stops: stop, allowed: null});
+    {stops: stop.map(idOf).filter(id => id !== undefined), refuse: mediaIds(given_options.media)});
   const ids = () => turns.filter(m => m.generated).map(m => m.ids);
   // Kept and checked in one render: the publisher's prompt with each reply's own tokens in place.
   // Kept by the older checks (a reply with no recorded prompt): as before, a render per reply.
@@ -329,16 +337,54 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   const prompt = state.kept ? emit({...state.rendered, parts: state.kept, replies: ids()})
     : state.given.some(m => m.generated) ? keeping(Format, state.given, tools, options, stop)
     : emit(state.rendered);
-  return {prompt, publisher: state.publisher};
+  // The generation prompt: what the format adds when asked for one (it holds no message unless the
+  // format puts one there). Not found when the format writes no more, or writes something else.
+  const R = state.rendered.text;
+  const without = written(Format, state.written, tools, options, false).text;
+  const tail = R.length > without.length && R.startsWith(without) ? R.slice(without.length) : "";
+  return {prompt: withRegion(prompt, tail) ?? prompt, publisher: state.publisher,
+    declared: declaredThinking(state.rendered.content, marks, stop)};
 }
 
-// The control tokens a reply may hold in each reply syntax a format laid out as its elements
-// uses: its grammar's (thinking and calls). A kept reply with any other is written as its
-// publisher writes it, which writes a message's text as text.
-const GRAMMAR = {xml: ["<think>", "</think>", "<tool_call>", "</tool_call>"],
-  xtml: ["<|open|>", "<|close|>", "<|sep|>"],
-  ernie: ["<ernie:think>", "</ernie:think>", "<ernie:tool_call>", "</ernie:tool_call>"],
-  mistral_args: ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"]};
+// The prompt with its generation prompt, the text `tail` at its end, in a `generation` span (no
+// token changes), where the runtime reads whether the reply starts inside thinking; null if the
+// prompt does not end with it as text.
+function withRegion(p, tail) {
+  if (!tail) return null;
+  if (typeof p === "string") return p.endsWith(tail) ? [p.slice(0, p.length - tail.length), <span label="generation">{tail}</span>] : null;
+  if (Array.isArray(p) && p.length) {
+    const last = withRegion(p[p.length - 1], tail);
+    return last === null ? null : [...p.slice(0, -1), last];
+  }
+  return null;
+}
+
+// A token's id, or undefined for one the tokenizer does not have.
+const idOf = s => { try { return tok[s]?.id; } catch (e) { return undefined; } };
+
+// Where a hand-written format, in its own laid-out content, left the reply's thinking: true when
+// the last of its thinking tokens and stop tokens is the opener, false when it is a closer, and
+// undefined (not said) when it is a stop token, none, or the markers are not single tokens.
+function declaredThinking(content, marks, stop) {
+  if (!content || !marks) return undefined;
+  const open = idOf(marks[0]);
+  const ends = marks.slice(1).map(idOf).filter(id => id !== undefined);
+  if (open === undefined || !ends.length) return undefined;
+  const last = lastControl(content, [open, ...ends, ...stop.map(idOf).filter(id => id !== undefined)]);
+  return last === open ? true : ends.includes(last) ? false : undefined;
+}
+
+// The text that opens a reply's thinking and the texts that end it, by the reader that reads it
+// (src/reply_formats.rs); Kimi K3's response channel also ends it. Readers with no thinking
+// block, and pattern formats (their measured markers are not reliable), have none.
+const THINKING = {mistral_args: ["[THINK]", "[/THINK]"], ernie: ["<ernie:think>", "</ernie:think>"],
+  xtml: ["<|open|>think<|sep|>", "<|close|>think<|sep|>", "<|open|>response<|sep|>"]};
+const NO_THINKING = ["harmony", "atem", "lumine", "choice", "chat", "pattern"];
+const thinkingMarks = syntax => NO_THINKING.includes(syntax) ? null : THINKING[syntax] ?? ["<think>", "</think>"];
+
+// The ids of a model's media placeholder tokens (its `media`: kind to token): a kept reply may not
+// hold one, which would reach the model with no file.
+const mediaIds = media => Object.values(media ?? {}).map(idOf).filter(id => id !== undefined);
 
 // How the format writes a tool call, for the reply reader (src/reply_pattern.rs). The format is
 // asked to write calls whose every piece is a string that occurs nowhere else, so where each
@@ -356,12 +402,13 @@ function probed(Format, given_options, tools, turn, stop) {
   const user = {role: "user", content: "x"};
   const given = tools.length ? tools : null;
   let prompt, full;
-  try { prompt = Format({...options, messages: [user], tools: given, add_generation_prompt: true}); } catch (e) { return null; }
+  const asText = w => typeof w === "string" ? w : w.text;
+  try { prompt = asText(Format({...options, messages: [user], tools: given, add_generation_prompt: true})); } catch (e) { return null; }
   // A turn with calls has no text. Formats differ on whether that is null or "", and one that
   // prints the wrong one as text ("None") is given the other: the shorter writing is kept.
   for (const content of turn.content === undefined ? [null, ""] : [turn.content]) {
     try {
-      const text = Format({...options, messages: [user, {role: "assistant", ...turn, content}], tools: given, add_generation_prompt: false});
+      const text = asText(Format({...options, messages: [user, {role: "assistant", ...turn, content}], tools: given, add_generation_prompt: false}));
       if (full === undefined || text.length < full.length) full = text;
     } catch (e) {}
   }
@@ -420,14 +467,19 @@ export function ChatApp({ children, system = "Use the available tools to interac
   // laid out as its text, its replies kept in place (the same function while the format is).
   const flat = text || !keep_replies ? null
     : memoScan([Format], null, (s, F) => [null, props => textContent(<>{F(props)}</>)], null).outs[0];
-  const {prompt, publisher} = text || flat ? chatPrompt(flat ?? Format, turns, tools ? input.tools : NO_TOOLS, all, stop, keep_replies)
+  const marks = thinkingMarks(syntax ?? "text");
+  const {prompt, publisher, declared} = text || flat ? chatPrompt(flat ?? Format, turns, tools ? input.tools : NO_TOOLS, all, stop, keep_replies, marks)
     : elementPrompt(Format, turns, tools ? input.tools : NO_TOOLS, all, keep_replies, stop, syntax);
+  // Whether a reply starts inside its thinking is decided when the model is called, from this
+  // prompt: as the format declares it (`think_declared`), else by the `think` markers in its
+  // generation prompt, else as the registry says (`in_think`).
+  const thinking = {in_think, think: marks, think_declared: declared};
   const stops = stop.map(s => tok[s]?.id).filter(id => id !== undefined);
   // A format with no way to write a tool call: its reply is text. `publisher`: the publisher
   // prompt's length and digest, which the reply carries back to the log.
-  if (syntax !== "pattern") return [prompt, <span label="protocol" syntax={syntax ?? "text"} stop={stops} in_think={in_think} publisher={publisher}/>];
+  if (syntax !== "pattern") return [prompt, <span label="protocol" syntax={syntax ?? "text"} stop={stops} publisher={publisher} {...thinking}/>];
   // Measured once for a set of tools.
   const calls = memoScan([JSON.stringify(input.tools)], null,
     (s, json) => [null, callProbe(Format, all, JSON.parse(json), stop, id_name)], null).outs[0];
-  return [prompt, <span label="protocol" syntax="pattern" calls={calls} stop={stops} in_think={in_think} publisher={publisher}/>];
+  return [prompt, <span label="protocol" syntax="pattern" calls={calls} stop={stops} publisher={publisher} {...thinking}/>];
 }

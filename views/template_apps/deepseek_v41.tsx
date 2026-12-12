@@ -19,8 +19,8 @@ export function DeepSeekV41App({ children, system = "Use the available tools to 
   const input = prepareTemplateInput(children, system, true);
   const format = (messages, generate) => <DeepSeekV41 messages={withPictures(messages)} tools={input.tools} add_generation_prompt={generate}
                        thinking_mode={enable_thinking === false ? "chat" : "thinking"} reasoning_effort={reasoning_effort} drop_thinking={drop_thinking}/>;
-  const state = publisherState(input.turns, keep_replies, (messages, generate) => textContent(format(messages, generate)),
-    [input.tools, enable_thinking, reasoning_effort, drop_thinking], {stops: [tok.end_of_sentence.text], allowed: null});
+  const state = publisherState(input.turns, keep_replies, (messages, generate) => { const content = format(messages, generate); return {text: textContent(content), content}; },
+    [input.tools, enable_thinking, reasoning_effort, drop_thinking], {stops: [tok.end_of_sentence.id], refuse: [tok.deepseek_image.id]});
   const turns = state.given;
   return [format(turns, true),
           <span label="protocol" publisher={state.publisher} syntax="dsml" stop={[tok.end_of_sentence.id]} in_think={enable_thinking !== false}/>];

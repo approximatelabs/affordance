@@ -713,6 +713,32 @@ fn drop_history(
     Ok(serde_json::Value::Array(messages))
 }
 
+/// The meta of the first span labelled `label` in content (`spanMeta`), as written, unlaid out.
+pub(crate) fn span_meta(v: &Value, label: &str) -> Result<Option<serde_json::Value>, String> {
+    if !matches!(v, Value::Frag(_)) {
+        return Ok(None);
+    }
+    let mut cap = Capture::default();
+    emit_child(v, &mut cap)?;
+    Ok(cap.items.iter().find_map(|i| match i {
+        crate::emit::Item::Open(s) if &*s.label == label => Some(s.meta.clone()),
+        _ => None,
+    }))
+}
+
+/// The last of `ids` that content writes as a token value (`lastControl`), unlaid out.
+pub(crate) fn last_control(v: &Value, ids: &[u32]) -> Result<Option<u32>, String> {
+    if !matches!(v, Value::Frag(_)) {
+        return Ok(None);
+    }
+    let mut cap = Capture::default();
+    emit_child(v, &mut cap)?;
+    Ok(cap.items.iter().rev().find_map(|i| match i {
+        crate::emit::Item::Tok(id) if ids.contains(id) => Some(*id),
+        _ => None,
+    }))
+}
+
 pub(crate) fn flatten(
     v: &Value,
     enc: &crate::emit::Encoder,

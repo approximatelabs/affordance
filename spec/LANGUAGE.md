@@ -622,10 +622,12 @@ JavaScript APIs or sparse arrays; `Array(n).fill(x)` remains a supported dense c
 
 **Affordance builtins.** `useState(init)` (a function initializer is called only when the hook mounts), `isFragment(x)`, `isPlainObject(x)`,
 `countTokens(text)` (tokens under the bound tokenizer), `tokens(ids)` (exact ids as a fragment),
-`controlTokens(ids)` and `controlsIn(text)` (the control tokens among ids, and those text reads as,
-each as its text), `publisherDigest(parts)` and `publisherReplies(parts, replies)` (a publisher
-prompt's length and digest, and past replies checked against one render of a conversation:
-`src/publisher.rs`),
+`publisherDigest(parts)`, `publisherReplies(parts, replies, controls)` and `controlMap(content)` (a
+publisher prompt's length and digest, past replies checked against one render of a conversation,
+and where a format's own tokens are in its text: `src/publisher.rs`), `splitMarked(text, open,
+close)` (text cut at held-content markers, in one pass), `spanMeta(content, label)` and
+`lastControl(content, ids)` (a span's meta, and the last of some tokens a format writes as token
+values, in content as written),
 `textOrToken(s)` (6.4), `formatNow(fmt)` (the render clock, strftime format), `asChatTools`
 (5.1), `turnStrategy`, `templateInput`, `messagesJson`, `asContent`, `textContent(content)` (the
 text laid-out content stands for, like the browser's `Node.textContent`: for a template whose model
@@ -785,7 +787,10 @@ non-iterable) and an unknown name are type errors. `affordance check` counts "bo
 compares the kind and the message of explicit raises. Extra props on `<span>`
 travel as the span's meta: a template adapter's zero-token `<span label="protocol" syntax="glm"
 stop={[...]} in_think={true}/>` tells a runtime how to read the model's replies
-(`docs/RUNTIME.md`).
+(`docs/RUNTIME.md`). Whether a reply starts inside its thinking is decided when the model is
+called (`runtime::instance::starts_in_think`): `think_declared` when the format says so, else the
+last of the `think` markers (`[open, close, ...]`) in a `<span label="generation">` that holds the
+format's generation prompt, else `in_think`. The decision is journaled with the reply.
 
 A render error keeps its message on the first line and appends the view stack, one
 `    at Name (file:line)` frame per function or component (innermost first), then

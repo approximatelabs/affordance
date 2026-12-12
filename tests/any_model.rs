@@ -1038,7 +1038,10 @@ fn a_message_holding_every_private_use_character_renders() {
 }
 
 /// The conversation of `steps` on `model`, `n` exchanges long, with each reply recording the
-/// publisher prompt it answered (`publisher` on the protocol span), as a run records it.
+/// publisher prompt it answered (`publisher` on the protocol span), as a run records it. Each
+/// reply's ids are what the format itself writes for it after the prompt (its text, then the turn's
+/// stop token), the ids a model gives when its publisher writes its replies as generated; where
+/// the format writes the reply elsewhere, the reply's text and stop token, encoded.
 fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder), String> {
     let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
     let view = View::load_model(
@@ -1048,27 +1051,7 @@ fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder
         &model.replacen("__", "/", 1),
         options,
     )?;
-    let protocols = load(root().join("views/reply_protocols.json"));
-    let key = format!("{}::{}", e["view"].as_str().unwrap(), e["entry"].as_str().unwrap());
-    let row = protocols.get(&key).unwrap_or(&e["agent"]);
-    let stops: Vec<&str> = row["stop"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(J::as_str)
-        .collect();
-    let stop = if protocols.get(&key).is_some() {
-        stops.first()
-    } else {
-        stops.last()
-    }
-    .copied()
-    .unwrap_or_default();
-    let think = if row["in_think"] == true {
-        "I should answer.</think>\n\n"
-    } else {
-        ""
-    };
+    let _ = e;
     let mut log = vec![json!({"kind": "input", "content": "Build it."})];
     for i in 0..n {
         let rendered = render_with(&view, &enc, &J::Array(log.clone()))?;
@@ -1077,14 +1060,39 @@ fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder
             .iter()
             .find(|s| s.label == "protocol")
             .ok_or("no protocol span")?;
-        let ids = enc
-            .tok
-            .encode(format!("{think}Done {i}.{stop}"), false)
-            .map_err(|e| e.to_string())?
-            .get_ids()
-            .to_vec();
-        let mut record = json!({"kind": "model", "ids": ids, "content": format!("Done {i}."), "calls": [],
-            "reasoning": if think.is_empty() { J::Null } else { json!("I should answer.") }});
+        let stops: Vec<u32> = protocol.meta["stop"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().map(|x| x as u32))
+            .collect();
+        let stop = *stops.first().ok_or("no stop token")?;
+        let content = format!("Done {i}.");
+        // The publisher's writing of the reply: the prompt with the reply logged as text.
+        let mut said = log.clone();
+        said.push(json!({"kind": "model", "content": content, "calls": []}));
+        said.push(json!({"kind": "input", "content": "x"}));
+        let written = render_with(&view, &enc, &J::Array(said))?;
+        let ids: Vec<u32> = match written.ids.strip_prefix(rendered.ids.as_slice()).and_then(|rest| {
+            rest.iter()
+                .position(|t| stops.contains(t))
+                .map(|at| rest[..=at].to_vec())
+        }) {
+            Some(ids) => ids,
+            // The format writes the reply elsewhere, or ends it with another token than the one that
+            // stops a reply (gpt-oss's `<|end|>`).
+            None => {
+                let mut ids = enc
+                    .tok
+                    .encode(content.as_str(), false)
+                    .map_err(|e| e.to_string())?
+                    .get_ids()
+                    .to_vec();
+                ids.push(stop);
+                ids
+            }
+        };
+        let mut record = json!({"kind": "model", "ids": ids, "content": content, "calls": []});
         if !protocol.meta["publisher"].is_null() {
             record["prompt"] = protocol.meta["publisher"].clone();
         }
@@ -1206,4 +1214,145 @@ fn a_long_conversation_with_recorded_prompts_renders_from_scratch() {
         .filter_map(|(m, r)| r.as_ref().err().map(|e| format!("{m}: {e}")))
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// "A reply is read as thinking exactly when its prompt left the thinking open." Whether a reply
+/// starts inside its thinking is decided from the prompt it answers (`starts_in_think`): options
+/// that close the thinking or open it, a hand-written format's own tokens, a format's generation
+/// prompt. A message that only holds a marker's text does not open it.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_reply_starts_in_thinking_exactly_when_its_prompt_left_it_open() {
+    use affordance::reply::{ActionSet, Syntax, parse_reply_typed};
+    for (model, options, message, thinks) in [
+        ("Qwen__Qwen3.6-27B", json!({}), "Hi.", true),
+        ("Qwen__Qwen3.6-27B", json!({"enable_thinking": false}), "Hi.", false),
+        ("Qwen__Qwen3.5-9B", json!({}), "Hi.", true),
+        ("Qwen__Qwen3.5-9B", json!({"enable_thinking": false}), "Hi.", false),
+        ("Qwen__Qwen4-35B-A3B", json!({}), "Hi.", true),
+        ("Qwen__Qwen4-35B-A3B", json!({"enable_thinking": false}), "Hi.", false),
+        ("moonshotai__Kimi-K3", json!({}), "Hi.", true),
+        ("moonshotai__Kimi-K3", json!({"thinking": false}), "Hi.", false),
+        ("nvidia__NVIDIA-Nemotron-3-Nano-4B-BF16", json!({}), "Hi.", true),
+        (
+            "nvidia__NVIDIA-Nemotron-3-Nano-4B-BF16",
+            json!({"enable_thinking": false}),
+            "Hi.",
+            false,
+        ),
+        ("deepseek-ai__DeepSeek-V4-Flash", json!({}), "Hi.", false),
+        ("deepseek-ai__DeepSeek-V4-Flash", json!({"thinking": true}), "Hi.", true),
+        ("deepseek-ai__DeepSeek-V3", json!({}), "Explain <think>.", false),
+    ] {
+        let (prompt, enc) = render_log(
+            model,
+            "log_chat.tsx",
+            &options,
+            json!([{"kind": "input", "content": message}]),
+        );
+        let starts = affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc);
+        assert_eq!(starts, thinks, "{model} {options}");
+        let protocol = prompt.spans.iter().find(|s| s.label == "protocol").unwrap();
+        let actions = ActionSet::from_spans(&prompt.spans)
+            .unwrap()
+            .with_protocol(&protocol.meta)
+            .unwrap();
+        let syntax = Syntax::parse(protocol.meta["syntax"].as_str().unwrap()).unwrap();
+        let reply = parse_reply_typed("Hello.", syntax, &actions, starts, false);
+        assert_eq!(
+            reply.prose.trim(),
+            if thinks { "" } else { "Hello." },
+            "{model} {options}"
+        );
+    }
+}
+
+/// "A conversation logged before replies recorded their prompts stays cheap." A log whose first
+/// reply recorded nothing and whose 300 later replies did renders from scratch under the step
+/// limit: the replies after the one that recorded nothing are checked in one render.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_mixed_log_renders_from_scratch() {
+    let index = load(root().join("views/index.json"));
+    for model in ["Qwen__Qwen3-4B-Instruct-2507", "Qwen__Qwen4-35B-A3B"] {
+        let (mut log, enc) = recorded_log(model, &index[model], 300, &json!({})).unwrap();
+        log.as_array_mut().unwrap()[1].as_object_mut().unwrap().remove("prompt");
+        let view = View::load_model(
+            &root().join("tests/fixtures/log_chat.tsx"),
+            "default",
+            &enc,
+            &model.replacen("__", "/", 1),
+            &json!({}),
+        )
+        .unwrap();
+        render_with(&view, &enc, &log).unwrap_or_else(|e| panic!("{model}: {e}"));
+    }
+}
+
+/// "A kept reply holds a control token only where its publisher writes one." On Qwen4 (its
+/// message text is safe text), a reply whose prose holds the `<think>` token, a reply holding a
+/// picture's placeholder token, and a reply whose end only reads like its stop token are written
+/// as the publisher writes them: the prompt is the one the same conversation gives with the
+/// replies logged as text.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_kept_reply_holds_a_control_token_only_where_its_publisher_writes_one() {
+    let model = "Qwen__Qwen4-35B-A3B";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let view = View::load_model(
+        &root().join("tests/fixtures/log_chat.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        &json!({}),
+    )
+    .unwrap();
+    let id = |s: &str| enc.token_id(s).unwrap();
+    let text = |s: &str| enc.tok.encode(s, false).unwrap().get_ids().to_vec();
+    let first = render_with(&view, &enc, &json!([{"kind": "input", "content": "Hi."}])).unwrap();
+    let publisher = first.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone();
+    for (what, ids, content) in [
+        (
+            "<think> in prose",
+            [
+                text("\nok\n"),
+                vec![id("</think>")],
+                text("\n\nsay "),
+                vec![id("<think>")],
+                text(" here"),
+                vec![id("<|im_end|>")],
+            ]
+            .concat(),
+            "say <think> here",
+        ),
+        (
+            "a picture's placeholder",
+            [
+                text("\nok\n"),
+                vec![id("</think>")],
+                text("\n\nsee "),
+                vec![id("<|image_pad|>")],
+                vec![id("<|im_end|>")],
+            ]
+            .concat(),
+            "see <|image_pad|>",
+        ),
+        (
+            "a stop token spelled as text",
+            [text("\nok\n"), vec![id("</think>")], text("\n\nfine<|im_end|>")].concat(),
+            "fine<|im_end|>",
+        ),
+    ] {
+        let log = |with_ids: bool| {
+            let mut reply = json!({"kind": "model", "content": content, "reasoning": "ok", "calls": []});
+            if with_ids {
+                reply["ids"] = json!(ids);
+                reply["prompt"] = publisher.clone();
+            }
+            json!([{"kind": "input", "content": "Hi."}, reply, {"kind": "input", "content": "Next."}])
+        };
+        let kept = render_with(&view, &enc, &log(true)).unwrap();
+        let written = render_with(&view, &enc, &log(false)).unwrap();
+        assert_eq!(kept.ids, written.ids, "{what}");
+    }
 }

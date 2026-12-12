@@ -7,8 +7,8 @@ export function Qwen36App({ children, system = "Use the available tools to inter
   const input = templateInput(children, system, true);
   const format = (messages, generate) => <Qwen36 messages={messages} tools={input.tools} add_generation_prompt={generate}
                   enable_thinking={enable_thinking} preserve_thinking={preserve_thinking}/>;
-  const state = publisherState(input.turns, keep_replies, (messages, generate) => textContent(format(messages, generate)),
-    [input.tools, enable_thinking, preserve_thinking], {stops: [tok.im_end.text, tok.endoftext.text], allowed: null});
+  const state = publisherState(input.turns, keep_replies, (messages, generate) => { const content = format(messages, generate); return {text: textContent(content), content}; },
+    [input.tools, enable_thinking, preserve_thinking], {stops: [tok.im_end.id, tok.endoftext.id], refuse: [tok.image_pad.id, tok.video_pad.id]});
   const turns = state.given;
   return [format(turns, true),
           <span label="protocol" publisher={state.publisher} syntax="xml" stop={[tok.im_end.id, tok.endoftext.id]} in_think={enable_thinking !== false}/>];

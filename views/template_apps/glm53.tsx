@@ -9,8 +9,8 @@ import { prepareTemplateInput, publisherState } from "./input.tsx";
 export function GLM53App({ children, system = "Use the available tools to interact with the app.", reasoning_effort, clear_thinking, keep_replies = false }) {
   const input = prepareTemplateInput(children, system, true);
   const format = (messages, generate) => <GLM53 messages={messages} tools={input.tools} add_generation_prompt={generate} reasoning_effort={reasoning_effort} clear_thinking={clear_thinking}/>;
-  const state = publisherState(input.turns, keep_replies, (messages, generate) => textContent(format(messages, generate)),
-    [input.tools, reasoning_effort, clear_thinking], {stops: [tok.user.text, tok.observation.text, tok.endoftext.text], allowed: null});
+  const state = publisherState(input.turns, keep_replies, (messages, generate) => { const content = format(messages, generate); return {text: textContent(content), content}; },
+    [input.tools, reasoning_effort, clear_thinking], {stops: [tok.user.id, tok.observation.id, tok.endoftext.id], refuse: []});
   const turns = state.given;
   return [format(turns, true),
           <span label="protocol" publisher={state.publisher} syntax="glm" stop={[tok.user.id, tok.observation.id, tok.endoftext.id]} in_think={true}/>];

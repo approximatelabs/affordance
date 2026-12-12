@@ -76,6 +76,16 @@ pub enum Input {
         /// model call's output carries it as `server`. Absent in journals from before it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server: Option<J>,
+        /// Whether the reply was read as starting inside its thinking, as decided when the model was
+        /// called; a replay reads it the same way. Absent in journals from before it: the
+        /// protocol's registry flag, as they were read then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_think: Option<bool>,
+        /// The publisher prompt the reply answered (its length and digest), given back with the
+        /// reply for the app's log. Absent in journals from before it: the log then records none,
+        /// as it did, and a replay checks past replies as it did then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publisher: Option<J>,
     },
     /// The model call for task `task` failed: one attempt, and what kind of failure it was
     /// (`runtime::model::FailureKind`). Whether it is made again is the retry policy's.
@@ -215,6 +225,14 @@ pub enum Command {
         /// Where each media element's tokens are in `ids`, and its placeholder: (start, count,
         /// placeholder).
         media: Vec<(usize, usize, u32)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Whether the reply starts inside its thinking, decided from the prompt
+        /// (`starts_in_think`): the reply that answers carries it into the journal.
+        in_think: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// The publisher prompt's length and digest (the protocol's `publisher`), carried into the
+        /// journal with the reply.
+        publisher: Option<J>,
     },
     /// Run primitive `name` (`exec`, `send`, `store.get`, a deployment executor, ...); answer
     /// with `Input::Result`. The host fills in the caller's identity; the app cannot.
@@ -388,10 +406,6 @@ struct ModelCall {
     /// (`{at, n, src}`), or for a hosted prompt the content sent.
     screen: Option<J>,
     usage: J,
-    /// The protocol's `publisher` (the publisher prompt's length and digest, `chat.tsx`): given
-    /// back with the reply, so the app's log can check later whether the reply is still written
-    /// as generated without rendering the conversation's prefixes.
-    publisher: Option<J>,
 }
 
 /// A page call's output kept for dispatch: the view its calls' handlers run from and the context
@@ -1313,6 +1327,8 @@ impl Instance {
                 prompt,
                 aborted,
                 server,
+                in_think,
+                publisher,
                 ..
             } => match self.tasks.remove(&task) {
                 Some((Some((h, i)), _)) => {
@@ -1332,7 +1348,7 @@ impl Instance {
                                 self.diverged_at.get_or_insert(n);
                                 self.note(json!({"t": "replay_diverged", "turn": n}));
                             }
-                            self.model_output(enc, call, &ids, cut_off)
+                            self.model_output(enc, call, &ids, cut_off, in_think, publisher)
                         }
                         None => {
                             // An ad-hoc call (`model(<View/>)`): its prompt is the effect's render.
@@ -1353,7 +1369,7 @@ impl Instance {
                                 self.diverged_at.get_or_insert(self.metrics.turns);
                                 self.note(json!({"t": "replay_diverged", "task": task}));
                             }
-                            self.render_result(enc, h, i, &ids, cut_off)
+                            self.render_result(enc, h, i, &ids, cut_off, in_think, publisher)
                         }
                     };
                     let mut outcome = if aborted { marked_aborted(outcome) } else { outcome };
@@ -1496,6 +1512,8 @@ impl Instance {
                         prompt_hash,
                         images,
                         media,
+                        in_think,
+                        publisher,
                         ..
                     } = entry.cmd.clone()
                     else {
@@ -1510,6 +1528,8 @@ impl Instance {
                         prompt_hash,
                         images,
                         media,
+                        in_think,
+                        publisher,
                     }));
                 }
                 let due: Vec<(u64, usize)> = self
@@ -1972,8 +1992,8 @@ impl Instance {
     /// The outcome of a model call stopped by its signal, after generating `ids`.
     fn aborted_reply(&mut self, enc: &Encoder, h: u64, i: usize, ids: &[u32]) -> Outcome {
         let outcome = match self.open.get_mut(&(h, i)).and_then(|o| o.model.take()) {
-            Some(call) => self.model_output(enc, call, ids, true),
-            None => self.render_result(enc, h, i, ids, true),
+            Some(call) => self.model_output(enc, call, ids, true, None, None),
+            None => self.render_result(enc, h, i, ids, true, None, None),
         };
         marked_aborted(outcome)
     }
@@ -2187,6 +2207,13 @@ impl Instance {
                             abortable: self.open.get(&(id, i)).is_some_and(|o| o.signal.is_some()),
                             pipe: (!options["pipe"].is_null()).then(|| Box::new(options["pipe"].clone())),
                         };
+                        let in_think = Some(starts_in_think(&spans, &ids, enc));
+                        let publisher = spans
+                            .iter()
+                            .find(|s| s.label == "protocol" && s.kind == "label")
+                            .and_then(|p| p.meta.get("publisher"))
+                            .filter(|p| p.is_object())
+                            .cloned();
                         out.push(self.new_task(Some((id, i)), |task| Command::Generate {
                             task,
                             ids: ids.into(),
@@ -2196,6 +2223,8 @@ impl Instance {
                             prompt_hash: None,
                             images,
                             media,
+                            in_think,
+                            publisher,
                         }));
                     }
                     Request::Call { app, args, .. } => match app.as_str() {
@@ -2461,6 +2490,52 @@ fn protocol_stop(spans: &[crate::emit::Span]) -> Vec<u32> {
                 .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect())
         })
         .unwrap_or_default()
+}
+
+/// Whether a reply to this prompt starts inside its thinking. A format that says so decides
+/// (`think_declared` on the protocol span, from a hand-written format's own tokens, or a
+/// `generation` span's `think`). Otherwise, in the format's generation prompt (a `generation`
+/// span the app wraps it in), the last of the protocol's `think` markers (`[open, close, ...]`) is
+/// its open: a marker that is one token is looked for as that token, one the tokenizer splits (by
+/// the text around it) in the region's text, which is what the model reads. With neither, the
+/// protocol's `in_think`, the registry's flag.
+pub fn starts_in_think(spans: &[crate::emit::Span], ids: &[u32], enc: &crate::emit::Encoder) -> bool {
+    let Some(protocol) = spans.iter().find(|s| s.label == "protocol" && s.kind == "label") else {
+        return false;
+    };
+    let meta = &protocol.meta;
+    let registry = meta["in_think"].as_bool().unwrap_or(false);
+    if let Some(declared) = meta["think_declared"].as_bool() {
+        return declared;
+    }
+    let regions: Vec<&crate::emit::Span> = spans
+        .iter()
+        .filter(|s| s.label == "generation" && s.kind == "label")
+        .collect();
+    if let Some(declared) = regions.iter().rev().find_map(|s| s.meta["think"].as_bool()) {
+        return declared;
+    }
+    let Some(region) = regions.last() else {
+        return registry;
+    };
+    let marks: Vec<&str> = meta["think"]
+        .as_array()
+        .map(|a| a.iter().filter_map(J::as_str).collect())
+        .unwrap_or_default();
+    let Some((open, ends)) = marks.split_first().filter(|(_, ends)| !ends.is_empty()) else {
+        return registry;
+    };
+    let tail = &ids[region.start.min(ids.len())..region.end.min(ids.len())];
+    if let Some(found) = marks.iter().map(|m| enc.token_id(m)).collect::<Option<Vec<u32>>>() {
+        let last = |id: u32| tail.iter().rposition(|t| *t == id);
+        let closed = found[1..].iter().filter_map(|id| last(*id)).max();
+        let opened = last(found[0]);
+        return opened.is_some() && opened > closed;
+    }
+    let text = enc.decode(tail).unwrap_or_default();
+    let closed = ends.iter().filter_map(|m| text.rfind(m)).max();
+    let opened = text.rfind(open);
+    opened.is_some() && opened > closed
 }
 
 /// The identity of a prompt (sha256 over its ids, little-endian u32).

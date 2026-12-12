@@ -177,6 +177,8 @@ impl Instance {
             prompt_hash: Some(hash.clone()),
             images,
             media: media_runs(&r.spans),
+            in_think: Some(super::starts_in_think(&r.spans, &r.ids, enc)),
+            publisher: protocol.meta.get("publisher").filter(|p| p.is_object()).cloned(),
         });
         let no = self.metrics.turns;
         // The model call this turn issued (its `generate` record's `task`).
@@ -197,7 +199,6 @@ impl Instance {
             stop,
             screen,
             usage,
-            publisher: protocol.meta.get("publisher").filter(|p| p.is_object()).cloned(),
         });
         let (state, ctx, clock_ms) = (self.state.clone(), self.context(), self.clock_ms);
         self.kept.insert(
@@ -234,7 +235,18 @@ impl Instance {
 
     /// A page call's reply as the `Output` its `model()` resolves with: text, reasoning and calls
     /// parsed against the view's affordances, the generated ids, the screen, usage.
-    pub(super) fn model_output(&mut self, enc: &Encoder, call: ModelCall, ids: &[u32], cut_off: bool) -> Outcome {
+    /// `in_think`: as the journal says the reply was read (none in a journal from before: the
+    /// protocol's registry flag).
+    /// `publisher`: the publisher prompt the journal says the reply answered.
+    pub(super) fn model_output(
+        &mut self,
+        enc: &Encoder,
+        call: ModelCall,
+        ids: &[u32],
+        cut_off: bool,
+        in_think: Option<bool>,
+        publisher: Option<J>,
+    ) -> Outcome {
         let mut hasher = call.hasher.clone();
         sha_ids(&mut hasher, ids);
         self.last_full = Some((call.prompt.clone(), ids.to_vec()));
@@ -248,7 +260,13 @@ impl Instance {
             Ok(t) => t,
             Err(e) => return Outcome::Error(e.to_string()),
         };
-        let reply = parse_reply_typed(&text, call.syntax, &call.actions, call.in_think, cut_off);
+        let reply = parse_reply_typed(
+            &text,
+            call.syntax,
+            &call.actions,
+            in_think.unwrap_or(call.in_think),
+            cut_off,
+        );
         let n = call.no;
         // The model's own call id when it writes one (its tool result must cite it), else ours. A
         // call the view does not offer, or with arguments outside its schema, carries the problem
@@ -305,8 +323,8 @@ impl Instance {
         if let Some(state) = reply.provider_state {
             value["provider_state"] = json!(state);
         }
-        if let Some(publisher) = &call.publisher {
-            value["publisher"] = publisher.clone();
+        if let Some(publisher) = publisher {
+            value["publisher"] = publisher;
         }
         if let Some(k) = self.kept.get_mut(&n) {
             // A reply with no calls has nothing to dispatch: its view is released now, and a
@@ -534,7 +552,16 @@ impl Instance {
     }
 
     /// The outcome of `model(<View/>)`, an ad-hoc call: the reply read by the view's protocol.
-    pub(super) fn render_result(&self, enc: &Encoder, h: u64, i: usize, ids: &[u32], cut_off: bool) -> Outcome {
+    pub(super) fn render_result(
+        &self,
+        enc: &Encoder,
+        h: u64,
+        i: usize,
+        ids: &[u32],
+        cut_off: bool,
+        journaled: Option<bool>,
+        publisher: Option<J>,
+    ) -> Outcome {
         let Some(Request::Render { ids: prompt, spans, .. }) = self.handlers.get(&h).and_then(|h| h.effects.get(&i))
         else {
             return Outcome::Error("not a render".into());
@@ -545,7 +572,7 @@ impl Instance {
                 .find(|s| s.label == "protocol" && s.kind == "label")
                 .ok_or("no protocol span")?;
             let syntax = Syntax::parse(protocol.meta["syntax"].as_str().unwrap_or(""))?;
-            let in_think = protocol.meta["in_think"].as_bool().unwrap_or(false);
+            let in_think = journaled.unwrap_or_else(|| protocol.meta["in_think"].as_bool().unwrap_or(false));
             let stop = protocol_stop(spans);
             let body = match ids.last() {
                 Some(last) if stop.contains(last) => &ids[..ids.len() - 1],
@@ -568,6 +595,9 @@ impl Instance {
                 "ids": ids, "screen": null, "__call": null,
                 // Not on the page's append chain: no prefix of it is known to be cached.
                 "usage": {"prompt_tokens": prompt.len(), "cached_tokens": 0, "exact": false, "generated_tokens": ids.len()}});
+            if let Some(publisher) = &publisher {
+                out["publisher"] = publisher.clone();
+            }
             if let Some(state) = reply.provider_state {
                 out["provider_state"] = json!(state);
             }

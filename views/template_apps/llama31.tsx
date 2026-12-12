@@ -12,7 +12,7 @@ export function Llama31App({ children, system = "Use the available tools to inte
   const format = (messages, generate) => <Llama31 messages={messages} tools={input.tools} add_generation_prompt={generate}
                   bos_token={tok.begin_of_text} tools_in_user_message={false} date_string={date_string}/>;
   const state = publisherState(text.some(flatCalls) ? text.map(chatCalls) : text, keep_replies,
-    (messages, generate) => textContent(format(messages, generate)), [input.tools, date_string], {stops: [tok.eot_id.text, tok.eom_id.text, tok.end_of_text.text], allowed: null});
+    (messages, generate) => { const content = format(messages, generate); return {text: textContent(content), content}; }, [input.tools, date_string], {stops: [tok.eot_id.id, tok.eom_id.id, tok.end_of_text.id], refuse: []});
   const turns = state.given;
   return [format(turns, true),
           <span label="protocol" publisher={state.publisher} syntax="llama31" stop={[tok.eot_id.id, tok.eom_id.id, tok.end_of_text.id]} in_think={false}/>];

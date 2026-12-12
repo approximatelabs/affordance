@@ -298,6 +298,8 @@ fn run_loop(
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think: None,
+                    publisher: None,
                 },
             )?);
         }
