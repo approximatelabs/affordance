@@ -28,16 +28,43 @@ pub(crate) struct Cx<'a> {
     safe: bool,
     /// The layout window, which a held box's layout depends on.
     window: Option<usize>,
+    /// The program's rules for pictures, sounds and videos (their sizes), and whether one reads
+    /// `last` (the newest is sized apart).
+    media_rules: String,
+    last_matters: bool,
+    /// Where a walk is: the graded results passed and their number in the prompt
+    /// (`result:nth-last` styles a result by its place), and the last held picture's part.
+    graded: std::cell::Cell<(usize, usize)>,
+    last_media: std::cell::Cell<Option<usize>>,
 }
 
 impl<'a> Cx<'a> {
-    pub(crate) fn new(enc: &'a Encoder, safe: bool, window: Option<usize>) -> Self {
+    pub(crate) fn new(enc: &'a Encoder, safe: bool, window: Option<usize>, rules: &[crate::style::Rule]) -> Self {
+        let media: Vec<&crate::style::Rule> = rules
+            .iter()
+            .filter(|r| matches!(r.sel.name.as_deref(), Some("img" | "audio" | "video") | None))
+            .collect();
         Cx {
             enc,
             names: controls_of(enc),
             safe,
             window,
+            media_rules: format!("{media:?}"),
+            last_matters: media.iter().any(|r| r.sel.attrs.iter().any(|(a, _)| a == "last")),
+            graded: Default::default(),
+            last_media: Default::default(),
         }
+    }
+    /// Before a walk over `parts`: count their graded results, find their last picture.
+    fn begin(&self, parts: &[Value]) {
+        self.graded.set((0, parts.iter().map(graded_count).sum()));
+        self.last_media.set(parts.iter().rposition(is_media_part));
+    }
+    /// A digest's start: what sizes the prompt's pictures.
+    fn hasher(&self) -> Sha256 {
+        let mut h = Sha256::new();
+        h.update(self.media_rules.as_bytes());
+        h
     }
 }
 
@@ -105,7 +132,7 @@ fn canonical(enc: &Encoder, run: &[u32]) -> bool {
     use std::hash::{BuildHasher, Hash, Hasher};
     let mut h = ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher();
     run.hash(&mut h);
-    (enc as *const Encoder as usize).hash(&mut h);
+    enc.identity.hash(&mut h);
     let key = (h.finish(), run.len());
     CANONICAL.with(|c| {
         if let Some(b) = c.borrow().get(&key) {
@@ -137,6 +164,33 @@ fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u
     write_ids(&ids[at..], cx, out);
 }
 
+/// The graded result boxes (`result:nth-last`) a value holds.
+fn graded_count(v: &Value) -> usize {
+    match v {
+        Value::Frag(items) => items
+            .iter()
+            .filter(
+                |i| matches!(i, Item::Open(s) if matches!(&s.kind, crate::emit::SpanKind::Box { graded: Some(_), .. })),
+            )
+            .count(),
+        Value::List(l) => l.read().iter().map(graded_count).sum(),
+        Value::Map(m) => m.read().values().map(graded_count).sum(),
+        _ => 0,
+    }
+}
+
+/// Whether a held part is a picture, sound or video (the chat app's placed media, a content
+/// part).
+fn is_media_part(v: &Value) -> bool {
+    match v {
+        Value::Map(m) => m
+            .read()
+            .keys()
+            .any(|k| &**k == "media" || &**k == "input_audio" || k.ends_with("_url")),
+        _ => false,
+    }
+}
+
 /// What a held value reads as, written for hashing: its text, its control tokens as themselves,
 /// and the source of each picture, sound or video in it. A screen laid out live and the same
 /// screen logged as the ids the model saw read the same; two screens a model reads differently
@@ -165,9 +219,19 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                     Item::Tokens(ids, spans) => write_laid(ids, spans, cx, out),
                     Item::Open(spec) => {
                         tag(out, b'b', format!("{:?} {}", spec.kind, spec.label).as_bytes());
+                        // A graded result: whether its place gives it its graded style.
+                        if let crate::emit::SpanKind::Box { graded: Some(g), .. } = &spec.kind {
+                            let (i, n) = cx.graded.get();
+                            cx.graded.set((i + 1, n));
+                            tag(out, b'g', &[crate::emit::graded_match(i, n, g.k, g.s) as u8]);
+                        }
                         src(out, &spec.meta);
+                        if cx.last_matters && spec.meta.get("last").is_some() {
+                            tag(out, b'l', spec.meta["last"].to_string().as_bytes());
+                        }
                     }
                     Item::Close => tag(out, b'c', &[]),
+                    Item::Segment => tag(out, b's', &[]),
                     _ => {}
                 }
             }
@@ -193,7 +257,13 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
             // A content part: its text, or its picture's (sound's, video's) source.
             // A picture, sound or video the chat app placed: which, its file, and its size rule.
             if m.contains_key("media") {
-                return tag(out, b'p', v.to_wire().to_string().as_bytes());
+                let mut part = v.to_wire();
+                if !cx.last_matters
+                    && let Some(o) = part.as_object_mut()
+                {
+                    o.remove("last");
+                }
+                return tag(out, b'p', part.to_string().as_bytes());
             }
             for key in ["text", "held", "content"] {
                 if let Some(x) = m.get(key) {
@@ -228,9 +298,13 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
 
 /// What a held part contributes to the digest: a byte no UTF-8 text holds, then the digest of
 /// what it reads as.
-fn held_bytes(v: &Value, cx: &Cx) -> Vec<u8> {
+fn held_bytes(v: &Value, cx: &Cx, part: usize) -> Vec<u8> {
     let mut body = vec![];
     write_value(v, cx, &mut body);
+    // The newest picture, where a rule sizes it apart.
+    if cx.last_matters && is_media_part(v) {
+        tag(&mut body, b'l', &[(cx.last_media.get() == Some(part)) as u8]);
+    }
     let mut out = vec![0xFF, 0x00];
     out.extend_from_slice(&Sha256::digest(&body));
     out
@@ -252,15 +326,17 @@ pub(crate) fn digest(parts: &[Value], controls: &Value, cx: &Cx) -> (usize, Stri
             _ => 1,
         })
         .sum();
+    cx.begin(parts);
     let mut walk = Walk {
         cx,
         parts,
         marks: &marks,
         mark: 0,
+        left_in_part: None,
         part: 0,
         byte: 0,
         pos: 0,
-        hasher: Sha256::new(),
+        hasher: cx.hasher(),
     };
     walk.advance(len, &mut None);
     (len, hex(&walk.hasher))
@@ -350,11 +426,15 @@ struct Mapper<'a> {
     out: Vec<(usize, String)>,
     /// Marks of ids laid out other than their text's encoding (see `control_map`).
     extra: Vec<(usize, String)>,
+    /// The last id decoded since the last text, which the next ids are decoded after (decoded in
+    /// pieces, ids read as the whole run reads them).
+    prev: Option<u32>,
 }
 
 impl Mapper<'_> {
     fn text(&mut self, s: &str) -> Result<(), String> {
         self.flush()?;
+        self.prev = None;
         if !self.safe {
             let at = self.at;
             self.out.extend(
@@ -383,23 +463,12 @@ impl Mapper<'_> {
         self.at += text.chars().count();
         Ok(())
     }
-    /// The code points the ids not yet decoded will take (decoded as `flush` decodes them).
-    fn pending(&self) -> Result<usize, String> {
-        let mut probe = Mapper {
-            enc: self.enc,
-            names: self.names,
-            safe: self.safe,
-            at: 0,
-            run: self.run.clone(),
-            out: vec![],
-            extra: vec![],
-        };
-        probe.flush()?;
-        Ok(probe.at)
-    }
     fn flush(&mut self) -> Result<(), String> {
         let run = std::mem::take(&mut self.run);
-        let (mut from, mut after) = (0usize, None);
+        let (mut from, mut after) = (0usize, self.prev);
+        if let Some(last) = run.last() {
+            self.prev = Some(*last);
+        }
         for (k, id) in run.iter().enumerate() {
             if let Some(name) = self.names.get(id) {
                 self.piece(after, &run[from..k])?;
@@ -441,9 +510,12 @@ pub(crate) fn control_map(
         run: vec![],
         out: vec![],
         extra: vec![],
+        prev: None,
     };
     // As written (`turns::written_text`).
     let mut m = mapper();
+    let graded_n = graded_count(v);
+    let mut graded_i = 0usize;
     let items = &cap.items;
     let mut written = true;
     let mut at = 0;
@@ -475,6 +547,23 @@ pub(crate) fn control_map(
                     written = false;
                     break;
                 }
+                // A box holding ids other than its text's usual encoding (a screen logged as ids):
+                // marked as `Item::Tokens` is below.
+                if !ids.split(|id| names.contains_key(id)).all(|run| canonical(enc, run)) {
+                    m.flush()?;
+                    let at = m.at;
+                    m.extra.push((at, format!("\u{0}ids{ids:?}")));
+                }
+                // A graded result (`result:nth-last`): whether its place gives it its graded
+                // style, which textContent (laid out alone) does not show.
+                if let Item::Open(spec) = &items[start]
+                    && let SpanKind::Box { graded: Some(g), .. } = &spec.kind
+                {
+                    m.flush()?;
+                    let matched = crate::emit::graded_match(graded_i, graded_n, g.k, g.s);
+                    graded_i += 1;
+                    m.extra.push((m.at, format!("\u{0}graded{matched}")));
+                }
                 m.run.extend(ids);
             }
             Item::Open(spec) => {
@@ -492,9 +581,9 @@ pub(crate) fn control_map(
                 // Ids that are not the tokenizer's own encoding of their text (a screen logged
                 // as the ids a model read): marked where they start, with the ids, so a prompt's
                 // digest tells them from the same text encoded the usual way.
-                let plain: Vec<u32> = laid.iter().copied().filter(|id| !names.contains_key(id)).collect();
-                if !canonical(enc, &plain) {
-                    let at = m.at + m.pending()?;
+                if !laid.split(|id| names.contains_key(id)).all(|run| canonical(enc, run)) {
+                    m.flush()?;
+                    let at = m.at;
                     m.extra.push((at, format!("\u{0}ids{laid:?}")));
                 }
                 m.run.extend(laid.iter());
@@ -648,6 +737,8 @@ struct Walk<'a> {
     /// The control tokens, in order, and the next not yet passed.
     marks: &'a [(usize, String)],
     mark: usize,
+    /// Code points left in the current text part, once counted.
+    left_in_part: Option<usize>,
     part: usize,
     byte: usize,
     pos: usize,
@@ -681,7 +772,7 @@ impl Walk<'_> {
                     let rest = &s[self.byte..];
                     // The whole rest of the part when it ends first (counted fast), else up to
                     // the `until`th code point.
-                    let all = rest.chars().count();
+                    let all = *self.left_in_part.get_or_insert_with(|| rest.chars().count());
                     let (taken, end) = if all <= until {
                         (all, rest.len())
                     } else {
@@ -696,13 +787,15 @@ impl Walk<'_> {
                     self.byte += end;
                     self.pos += taken;
                     left -= taken;
+                    self.left_in_part = Some(all - taken);
                     if self.byte >= s.len() {
                         self.part += 1;
                         self.byte = 0;
+                        self.left_in_part = None;
                     }
                 }
                 held => {
-                    self.hasher.update(held_bytes(held, self.cx));
+                    self.hasher.update(held_bytes(held, self.cx, self.part));
                     if let Some(out) = out.as_deref_mut() {
                         out.push(held.clone());
                     }
@@ -778,15 +871,17 @@ pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: 
     lens.sort_unstable();
     lens.dedup();
     let mut at: HashMap<usize, (String, usize, usize)> = HashMap::new();
+    cx.begin(parts);
     let mut walk = Walk {
         cx,
         parts,
         marks: &publisher,
         mark: 0,
+        left_in_part: None,
         part: 0,
         byte: 0,
         pos: 0,
-        hasher: Sha256::new(),
+        hasher: cx.hasher(),
     };
     for len in lens {
         if !walk.advance(len - walk.pos, &mut None) {
@@ -845,15 +940,17 @@ pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: 
         }
         end = len + text.chars().count();
     }
+    cx.begin(parts);
     let mut walk = Walk {
         cx,
         parts,
         marks: &publisher,
         mark: 0,
+        left_in_part: None,
         part: 0,
         byte: 0,
         pos: 0,
-        hasher: Sha256::new(),
+        hasher: cx.hasher(),
     };
     // Pass 2: the parts, with each kept reply's span in place.
     let mut out: Vec<Value> = vec![];

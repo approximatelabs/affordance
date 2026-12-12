@@ -354,7 +354,7 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
     const R = state.rendered.text;
     const without = written(Format, state.written, tools, options, false).text;
     tail = R.length > without.length && R.startsWith(without) ? R.slice(without.length) : "";
-    if (!tail) declared = thinkingAfterLast(Format, state.written, tools, options, marks);
+    if (!tail) declared = thinkingAfterLast(Format, state.written, tools, options, marks, state.rendered);
   }
   return {prompt: withRegion(prompt, tail) ?? prompt, publisher: state.publisher, declared};
 }
@@ -366,11 +366,21 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
 // writing the conversation twice, the message ending in one unused character and then another:
 // it is what follows where the two differ. Undefined when no marker is there, or the format
 // does not write the message's end as given.
-function thinkingAfterLast(Format, turns, tools, options, marks) {
+function thinkingAfterLast(Format, turns, tools, options, marks, rendered) {
   if (!marks || !turns.length) return undefined;
   let from = turns.length - 1;
   while (from > 0 && turns[from].role === "assistant") from--;
   const m = turns[from];
+  const decide = after => {
+    const opened = after.lastIndexOf(marks[0]);
+    const closed = Math.max(...marks.slice(1).map(m => after.lastIndexOf(m)));
+    return opened < 0 && closed < 0 ? undefined : opened > closed;
+  };
+  // Held content (an app's screen) is already a part of its own in the render.
+  if (isHeld(m)) {
+    const at = rendered.parts.findIndex(x => isPlainObject(x) && x.held === m.content);
+    return at < 0 ? undefined : decide(rendered.parts.slice(at + 1).filter(x => typeof x === "string").join(""));
+  }
   // The message's content with `c` at its end: as given, or (for a format that does not write a
   // message's parts) as its text.
   const endings = [
@@ -378,11 +388,25 @@ function thinkingAfterLast(Format, turns, tools, options, marks) {
     c => isParts(m.content) ? m.content.filter(p => p.type === "text").map(p => p.text).join("") + c : null,
   ];
   let a = "", b = "";
-  for (const ending of endings) {
+  // The assistant's messages after it (a reply the model continues) are held: their text is not
+  // searched for markers, only what the format writes around them.
+  const later = from + 1 < turns.length;
+  let held_marks = options.held_marks;
+  try {
+    if (later && !held_marks) held_marks = markers(turns, tools, options, "");
+  } catch (e) {
+    return undefined;
+  }
+  const given = later ? {...options, held_marks, anything_held: true} : options;
+  const shown = c => turns.map((t, i) => i === from ? {...t, content: ending(c)}
+    : i > from && typeof t.content === "string" && t.content !== "" ? {...t, content: <>{t.content}</>} : t);
+  let ending = null;
+  for (const e of endings) {
+    ending = e;
     try {
-      const [x, y] = markers(turns, tools, options, (options.held_marks ?? []).join(""));
+      const [x, y] = markers(turns, tools, options, (held_marks ?? []).join(""));
       if (ending(x) === null) continue;
-      const write = c => written(Format, turns.map((t, i) => i === from ? {...t, content: ending(c)} : t), tools, options, true).text;
+      const write = c => written(Format, shown(c), tools, given, true).text;
       a = write(x);
       b = write(y);
     } catch (e) {
@@ -390,14 +414,18 @@ function thinkingAfterLast(Format, turns, tools, options, marks) {
     }
     if (a !== b) break;
   }
-  if (a.length !== b.length) return undefined;
-  let at = 0;
-  while (at < a.length && a[at] === b[at]) at++;
-  if (at === a.length || a.slice(at + 1) !== b.slice(at + 1)) return undefined;
-  const after = a.slice(at + 1);
-  const opened = after.lastIndexOf(marks[0]);
-  const closed = Math.max(...marks.slice(1).map(m => after.lastIndexOf(m)));
-  return opened < 0 && closed < 0 ? undefined : opened > closed;
+  if (a.length !== b.length || a === b) return undefined;
+  // Where they differ: the longest common start, by halving (each comparison one pass).
+  let lo = 0, hi = a.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (a.startsWith(b.slice(0, mid))) lo = mid; else hi = mid - 1;
+  }
+  const after = a.slice(lo + 1);
+  if (after !== b.slice(lo + 1)) return undefined;
+  // Without the held messages' markers.
+  const pieces = later ? splitMarked(after, held_marks[0], held_marks[1]) : [after];
+  return pieces === null ? undefined : decide(pieces.filter(x => typeof x === "string").join(""));
 }
 
 // The prompt with its generation prompt, the text `tail` at its end, in a `generation` span (no
@@ -512,7 +540,7 @@ export function ChatApp({ children, system = "Use the available tools to interac
   let turns = input.turns;
   if (!system_role && system) {
     const first = turns.findIndex(m => m.role === "user");
-    const merged = first < 0 ? null : memoScan([turns[first]], null, (s, m) => [null, {...m, content: [system + "\n\n", m.content]}], [system]).outs[0];
+    const merged = first < 0 ? null : memoScan([turns[first]], null, (s, m) => [null, {...m, content: isParts(m.content) ? [{type: "text", text: system + "\n\n"}, ...m.content] : [system + "\n\n", m.content]}], [system]).outs[0];
     if (first >= 0) turns = [...turns.slice(0, first), merged, ...turns.slice(first + 1)];
   }
   const all = {...special, ...options, content_parts: parts, media, media_metrics};

@@ -51,7 +51,9 @@
   exchanges ran out of steps rendered from scratch; 300 now render. A registered DeepSeek V4.1
   session's turn at 24k tokens went from 68 ms to 8 ms, and the dedicated app's from 4.5 ms to
   2.8 ms (9.1 ms to 5.1 ms at 100k). The replies after the last one that is not written as
-  generated are kept, so a fold or a reply logged before this costs only the replies before it. A
+  generated are kept, so a fold costs only the replies before it. A reply logged without the
+  prompt it answered (before this, or by a client that writes its own log) is written as its
+  publisher writes it; `keep_replies` keeps every reply. A
   kept reply's last token is its stop token, and it holds a control token only where its
   publisher writes one (counted in the text as laid out: a clipped box, a picture as one place),
   and no media placeholder. In a `"use safe_text"` program, a reply on a format that gives only

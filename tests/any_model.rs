@@ -1077,6 +1077,10 @@ fn recorded_with(
             .filter_map(|v| v.as_u64().map(|x| x as u32))
             .collect();
         let stop = *stops.first().ok_or("no stop token")?;
+        // The screen the model saw, logged as its ids before the reply (as a harness client logs it).
+        if let Some(screen) = rendered.current_turn_ids() {
+            log.push(json!({"kind": "screen", "ids": screen}));
+        }
         let content = format!("Done {i}.");
         // The publisher's writing of the reply: the prompt with the reply logged as text.
         let mut said = log.clone();
@@ -1608,6 +1612,12 @@ fn a_reply_after_the_last_message_starts_where_the_format_left_it() {
             json!([{"kind": "input", "content": "x /no_think"}, {"kind": "model", "content": "Here", "calls": []}]),
             false,
         ),
+        // A past reply that only mentions a marker does not open the thinking.
+        (
+            "sarvamai__sarvam-m",
+            json!([{"kind": "input", "content": "Hi"}, {"kind": "model", "content": "mention <think>", "calls": []}]),
+            false,
+        ),
     ] {
         let (prompt, enc) = render_log(model, "log_chat.tsx", &json!({}), log);
         let text = enc.tok.decode(&prompt.ids, false).unwrap();
@@ -1628,18 +1638,19 @@ fn a_reply_after_the_last_message_starts_where_the_format_left_it() {
 }
 
 /// "A long conversation on a dedicated template app renders from scratch." Each of the eight
-/// dedicated apps, given 300 exchanges whose replies recorded their prompts, renders the whole
-/// conversation cold under the step limit.
+/// dedicated apps (each reply checked, not kept by `keep_replies`), given 300 exchanges whose
+/// replies recorded their prompts, renders the whole conversation cold under the step limit, with
+/// every reply kept: the last prompt extends the one before and its reply.
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn a_long_conversation_on_a_dedicated_app_renders_from_scratch() {
     let apps = [
-        ("views/demo/consumer/glm53.tsx", "zai-org__GLM-5.3"),
-        ("views/demo/consumer/qwen36.tsx", "Qwen__Qwen3.6-27B"),
-        ("views/demo/consumer/qwen3.tsx", "Qwen__Qwen3-4B-Instruct-2507"),
-        ("views/demo/consumer/llama31.tsx", "meta-llama__Llama-3.1-8B-Instruct"),
-        ("views/demo/consumer/mimo25.tsx", "XiaomiMiMo__MiMo-V2.5"),
-        ("views/demo/consumer/qwen3_base.tsx", "Qwen__Qwen3-8B"),
+        ("tests/fixtures/turns_glm53.tsx", "zai-org__GLM-5.3"),
+        ("tests/fixtures/turns_qwen36.tsx", "Qwen__Qwen3.6-27B"),
+        ("tests/fixtures/turns_qwen3.tsx", "Qwen__Qwen3-4B-Instruct-2507"),
+        ("tests/fixtures/turns_llama31.tsx", "meta-llama__Llama-3.1-8B-Instruct"),
+        ("tests/fixtures/turns_mimo25.tsx", "XiaomiMiMo__MiMo-V2.5"),
+        ("tests/fixtures/turns_qwen3_base.tsx", "Qwen__Qwen3-8B"),
         (
             "tests/fixtures/turns_nemotron3.tsx",
             "nvidia__NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
@@ -1667,11 +1678,54 @@ fn a_long_conversation_on_a_dedicated_app_renders_from_scratch() {
                 .map_err(|e| affordance::error_message(&e).lines().next().unwrap_or("").to_string())
             };
             let log = recorded_with(&enc, 300, &render)?;
-            Ok(render(&log)?.ids.len())
+            let last = render(&log)?;
+            // The prompt before the last reply, and that reply's ids.
+            let items = log.as_array().unwrap();
+            let reply_at = items.len() - 2;
+            // Before the reply (and the screen logged for it).
+            let cut = if items[reply_at - 1]["kind"] == "screen" {
+                reply_at - 1
+            } else {
+                reply_at
+            };
+            let before = render(&J::Array(items[..cut].to_vec()))?;
+            let reply: Vec<u32> = serde_json::from_value(items[reply_at]["ids"].clone()).unwrap();
+            let head = [before.ids.clone(), reply].concat();
+            // (Qwen3's template writes a past reply without the empty thinking its generation
+            // prompt opens with: that prompt follows the publisher, not the last one.)
+            if !file.ends_with("turns_qwen3_base.tsx") && !last.ids.starts_with(&head) {
+                return Err("the last prompt does not extend the one before and its reply".into());
+            }
+            Ok(last.ids.len())
         };
         (file.to_string(), check())
     });
-    for (file, r) in results {
-        r.unwrap_or_else(|e| panic!("{file}: {e}"));
+    let failed: Vec<String> = results
+        .into_iter()
+        .filter_map(|(file, r)| r.err().map(|e| format!("{file}: {e}")))
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// "A format that writes its thinking opener whatever it is asked starts the reply in thinking
+/// after an app's screen too", and "a format given its system text in the first message takes a
+/// message of parts": ERNIE 4.5 Thinking and Sarvam-M under an agent with a live screen and no
+/// log start in thinking; Llama Guard 4 with a picture in its first message renders.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_reply_after_a_screen_starts_where_the_format_left_it() {
+    for model in ["baidu__ERNIE-4.5-21B-A3B-Thinking", "sarvamai__sarvam-m"] {
+        let (prompt, enc) = render_log(model, "any_model_agent.tsx", &json!({}), json!([]));
+        assert!(
+            affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            "{model}"
+        );
     }
+    let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    render_log(
+        "meta-llama__Llama-Guard-4-12B",
+        "log_chat.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": [{"type": "text", "text": "Hi."}, {"type": "image_url", "image_url": {"url": url}}]}]),
+    );
 }

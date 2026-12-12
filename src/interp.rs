@@ -2908,6 +2908,7 @@ impl<'p> Interp<'p> {
                     enc,
                     self.prog.pragmas.iter().any(|p| p == "safe_text"),
                     self.window.map(crate::emit::Window::tokens),
+                    &self.prog.styles,
                 );
                 let (len, digest) = crate::publisher::digest(&parts, a.get(1).unwrap_or(&Value::None), &cx);
                 let mut m = Map::default();
@@ -2926,6 +2927,7 @@ impl<'p> Interp<'p> {
                     enc,
                     self.prog.pragmas.iter().any(|p| p == "safe_text"),
                     self.window.map(crate::emit::Window::tokens),
+                    &self.prog.styles,
                 );
                 crate::publisher::replies(&parts, &replies, a.get(2).unwrap_or(&Value::None), &cx)?
             }
