@@ -1414,3 +1414,312 @@ fn an_instance_whose_start_was_never_committed_starts_anew() {
     assert_ne!(before, after, "a new directory");
     assert!(!before.exists(), "the old one set aside");
 }
+
+/// "Restoring an empty directory says there is no run there, and a new run can still start in
+/// it." The refused restore leaves nothing behind that the next start reads as an old run.
+#[test]
+fn restoring_an_empty_directory_leaves_it_ready_for_a_new_run() {
+    let dir = Scratch::new();
+    let app = dir.app("export default function Main() { return 'hi'; }");
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    cfg.dir = Some(run.clone());
+    let err = Runtime::restore(cfg.clone(), encoder(), model()).err().unwrap();
+    assert!(err.contains("no run here to restore"), "{err}");
+    assert_eq!(std::fs::read_dir(&run).unwrap().count(), 0);
+    let mut rt = Runtime::new(cfg, encoder(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let report = rt.run().unwrap();
+    assert!(report.instances[0].error.is_none(), "{:?}", report.instances[0].error);
+}
+
+/// "An agent that is unmounted lets go of its files." A child writes to its store and is then
+/// unmounted while its parent keeps running: the child's store file is closed then, not when the
+/// run ends (a fleet that replaces children would otherwise run out of descriptors).
+#[test]
+#[cfg(target_os = "linux")]
+fn an_unmounted_child_closes_its_store_file() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+function Kid() { useEffect(()=>{(async()=>{ await harness.store.put({text: 'kept'}); })()},[]); return 'kid'; }
+export default function Main() {
+  const [on,setOn]=useState(true,'on');
+  useEffect(()=>{(async()=>{ await harness.wait({ms:300}); setOn(false); await harness.wait({ms:1500}); })()},[]);
+  return on ? <Mount key="kid"><Kid/></Mount> : 'off';
+}
+"#,
+    );
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    cfg.max_wall = Some(Duration::from_secs(10));
+    let mut rt = Runtime::new(cfg, encoder(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let running = std::thread::spawn(move || rt.run().unwrap());
+    let open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter(|p| p.starts_with(&run) && p.ends_with("store.jsonl"))
+            .count()
+    };
+    let (mut seen, mut closed_for) = (false, 0);
+    while !running.is_finished() {
+        match open() {
+            0 if seen => closed_for += 1,
+            0 => {}
+            _ => (seen, closed_for) = (true, 0),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    running.join().unwrap();
+    assert!(seen, "the child's store file was never open");
+    assert!(
+        closed_for >= 20,
+        "the store file stayed open after the unmount ({closed_for} samples closed)"
+    );
+}
+
+/// "Agents holding the same large text map it once." Twenty agents on one worker each keep the
+/// same 200 kB string in state, which the runtime keeps as one blob file: the process maps that
+/// file once for the worker, not once per agent (a kernel allows a process only so many maps).
+#[test]
+#[cfg(target_os = "linux")]
+fn agents_on_a_worker_share_one_map_of_a_blob() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+export default function Main() {
+  const [s,setS]=useState('','s');
+  useEffect(()=>{(async()=>{ setS('a quiet line of text, '.repeat(9000)); await harness.wait({ms:800}); })()},[]);
+  return String(s.length);
+}
+"#,
+    );
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    cfg.workers = 1;
+    cfg.max_wall = Some(Duration::from_secs(20));
+    let mut rt = Runtime::new(cfg, encoder(), model());
+    for i in 0..20 {
+        rt.add_instance(InstanceSpec::new(&format!("a{i}"), json!({}))).unwrap();
+    }
+    let running = std::thread::spawn(move || rt.run().unwrap());
+    let blobs = run.join("blobs").display().to_string();
+    let mut most = 0;
+    while !running.is_finished() {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        most = most.max(maps.lines().filter(|l| l.contains(&blobs)).count());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report = running.join().unwrap();
+    assert!(
+        report
+            .instances
+            .iter()
+            .all(|i| i.error.is_none() && i.state["__ui"]["@s"].as_str().is_some_and(|s| s.len() > 100_000))
+    );
+    assert!(most >= 1, "the text was never mapped");
+    assert!(most <= 2, "{most} maps of one blob for 20 agents on one worker");
+}
+
+/// "A child whose record is lost is not started again from nothing." A child that ran a machine
+/// call loses its `instance.json`; on restore its parent mounts it again, and it fails, saying
+/// why, instead of starting anew and running the call a second time. A child replaced by a fresh
+/// mount whose start a crash left uncommitted is no loss: the commit log still names the old
+/// incarnation, whose record is set aside under `retired/`, and the new one starts.
+#[test]
+fn a_committed_child_whose_record_is_lost_fails_instead_of_starting_anew() {
+    let dir = Scratch::new();
+    let app = dir.app(
+        r#"
+export function Kid(){const [r,setR]=useState(null,'r');useEffect(()=>{(async()=>{const o=await harness.machine.call({});setR(o.n);})()},[]);return 'kid';}
+export function Calm(){return 'calm';}
+export default function Main({replace}){const [g,setG]=useState(0,'g');
+  useEffect(()=>{if(replace && g===0) harness.wait({ms:100}).then(()=>setG(1));},[g]);
+  return g===0 ? <Mount key="kid" machine="home"><Kid/></Mount> : <Mount key="kid" machine="home"><Calm/></Mount>;}
+"#,
+    );
+    for replace in [false, true] {
+        let run = dir.0.join(format!("run-{replace}"));
+        let mut cfg = config(&app);
+        cfg.dir = Some(run.clone());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start = |restore: bool| {
+            let mut rt = if restore {
+                Runtime::restore(cfg.clone(), encoder(), model()).unwrap()
+            } else {
+                Runtime::new(cfg.clone(), encoder(), model())
+            };
+            let seen = calls.clone();
+            rt.bind_machine(
+                "home",
+                Arc::new(move |_: &affordance::runtime::CallContext, _: &J| {
+                    Ok(json!({"n": seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1}))
+                }),
+            );
+            if !restore {
+                rt.add_instance(InstanceSpec::new("p", json!({"replace": replace})))
+                    .unwrap();
+            }
+            rt.run().unwrap()
+        };
+        let first = start(false);
+        assert!(first.instances.iter().all(|i| i.error.is_none()), "{first:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let kid = crate::shared::instance_dir(&run, "p/kid");
+        if replace {
+            // A crash after the old child was set aside and before the new one's start was
+            // committed: the log names the old incarnation, and the new one has no files yet.
+            let old = std::fs::read_dir(run.join("retired"))
+                .unwrap()
+                .flatten()
+                .find_map(|e| {
+                    let v: J = serde_json::from_slice(&std::fs::read(e.path().join("instance.json")).ok()?).ok()?;
+                    (v["id"] == "p/kid").then(|| (v["incarnation"].clone(), e.path()))
+                })
+                .expect("the replaced child is set aside");
+            let len = std::fs::metadata(old.1.join("journal.jsonl")).unwrap().len();
+            let log: Vec<String> = std::fs::read_to_string(run.join("commit.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let mut v: J = serde_json::from_str(line).unwrap();
+                    if v["journals"].get("p/kid").is_some() {
+                        v["journals"]["p/kid"] = json!([old.0, len]);
+                    }
+                    if v["stores"].get("p/kid").is_some() {
+                        v["stores"].as_object_mut().unwrap().remove("p/kid");
+                    }
+                    v.to_string()
+                })
+                .collect();
+            std::fs::write(run.join("commit.jsonl"), log.join("\n") + "\n").unwrap();
+            // Its files not yet made, or only its record's first write (its name, no incarnation).
+            let saved = dir.0.join(format!("saved-{replace}"));
+            copy_tree(&run, &saved);
+            std::fs::remove_dir_all(&kid).unwrap();
+            let report = start(true);
+            assert!(report.instances.iter().all(|i| i.error.is_none()), "{report:?}");
+            assert!(report.instances.iter().any(|i| i.id == "p/kid"));
+            std::fs::remove_dir_all(&run).unwrap();
+            copy_tree(&saved, &run);
+            std::fs::write(kid.join("instance.json"), json!({"id": "p/kid"}).to_string()).unwrap();
+            let report = start(true);
+            assert!(report.instances.iter().all(|i| i.error.is_none()), "{report:?}");
+            continue;
+        }
+        std::fs::remove_file(kid.join("instance.json")).unwrap();
+        let report = start(true);
+        let k = report.instances.iter().find(|i| i.id == "p/kid").unwrap();
+        assert!(
+            k.error.as_deref().is_some_and(|e| e.contains("instance.json")),
+            "{:?}",
+            k.error
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the call ran again");
+        assert!(kid.join("journal.jsonl").exists(), "its files are left as they are");
+    }
+}
+
+/// "A damaged record is not a fresh start." A committed root whose `instance.json` still names it
+/// but no longer its incarnation fails its restore, saying why, instead of starting anew.
+#[test]
+fn a_committed_root_whose_record_lost_its_incarnation_fails_instead_of_starting_anew() {
+    let dir = Scratch::new();
+    let app = dir.app("export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{setN(1)},[]); return String(n); }");
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    cfg.dir = Some(run.clone());
+    let mut rt = Runtime::new(cfg.clone(), encoder(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    rt.run().unwrap();
+    let record = crate::shared::instance_dir(&run, "a").join("instance.json");
+    std::fs::write(&record, json!({"id": "a"}).to_string()).unwrap();
+    let snapshot = record.with_file_name("snapshot.json");
+    let before = std::fs::read_to_string(&snapshot).unwrap();
+    let mut rt = Runtime::restore(cfg, encoder(), model()).unwrap();
+    rt.set_instances(vec![InstanceSpec::new("a", json!({}))]).unwrap();
+    let report = rt.run().unwrap();
+    let a = report.instances.iter().find(|i| i.id == "a").unwrap();
+    assert!(
+        a.error.as_deref().is_some_and(|e| e.contains("instance.json")),
+        "{:?}",
+        a.error
+    );
+    // Its files stay where they are, for its owner to repair, its snapshot too.
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        json!({"id": "a"}).to_string()
+    );
+    assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), before);
+}
+
+/// "A run killed between taking its directory's lock and writing its stamp leaves a directory
+/// a new run can use." A directory holding only the lock file holds no run: a restore says so,
+/// and a new run starts there.
+#[test]
+fn a_directory_holding_only_a_lock_is_empty() {
+    let dir = Scratch::new();
+    let app = dir.app("export default function Main() { return 'hi'; }");
+    let mut cfg = config(&app);
+    let run = dir.0.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("runtime.lock"), "").unwrap();
+    cfg.dir = Some(run.clone());
+    let err = Runtime::restore(cfg.clone(), encoder(), model()).err().unwrap();
+    assert!(err.contains("no run here to restore"), "{err}");
+    let mut rt = Runtime::new(cfg, encoder(), model());
+    rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let report = rt.run().unwrap();
+    assert!(report.instances[0].error.is_none(), "{:?}", report.instances[0].error);
+}
+
+/// A copy of the directory `from` at `to`.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), target).unwrap();
+        }
+    }
+}
+
+/// "A run set aside keeps its own retired instances." Starting over (`--fresh`) moves the run,
+/// with the records of the instances it replaced, under one `retired/<time>/`: restored from
+/// there, it can tell a replaced child from a lost one. Runs set aside before stay where they are.
+#[test]
+fn a_run_set_aside_keeps_its_retired_instances() {
+    let dir = Scratch::new();
+    let run = dir.0.join("run");
+    std::fs::create_dir_all(run.join("retired/old-kid")).unwrap();
+    std::fs::write(
+        run.join("retired/old-kid/instance.json"),
+        r#"{"id":"p/kid","incarnation":7}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(run.join("retired/20260101T000000.000Z/instances")).unwrap();
+    std::fs::write(run.join("run.json"), r#"{"contract":9}"#).unwrap();
+    affordance::runtime::layout::set_aside(&run).unwrap();
+    let saved: Vec<_> = std::fs::read_dir(run.join("retired"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    let new = saved.iter().find(|n| !n.starts_with("2026010")).unwrap();
+    assert!(
+        run.join("retired")
+            .join(new)
+            .join("retired/old-kid/instance.json")
+            .exists()
+    );
+    assert!(run.join("retired").join(new).join("run.json").exists());
+}

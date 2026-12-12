@@ -355,6 +355,11 @@ struct Shared {
     cfg: RuntimeConfig,
     /// Workers still starting their agents (the last one reports how long the boot took).
     booting: std::sync::atomic::AtomicUsize,
+    /// Every worker has rebuilt its agents and the clock runs: the work they started with may go.
+    released: AtomicBool,
+    /// A worker failed to boot (it panicked, or could not be started): the work the others hold
+    /// from the boot is dropped (it stays outstanding in the journals), and the run ends.
+    boot_failed: AtomicBool,
     /// Model bindings by name; "default" is the one the runtime was created with.
     models: BTreeMap<String, ModelBinding>,
     machines: BTreeMap<String, Arc<dyn Executor>>,
@@ -792,9 +797,17 @@ impl Runtime {
     /// outstanding work is submitted again. Secret env values come from `cfg.env` again.
     pub fn restore(cfg: RuntimeConfig, enc: Arc<Encoder>, model: Arc<dyn Model>) -> Result<Self, String> {
         let dir = cfg.dir.clone().ok_or("restore needs a run directory")?;
-        super::layout::holds(&dir, CONTRACT_VERSION)?;
+        // Nothing is created in a directory that holds no run: a lock without a stamp would read
+        // as an earlier version's run to the next start.
+        if super::layout::holds(&dir, CONTRACT_VERSION)? == super::layout::Holds::Nothing {
+            return Err(format!("{}: there is no run here to restore", dir.display()));
+        }
         let mut rt = Runtime::new(cfg, enc, model);
         rt.owner = Some(durable::own(&dir)?);
+        // Asked again under the lock: a run set aside (`--fresh`) in between is not restored.
+        if super::layout::holds(&dir, CONTRACT_VERSION)? == super::layout::Holds::Nothing {
+            return Err(format!("{}: there is no run here to restore", dir.display()));
+        }
         // A crash leaves the journals as the last commit made them, before anything reads them.
         rt.cut = Some(durable::recover(&dir)?);
         // Every instance's directory (`instances/<id>/`); the roots among them are restored here,
@@ -944,12 +957,34 @@ impl Runtime {
             }
         }
         // The run directory belongs to the version that wrote it: one of another version is never
-        // read (`layout::holds`). A new one is stamped with this version.
-        if let Some(dir) = &self.cfg.dir
-            && super::layout::holds(dir, CONTRACT_VERSION)? == super::layout::Holds::Nothing
-        {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            atomic_value(&dir.join(super::layout::RUN), &json!({"contract": CONTRACT_VERSION}))?;
+        // read (`layout::holds`). A new one is stamped with this version, by the runtime that holds
+        // its lock (decided before the lock is taken, which a stamp-less lock would change).
+        // Held until the run returns, after its last commit (`committing` drops first). Whether the
+        // directory holds a run is asked again by the runtime that holds its lock: of two runs
+        // started at once on one directory, the second finds the first's stamp.
+        let empty = |dir: &std::path::Path| {
+            super::layout::holds(dir, CONTRACT_VERSION).map(|h| h == super::layout::Holds::Nothing)
+        };
+        let found_empty = match &self.cfg.dir {
+            Some(dir) => empty(dir)?,
+            None => false,
+        };
+        let _owner = match (&self.cfg.dir, self.owner.take()) {
+            (Some(dir), None) => Some(durable::own(dir)?),
+            (_, owner) => owner,
+        };
+        if let Some(dir) = &self.cfg.dir {
+            if empty(dir)? {
+                // Empty under the lock (also when a run was set aside in between): stamped.
+                atomic_value(&dir.join(super::layout::RUN), &json!({"contract": CONTRACT_VERSION}))?;
+            } else if found_empty || self.cfg.new_run {
+                // Another run took the directory between the look and the lock: this one is not
+                // the run its caller found empty, and does not run over it.
+                return Err(format!(
+                    "{}: another run started in this directory; continue it with --restore, or start over with --fresh",
+                    dir.display()
+                ));
+            }
         }
         let blobs = match &self.cfg.dir {
             Some(d) => Some(Arc::new(
@@ -958,11 +993,6 @@ impl Runtime {
             None => None,
         };
         let store = Store::with_blobs(self.cfg.dir.clone(), blobs).deferring();
-        // Held until the run returns, after its last commit (`committing` drops first).
-        let _owner = match (&self.cfg.dir, self.owner.take()) {
-            (Some(dir), None) => Some(durable::own(dir)?),
-            (_, owner) => owner,
-        };
         let cut = match (&self.cfg.dir, &self.cut) {
             (Some(_), Some(cut)) => Some(cut.clone()),
             (Some(dir), None) => Some(durable::recover(dir)?),
@@ -1007,6 +1037,8 @@ impl Runtime {
                 .unwrap_or_default(),
             retired: Default::default(),
             booting: Default::default(),
+            released: Default::default(),
+            boot_failed: Default::default(),
             durable: durable.clone(),
             restoring: Permits::new(
                 self.cfg
@@ -1028,7 +1060,9 @@ impl Runtime {
             // Instances whose start no commit named start anew: their old files go aside now, at
             // once, not one by one as each starts.
             if let Some(layout) = shared.store.layout() {
-                let gone = layout.retire_unregistered(&shared.registered)?;
+                // A lost instance (committed, its record damaged) keeps its files where they are.
+                let keep: HashSet<String> = shared.registered.iter().chain(&shared.lost).cloned().collect();
+                let gone = layout.retire_unregistered(&keep)?;
                 if gone > 0 {
                     eprintln!(
                         "affordance: {gone} instances whose start was never committed start anew (their files are under retired/)"
@@ -1037,6 +1071,7 @@ impl Runtime {
             }
         }
         shared.booting.store(n_workers, Ordering::SeqCst);
+        let spawn_shared = shared.clone();
         let mut handles = vec![];
         for (w, (rx, specs)) in rxs.into_iter().zip(per_worker).enumerate() {
             let shared = shared.clone();
@@ -1058,12 +1093,30 @@ impl Runtime {
                     );
                 }
             }
-            handles.push(
-                std::thread::Builder::new()
-                    .name(format!("render-{w}"))
-                    .spawn(move || worker(w, shared, specs, restored, rx))
-                    .map_err(|e| e.to_string())?,
-            );
+            let spawned = std::thread::Builder::new()
+                .name(format!("render-{w}"))
+                .spawn(move || worker(w, shared, specs, restored, rx));
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                // The workers already started are released from the boot, stopped and joined: none
+                // is left waiting for one that never came, or running after `run` returns.
+                Err(e) => {
+                    fail_boot(&spawn_shared);
+                    for (i, _) in handles.iter().enumerate() {
+                        let _ = spawn_shared.workers[i].send(Msg::Shutdown);
+                    }
+                    // Joined while they stop; one still waiting (for a commit the same shortage of
+                    // threads stopped) after ten seconds is left to end with the process.
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while handles.iter().any(|h| !h.is_finished()) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    for handle in handles.into_iter().filter(|h| h.is_finished()) {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("a render worker could not be started: {e}"));
+                }
+            }
         }
         // Run until every agent stopped, a batch has nothing left to do, `max_wall` passes, a
         // worker is lost, or the embedder closes the run. Every end goes through closing: the
@@ -1114,7 +1167,8 @@ impl Runtime {
                 last_trim = Instant::now();
                 trim_heap();
             }
-            let booted = shared.booting.load(Ordering::SeqCst) == 0;
+            // A failed boot never counts as booted: the run ends as a lost worker, not as stopped.
+            let booted = shared.released.load(Ordering::SeqCst) && !shared.boot_failed.load(Ordering::SeqCst);
             if last_status.elapsed() >= Duration::from_millis(100) {
                 last_status = Instant::now();
                 let state = match (&closing, booted) {
@@ -1144,7 +1198,8 @@ impl Runtime {
                     }
                 }
                 // A lost worker's messages are never consumed: the drain cannot finish, and need not.
-                if (shared.inflight.load(Ordering::SeqCst) == 0 && shared.cancels.lock().unwrap().is_empty())
+                // A run closing while it boots ends once the boot has: its work is then held.
+                if (booted && shared.inflight.load(Ordering::SeqCst) == 0 && shared.cancels.lock().unwrap().is_empty())
                     || handles.iter().any(|h| h.is_finished())
                 {
                     break if handles.iter().any(|h| h.is_finished()) {
@@ -1156,7 +1211,9 @@ impl Runtime {
                 continue;
             }
             let status = shared.status.lock().unwrap();
-            let all_stopped = status.values().all(|s| s.stopped);
+            // Stopped only once every worker has started its agents (a stopped parent's children
+            // may not be in the status yet).
+            let all_stopped = booted && status.values().all(|s| s.stopped);
             // Idle only after every worker has started its agents (before that the status is partial).
             let idle = booted
                 && shared.inflight.load(Ordering::SeqCst) == 0
@@ -1181,7 +1238,9 @@ impl Runtime {
         // clock lands after this (the final one below must be the last).
         status_writer.finish();
         shared.begin_closing();
-        for (_, live) in shared.cancels.lock().unwrap().drain() {
+        // Taken out first, as above: callbacks do not run under the lock every call takes.
+        let live: Vec<Live> = shared.cancels.lock().unwrap().drain().map(|(_, l)| l).collect();
+        for live in live {
             live.token.cancel_by_host("the run is closing");
         }
         // The commands just cancelled are being stopped on the machine threads (SIGTERM, then
@@ -1390,6 +1449,10 @@ struct Slot {
     epoch: u64,
     /// Effects waiting for their epoch's commit, in the order they were issued.
     held: VecDeque<(u64, Held)>,
+    /// Work an agent started or restored with while the run boots: sent once every worker has
+    /// rebuilt its agents and their children, so a send finds its recipient and no work runs
+    /// before the clock does. Each counts as in flight until it is sent.
+    parked: Vec<Command>,
 }
 
 /// An effect that leaves the process, held until the input that caused it is committed.
@@ -1829,15 +1892,18 @@ fn start_instance(
             error: Some(e),
             epoch: 0,
             held: VecDeque::new(),
+            parked: vec![],
         };
         flush(shared, &mut slot, &mut Timers::default());
         slots.insert(id, slot);
         Ok(())
     };
+    // A lost root fails at every start; a lost child when its restored parent mounts it again
+    // (`Mount` with `restore`), not when a parent mounts a new one under its key.
     if let Some(why) = shared
         .damaged
         .get(&spec.id)
-        .filter(|_| restored || shared.lost.contains(&spec.id))
+        .filter(|_| restored || (shared.lost.contains(&spec.id) && !spec.id.contains('/')))
     {
         return fail(slots, cfg, spec, app, why.clone());
     }
@@ -2064,6 +2130,7 @@ fn start_instance(
             error,
             epoch,
             held: VecDeque::new(),
+            parked: vec![],
         },
     );
     let slot = slots.get_mut(&id).unwrap();
@@ -2075,7 +2142,12 @@ fn start_instance(
         json!({"t": "clock", "at_ms": shared.clock_ms(), "wall_ms": now_ms()}),
     );
     for c in commands {
-        dispatch(shared, w, slot, c, timers, local);
+        if shared.booting.load(Ordering::SeqCst) > 0 {
+            shared.inflight.fetch_add(1, Ordering::SeqCst);
+            slot.parked.push(c);
+        } else {
+            dispatch(shared, w, slot, c, timers, local);
+        }
     }
     // A restored instance's children were mounted by its replay: start them too. They are queued
     // (in flight) before this instance's status says idle, so the runtime cannot look finished
@@ -2109,6 +2181,14 @@ fn start_instance(
     Ok(())
 }
 
+/// Fail the boot: the workers waiting for it are released, and drop the work they hold from it.
+fn fail_boot(shared: &Shared) {
+    // The run closes at once: no call starts after this, held work stays outstanding.
+    shared.begin_closing();
+    shared.boot_failed.store(true, Ordering::SeqCst);
+    shared.released.store(true, Ordering::SeqCst);
+}
+
 /// Queue work for this worker: it counts as in flight until the worker has fed it, so the
 /// coordinator never sees an idle runtime with work still queued here.
 fn push_local(shared: &Shared, local: &mut VecDeque<Msg>, item: (String, InputKind)) {
@@ -2139,14 +2219,20 @@ fn worker(
     impl Drop for Booting<'_> {
         fn drop(&mut self) {
             let shared = self.0;
+            if std::thread::panicking() {
+                fail_boot(shared);
+            }
             if shared.booting.fetch_sub(1, Ordering::SeqCst) != 1 {
                 return;
             }
             // Every agent is running: time passes from now (a restore takes none from timers).
-            shared.clock.start();
-            if std::thread::panicking() {
+            // Then the work held from the boot is released (`parked`).
+            if std::thread::panicking() || shared.boot_failed.load(Ordering::SeqCst) {
+                fail_boot(shared);
                 return;
             }
+            shared.clock.start();
+            shared.released.store(true, Ordering::SeqCst);
             eprintln!(
                 "affordance: started {} agents on {} workers in {} ms{}",
                 shared.route.read().unwrap().len(),
@@ -2193,7 +2279,57 @@ fn worker(
             }
         }
     }
+    // Restored children, and theirs, are rebuilt before the boot ends: the whole tree exists, with
+    // its routes, before any agent's work is sent (a child is mounted on its parent's worker).
+    // Other inputs (a restored child's current props) wait, in order, until the work is released.
+    let mut later = VecDeque::new();
+    while let Some(msg) = local.pop_front() {
+        let Msg::Input(id, kind, queued) = msg else {
+            later.push_back(msg);
+            continue;
+        };
+        if !matches!(kind, InputKind::Mount { restore: true, .. }) {
+            later.push_back(Msg::Input(id, kind, queued));
+            continue;
+        }
+        let inputs = vec![kind];
+        let count = inputs.len() as i64;
+        take_turn(
+            &shared,
+            w,
+            &mut views,
+            &mut slots,
+            &id,
+            inputs,
+            queued,
+            &mut timers,
+            &mut local,
+        );
+        shared.inflight.fetch_sub(count, Ordering::SeqCst);
+    }
+    local = later;
+    // The last worker to finish starts the clock; every worker then sends its agents' work. After
+    // a failed boot it is dropped, outstanding in the journals for a restore.
     drop(booting);
+    while !shared.released.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let failed = shared.boot_failed.load(Ordering::SeqCst);
+    for slot in slots.values_mut() {
+        for c in std::mem::take(&mut slot.parked) {
+            if !failed {
+                dispatch(&shared, w, slot, c, &mut timers, &mut local);
+            }
+            shared.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    // After a failed boot nothing more runs here: inputs waiting stay outstanding in the
+    // journals, and the worker waits to be stopped.
+    if failed {
+        shared.inflight.fetch_sub(local.len() as i64, Ordering::SeqCst);
+        local.clear();
+        timers = Timers::default();
+    }
     loop {
         // Give each source a turn: local completions cannot starve timers or control.
         let mut progressed = false;
@@ -2314,7 +2450,10 @@ fn worker(
         {
             images.push((slot.spec.id.clone(), image));
         }
-        if let Some(dir) = shared.instance_dir(&slot.spec.id) {
+        // A lost instance's placeholder never ran: the snapshot the instance left is kept, for
+        // whoever repairs it. (A fresh child mounted later under its name writes its own.)
+        let placeholder = shared.lost.contains(&slot.spec.id) && slot.error.is_some() && slot.journal.is_none();
+        if let Some(dir) = shared.instance_dir(&slot.spec.id).filter(|_| !placeholder) {
             // Secrets redacted, as in the trace: a snapshot is diagnostics, read by people.
             let value = redact(
                 json!({"state": shared.expand_snapshot(&slot.agent.state()), "metrics": slot.agent.metrics, "clock_ms": slot.agent.clock_ms(), "error": slot.error}),
@@ -2408,6 +2547,15 @@ fn feed(
             if slots.contains_key(id) {
                 return;
             }
+            // Its start was committed and its record is gone: started anew it would repeat what
+            // it did. It is reported failed, its files left as they are (`Cut::lost`).
+            if restore
+                && shared.lost.contains(id)
+                && let Some(why) = shared.damaged.get(id)
+            {
+                lost(shared, w, id, why.clone());
+                return;
+            }
             shared.retired.lock().unwrap().remove(id);
             // The child's bindings come from its parent: machines a subset, the model one that exists.
             let base = PathBuf::from(&app);
@@ -2476,14 +2624,22 @@ fn feed(
                 .collect();
             for k in gone {
                 let Some(mut slot) = slots.remove(&k) else { continue };
-                // Its held effects are dropped: they stay outstanding in its journal.
-                shared
-                    .inflight
-                    .fetch_sub(std::mem::take(&mut slot.held).len() as i64, Ordering::SeqCst);
-                for ((agent, _, _), live) in shared.cancels.lock().unwrap().iter() {
-                    if *agent == k {
-                        live.token.cancel("unmounted");
-                    }
+                // Its held effects, and work it holds from the boot, are dropped: they stay
+                // outstanding in its journal.
+                shared.inflight.fetch_sub(
+                    (std::mem::take(&mut slot.held).len() + std::mem::take(&mut slot.parked).len()) as i64,
+                    Ordering::SeqCst,
+                );
+                let tokens: Vec<CancelToken> = shared
+                    .cancels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((agent, _, _), _)| *agent == k)
+                    .map(|(_, live)| live.token.clone())
+                    .collect();
+                for token in tokens {
+                    token.cancel("unmounted");
                 }
                 timers.forget(&k);
                 let entry = slot.spec.entry.as_deref().unwrap_or(&shared.cfg.entry);
@@ -2511,6 +2667,9 @@ fn feed(
                 shared.status.lock().unwrap().remove(&k);
                 shared.route.write().unwrap().remove(&k);
             }
+            // Its store (and its children's) is read from its file if it is mounted again; the
+            // commit syncs its last puts through descriptors of its own (`Durable::stored`).
+            shared.store.forget_tree(id);
             return;
         }
         _ => {}
@@ -3005,7 +3164,8 @@ fn dispatch_now(
             }
         }
         Command::Cancel { task } => {
-            if let Some(live) = shared.cancels.lock().unwrap().remove(&(id.clone(), incarnation, task)) {
+            let live = shared.cancels.lock().unwrap().remove(&(id.clone(), incarnation, task));
+            if let Some(live) = live {
                 live.token.cancel("the agent no longer needs it");
             }
         }

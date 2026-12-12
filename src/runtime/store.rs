@@ -39,9 +39,10 @@ struct Space {
     /// The key each request wrote: a request made again (a restore issues a put whose result
     /// was not committed) is answered with it, not given a second key.
     requests: std::collections::HashMap<String, String>,
-    /// The descriptor the last deferred put wrote through: the commit syncs the file through it
-    /// (`writer`), so a write error the kernel reports once reaches the commit.
-    writer: Option<std::fs::File>,
+    /// The descriptor deferred puts write through, and the file it is open on: every put of the
+    /// space appends through it, and the commit syncs through a copy of it (`writer`), so a write
+    /// error the kernel reports once reaches the commit whichever put's line it was.
+    writer: Option<(PathBuf, Arc<std::fs::File>)>,
 }
 
 /// Blob texts are kept as given: a large one arrives as a blob reference (`blobs.rs`) and stays
@@ -83,10 +84,10 @@ impl Store {
     }
     /// The store file of `agent`, and its length (0 when absent).
     /// A descriptor that wrote `agent`'s store file in a deferred put, for the commit's sync.
-    pub fn writer(&self, agent: &str) -> Option<std::fs::File> {
+    pub fn writer(&self, agent: &str) -> Option<Arc<std::fs::File>> {
         let space = self.spaces.lock().unwrap().get(agent).cloned()?;
         let space = space.lock().unwrap();
-        space.writer.as_ref().and_then(|f| f.try_clone().ok())
+        space.writer.as_ref().map(|(_, f)| f.clone())
     }
     pub fn file_len(&self, agent: &str) -> Option<(PathBuf, u64)> {
         self.file(agent).map(|path| {
@@ -219,11 +220,16 @@ impl Store {
                 };
                 let at = match file {
                     Some(path) => {
-                        let mut f = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .map_err(|e| e.to_string())?;
+                        let f = match space.writer.take() {
+                            Some((open, f)) if open == path => f,
+                            _ => Arc::new(
+                                std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&path)
+                                    .map_err(|e| e.to_string())?,
+                            ),
+                        };
                         let mut record = json!({"key": key, "text": text, "next": next});
                         if let Some(req) = request {
                             record["req"] = json!(req);
@@ -231,7 +237,7 @@ impl Store {
                         let mut line = record.to_string();
                         line.push('\n');
                         let deferred = self.deferred;
-                        let offset = append_or_rollback(&mut f, |f| {
+                        let offset = append_or_rollback(&f, deferred, |mut f| {
                             f.write_all(line.as_bytes())?;
                             if deferred {
                                 return Ok(());
@@ -245,10 +251,12 @@ impl Store {
                                 space.write_error = Some(error.clone());
                             }
                             error
-                        })?;
+                        });
+                        // Kept after a failed put too: it wrote the space's earlier lines.
                         if deferred {
-                            space.writer = Some(f);
+                            space.writer = Some((path.clone(), f));
                         }
+                        let offset = offset?;
                         At::Line(offset, line.len() - 1)
                     }
                     None => At::Heap(text),
@@ -310,9 +318,12 @@ struct AppendFailure {
 }
 
 /// Failure leaves the previous durable prefix intact, or explicitly makes further appends unsafe.
+/// `deferred`: the commit syncs the file. A rollback then only truncates: a sync here would take
+/// the kernel's report of an earlier put's failed write, which the commit must see.
 fn append_or_rollback(
-    file: &mut std::fs::File,
-    append: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    file: &std::fs::File,
+    deferred: bool,
+    append: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<u64, AppendFailure> {
     let offset = file
         .metadata()
@@ -322,7 +333,9 @@ fn append_or_rollback(
         })?
         .len();
     if let Err(error) = append(file) {
-        let rollback = file.set_len(offset).and_then(|_| file.sync_all());
+        let rollback = file
+            .set_len(offset)
+            .and_then(|_| if deferred { Ok(()) } else { file.sync_all() });
         return Err(match rollback {
             Ok(()) => AppendFailure {
                 message: format!("append failed and was rolled back: {error}"),
@@ -421,8 +434,8 @@ mod tests {
             std::fs::write(home.join("instance.json"), json!({"id": "a"}).to_string()).unwrap();
             let path = home.join("store.jsonl");
             let prefix = std::fs::read(&path).unwrap();
-            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-            let failed = append_or_rollback(&mut file, |file| {
+            let file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let failed = append_or_rollback(&file, false, |mut file| {
                 file.write_all(&record[..cut])?;
                 Err(std::io::Error::other("injected append or sync failure"))
             })
@@ -445,9 +458,9 @@ mod tests {
                 "next"
             );
         }
-        let mut read_only = std::fs::File::open("/dev/null").unwrap();
+        let read_only = std::fs::File::open("/dev/null").unwrap();
         assert!(
-            append_or_rollback(&mut read_only, |f| f.write_all(b"no"))
+            append_or_rollback(&read_only, false, |mut f| f.write_all(b"no"))
                 .err()
                 .unwrap()
                 .unknown_tail

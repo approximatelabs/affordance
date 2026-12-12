@@ -313,6 +313,8 @@ mod model_gate_tests {
             lost: Default::default(),
             retired: Default::default(),
             booting: Default::default(),
+            released: Default::default(),
+            boot_failed: Default::default(),
             durable: Default::default(),
             restoring: Permits::new(1),
         });

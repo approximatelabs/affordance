@@ -351,6 +351,40 @@ impl Assembler {
     }
 }
 
+/// What a stream's failing event says went wrong: an error event naming an overloaded or
+/// rate-limited provider is `Busy`, one naming the provider's own failure is `Server` (each tried
+/// again as its HTTP status would be); anything else, and a malformed event, is `Refused`.
+pub(super) fn error_kind(data: &str) -> super::FailureKind {
+    error_kind_of(&serde_json::from_str(data).unwrap_or(J::Null))
+}
+
+/// `error_kind` of an event or a reply, read: its `error` object, or the event itself.
+pub(super) fn error_kind_of(ev: &J) -> super::FailureKind {
+    use super::FailureKind;
+    let error = match ev.get("error") {
+        Some(e) if !e.is_null() => e,
+        _ => ev,
+    };
+    let named = |key: &str| error.get(key).and_then(J::as_str).unwrap_or("");
+    match [named("type"), named("code")] {
+        [t, c]
+            if [t, c]
+                .iter()
+                .any(|n| matches!(*n, "overloaded_error" | "rate_limit_error" | "rate_limit_exceeded")) =>
+        {
+            FailureKind::Busy
+        }
+        [t, c]
+            if [t, c]
+                .iter()
+                .any(|n| matches!(*n, "api_error" | "server_error" | "internal_server_error")) =>
+        {
+            FailureKind::Server
+        }
+        _ => FailureKind::Refused,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

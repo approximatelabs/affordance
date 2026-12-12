@@ -2138,7 +2138,13 @@ impl Chat {
                 Some(a) if (200..300).contains(&status) => a
                     .finish(stopped)
                     .map(|resp| (status, resp, delay))
-                    .map_err(|e| ModelError::fatal(format!("{}: {e}", self.kind()))),
+                    // A stream that ends before its finish reason was cut by the server or the
+                    // network, as on the native bindings: tried again as an interruption.
+                    .map_err(|e| {
+                        let mut error = ModelError::of(FailureKind::Interrupted, format!("{}: {e}", self.kind()));
+                        error.retry_after = delay;
+                        error
+                    }),
                 _ => Ok((status, resp, delay)),
             })
             .map_err(|e| e.without_endpoint(&self.url));
@@ -2167,11 +2173,18 @@ impl Chat {
             error.retry_after = retry_after;
             return Err(error);
         }
+        // A reply that carries an error (a Responses stream's `response.failed`, a provider's
+        // error in a 200) is the failure it names: an overloaded or failing provider is tried again.
         if resp.get("error").is_some_and(|e| !e.is_null()) {
-            return Err(ModelError::fatal(redact_credentials(
-                format!("{}: {}", self.kind(), brief(&resp["error"].to_string())),
-                &headers,
-            )));
+            let mut error = ModelError::of(
+                hosted_stream::error_kind_of(&resp),
+                redact_credentials(
+                    format!("{}: {}", self.kind(), brief(&resp["error"].to_string())),
+                    &headers,
+                ),
+            );
+            error.retry_after = retry_after;
+            return Err(error);
         }
         if !callable && hosted::has_tool_call(&resp, &self.api) {
             return Err(ModelError::fatal(format!(
@@ -2286,19 +2299,24 @@ impl Chat {
                     Ok(false)
                 }
                 Err(e) => {
-                    problem = Some(e);
+                    problem = Some((e, hosted_stream::error_kind(data)));
                     Ok(false)
                 }
             });
             req.cancel.check().map_err(ModelError::cancelled)?;
-            // A malformed stream is a malformed reply, as it is without streaming.
-            if let Some(e) = problem {
-                return Err(ModelError::fatal(redact_credentials(
-                    format!("{}: {e}", self.kind()),
-                    headers,
-                )));
+            // A malformed stream is a malformed reply, as it is without streaming. An error event
+            // is the failure it names: an overloaded or failing server mid-stream is busy or failed,
+            // as its status would say before the stream began.
+            if let Some((e, kind)) = problem {
+                let mut error = ModelError::of(kind, redact_credentials(format!("{}: {e}", self.kind()), headers));
+                error.retry_after = retry_after;
+                return Err(error);
             }
-            read.map_err(failed)?;
+            read.map_err(|e| {
+                let mut error = failed(e);
+                error.retry_after = error.retry_after.or(retry_after);
+                error
+            })?;
             // Stopped by its caller: what arrived is the reply (the connection is closed).
             return Ok((status, J::Null, retry_after, stopped));
         }

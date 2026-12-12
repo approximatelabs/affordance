@@ -616,7 +616,7 @@ where no name reaches them.
 | `instances/<id>/trace.jsonl` | Renders, replies, model calls (usage, cost), semantic tool completions, handler errors, stops. Secrets redacted. |
 | `instances/<id>/snapshot.json` | Diagnostic state and metrics at shutdown. Secrets redacted. |
 | `instances/<id>/checkpoint.json` | Optional verified recovery image and journal cursor (§8). |
-| `retired/<id>/` | An instance a fresh mount (or a fresh run) replaced, as it was. |
+| `retired/<id>/` | An instance a fresh mount (or a fresh run) replaced, as it was. Part of the run: a restore reads its records to tell a replaced child from one whose record is lost, and without them fails the child rather than start it anew. |
 | `blobs/` | Large strings (§7). |
 | `clock.json` | Where the logical clock stood (private recovery state, not an interface): rewritten about every 100 ms by its own thread, and at the end of the run, so a restore continues the clock from there, even after a crash during a long quiet wait. |
 

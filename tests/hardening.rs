@@ -747,3 +747,17 @@ fn a_backwards_store_counter_is_rejected_before_completing_its_line() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(store.call("a", "store.list", &json!({})).unwrap()["keys"], json!([]));
 }
+
+/// A model's malformed ERNIE call (a parameter name holding `</parameter>`) is reported as a
+/// problem with the reply, not a crash of the agent.
+#[test]
+fn a_malformed_ernie_call_is_a_problem_not_a_panic() {
+    use affordance::reply::{ActionSet, Syntax, parse_reply_typed};
+    let text = "<ernie:tool_call><invoke name=\"f\"><parameter name=\"a</parameter>\">x</invoke></ernie:tool_call>";
+    let reply = parse_reply_typed(text, Syntax::Ernie, &ActionSet::default(), false, false);
+    assert!(!reply.problems.is_empty(), "{reply:?}");
+    let good = "<ernie:tool_call><invoke name=\"f\"><parameter name=\"a\">x</parameter></invoke></ernie:tool_call>";
+    let reply = parse_reply_typed(good, Syntax::Ernie, &ActionSet::default(), false, false);
+    assert_eq!(reply.calls.len(), 1, "{reply:?}");
+    assert_eq!(reply.calls[0].args, json!({"a": "x"}));
+}

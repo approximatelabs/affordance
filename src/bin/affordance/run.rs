@@ -450,6 +450,8 @@ pub fn run(
             specs.push(serde_json::from_value(base).map_err(|e| format!("instance {name}: {e}"))?);
         }
     }
+    // Checked when the deployment was loaded, and again by the runtime under the directory's lock.
+    rc.new_run = !restore;
     let mut rt = if restore {
         Runtime::restore(rc, enc, model)?
     } else {

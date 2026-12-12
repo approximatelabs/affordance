@@ -71,7 +71,15 @@ impl Capture {
             && self.error.is_none()
         {
             let path = b.temp_path();
-            match std::fs::File::create(&path).and_then(|mut f| f.write_all(&self.mem).map(|_| f)) {
+            // Read too: the same descriptor that wrote is the one the blob is mapped and synced
+            // through (`Blobs::put_file`), so a write error the kernel reports once reaches the sync.
+            let created = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(&self.mem).map(|_| f));
+            match created {
                 Ok(f) => {
                     self.file = Some((f, path));
                     self.mem = Vec::new();
@@ -96,22 +104,22 @@ impl Capture {
     /// The output as a JSON string: text, or a blob reference for a spooled output. Invalid
     /// UTF-8 is replaced as `String::from_utf8_lossy` does.
     fn finish(mut self, blobs: Option<&super::blobs::Blobs>) -> Result<J, String> {
-        let Some((f, path)) = self.file.take() else {
+        let Some((mut f, path)) = self.file.take() else {
             let mem = std::mem::take(&mut self.mem);
             return Ok(J::String(
                 String::from_utf8(mem).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
             ));
         };
-        drop(f);
         let blobs = blobs.expect("spooled without blobs");
         if let Some(e) = self.error.take() {
+            drop(f);
             let _ = std::fs::remove_file(&path);
             return Err(format!("exec: capturing output: {e}"));
         }
         if self.truncated {
-            lossy_tail(&path).map_err(|e| format!("exec: {e}"))?;
+            lossy_tail(&mut f).map_err(|e| format!("exec: {e}"))?;
         }
-        let stored = match blobs.put_file(&path)? {
+        let stored = match blobs.put_file(f, &path)? {
             Some(reference) => reference,
             None => {
                 let bytes = std::fs::read(&path).map_err(|e| format!("exec: {e}"))?;
@@ -125,9 +133,8 @@ impl Capture {
 
 /// The cap can cut the last character short: replace that partial character with U+FFFD in
 /// place, as `String::from_utf8_lossy` would, so the file stays UTF-8 without being read.
-fn lossy_tail(path: &std::path::Path) -> std::io::Result<()> {
+fn lossy_tail(f: &mut std::fs::File) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom};
-    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
     let len = f.metadata()?.len();
     let n = len.min(3) as usize;
     let mut tail = [0u8; 3];

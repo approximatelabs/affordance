@@ -1068,12 +1068,19 @@ pub fn ernie(text: &str, in_think: bool) -> Parts {
         let mut params = &inner[..close];
         while let Some(j) = params.find("<parameter name=\"") {
             let after = &params[j + "<parameter name=\"".len()..];
-            let (Some(q), Some(e)) = (after.find("\">"), after.find("</parameter>")) else {
+            // The value's end is looked for after the name's: found independently, a
+            // `</parameter>` inside the name would come first.
+            let Some(q) = after.find("\">") else {
                 p.errors.push("a `<parameter>` is never closed".into());
                 return p;
             };
-            args.insert(after[..q].to_string(), J::String(after[q + 2..e].to_string()));
-            params = &after[e + "</parameter>".len()..];
+            let value = &after[q + 2..];
+            let Some(e) = value.find("</parameter>") else {
+                p.errors.push("a `<parameter>` is never closed".into());
+                return p;
+            };
+            args.insert(after[..q].to_string(), J::String(value[..e].to_string()));
+            params = &value[e + "</parameter>".len()..];
         }
         p.calls.push(Call {
             name,
