@@ -46,9 +46,9 @@ pub(super) struct Cut {
     /// start was committed, so they are restored. Any other is started anew (nothing it did was
     /// committed, and its record may not be durable).
     pub registered: BTreeSet<String>,
-    /// Roots whose start the commit log names but whose `instance.json` recovery could not read
-    /// (missing or damaged), with why: one declared again fails its start instead of starting
-    /// anew, which would issue its committed calls again under a new identity.
+    /// Instances whose start the commit log names but whose `instance.json` recovery could not
+    /// read (missing or damaged), with why: one declared or mounted again fails its start instead
+    /// of starting anew, which would issue its committed calls again under a new identity.
     pub lost: BTreeMap<String, String>,
 }
 
@@ -242,7 +242,7 @@ impl Durable {
         id: &str,
         incarnation: u64,
         path: &Path,
-        writer: Option<File>,
+        writer: Option<std::sync::Arc<File>>,
         len: u64,
         created: bool,
     ) {
@@ -256,7 +256,7 @@ impl Durable {
             Kind::Store,
             id,
             Entry {
-                file: writer.map(std::sync::Arc::new).ok_or_else(|| path.to_path_buf()),
+                file: writer.ok_or_else(|| path.to_path_buf()),
                 incarnation,
                 len,
                 dir,
@@ -882,14 +882,33 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
         let saved = std::fs::read(path.join("instance.json"))
             .map_err(|e| e.to_string())
             .and_then(|b| serde_json::from_slice::<J>(&b).map_err(|e| e.to_string()));
+        // A record without its incarnation is damaged as an unreadable one is: read as "never
+        // committed", its instance would start anew and repeat what it did.
+        let saved = saved.and_then(|v| {
+            v["incarnation"]
+                .as_u64()
+                .ok_or_else(|| "it names no incarnation".to_string())
+        });
         let incarnation = match saved {
-            Ok(v) => v["incarnation"].as_u64().unwrap_or(0),
+            Ok(incarnation) => incarnation,
             Err(e) => {
                 eprintln!("{id}: instance.json is unreadable ({e}); its journal and store are left as they are");
                 for kind in [Kind::Journal, Kind::Store] {
                     if let Some(&at) = committed.as_ref().and_then(|c| c.of(kind).get(&id)) {
                         cut.of_mut(kind).insert(id.clone(), at);
                     }
+                }
+                // Its start was committed: it fails, as a lost one does, instead of starting anew.
+                // Unless that incarnation was set aside (a replacement whose new record was being
+                // written when the run stopped).
+                let committed_at = committed.as_ref().and_then(|c| c.journals.get(&id)).map(|&(i, _)| i);
+                if let Some(incarnation) = committed_at
+                    && !crate::runtime::layout::retired_incarnations(dir).contains(&(id.clone(), incarnation))
+                {
+                    cut.lost.insert(
+                        id.clone(),
+                        format!("its start was committed but its instance.json is damaged ({e}), so it is not started anew (restore its files from a copy, or start over with --fresh)"),
+                    );
                 }
                 continue;
             }
@@ -960,13 +979,12 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
                 cut.of_mut(kind).entry(id.clone()).or_insert(*at);
             }
         }
-        // (A child's name is also left behind when its parent is mounted anew and its tree set
-        // aside: only a root's is a loss.)
-        for id in c
-            .of(Kind::Journal)
-            .keys()
-            .filter(|id| !scanned.contains(*id) && !id.contains('/'))
-        {
+        // A child's name is also left behind when it, or its parent, is mounted anew and the old
+        // tree set aside: that incarnation's record is then under `retired/`, and it is no loss.
+        let retired = crate::runtime::layout::retired_incarnations(dir);
+        for (id, _) in c.of(Kind::Journal).iter().filter(|(id, (incarnation, _))| {
+            !scanned.contains(*id) && (!id.contains('/') || !retired.contains(&((*id).clone(), *incarnation)))
+        }) {
             cut.lost.insert(
                 id.clone(),
                 "its start was committed but its instance.json is missing or unreadable, so it is not started anew (restore its files from a copy, or start over with --fresh)".into(),

@@ -75,6 +75,20 @@ fn main() {
     if !matches!(command, "run" | "serve" | "host" | "test" | "init") {
         default_sigpipe();
     }
+    // The commands that run agents open three files or so per agent (journal, trace, store):
+    // the usual soft limit of 1,024 open files would stop a fleet near 350 agents. The soft limit
+    // is raised toward the hard one, as Go programs do at startup, to at most 65,536: the
+    // commands machines run inherit it, and some programs close every descriptor up to it.
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )
+    ))]
+    if matches!(command, "run" | "serve" | "host" | "test") {
+        raise_open_file_limit();
+    }
     let result = match command {
         "--help" | "-h" | "help" => {
             print!("{USAGE}");
@@ -314,5 +328,47 @@ impl serde::Serialize for Plain<'_> {
                 map.end()
             }
         }
+    }
+}
+
+/// Raise this process's soft limit on open files toward its hard limit, to at most 65,536 (on
+/// macOS 10,240, `OPEN_MAX`, which the kernel takes in place of an unlimited one). A failure
+/// leaves the limit. Only where `struct rlimit` is two 64-bit `rlim_t` and `RLIMIT_NOFILE` is
+/// the number used here (macOS, and Linux on x86-64, AArch64 and RISC-V).
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+    )
+))]
+fn raise_open_file_limit() {
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    unsafe extern "C" {
+        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const NOFILE_CAP: (i32, u64) = (8, 10_240);
+    #[cfg(not(target_os = "macos"))]
+    const NOFILE_CAP: (i32, u64) = (7, 65_536);
+    let (nofile, cap) = NOFILE_CAP;
+    let mut limit = Rlimit { cur: 0, max: 0 };
+    // SAFETY: `limit` is a valid `struct rlimit` (two `rlim_t`, 64 bits on Linux and macOS).
+    if unsafe { getrlimit(nofile, &mut limit) } != 0 {
+        return;
+    }
+    let want = limit.max.min(cap);
+    if want > limit.cur {
+        let raised = Rlimit {
+            cur: want,
+            max: limit.max,
+        };
+        // SAFETY: as above; the hard limit is unchanged.
+        unsafe { setrlimit(nofile, &raised) };
     }
 }

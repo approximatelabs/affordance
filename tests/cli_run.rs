@@ -676,3 +676,45 @@ fn a_chat_binding_can_send_its_output_limit_as_max_completion_tokens() {
         stderr(&bad)
     );
 }
+
+/// "A run is not stopped by a low limit on open files." Started under a soft limit of 256 open
+/// files, `affordance run` raises its own soft limit toward the hard one, to at most 65,536
+/// (each agent keeps files open), and the commands its machines run see the raised limit.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+))]
+fn a_run_raises_its_open_file_limit_to_the_hard_limit() {
+    let dir = temp("nofile");
+    std::fs::write(
+        dir.join("app.tsx"),
+        "export default function Main() { useEffect(() => { const go = async () => { \
+         const r = await harness.machine.get('home').call({cmd: 'ulimit -Sn; ulimit -Hn'}); \
+         harness.stop({output: r.output}); }; go(); }, []); return 'x'; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("affordance.yaml"),
+        "instances: [{id: root, app: app.tsx}]\nmodel: {kind: chat, url: \"http://127.0.0.1:9/v1\", model: x, context: 1000}\nmachines: {home: {kind: local}}\n",
+    )
+    .unwrap();
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -Sn 256 && exec \"$0\" run",
+            env!("CARGO_BIN_EXE_affordance"),
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let output = report["per_instance"][0]["stopped"]["output"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let limits: Vec<&str> = output.lines().collect();
+    assert_eq!(limits.len(), 2, "{output}");
+    let hard: u64 = limits[1].parse().unwrap_or(u64::MAX);
+    assert_eq!(limits[0], hard.min(65_536).to_string(), "{output}");
+}

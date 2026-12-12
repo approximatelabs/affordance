@@ -303,7 +303,20 @@ impl Exchange {
             }
             let piece = self.chunk("data")?;
             let end = piece.is_none();
-            if !parser.feed(&piece.unwrap_or_default(), end, &mut on_event)? || end {
+            if !parser.feed(&piece.unwrap_or_default(), end, &mut on_event)? {
+                return Ok(());
+            }
+            // A success with no events and other text is not an event stream (an HTML page from a
+            // wrong base URL or a login portal, a JSON body): it breaks the protocol, as the same
+            // body does unstreamed. Only whitespace is a stream that ended early.
+            // Its text is not quoted: a gateway's page may echo the request's credentials.
+            if end && !parser.seen && !parser.stray.is_empty() {
+                let kind = self.header("content-type").unwrap_or("no content type").to_string();
+                return Err(HttpError::protocol(format!(
+                    "the response is not an event stream ({kind})"
+                )));
+            }
+            if end {
                 return Ok(());
             }
         }
@@ -329,6 +342,11 @@ impl Exchange {
 /// parser: a live response and a recorded stream in a test go through it.
 #[derive(Default)]
 pub struct SseParser {
+    /// Whether any event was completed.
+    pub seen: bool,
+    /// The start of the first text that is not event-stream syntax (an HTML page, a JSON body),
+    /// kept to say what came instead of events.
+    pub stray: String,
     pending: Vec<u8>,
     /// Where the search for the next line end resumes: bytes before it hold none.
     searched: usize,
@@ -349,17 +367,35 @@ impl SseParser {
         let mut from = 0;
         loop {
             // Every complete line; at the end, the rest as a last line.
-            let line_end = match self.pending[self.searched.max(from)..].iter().position(|b| *b == b'\n') {
-                Some(i) => self.searched.max(from) + i + 1,
-                None if end && from < self.pending.len() => self.pending.len(),
+            let (line_end, cut) = match self.pending[self.searched.max(from)..].iter().position(|b| *b == b'\n') {
+                Some(i) => (self.searched.max(from) + i + 1, false),
+                None if end && from < self.pending.len() => (self.pending.len(), true),
                 None => break,
             };
-            let line = std::str::from_utf8(&self.pending[from..line_end])
-                .map_err(|_| HttpError::protocol("event stream is not UTF-8"))?
-                .trim_end_matches(['\r', '\n']);
+            // The stream's last line, with no end, may be cut anywhere (inside a character, inside
+            // a field's name): one that is not UTF-8 is a stream that broke, not a protocol error.
+            let line = match std::str::from_utf8(&self.pending[from..line_end]) {
+                Ok(line) => line.trim_end_matches(['\r', '\n']),
+                // Cut inside a character (the bytes end early): the event it belonged to goes too.
+                Err(e) if cut && e.error_len().is_none() => {
+                    from = line_end;
+                    self.data.clear();
+                    break;
+                }
+                Err(_) => return Err(HttpError::protocol("event stream is not UTF-8")),
+            };
             (from, self.searched) = (line_end, line_end);
+            let field = |f: &str| line.starts_with(f);
+            if self.stray.is_empty()
+                && !(cut && ["data:", "event:", "id:", "retry:"].iter().any(|f| f.starts_with(line)))
+                && !line.trim().is_empty()
+                && !(field("data:") || field("event:") || field("id:") || field("retry:") || field(":"))
+            {
+                self.stray = line.chars().take(300).collect();
+            }
             if line.is_empty() {
                 if !self.data.is_empty() {
+                    self.seen = true;
                     let event = if self.name.is_empty() { "message" } else { &self.name };
                     if !on_event(event, self.data.trim_end_matches('\n'))? {
                         return Ok(false);
@@ -384,9 +420,15 @@ impl SseParser {
         if self.pending.len() > BODY_MAX {
             return Err(over("event stream line", BODY_MAX));
         }
-        if end && !self.data.is_empty() {
+        // An event the stream ended in the middle of (no blank line after it) is dropped, as the
+        // event-stream standard says, unless it is a whole JSON value (a server that ends its last
+        // event at the stream's end): cut JSON is a stream that broke, not a malformed reply.
+        let data = self.data.trim_end_matches('\n');
+        if end && !data.is_empty() && (data == "[DONE]" || serde_json::from_str::<serde::de::IgnoredAny>(data).is_ok())
+        {
+            self.seen = true;
             let event = if self.name.is_empty() { "message" } else { &self.name };
-            on_event(event, self.data.trim_end_matches('\n'))?;
+            on_event(event, data)?;
         }
         Ok(true)
     }

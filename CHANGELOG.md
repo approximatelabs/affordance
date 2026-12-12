@@ -34,6 +34,56 @@
 
 ### Fixed
 
+- 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,
+  Kimi K3 and K3.1, ERNIE 5.5, Mistral Small 3.2, Magistral) wrote their control tokens as text:
+  their formats are now laid out as their elements, and each first prompt is the format's own.
+  (With `keep_replies`, which must extend the last prompt, they are laid out as text, as before.)
+  A picture on Qwen4 goes where the format writes its placeholder.
+- A message holding the private-use characters the chat app marks held content with rendered
+  wrong or ran out of steps; the app picks markers the conversation does not hold.
+- A past reply cut off inside its thinking is written as its publisher writes it (thinking
+  closed), not as the tokens it stopped in; a past reply's empty thinking is given to the format,
+  which may print it (Magistral).
+- Qwen4 with thinking off writes the closed thinking before a past reply's own tokens.
+- ERNIE 5.5 dropped a past reply that was the last message.
+- The registered-model chat app keeps its system turn between renders, so its checks of past
+  replies are kept between renders too. A running Qwen4 agent ran out of steps at its 60th reply.
+
+- A restored run rebuilds every agent and its children before any agent's outstanding work is
+  sent, and starts its clock after that. A message to a child that was not yet back failed, and
+  its sender waited for an answer that never came. Other inputs wait until then too, and a run
+  cannot end, or finish closing, while it boots.
+- A child whose start was committed and whose `instance.json` is then lost fails its restore,
+  saying why, instead of starting anew and repeating its calls (roots already did). A child
+  replaced by a fresh mount is told apart by its record under `retired/`. A record that names its
+  instance but no incarnation is damage too, and a damaged instance's files are left in place.
+- A recovery image writes the environ as a placeholder; the restored agent's comes from the
+  configuration.
+- A hosted stream that ends before its finish reason, or in the middle of an event (inside a
+  character or a field's name too), is
+  `interrupted` and tried again, as on the native bindings, not `refused`. An error event, or a
+  reply carrying an error (a Responses `response.failed`), that says the provider is overloaded or
+  failing is `busy` or `server`, with the provider's `retry-after`.
+- A 200 response that is not an event stream (an HTML page from a wrong base URL or a login
+  portal) is `refused` on every streaming binding. The native bindings took it as a stream that
+  ended early and tried again without end.
+- `--restore` on an empty directory says there is no run there and leaves it empty. It left a
+  lock file that made the next start read the directory as an earlier version's run. A new run
+  asks again under its directory's lock whether it is empty, and refuses to run over a run that
+  started in between (`RuntimeConfig::new_run`, which `affordance run` sets); a directory holding a
+  lock and none of a run's files is empty. `--fresh` moves the run's retired instances with it.
+- Agents on one worker map a blob they share once, not once each: a fleet of 1,000 agents
+  holding the same texts could reach the kernel's limit on memory maps.
+- An unmounted child's store file is closed when it leaves, not when the run ends.
+- A command's spilled output, and an agent's store writes, are synced through the descriptor
+  that wrote them, so a write error the kernel reports once reaches the commit. A failed store
+  write rolls back without syncing, which took an earlier write's error from the commit.
+- Cancelling calls at shutdown or unmount runs their cleanups after the lock on live calls is
+  released.
+- The ERNIE reply parser reports a malformed `<parameter>` as a problem instead of panicking.
+- `affordance run`, `serve`, `host` and `test` raise their soft limit on open files toward the
+  hard limit, to at most 65,536, on 64-bit Linux and macOS. Each agent keeps about three files
+  open; a soft limit of 1,024 stopped a fleet near 350 agents.
 - `textContent` decodes token ids next to each other together, so a character split across two
   tokens is not lost.
 - `ChatRenderer::json` compares messages as they are printed: with their keys in order, and `0.0`

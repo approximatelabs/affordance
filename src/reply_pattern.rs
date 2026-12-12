@@ -107,8 +107,11 @@ fn pieces(text: &str, args: Option<(std::ops::Range<usize>, Piece)>) -> Vec<Piec
             Some(piece) => {
                 out.push(Piece::Lit(std::mem::take(&mut lit)));
                 out.push(piece);
-                // The mark and its digit.
-                i += c.len_utf8() + 1;
+                // The mark and its digit (a mark with no digit after it is just the mark).
+                i += c.len_utf8();
+                if text[i..].starts_with(|d: char| d.is_ascii_digit()) {
+                    i += 1;
+                }
             }
             None => {
                 lit.push(c);

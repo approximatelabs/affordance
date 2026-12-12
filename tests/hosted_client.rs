@@ -1178,7 +1178,10 @@ fn a_binding_takes_its_key_from_the_environment() {
 
 /// A server answering one request with server-sent events, `pause` apart; it stops when the
 /// client closes the connection. Returns the request it saw and how many events it wrote.
-fn sse_server(events: Vec<String>, pause: Duration) -> (String, std::thread::JoinHandle<(Seen, usize)>) {
+fn sse_server(
+    events: Vec<impl AsRef<[u8]> + Send + 'static>,
+    pause: Duration,
+) -> (String, std::thread::JoinHandle<(Seen, usize)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = std::thread::spawn(move || {
@@ -1192,7 +1195,7 @@ fn sse_server(events: Vec<String>, pause: Duration) -> (String, std::thread::Joi
         let mut written = 0;
         for event in events {
             std::thread::sleep(pause);
-            if stream.write_all(event.as_bytes()).and_then(|_| stream.flush()).is_err() {
+            if stream.write_all(event.as_ref()).and_then(|_| stream.flush()).is_err() {
                 break;
             }
             written += 1;
@@ -1332,4 +1335,69 @@ fn a_hosted_server_that_cannot_be_reached_is_unreachable_and_a_cancel_is_cancell
     request.cancel.cancel("the caller stopped");
     let error = client.generate(&request).unwrap_err();
     assert_eq!(error.kind, FailureKind::Cancelled, "{error}");
+}
+
+/// "A hosted stream that breaks is tried again, and a page that is not a stream is not." A
+/// stream that ends before its finish reason is `interrupted`, as on the native bindings; an
+/// error event saying the provider is overloaded is `busy`; a 200 response carrying an HTML page
+/// (a wrong base URL, a login portal) breaks the protocol and is `refused`, not waited on again.
+#[test]
+fn a_cut_hosted_stream_is_interrupted_an_overload_event_is_busy_and_a_page_is_refused() {
+    let fixture = Fixture::new();
+    let config = |url: &str| json!({"kind": "chat", "url": url, "model": "local", "context": 4096});
+    let call = |events: Vec<Vec<u8>>| {
+        let (url, peer) = sse_server(events, Duration::from_millis(5));
+        let client = from_config(&config(&url), fixture.enc.clone()).unwrap();
+        let error = client
+            .generate_stream(&fixture.request(&session()), &mut |_| true)
+            .unwrap_err();
+        peer.join().unwrap();
+        error
+    };
+    let mut cut = chat_chunks(&["Hel", "lo"]);
+    cut.truncate(2);
+    let error = call(cut.into_iter().map(String::into_bytes).collect());
+    assert_eq!(error.kind, FailureKind::Interrupted, "{error}");
+    assert!(error.message.contains("without a finish reason"), "{error}");
+
+    let overloaded = format!(
+        "data: {}\n\n",
+        json!({"error": {"type": "overloaded_error", "message": "Overloaded"}})
+    );
+    let error = call(vec![
+        chat_chunks(&["Hel"])[0].clone().into_bytes(),
+        overloaded.into_bytes(),
+    ]);
+    assert_eq!(error.kind, FailureKind::Busy, "{error}");
+
+    let page = "<!DOCTYPE html>\n<html><body>Sign in to continue</body></html>\n".to_string();
+    let error = call(vec![page.into_bytes()]);
+    assert_eq!(error.kind, FailureKind::Refused, "{error}");
+    assert!(error.message.contains("not an event stream"), "{error}");
+    // Whitespace alone is a stream that ended early.
+    assert_eq!(call(vec![b"\n\n".to_vec()]).kind, FailureKind::Interrupted);
+    // So is a stream that ends in the middle of an event's JSON.
+    let mut cut = chat_chunks(&["Hel"]);
+    cut.truncate(1);
+    cut.push("data: {\"id\": \"c1\", \"choi".into());
+    assert_eq!(
+        call(cut.into_iter().map(String::into_bytes).collect()).kind,
+        FailureKind::Interrupted
+    );
+    // Or inside a character, or inside a field's name.
+    let mut cut: Vec<Vec<u8>> = chat_chunks(&["Hel"])
+        .into_iter()
+        .take(1)
+        .map(String::into_bytes)
+        .collect();
+    let mut bytes = "data: {\"content\": \"caf\u{e9}".as_bytes().to_vec();
+    bytes.pop();
+    cut.push(bytes);
+    assert_eq!(call(cut).kind, FailureKind::Interrupted);
+    assert_eq!(call(vec![b"dat".to_vec()]).kind, FailureKind::Interrupted);
+    // A body that is not UTF-8 throughout is not a cut stream.
+    assert_eq!(
+        call(vec![b"<html>Bad gateway: caf\xe9</html>".to_vec()]).kind,
+        FailureKind::Refused
+    );
 }

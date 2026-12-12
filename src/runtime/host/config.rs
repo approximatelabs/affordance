@@ -42,6 +42,9 @@ pub struct RuntimeConfig {
     pub library: Option<PathBuf>,
     /// Journals, traces and storage; `None` keeps everything in memory.
     pub dir: Option<PathBuf>,
+    /// A new run: refused if `dir` holds a run when the runtime takes it (another runtime started
+    /// one there after the caller looked). `affordance run` sets it unless it restores.
+    pub new_run: bool,
     /// With `dir`, strings of at least this many bytes live in `<dir>/blobs`, mapped from disk
     /// instead of held on the heap (`blobs.rs`).
     pub spill_bytes: usize,
@@ -137,6 +140,7 @@ impl RuntimeConfig {
     /// A run of the app at `view` (entry `Main`) with default threads and limits.
     pub fn new(view: impl Into<PathBuf>) -> Self {
         RuntimeConfig {
+            new_run: false,
             view: view.into(),
             entry: "Main".into(),
             workers: 4,

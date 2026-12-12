@@ -19,8 +19,9 @@ const KNOWN = ["messages", "tools", "documents", "chat_template", "add_generatio
   "max_length", "return_tensors", "return_dict", "return_assistant_tokens_mask", "tokenizer_kwargs", "enable_thinking", "reasoning_effort",
   "system_settings", "agent_storage", "examples", "options", "chat_template_kwargs", "sort_keys"];
 
-// The text an item list stands for (tokens count as their text).
-const textOf = items => items.map(x => typeof x === "string" ? x : x.text).join("");
+// The text an item list stands for (tokens count as their text; a run of exact ids, a past
+// reply's, as the text it decodes to).
+const textOf = items => items.map(x => typeof x === "string" ? x : x.text ?? textContent(x)).join("");
 
 // Items between character offsets start and end (string items are cut, tokens kept whole).
 function sliceItems(items, start, end) {

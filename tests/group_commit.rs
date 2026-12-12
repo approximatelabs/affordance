@@ -381,3 +381,98 @@ fn a_crash_between_commits_keeps_every_blob_and_store_entry_a_committed_line_ref
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A root mounts a child; another root, on its own worker, sends the child numbered messages one
+/// at a time, and the child records each and echoes it back. A send that is not delivered is
+/// counted.
+const FAMILY_APP: &str = r#"export function Kid() {
+  const [got, setGot] = useState([], 'got');
+  useEffect(() => { harness.send('q', {}, {event: 'ready'}); }, []);
+  useEvent('op', p => { setGot(g => [...g, p.seq]); harness.send('q', {seq: p.seq}, {event: 'echo'}); });
+  return 'kid';
+}
+export function Parent() { return <Mount key="kid"><Kid/></Mount>; }
+export default function Sender({n}) {
+  const [k, setK] = useState(0, 'k');
+  const [ready, setReady] = useState(false, 'ready');
+  const [failed, setFailed] = useState([], 'failed');
+  useEvent('ready', () => setReady(true));
+  useEvent('echo', p => setK(p.seq + 1));
+  useEffect(() => {
+    if (!ready) return;
+    if (k < n) harness.send('p/kid', {seq: k}, {event: 'op'}).then(r => { if (!r.delivered) setFailed(f => [...f, k]); }, e => setFailed(f => [...f, k]));
+    else harness.stop({done: n});
+  }, [k, ready]);
+  return 'sender';
+}"#;
+
+/// "A message to another agent's child survives crashes." The run is killed three times while a
+/// root on one worker passes messages to a child of a root on another, and restored each time:
+/// every restore rebuilds the child before any send goes out, so no send fails, the child takes
+/// every message exactly once, and the sender hears every echo.
+#[test]
+fn a_parent_and_its_child_restored_after_crashes_lose_no_message() {
+    const N: usize = 400;
+    let root = std::env::temp_dir().join(format!("aff-family-crash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let app = root.join("family.tsx");
+    std::fs::write(&app, FAMILY_APP).unwrap();
+    let dir: PathBuf = root.join("run");
+    let cfg = json!({"app": {"view": app, "tokenizer": tokenizer::path()}, "model": {"kind": "sglang", "url": "http://127.0.0.1:1", "context": "none"},
+        "instances": [{"id": "p", "model": null, "entry": "Parent", "dedicated_worker": true},
+                      {"id": "q", "model": null, "props": {"n": N}, "dedicated_worker": true}], "dir": dir, "workers": 2});
+    let cfg_path = root.join("run.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let commits = || {
+        std::fs::read_to_string(dir.join("commit.jsonl"))
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    };
+    let mut kills = 0;
+    for round in 0..3 {
+        let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"));
+        run.arg("run").arg(&cfg_path);
+        if round > 0 {
+            run.arg("--restore");
+        }
+        let log = root.join(format!("round-{round}.log"));
+        let mut child = run
+            .stdout(std::fs::File::create(root.join(format!("round-{round}.out"))).unwrap())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let (start, deadline) = (commits(), Instant::now() + Duration::from_secs(60));
+        while commits() < start + 5 && child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the run made no progress");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if child.try_wait().unwrap().is_none() {
+            child.kill().unwrap();
+            kills += 1;
+        }
+        child.wait().unwrap();
+    }
+    assert!(
+        kills > 0,
+        "the run finished before any kill: {}{}",
+        std::fs::read_to_string(root.join("round-0.out")).unwrap_or_default(),
+        std::fs::read_to_string(root.join("round-0.log")).unwrap_or_default()
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"))
+        .arg("run")
+        .arg(&cfg_path)
+        .arg("--restore")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(state(&dir, "q")["@k"], json!(N));
+    assert_eq!(state(&dir, "q")["@failed"], json!([]), "no send failed");
+    let got = state(&dir, "p/kid")["@got"].clone();
+    assert_eq!(
+        got,
+        json!((0..N).collect::<Vec<_>>()),
+        "every message, in order, once each"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -32,6 +32,8 @@ struct Writer<'a> {
     path: HashSet<usize>,
     forbidden: HashSet<usize>,
     tok: &'a Value,
+    /// The agent's environ, written as `{"platform":"env"}` wherever it appears.
+    env: &'a Value,
 }
 fn id(value: &Value) -> Option<usize> {
     match value {
@@ -59,7 +61,7 @@ fn data_ids(values: Vec<Value>) -> HashSet<usize> {
 }
 impl Writer<'_> {
     fn known(&self, value: &Value) -> bool {
-        id(value).is_none_or(|p| self.ids.contains_key(&p) || Some(p) == id(self.tok))
+        id(value).is_none_or(|p| self.ids.contains_key(&p) || Some(p) == id(self.tok) || Some(p) == id(self.env))
     }
     fn value(&mut self, value: &Value, depth: usize) -> Option<J> {
         if depth > 128 {
@@ -68,6 +70,9 @@ impl Writer<'_> {
         if let Some(p) = id(value) {
             if Some(p) == id(self.tok) {
                 return Some(json!({"platform":"tok"}));
+            }
+            if Some(p) == id(self.env) {
+                return Some(json!({"platform":"env"}));
             }
             if self.forbidden.contains(&p) {
                 return None;
@@ -136,7 +141,7 @@ impl Writer<'_> {
 fn invalid() -> String {
     "invalid checkpoint data graph".into()
 }
-fn read_atom(atom: &J, values: &[Value], tok: &Value) -> Result<Value, String> {
+fn read_atom(atom: &J, values: &[Value], tok: &Value, env: &Value) -> Result<Value, String> {
     Ok(match atom {
         J::Null => Value::None,
         J::Bool(v) => Value::Bool(*v),
@@ -178,6 +183,9 @@ fn read_atom(atom: &J, values: &[Value], tok: &Value) -> Result<Value, String> {
                     )
                 }
                 "platform" if v == "tok" => tok.clone(),
+                // The restored agent's own environ: its values come from the configuration again
+                // (a secret's value is never in an image).
+                "platform" if v == "env" => env.clone(),
                 _ => return Err(invalid()),
             }
         }
@@ -185,7 +193,7 @@ fn read_atom(atom: &J, values: &[Value], tok: &Value) -> Result<Value, String> {
     })
 }
 impl Data {
-    fn restore(self, tok: &Value) -> Result<(Rc<Map>, Rc<Map>, Value, EffectState), String> {
+    fn restore(self, tok: &Value, env: &Value) -> Result<(Rc<Map>, Rc<Map>, Value, EffectState), String> {
         // The same root twice: the noted state is the state (an idle image).
         let same = self.state == self.noted;
         let mut values = Vec::with_capacity(self.nodes.len());
@@ -195,7 +203,7 @@ impl Data {
                     let a = Rc::new(Obj::frozen(
                         items
                             .iter()
-                            .map(|v| read_atom(v, &values, tok))
+                            .map(|v| read_atom(v, &values, tok, env))
                             .collect::<Result<Vec<_>, _>>()?,
                     ));
                     Value::List(a)
@@ -203,7 +211,7 @@ impl Data {
                 Node::Object { fields } => {
                     let mut map = Map::default();
                     for (k, v) in fields {
-                        if map.insert(Rc::from(k), read_atom(&v, &values, tok)?).is_some() {
+                        if map.insert(Rc::from(k), read_atom(&v, &values, tok, env)?).is_some() {
                             return Err(invalid());
                         }
                     }
@@ -219,16 +227,16 @@ impl Data {
             };
             values.push(value);
         }
-        let Value::Map(state) = read_atom(&self.state, &values, tok)? else {
+        let Value::Map(state) = read_atom(&self.state, &values, tok, env)? else {
             return Err(invalid());
         };
-        let Value::Map(noted) = read_atom(&self.noted, &values, tok)? else {
+        let Value::Map(noted) = read_atom(&self.noted, &values, tok, env)? else {
             return Err(invalid());
         };
-        let env = read_atom(&self.env, &values, tok)?;
+        let environ = read_atom(&self.env, &values, tok, env)?;
         let mut deps = BTreeMap::new();
         for (key, v) in self.deps {
-            if deps.insert(key, (read_atom(&v, &values, tok)?, None)).is_some() {
+            if deps.insert(key, (read_atom(&v, &values, tok, env)?, None)).is_some() {
                 return Err(invalid());
             }
         }
@@ -238,7 +246,7 @@ impl Data {
         } else {
             Rc::new(noted.read().clone())
         };
-        Ok((state, noted, env, deps))
+        Ok((state, noted, environ, deps))
     }
 }
 
@@ -286,7 +294,7 @@ impl Image {
         setup(&mut a);
         let (tok, _) = view.checkpoint_context();
         let heap = a.heap.scope();
-        let (state, noted, env, deps) = with_host_text(a.resolver.clone(), || self.data.restore(tok))?;
+        let (state, noted, env, deps) = with_host_text(a.resolver.clone(), || self.data.restore(tok, &a.env_v))?;
         drop(heap);
         a.state = state;
         a.noted = noted;
@@ -434,6 +442,7 @@ impl Instance {
             path: HashSet::new(),
             forbidden,
             tok,
+            env: &source.env,
         };
         let env = writer.value(&source.env, 0)?;
         // The roots stay alive while the writer runs: it names nodes by address.
@@ -1156,6 +1165,7 @@ export default function Main(){
                 path: HashSet::new(),
                 forbidden: HashSet::new(),
                 tok: &tok,
+                env: &Value::None,
             };
             assert!(writer.value(&object, 0).is_none());
         }
@@ -1166,6 +1176,7 @@ export default function Main(){
             path: HashSet::new(),
             forbidden: HashSet::new(),
             tok: &tok,
+            env: &Value::None,
         };
         let state = writer.value(&object, 0).unwrap();
         let data = Data {
@@ -1175,8 +1186,8 @@ export default function Main(){
             env: J::Null,
             deps: vec![],
         };
-        assert_eq!(data.restore(&tok).unwrap().0["x"].to_json(), json!(1));
-        assert!(read_atom(&json!({"ref":10}), &[], &tok).is_err());
-        assert!(read_atom(&json!({"blob":"missing"}), &[], &tok).is_err());
+        assert_eq!(data.restore(&tok, &Value::None).unwrap().0["x"].to_json(), json!(1));
+        assert!(read_atom(&json!({"ref":10}), &[], &tok, &Value::None).is_err());
+        assert!(read_atom(&json!({"blob":"missing"}), &[], &tok, &Value::None).is_err());
     }
 }

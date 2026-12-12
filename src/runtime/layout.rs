@@ -147,6 +147,22 @@ pub(crate) fn scan(root: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
+/// Every instance set aside under `retired/` (a fresh mount over it, or over an ancestor), by id
+/// and the incarnation its record names.
+pub(crate) fn retired_incarnations(root: &Path) -> std::collections::HashSet<(String, u64)> {
+    let Ok(entries) = std::fs::read_dir(root.join(RETIRED)) else {
+        return Default::default();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(entry.path().join("instance.json")).ok()?).ok()?;
+            Some((v["id"].as_str()?.to_owned(), v["incarnation"].as_u64()?))
+        })
+        .collect()
+}
+
 /// What a run directory holds, as its stamp says: a run directory belongs to the version of
 /// Affordance that wrote it. A directory holds a run when it has the run's lock file (every version
 /// takes it when a run starts) or its stamp, `run.json`, which records the contract it was written
@@ -164,6 +180,15 @@ pub enum Holds {
 /// finished with the version that wrote it, or set aside with `--fresh`; it is never read.
 pub fn holds(root: &Path, contract: u32) -> Result<Holds, String> {
     if !root.join(LOCK).exists() && !root.join(RUN).exists() {
+        return Ok(Holds::Nothing);
+    }
+    // A lock and none of a run's files: a run that stopped between taking the lock and writing
+    // its stamp. It wrote nothing to read. (A directory may hold other files: an app's own.)
+    if !root.join(RUN).exists()
+        && [INSTANCES, "commit.jsonl", "blobs", "clock.json"]
+            .iter()
+            .all(|f| !root.join(f).exists())
+    {
         return Ok(Holds::Nothing);
     }
     let written = std::fs::read(root.join(RUN))
@@ -208,6 +233,29 @@ pub fn set_aside(root: &Path) -> Result<(), String> {
         .join(chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string());
     let mut names: Vec<std::ffi::OsString> = entries.flatten().map(|e| e.file_name()).collect();
     names.retain(|n| n != RETIRED);
+    // The run's own retired instances go with it: a restore of the saved run reads them (an
+    // instance replaced by a fresh mount is told apart by its record there). Runs set aside
+    // before stay where they are.
+    let retired = match std::fs::read_dir(root.join(RETIRED)) {
+        Ok(retired) => Some(retired),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", root.join(RETIRED).display())),
+    };
+    // Every record is found before any moves: one that cannot be read leaves the run as it was.
+    let mut records = vec![];
+    for entry in retired.into_iter().flatten() {
+        let entry = entry.map_err(|e| format!("{}: {e}", root.join(RETIRED).display()))?;
+        let record = entry.path().join("instance.json");
+        if record.try_exists().map_err(|e| format!("{}: {e}", record.display()))? {
+            records.push(entry);
+        }
+    }
+    for entry in records {
+        let into = to.join(RETIRED);
+        std::fs::create_dir_all(&into).map_err(|e| format!("{}: {e}", into.display()))?;
+        std::fs::rename(entry.path(), into.join(entry.file_name()))
+            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+    }
     // The lock moves last, still held: a runtime that starts during the move finds it taken.
     names.sort_by_key(|n| n == LOCK);
     for name in names {

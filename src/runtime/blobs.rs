@@ -170,9 +170,12 @@ pub struct Blobs {
     unsynced: Option<Arc<Unsynced>>,
     /// Blobs whose files this process wrote or checked: a later put of the same text trusts them.
     known: Mutex<HashSet<String>>,
+    /// This store, among every one the process opens (two may use one directory in turn).
+    id: u64,
 }
 
 static TMP: AtomicU64 = AtomicU64::new(0);
+static STORES: AtomicU64 = AtomicU64::new(0);
 
 struct Mapped {
     map: Mmap,
@@ -210,6 +213,7 @@ impl Blobs {
             min_bytes: min_bytes.max(1),
             unsynced: None,
             known: Mutex::new(HashSet::new()),
+            id: STORES.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -295,11 +299,12 @@ impl Blobs {
         ))
     }
 
-    /// Store the file at `tmp` (written by the caller, e.g. a spooled capture) as a blob and
-    /// return its reference; `None` (file left in place) if it is not UTF-8.
-    pub fn put_file(&self, tmp: &std::path::Path) -> Result<Option<String>, String> {
+    /// Store the file at `tmp`, written by the caller through `file` (opened to read and write,
+    /// e.g. a spooled capture), as a blob and return its reference; `None` (file left in place)
+    /// if it is not UTF-8. The blob is synced through `file`: the descriptor that wrote is told
+    /// of a write that failed, which one opened later may not be.
+    pub fn put_file(&self, file: std::fs::File, tmp: &std::path::Path) -> Result<Option<String>, String> {
         let err = |e: std::io::Error| format!("blob {}: {e}", tmp.display());
-        let file = std::fs::File::open(tmp).map_err(err)?;
         let len = file.metadata().map_err(err)?.len();
         // Safety: the caller has finished writing `tmp` and nothing else writes it.
         let map = if len == 0 {
@@ -423,7 +428,7 @@ impl Blobs {
         Ok(match v {
             Value::Str(Text::Heap(s)) if (s.starts_with(PREFIX) && !self.is_ref(s)) || s.len() >= self.min_bytes => {
                 let reference = self.put(s)?;
-                Some(Value::Str(Text::Host(Rc::new(self.open(&reference)?))))
+                Some(Value::Str(Text::Host(self.mapped(&reference)?)))
             }
             // A frozen subtree already lowered cannot have changed.
             Value::List(l) if l.is_lowered() => None,
@@ -454,6 +459,28 @@ impl Blobs {
             }
             _ => None,
         })
+    }
+
+    /// The blob of `reference`, mapped once per thread: every value on the thread that refers to
+    /// it, in any agent, shares the one map. Each map is a kernel mapping, and a process may hold
+    /// only so many (`vm.max_map_count`); a fleet's agents on a worker thread share its blobs.
+    fn mapped(&self, reference: &str) -> Result<Rc<Mapped>, String> {
+        thread_local! {
+            static MAPS: RefCell<HashMap<(u64, String), Weak<Mapped>>> = RefCell::new(HashMap::new());
+        }
+        let key = (self.id, reference.to_owned());
+        if let Some(m) = MAPS.with(|maps| maps.borrow().get(&key).and_then(Weak::upgrade)) {
+            return Ok(m);
+        }
+        let m = Rc::new(self.open(reference)?);
+        MAPS.with(|maps| {
+            let mut maps = maps.borrow_mut();
+            if maps.len() > 1024 && maps.len().is_power_of_two() {
+                maps.retain(|_, w| w.strong_count() > 0);
+            }
+            maps.insert(key, Rc::downgrade(&m));
+        });
+        Ok(m)
     }
 
     fn open(&self, reference: &str) -> Result<Mapped, String> {
@@ -536,30 +563,20 @@ impl Blobs {
         })
     }
 
-    /// How the language reads references: as host text mapped from the blob file. One resolver
-    /// per thread shares maps between every value that refers to the same blob.
+    /// How the language reads references: as host text mapped from the blob file, each blob
+    /// mapped once per thread (`mapped`) and shared by every value that refers to it.
     pub fn resolver(self: &Arc<Self>) -> HostResolver {
         let blobs = self.clone();
-        let open: RefCell<HashMap<String, Weak<Mapped>>> = RefCell::new(HashMap::new());
         Rc::new(move |s: &str| {
             parse(s)?;
-            if let Some(m) = open.borrow().get(s).and_then(Weak::upgrade) {
-                return Some(m as Rc<dyn HostText>);
-            }
-            let m = match blobs.open(s) {
-                Ok(m) => Rc::new(m),
+            match blobs.mapped(s) {
+                Ok(m) => Some(m as Rc<dyn HostText>),
                 // The text then stands as its reference. That is wrong content, so it is said.
                 Err(e) => {
                     eprintln!("affordance: a blob could not be read, its reference is shown in its place: {e}");
-                    return None;
+                    None
                 }
-            };
-            let mut open = open.borrow_mut();
-            if open.len() > 1024 {
-                open.retain(|_, w| w.strong_count() > 0);
             }
-            open.insert(s.to_owned(), Rc::downgrade(&m));
-            Some(m as Rc<dyn HostText>)
         })
     }
 }
