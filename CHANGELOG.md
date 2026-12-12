@@ -34,6 +34,21 @@
 
 ### Fixed
 
+- 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,
+  Kimi K3 and K3.1, ERNIE 5.5, Mistral Small 3.2, Magistral) wrote their control tokens as text:
+  their formats are now laid out as their elements, and each first prompt is the format's own.
+  (With `keep_replies`, which must extend the last prompt, they are laid out as text, as before.)
+  A picture on Qwen4 goes where the format writes its placeholder.
+- A message holding the private-use characters the chat app marks held content with rendered
+  wrong or ran out of steps; the app picks markers the conversation does not hold.
+- A past reply cut off inside its thinking is written as its publisher writes it (thinking
+  closed), not as the tokens it stopped in; a past reply's empty thinking is given to the format,
+  which may print it (Magistral).
+- Qwen4 with thinking off writes the closed thinking before a past reply's own tokens.
+- ERNIE 5.5 dropped a past reply that was the last message.
+- The registered-model chat app keeps its system turn between renders, so its checks of past
+  replies are kept between renders too. A running Qwen4 agent ran out of steps at its 60th reply.
+
 - A restored run rebuilds every agent and its children before any agent's outstanding work is
   sent, and starts its clock after that. A message to a child that was not yet back failed, and
   its sender waited for an answer that never came. Other inputs wait until then too, and a run

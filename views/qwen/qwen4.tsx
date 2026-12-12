@@ -104,7 +104,17 @@ function normalizeTools(tools) {
   });
 }
 
-function renderContent(segs, content) {
+// `media(part, kind)`: what a layout puts for a picture, sound or video in place of its
+// placeholder token (an element carrying the file), or nothing to write the token itself.
+function placeholder(segs, open, pad, close, media, part, kind) {
+  const element = media ? media(part, kind) : null;
+  if (!element) { sp(segs, open + pad + close); return; }
+  sp(segs, open);
+  segs.push({s: element, data: false});
+  sp(segs, close);
+}
+
+function renderContent(segs, content, media) {
   if (!present(content)) return;
   if (typeof content === "string" || isFragment(content)) { dt(segs, content); return; }
   if (Array.isArray(content)) {
@@ -112,9 +122,9 @@ function renderContent(segs, content) {
       if (typeof part === "string") { dt(segs, part); continue; }
       const type = part.type;
       if (type === "text") dt(segs, present(part.text) ? part.text : "");
-      else if (type === "image" || type === "image_url") sp(segs, tok.vision_start + tok.image_pad + tok.vision_end);
-      else if (type === "video" || type === "video_url") sp(segs, tok.vision_start + tok.video_pad + tok.vision_end);
-      else if (type === "audio" || type === "audio_url") sp(segs, tok.audio_start + tok.audio_pad + tok.audio_end);
+      else if (type === "image" || type === "image_url") placeholder(segs, tok.vision_start, tok.image_pad, tok.vision_end, media, part, "image");
+      else if (type === "video" || type === "video_url") placeholder(segs, tok.vision_start, tok.video_pad, tok.vision_end, media, part, "video");
+      else if (type === "audio" || type === "audio_url") placeholder(segs, tok.audio_start, tok.audio_pad, tok.audio_end, media, part, "audio");
       else throw new Error("ValueError: unsupported content part type: " + formatPythonValue(present(type) ? type : null));
     }
     return;
@@ -159,10 +169,10 @@ function toolCall(segs, tc) {
 }
 
 
-function system(segs, m, tools) {
+function system(segs, m, tools, media) {
   sp(segs, tok.im_start + "system\n");
   let content = [];
-  renderContent(content, m.content);
+  renderContent(content, m.content, media);
   content.forEach(s => segs.push(s));
   if (tools.length > 0) {
     if (content.some(s => s.s !== "")) sp(segs, "\n\n");
@@ -176,10 +186,10 @@ function system(segs, m, tools) {
   sp(segs, tok.im_end + "\n");
 }
 
-function assistant(segs, m) {
+function assistant(segs, m, media) {
   sp(segs, tok.im_start + "assistant\n");
   let content = [];
-  renderContent(content, m.content);
+  renderContent(content, m.content, media);
   // The outer whitespace of the content's text, up to the first media segment, is dropped.
   for (const s of content) {
     if (s.s === "") continue;
@@ -202,7 +212,7 @@ function assistant(segs, m) {
   sp(segs, "\n");
 }
 
-export default function Qwen4({ messages, tools, add_generation_prompt = true, enable_thinking, reasoning_effort, preserve_thinking = true }) {
+export default function Qwen4({ messages, tools, add_generation_prompt = true, enable_thinking, reasoning_effort, preserve_thinking = true, media = null }) {
   const effort = effortOf(enable_thinking, reasoning_effort);
   const msgs = normalizeMessages(messages, preserve_thinking);
   const toolList = normalizeTools(tools);
@@ -211,14 +221,14 @@ export default function Qwen4({ messages, tools, add_generation_prompt = true, e
     {all.map((m, i) => {
       // A model turn logged with exact ids: the generation prompt, then what the model wrote.
       if (m.role === "assistant" && m.generated) {
-        return <><box>{tok.im_start + "assistant\n"}</box><box>{tok.think}</box><box>{tokens(m.ids)}</box>
+        return <><box>{tok.im_start + "assistant\n"}</box><box>{tok.think}</box>{effort === "off" && <box>{tok.think_end}</box>}<box>{tokens(m.ids)}</box>
           {m.ids.at(-1) === tok.im_end.id ? "" : <box>{tok.im_end}</box>}<box>{"\n"}</box></>;
       }
       let segs = [];
-      if (m.role === "system") system(segs, m, i === 0 ? toolList : []);
-      else if (m.role === "user") { sp(segs, tok.im_start + "user\n"); renderContent(segs, m.content); sp(segs, tok.im_end + "\n"); }
-      else if (m.role === "assistant") assistant(segs, m);
-      else { sp(segs, tok.im_start + "tool\n"); renderContent(segs, m.content); sp(segs, "\n" + tok.im_end + "\n"); }
+      if (m.role === "system") system(segs, m, i === 0 ? toolList : [], media);
+      else if (m.role === "user") { sp(segs, tok.im_start + "user\n"); renderContent(segs, m.content, media); sp(segs, tok.im_end + "\n"); }
+      else if (m.role === "assistant") assistant(segs, m, media);
+      else { sp(segs, tok.im_start + "tool\n"); renderContent(segs, m.content, media); sp(segs, "\n" + tok.im_end + "\n"); }
       return segs.map(s => <box>{s.s}</box>);
     })}
     {add_generation_prompt && <><box>{tok.im_start + "assistant\n"}</box><box>{tok.think}</box>{effort === "off" && <box>{tok.think_end}</box>}</>}

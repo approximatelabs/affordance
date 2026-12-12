@@ -2,8 +2,8 @@ import { contentText } from "../lib/log.tsx";
 // The adapter creates a system turn every render. Keep it stable so transcript scans can reuse
 // their unchanged prefix by identity. (The tool table is already the same value while it is the
 // same table.)
-export function prepareTemplateInput(children, system, generated) {
-  const input = templateInput(children, system, generated);
+export function prepareTemplateInput(children, system, generated, alternate = false) {
+  const input = templateInput(children, system, generated, alternate);
   const head = memoScan(system === null ? [] : [system], null,
     (s, content) => [null, {role: "system", content}], null).outs;
   return {turns: system === null ? input.turns : [...head, ...input.turns.slice(1)], tools: input.tools};
@@ -23,7 +23,8 @@ export function said(m) {
   if (!m.generated) return m;
   const {generated, ids, reply, provider_state, ...rest} = m;
   const message = {...rest, content: reply?.content ?? ""};
-  if (reply?.reasoning) message.reasoning_content = reply.reasoning;
+  // Empty thinking is thinking the reply wrote (`<think></think>`), which a format may print.
+  if (reply?.reasoning !== undefined && reply?.reasoning !== null) message.reasoning_content = reply.reasoning;
   return message;
 }
 
@@ -49,6 +50,9 @@ export function publisherTurns(turns, keep_replies, write, deps = null) {
   // Reply `i` is written as generated in the conversation's first `end` turns: as the last turn,
   // or (with a newer user message) in the prompt that message asks for, generation prompt and all.
   const asGenerated = (i, end) => {
+    // A reply cut off by its length limit is unfinished: its publisher writes it as a complete
+    // turn (it closes the thinking the reply left open), not as the text it stopped in.
+    if (turns[i].reply?.cut_off) return false;
     try {
       return write(written.slice(0, end), end > i + 1).startsWith(write(written.slice(0, i), true) + textContent(turns[i].content));
     } catch (e) {

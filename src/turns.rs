@@ -351,7 +351,7 @@ pub fn log_turns(
                 // What the reply said, as it was read: for a template app that writes a past
                 // reply the way the model's publisher writes one, from its text.
                 let mut reply = Map::default();
-                for key in ["content", "reasoning"] {
+                for key in ["content", "reasoning", "cut_off"] {
                     if let Some(v) = e.get(key) {
                         reply.insert(Rc::from(key), v.clone());
                     }
