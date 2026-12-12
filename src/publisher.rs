@@ -35,7 +35,7 @@ pub(crate) struct Cx<'a> {
     /// Where a walk is: the graded results passed and their number in the prompt
     /// (`result:nth-last` styles a result by its place), and the last held picture's part.
     graded: std::cell::Cell<(usize, usize)>,
-    last_media: std::cell::Cell<Option<usize>>,
+    last_media: std::cell::RefCell<HashMap<&'static str, usize>>,
 }
 
 impl<'a> Cx<'a> {
@@ -58,7 +58,13 @@ impl<'a> Cx<'a> {
     /// Before a walk over `parts`: count their graded results, find their last picture.
     fn begin(&self, parts: &[Value]) {
         self.graded.set((0, parts.iter().map(graded_count).sum()));
-        self.last_media.set(parts.iter().rposition(is_media_part));
+        let mut last = HashMap::new();
+        for (at, p) in parts.iter().enumerate() {
+            if let Some(kind) = media_kind(p) {
+                last.insert(kind, at);
+            }
+        }
+        *self.last_media.borrow_mut() = last;
     }
     /// A digest's start: what sizes the prompt's pictures.
     fn hasher(&self) -> Sha256 {
@@ -115,14 +121,14 @@ fn write_ids(ids: &[u32], cx: &Cx, out: &mut Vec<u8>) {
 fn write_run(run: &[u32], cx: &Cx, out: &mut Vec<u8>) {
     let text = cx.enc.decode(run).unwrap_or_default();
     tag(out, b't', text.as_bytes());
-    if !canonical(cx.enc, run) {
+    if !canonical(cx.enc, run, cx.safe) {
         let bytes: Vec<u8> = run.iter().flat_map(|id| id.to_le_bytes()).collect();
         tag(out, b'i', &bytes);
     }
 }
 
 /// Whether ids are the tokenizer's own encoding of their text, kept per thread.
-fn canonical(enc: &Encoder, run: &[u32]) -> bool {
+fn canonical(enc: &Encoder, run: &[u32], safe: bool) -> bool {
     thread_local! {
         static CANONICAL: std::cell::RefCell<HashMap<(u64, usize), bool>> = Default::default();
     }
@@ -133,12 +139,13 @@ fn canonical(enc: &Encoder, run: &[u32]) -> bool {
     let mut h = ahash::RandomState::with_seeds(1, 2, 3, 4).build_hasher();
     run.hash(&mut h);
     enc.identity.hash(&mut h);
+    safe.hash(&mut h);
     let key = (h.finish(), run.len());
     CANONICAL.with(|c| {
         if let Some(b) = c.borrow().get(&key) {
             return *b;
         }
-        let b = enc.encode_run(&enc.decode(run).unwrap_or_default(), false, true) == run;
+        let b = enc.encode_run(&enc.decode(run).unwrap_or_default(), false, safe) == run;
         let mut c = c.borrow_mut();
         if c.len() > 1 << 16 {
             c.clear();
@@ -167,28 +174,58 @@ fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u
 /// The graded result boxes (`result:nth-last`) a value holds.
 fn graded_count(v: &Value) -> usize {
     match v {
-        Value::Frag(items) => items
-            .iter()
-            .filter(
-                |i| matches!(i, Item::Open(s) if matches!(&s.kind, crate::emit::SpanKind::Box { graded: Some(_), .. })),
-            )
-            .count(),
+        Value::Frag(items) => graded_in(items).len(),
         Value::List(l) => l.read().iter().map(graded_count).sum(),
         Value::Map(m) => m.read().values().map(graded_count).sum(),
         _ => 0,
     }
 }
 
+/// The graded result boxes among `items` that their place can style: those inside a history
+/// marked graded, as the layout counts them (`emit::Live::replay_graded`). Their indices.
+fn graded_in(items: &[Item]) -> Vec<usize> {
+    let (mut out, mut stack) = (vec![], vec![]);
+    for (at, item) in items.iter().enumerate() {
+        match item {
+            Item::Open(s) => {
+                let history = &*s.label == "history" && s.meta.get("graded") == Some(&serde_json::Value::Bool(true));
+                if stack.iter().any(|h| *h) && matches!(&s.kind, crate::emit::SpanKind::Box { graded: Some(_), .. }) {
+                    out.push(at);
+                }
+                stack.push(history);
+            }
+            Item::Close => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Whether a held part is a picture, sound or video (the chat app's placed media, a content
 /// part).
 fn is_media_part(v: &Value) -> bool {
-    match v {
-        Value::Map(m) => m
-            .read()
-            .keys()
-            .any(|k| &**k == "media" || &**k == "input_audio" || k.ends_with("_url")),
-        _ => false,
+    media_kind(v).is_some()
+}
+
+/// A held media part's kind (picture, sound, video), as rules size each kind apart.
+fn media_kind(v: &Value) -> Option<&'static str> {
+    let Value::Map(m) = v else { return None };
+    let m = m.read();
+    if let Some(Value::Str(k)) = m.get("media") {
+        return Some(match &**k {
+            "audio" => "audio",
+            "video" => "video",
+            _ => "image",
+        });
     }
+    m.keys().find_map(|k| match &**k {
+        "input_audio" | "audio_url" | "audio" => Some("audio"),
+        "video_url" | "video" => Some("video"),
+        "image_url" | "image" => Some("image"),
+        _ => None,
+    })
 }
 
 /// What a held value reads as, written for hashing: its text, its control tokens as themselves,
@@ -212,7 +249,8 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
             }) =>
         {
             tag(out, b'w', format!("{:?} {}", cx.window, cx.safe).as_bytes());
-            for item in items.iter() {
+            let graded = graded_in(items);
+            for (at, item) in items.iter().enumerate() {
                 match item {
                     Item::Text(s) => write_text(s, cx, out),
                     Item::Tok(id) => write_ids(&[*id], cx, out),
@@ -220,7 +258,9 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                     Item::Open(spec) => {
                         tag(out, b'b', format!("{:?} {}", spec.kind, spec.label).as_bytes());
                         // A graded result: whether its place gives it its graded style.
-                        if let crate::emit::SpanKind::Box { graded: Some(g), .. } = &spec.kind {
+                        if let crate::emit::SpanKind::Box { graded: Some(g), .. } = &spec.kind
+                            && graded.contains(&at)
+                        {
                             let (i, n) = cx.graded.get();
                             cx.graded.set((i + 1, n));
                             tag(out, b'g', &[crate::emit::graded_match(i, n, g.k, g.s) as u8]);
@@ -303,7 +343,8 @@ fn held_bytes(v: &Value, cx: &Cx, part: usize) -> Vec<u8> {
     write_value(v, cx, &mut body);
     // The newest picture, where a rule sizes it apart.
     if cx.last_matters && is_media_part(v) {
-        tag(&mut body, b'l', &[(cx.last_media.get() == Some(part)) as u8]);
+        let last = media_kind(v).and_then(|k| cx.last_media.borrow().get(k).copied());
+        tag(&mut body, b'l', &[(last == Some(part)) as u8]);
     }
     let mut out = vec![0xFF, 0x00];
     out.extend_from_slice(&Sha256::digest(&body));
@@ -450,17 +491,17 @@ impl Mapper<'_> {
         if ids.is_empty() {
             return Ok(());
         }
-        let text = match after {
-            None => self.enc.decode(ids)?,
+        // After the id before: what decoding both adds to decoding it alone (a character split
+        // across the two counts once, as decoding the whole run counts it).
+        self.at += match after {
+            None => self.enc.decode(ids)?.chars().count(),
             Some(c) => {
-                let alone = self.enc.decode(&[c])?;
+                let alone = self.enc.decode(&[c])?.chars().count();
                 let mut with = vec![c];
                 with.extend_from_slice(ids);
-                let both = self.enc.decode(&with)?;
-                both.strip_prefix(alone.as_str()).map(str::to_string).unwrap_or(both)
+                self.enc.decode(&with)?.chars().count().saturating_sub(alone)
             }
         };
-        self.at += text.chars().count();
         Ok(())
     }
     fn flush(&mut self) -> Result<(), String> {
@@ -514,9 +555,10 @@ pub(crate) fn control_map(
     };
     // As written (`turns::written_text`).
     let mut m = mapper();
-    let graded_n = graded_count(v);
-    let mut graded_i = 0usize;
     let items = &cap.items;
+    let graded = graded_in(items);
+    let graded_n = graded.len();
+    let mut graded_i = 0usize;
     let mut written = true;
     let mut at = 0;
     while at < items.len() {
@@ -547,22 +589,24 @@ pub(crate) fn control_map(
                     written = false;
                     break;
                 }
-                // A box holding ids other than its text's usual encoding (a screen logged as ids):
-                // marked as `Item::Tokens` is below.
-                if !ids.split(|id| names.contains_key(id)).all(|run| canonical(enc, run)) {
-                    m.flush()?;
-                    let at = m.at;
-                    m.extra.push((at, format!("\u{0}ids{ids:?}")));
-                }
                 // A graded result (`result:nth-last`): whether its place gives it its graded
                 // style, which textContent (laid out alone) does not show.
-                if let Item::Open(spec) = &items[start]
-                    && let SpanKind::Box { graded: Some(g), .. } = &spec.kind
-                {
+                // The box may hold many (a history with a style of its own): the mark is how many
+                // of them take their graded style, which changes only when one more does, not as
+                // the history grows.
+                let inside: Vec<usize> = graded.iter().copied().filter(|g| (start..at).contains(g)).collect();
+                if !inside.is_empty() {
+                    let styled = inside
+                        .iter()
+                        .filter(|g| {
+                            let i = graded_i;
+                            graded_i += 1;
+                            matches!(&items[**g], Item::Open(spec) if matches!(&spec.kind,
+                                SpanKind::Box { graded: Some(gr), .. } if crate::emit::graded_match(i, graded_n, gr.k, gr.s)))
+                        })
+                        .count();
                     m.flush()?;
-                    let matched = crate::emit::graded_match(graded_i, graded_n, g.k, g.s);
-                    graded_i += 1;
-                    m.extra.push((m.at, format!("\u{0}graded{matched}")));
+                    m.extra.push((m.at, format!("\u{0}graded{styled}")));
                 }
                 m.run.extend(ids);
             }
@@ -577,14 +621,6 @@ pub(crate) fn control_map(
                 if spans.iter().any(|s| s.meta.get("img").is_some()) {
                     written = false;
                     break;
-                }
-                // Ids that are not the tokenizer's own encoding of their text (a screen logged
-                // as the ids a model read): marked where they start, with the ids, so a prompt's
-                // digest tells them from the same text encoded the usual way.
-                if !laid.split(|id| names.contains_key(id)).all(|run| canonical(enc, run)) {
-                    m.flush()?;
-                    let at = m.at;
-                    m.extra.push((at, format!("\u{0}ids{laid:?}")));
                 }
                 m.run.extend(laid.iter());
             }

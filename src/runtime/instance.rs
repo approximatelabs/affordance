@@ -2515,15 +2515,40 @@ pub fn starts_in_think(spans: &[crate::emit::Span], ids: &[u32], enc: &crate::em
     if let Some(declared) = regions.iter().rev().find_map(|s| s.meta["think"].as_bool()) {
         return declared;
     }
-    let Some(region) = regions.last() else {
-        return registry;
-    };
     let marks: Vec<&str> = meta["think"]
         .as_array()
         .map(|a| a.iter().filter_map(J::as_str).collect())
         .unwrap_or_default();
     let Some((open, ends)) = marks.split_first().filter(|(_, ends)| !ends.is_empty()) else {
         return registry;
+    };
+    let Some(region) = regions.last() else {
+        // No generation prompt was found (a format that writes its thinking opener whatever it
+        // is asked, or inside the last message's turn, or before a reply the model continues):
+        // the last of the thinking markers and stop tokens in the prompt, as the model reads it,
+        // when each marker is one added token. A stop token last says nothing.
+        // (Markers the tokenizer splits: the last in the text after the last stop token, which
+        // the model reads alike whoever wrote it.)
+        let stops: Vec<u32> = meta["stop"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect())
+            .unwrap_or_default();
+        let found: Option<Vec<u32>> = marks.iter().map(|m| enc.added.get(*m).copied()).collect();
+        let Some(found) = found else {
+            let from = ids.iter().rposition(|id| stops.contains(id)).map_or(0, |at| at + 1);
+            let text = enc.decode(&ids[from..]).unwrap_or_default();
+            let closed = ends.iter().filter_map(|m| text.rfind(m)).max();
+            let opened = text.rfind(open);
+            return match (opened, closed) {
+                (None, None) => registry,
+                (o, c) => o > c,
+            };
+        };
+        return match ids.iter().rev().find(|id| found.contains(id) || stops.contains(id)) {
+            Some(id) if *id == found[0] => true,
+            Some(id) if found[1..].contains(id) => false,
+            _ => registry,
+        };
     };
     let tail = &ids[region.start.min(ids.len())..region.end.min(ids.len())];
     // A marker that is one added token is matched by id; one the tokenizer splits, in the text.

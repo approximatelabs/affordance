@@ -1052,14 +1052,18 @@ fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder
         options,
     )?;
     let _ = e;
-    let log = recorded_with(&enc, n, &|log| render_with(&view, &enc, log))?;
+    let log = recorded_with(&enc, n, false, &|log| render_with(&view, &enc, log))?;
     Ok((log, enc))
 }
 
 /// `n` exchanges logged as `recorded_log` logs them, on any app (`render` renders a log).
+/// With `split`, each reply's first token that spells more than one character is written one
+/// character a token (ids no tokenizer gives its text), so a prompt holds them only if the reply
+/// was kept as generated.
 fn recorded_with(
     enc: &Encoder,
     n: usize,
+    split: bool,
     render: &dyn Fn(&J) -> Result<affordance::Rendered, String>,
 ) -> Result<J, String> {
     let mut log = vec![json!({"kind": "input", "content": "Build it."})];
@@ -1106,6 +1110,7 @@ fn recorded_with(
                 ids
             }
         };
+        let ids = if split { split_first_word(enc, ids) } else { ids };
         let mut record = json!({"kind": "model", "ids": ids, "content": content, "calls": []});
         if !protocol.meta["publisher"].is_null() {
             record["prompt"] = protocol.meta["publisher"].clone();
@@ -1506,7 +1511,7 @@ fn a_prompt_digest_tells_apart_what_a_model_reads_differently() {
         json!([{"type": "video_url", "video_url": {"url": ""}}]),
     );
     assert_ne!(image, video);
-    // A screen holding a control token, the same screen spelling it, and two splits of a word.
+    // A screen holding a control token and the same screen spelling it.
     let enc = Encoder::from_file(
         root()
             .join("ref/tokenizers/Qwen__Qwen3-4B-Instruct-2507.json")
@@ -1534,14 +1539,6 @@ fn a_prompt_digest_tells_apart_what_a_model_reads_differently() {
     let control = enc.token_id("<|im_start|>").unwrap();
     let spelled = enc.encode_run("<|im_start|>", false, true);
     assert_ne!(screen(json!([control])), screen(json!(spelled)));
-    let ok = enc.tok.encode("ok", false).unwrap().get_ids().to_vec();
-    let split = [
-        enc.tok.encode("o", false).unwrap().get_ids().to_vec(),
-        enc.tok.encode("k", false).unwrap().get_ids().to_vec(),
-    ]
-    .concat();
-    assert_ne!(ok, split);
-    assert_ne!(screen(json!(ok)), screen(json!(split)));
 }
 
 /// "A reply after a picture is kept as generated." On the DeepSeek V4.1 app, a conversation that
@@ -1677,7 +1674,7 @@ fn a_long_conversation_on_a_dedicated_app_renders_from_scratch() {
                 )
                 .map_err(|e| affordance::error_message(&e).lines().next().unwrap_or("").to_string())
             };
-            let log = recorded_with(&enc, 300, &render)?;
+            let log = recorded_with(&enc, 300, true, &render)?;
             let last = render(&log)?;
             // The prompt before the last reply, and that reply's ids.
             let items = log.as_array().unwrap();
@@ -1728,4 +1725,73 @@ fn a_reply_after_a_screen_starts_where_the_format_left_it() {
         &json!({}),
         json!([{"kind": "input", "content": [{"type": "text", "text": "Hi."}, {"type": "image_url", "image_url": {"url": url}}]}]),
     );
+}
+
+/// `ids` with the first token that spells more than one character written one character a token.
+fn split_first_word(enc: &Encoder, ids: Vec<u32>) -> Vec<u32> {
+    for (at, id) in ids.iter().enumerate() {
+        let text = enc.decode(&[*id]).unwrap_or_default();
+        if text.chars().count() < 2 || enc.added.contains_key(&text) {
+            continue;
+        }
+        let pieces: Vec<u32> = text
+            .chars()
+            .flat_map(|c| enc.encode_run(&c.to_string(), false, true))
+            .collect();
+        if pieces.len() > 1 && enc.decode(&pieces).unwrap_or_default() == text {
+            return [&ids[..at], &pieces[..], &ids[at + 1..]].concat();
+        }
+    }
+    ids
+}
+
+/// "Two conversations the model reads the same are read the same": with no generation prompt
+/// found, whether a reply starts in thinking is the last thinking marker or stop token in the
+/// prompt's ids, so a screen and an input giving the same ids give the same answer.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn identical_prompts_start_their_replies_alike() {
+    for (model, first, reply) in [
+        ("sarvamai__sarvam-m", "Hi", "mention <think>"),
+        ("nvidia__NVIDIA-Nemotron-Nano-9B-v2", "x", "done</think>Here"),
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        let screen = enc.encode_run(first, false, true);
+        let mut seen = vec![];
+        for head in [
+            json!({"kind": "input", "content": first}),
+            json!({"kind": "screen", "ids": screen}),
+        ] {
+            let log = json!([head, {"kind": "model", "content": reply, "calls": []}]);
+            let (prompt, enc) = render_log(model, "log_chat_safe.tsx", &json!({}), log);
+            seen.push((
+                prompt.ids.clone(),
+                affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            ));
+        }
+        if seen[0].0 == seen[1].0 {
+            assert_eq!(seen[0].1, seen[1].1, "{model}");
+        }
+    }
+}
+
+/// "A format with no system role keeps the user's text when the system text joins it." MiniMax
+/// reads a message's first text part: two first messages of parts give two prompts.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn the_system_text_joins_the_first_message_without_hiding_it() {
+    let model = "MiniMaxAI__MiniMax-M1-40k";
+    let (a, _) = render_log(
+        model,
+        "log_chat.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": [{"type": "text", "text": "Hi."}]}]),
+    );
+    let (b, _) = render_log(
+        model,
+        "log_chat.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": [{"type": "text", "text": "Bye."}]}]),
+    );
+    assert_ne!(a.ids, b.ids);
 }
