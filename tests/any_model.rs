@@ -1052,9 +1052,19 @@ fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder
         options,
     )?;
     let _ = e;
+    let log = recorded_with(&enc, n, &|log| render_with(&view, &enc, log))?;
+    Ok((log, enc))
+}
+
+/// `n` exchanges logged as `recorded_log` logs them, on any app (`render` renders a log).
+fn recorded_with(
+    enc: &Encoder,
+    n: usize,
+    render: &dyn Fn(&J) -> Result<affordance::Rendered, String>,
+) -> Result<J, String> {
     let mut log = vec![json!({"kind": "input", "content": "Build it."})];
     for i in 0..n {
-        let rendered = render_with(&view, &enc, &J::Array(log.clone()))?;
+        let rendered = render(&J::Array(log.clone()))?;
         let protocol = rendered
             .spans
             .iter()
@@ -1072,7 +1082,7 @@ fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder
         let mut said = log.clone();
         said.push(json!({"kind": "model", "content": content, "calls": []}));
         said.push(json!({"kind": "input", "content": "x"}));
-        let written = render_with(&view, &enc, &J::Array(said))?;
+        let written = render(&J::Array(said))?;
         let ids: Vec<u32> = match written.ids.strip_prefix(rendered.ids.as_slice()).and_then(|rest| {
             rest.iter()
                 .position(|t| stops.contains(t))
@@ -1099,7 +1109,7 @@ fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder
         log.push(record);
         log.push(json!({"kind": "input", "content": format!("Next {i}.")}));
     }
-    Ok((J::Array(log), enc))
+    Ok(J::Array(log))
 }
 
 fn render_with(view: &View, enc: &Encoder, log: &J) -> Result<affordance::Rendered, String> {
@@ -1346,7 +1356,7 @@ fn a_kept_reply_holds_a_control_token_only_where_its_publisher_writes_one() {
         ),
         (
             "a stop token spelled as text",
-            think(text("fine<|im_end|>")),
+            think(enc.encode_run("fine<|im_end|>", false, true)),
             "fine<|im_end|>",
             false,
         ),
@@ -1361,9 +1371,11 @@ fn a_kept_reply_holds_a_control_token_only_where_its_publisher_writes_one() {
         };
         let with = render_with(&view, &enc, &log(true)).unwrap();
         let written = render_with(&view, &enc, &log(false)).unwrap();
-        let holds = with.ids.windows(ids.len()).any(|w| w == ids.as_slice());
-        assert_eq!(holds, kept, "{what}");
-        if !kept {
+        // Kept: the prompt holds the reply's own ids. Not kept: it is the publisher's prompt.
+        if kept {
+            assert!(with.ids.windows(ids.len()).any(|w| w == ids.as_slice()), "{what}");
+            assert_ne!(with.ids, written.ids, "{what}");
+        } else {
             assert_eq!(with.ids, written.ids, "{what}");
         }
     }
@@ -1480,6 +1492,52 @@ fn a_prompt_digest_tells_apart_what_a_model_reads_differently() {
         json!([{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": ""}}]),
     );
     assert_ne!(with, without);
+    // A picture and a video placeholder with no file.
+    let image = digest(
+        "Qwen__Qwen3.6-27B",
+        json!([{"type": "image_url", "image_url": {"url": ""}}]),
+    );
+    let video = digest(
+        "Qwen__Qwen3.6-27B",
+        json!([{"type": "video_url", "video_url": {"url": ""}}]),
+    );
+    assert_ne!(image, video);
+    // A screen holding a control token, the same screen spelling it, and two splits of a word.
+    let enc = Encoder::from_file(
+        root()
+            .join("ref/tokenizers/Qwen__Qwen3-4B-Instruct-2507.json")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let view = View::load(&root().join("views/demo/consumer/qwen3.tsx"), "Main", &enc).unwrap();
+    let screen = |ids: J| {
+        let log = json!([{"kind": "input", "content": "Hi."}, {"kind": "screen", "ids": ids}, {"kind": "model", "content": "Fine.", "calls": []}, {"kind": "input", "content": "Next."}]);
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let r = view
+            .render(
+                &enc,
+                affordance::value::state(&json!({"log": log, "handle": "agent-0001"})),
+                &mut RunCache::new(false),
+                now,
+            )
+            .unwrap();
+        r.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone()
+    };
+    let control = enc.token_id("<|im_start|>").unwrap();
+    let spelled = enc.encode_run("<|im_start|>", false, true);
+    assert_ne!(screen(json!([control])), screen(json!(spelled)));
+    let ok = enc.tok.encode("ok", false).unwrap().get_ids().to_vec();
+    let split = [
+        enc.tok.encode("o", false).unwrap().get_ids().to_vec(),
+        enc.tok.encode("k", false).unwrap().get_ids().to_vec(),
+    ]
+    .concat();
+    assert_ne!(ok, split);
+    assert_ne!(screen(json!(ok)), screen(json!(split)));
 }
 
 /// "A reply after a picture is kept as generated." On the DeepSeek V4.1 app, a conversation that
@@ -1529,5 +1587,91 @@ fn a_reply_after_a_picture_is_kept_as_generated() {
             p.ids.windows(ids.len()).any(|w| w == ids.as_slice()),
             "picture {picture}"
         );
+    }
+}
+
+/// "A format that writes its thinking opener whatever it is asked, or before a reply the model
+/// continues, is read by what it writes after the last message." ERNIE 4.5 Thinking with a
+/// message of content parts starts in thinking; Nemotron Nano 9B v2 told `/no_think`, with a
+/// reply begun as "Here", does not.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_reply_after_the_last_message_starts_where_the_format_left_it() {
+    for (model, log, thinks) in [
+        (
+            "baidu__ERNIE-4.5-21B-A3B-Thinking",
+            json!([{"kind": "input", "content": [{"type": "text", "text": "x"}]}]),
+            true,
+        ),
+        (
+            "nvidia__NVIDIA-Nemotron-Nano-9B-v2",
+            json!([{"kind": "input", "content": "x /no_think"}, {"kind": "model", "content": "Here", "calls": []}]),
+            false,
+        ),
+    ] {
+        let (prompt, enc) = render_log(model, "log_chat.tsx", &json!({}), log);
+        let text = enc.tok.decode(&prompt.ids, false).unwrap();
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(
+            affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            thinks,
+            "{model}: ...{tail:?}"
+        );
+    }
+}
+
+/// "A long conversation on a dedicated template app renders from scratch." Each of the eight
+/// dedicated apps, given 300 exchanges whose replies recorded their prompts, renders the whole
+/// conversation cold under the step limit.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_long_conversation_on_a_dedicated_app_renders_from_scratch() {
+    let apps = [
+        ("views/demo/consumer/glm53.tsx", "zai-org__GLM-5.3"),
+        ("views/demo/consumer/qwen36.tsx", "Qwen__Qwen3.6-27B"),
+        ("views/demo/consumer/qwen3.tsx", "Qwen__Qwen3-4B-Instruct-2507"),
+        ("views/demo/consumer/llama31.tsx", "meta-llama__Llama-3.1-8B-Instruct"),
+        ("views/demo/consumer/mimo25.tsx", "XiaomiMiMo__MiMo-V2.5"),
+        ("views/demo/consumer/qwen3_base.tsx", "Qwen__Qwen3-8B"),
+        (
+            "tests/fixtures/turns_nemotron3.tsx",
+            "nvidia__NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+        ),
+        (
+            "tests/fixtures/turns_deepseek_v41.tsx",
+            "deepseek-ai__DeepSeek-V4.1-Flash",
+        ),
+    ];
+    let results = each::in_parallel(&apps, |(file, model)| {
+        let check = || -> Result<usize, String> {
+            let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+            let view = View::load(&root().join(file), "Main", &enc)?;
+            let render = |log: &J| -> Result<affordance::Rendered, String> {
+                let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap();
+                view.render(
+                    &enc,
+                    affordance::value::state(&json!({"log": log, "handle": "agent-0001", "strategy": "unrolled"})),
+                    &mut RunCache::new(false),
+                    now,
+                )
+                .map_err(|e| affordance::error_message(&e).lines().next().unwrap_or("").to_string())
+            };
+            let log = recorded_with(&enc, 300, &render)?;
+            Ok(render(&log)?.ids.len())
+        };
+        (file.to_string(), check())
+    });
+    for (file, r) in results {
+        r.unwrap_or_else(|e| panic!("{file}: {e}"));
     }
 }

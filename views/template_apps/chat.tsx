@@ -125,7 +125,7 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
     if (!token) continue;
     let n = 0;
     parts = parts.flatMap(x => typeof x !== "string" || x.indexOf(token) < 0 ? [x]
-      : x.split(token).flatMap((piece, i) => i === 0 ? [piece] : [{media: kind, at: n, src: sources[kind][n++] ?? null, raw: token.length}, piece]));
+      : x.split(token).flatMap((piece, i) => i === 0 ? [piece] : [{media: kind, at: n, src: sources[kind][n] ?? null, last: n++ === sources[kind].length - 1, raw: token.length}, piece]));
   }
   return {clean: true, parts, sources, tokens, text, content, metrics: options.media_metrics ?? {}};
 }
@@ -346,7 +346,9 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   // The generation prompt: what the format adds when asked for one (it holds no message unless the
   // format puts one there). Not found when the format writes no more, or writes something else.
   // (Only asked when the format can think and did not say where the reply starts.)
-  let declared = declaredThinking(state.rendered.content, marks, stop);
+  // As the format declares it (a span in its content), or by its own tokens.
+  const generation = state.rendered.content ? spanMeta(state.rendered.content, "generation") : null;
+  let declared = typeof generation?.think === "boolean" ? generation.think : declaredThinking(state.rendered.content, marks, stop);
   let tail = "";
   if (marks && declared === undefined) {
     const R = state.rendered.text;
@@ -359,24 +361,40 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
 
 // Where a format that writes its generation prompt whatever it is asked (ERNIE 4.5 Thinking),
 // inside the last message's turn (Sarvam-M), or before an assistant message the reply continues
-// (Nemotron Nano 9B v2) leaves the reply's thinking: by the last thinking marker the format itself
-// writes after the last message that is not the assistant's. The messages from there on are held
-// (their text is not searched); undefined when no marker is there.
+// (Nemotron Nano 9B v2) leaves the reply's thinking: by the last thinking marker in what the
+// format writes after the last message that is not the assistant's. That text is found by
+// writing the conversation twice, the message ending in one unused character and then another:
+// it is what follows where the two differ. Undefined when no marker is there, or the format
+// does not write the message's end as given.
 function thinkingAfterLast(Format, turns, tools, options, marks) {
   if (!marks || !turns.length) return undefined;
   let from = turns.length - 1;
   while (from > 0 && turns[from].role === "assistant") from--;
-  const held = turns.map((m, i) => i >= from && m.content !== null && m.content !== undefined ? {...m, content: <>{m.content}</>} : m);
-  let r;
-  try {
-    const held_marks = options.held_marks ?? markers(turns, tools, options, "");
-    r = written(Format, held, tools, {...options, held_marks, anything_held: true}, true);
-  } catch (e) {
-    return undefined;
+  const m = turns[from];
+  // The message's content with `c` at its end: as given, or (for a format that does not write a
+  // message's parts) as its text.
+  const endings = [
+    c => typeof m.content === "string" ? m.content + c : isParts(m.content) ? [...m.content, {type: "text", text: c}] : null,
+    c => isParts(m.content) ? m.content.filter(p => p.type === "text").map(p => p.text).join("") + c : null,
+  ];
+  let a = "", b = "";
+  for (const ending of endings) {
+    try {
+      const [x, y] = markers(turns, tools, options, (options.held_marks ?? []).join(""));
+      if (ending(x) === null) continue;
+      const write = c => written(Format, turns.map((t, i) => i === from ? {...t, content: ending(c)} : t), tools, options, true).text;
+      a = write(x);
+      b = write(y);
+    } catch (e) {
+      continue;
+    }
+    if (a !== b) break;
   }
-  const at = r.parts.findIndex(x => isPlainObject(x) && x.held === held[from].content);
-  if (at < 0) return undefined;
-  const after = r.parts.slice(at + 1).filter(x => typeof x === "string").join("");
+  if (a.length !== b.length) return undefined;
+  let at = 0;
+  while (at < a.length && a[at] === b[at]) at++;
+  if (at === a.length || a.slice(at + 1) !== b.slice(at + 1)) return undefined;
+  const after = a.slice(at + 1);
   const opened = after.lastIndexOf(marks[0]);
   const closed = Math.max(...marks.slice(1).map(m => after.lastIndexOf(m)));
   return opened < 0 && closed < 0 ? undefined : opened > closed;

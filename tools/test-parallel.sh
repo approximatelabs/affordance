@@ -62,6 +62,8 @@ quiet_tests=(
   # A run given less than a second of real time, and the start times of 400 agents compared.
   runtime::a_pause_freezes_the_wait_clock_and_mail_is_durable
   channel_scaling::starting_an_agent_does_not_slow_down_with_the_agents_already_running
+  # A fast effect answered within 250 ms while a slow one runs.
+  harness_consumer::harness_api_effects_with_a_slow_external_call
 )
 (cargo test "${args[@]}" --doc > "$logs/doc.log" 2>&1 || echo doc >> "$logs/failed") &
 for program in $(grep -v -E "/suite-[0-9a-f]+$" "$logs/programs"); do

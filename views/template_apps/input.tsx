@@ -80,7 +80,10 @@ export function publisherState(turns, keep_replies, write, deps = null, how = nu
     throw e;
   }
   const parts = partsOf(rendered);
-  const publisher = publisherDigest(parts);
+  // The format's own tokens in its text, when it gives its content (else those its text reads as).
+  const content = isPlainObject(rendered) ? rendered.content ?? null : null;
+  const controls = content ? controlMap(content) : null;
+  const publisher = publisherDigest(parts, controls);
   const base = {rendered, publisher, kept: null, written};
   if (keep_replies || !generated) return {...base, given: turns};
   if (how && turns.some(m => m.generated && m.reply?.prompt)) {
@@ -91,8 +94,7 @@ export function publisherState(turns, keep_replies, write, deps = null, how = nu
       replies.push(r?.prompt && !r.cut_off && !r.aborted
         ? {len: r.prompt.len, digest: r.prompt.digest, ids: m.ids, stops: how.stops, refuse: how.refuse ?? []} : {});
     }
-    const content = isPlainObject(rendered) ? rendered.content ?? null : null;
-    const check = publisherReplies(parts, replies, content ? controlMap(content) : null);
+    const check = publisherReplies(parts, replies, controls);
     const keep = replies.map(() => false);
     for (const i of check.kept) keep[i] = true;
     let n = 0;

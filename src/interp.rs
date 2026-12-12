@@ -2881,13 +2881,16 @@ impl<'p> Interp<'p> {
             "controlMap" => {
                 let enc = self.encoder.ok_or("controlMap requires a bound encoder")?;
                 let safe = self.prog.pragmas.iter().any(|p| p == "safe_text");
+                let window = self.window.map(crate::emit::Window::tokens);
                 let found = match self.projection_cache {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::publisher::control_map(&a0, enc, safe, &mut cache)?
+                        crate::publisher::control_map(&a0, enc, safe, window, &mut cache)?
                     }
-                    None => crate::publisher::control_map(&a0, enc, safe, &mut crate::emit::RunCache::new(false))?,
+                    None => {
+                        crate::publisher::control_map(&a0, enc, safe, window, &mut crate::emit::RunCache::new(false))?
+                    }
                 };
                 Value::list(
                     found
@@ -2904,9 +2907,9 @@ impl<'p> Interp<'p> {
                 let cx = crate::publisher::Cx::new(
                     enc,
                     self.prog.pragmas.iter().any(|p| p == "safe_text"),
-                    self.projection_cache,
+                    self.window.map(crate::emit::Window::tokens),
                 );
-                let (len, digest) = crate::publisher::digest(&parts, &cx);
+                let (len, digest) = crate::publisher::digest(&parts, a.get(1).unwrap_or(&Value::None), &cx);
                 let mut m = Map::default();
                 m.insert(Rc::from("len"), Value::Int(len as i64));
                 m.insert(Rc::from("digest"), Value::str(&digest));
@@ -2922,7 +2925,7 @@ impl<'p> Interp<'p> {
                 let cx = crate::publisher::Cx::new(
                     enc,
                     self.prog.pragmas.iter().any(|p| p == "safe_text"),
-                    self.projection_cache,
+                    self.window.map(crate::emit::Window::tokens),
                 );
                 crate::publisher::replies(&parts, &replies, a.get(2).unwrap_or(&Value::None), &cx)?
             }
@@ -2946,9 +2949,23 @@ impl<'p> Interp<'p> {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::turns::flatten(&a0, enc, window, &mut None, &mut cache)?
+                        crate::turns::flatten(
+                            &a0,
+                            enc,
+                            self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                            window,
+                            &mut None,
+                            &mut cache,
+                        )?
                     }
-                    None => crate::turns::flatten(&a0, enc, window, &mut None, &mut crate::emit::RunCache::new(false))?,
+                    None => crate::turns::flatten(
+                        &a0,
+                        enc,
+                        self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                        window,
+                        &mut None,
+                        &mut crate::emit::RunCache::new(false),
+                    )?,
                 }
             }
             "messagesJson" => {
@@ -2958,11 +2975,20 @@ impl<'p> Interp<'p> {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::turns::messages_json(&a0, enc, window, &self.prog.styles, &self.ancestry, &mut cache)?
+                        crate::turns::messages_json(
+                            &a0,
+                            enc,
+                            self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                            window,
+                            &self.prog.styles,
+                            &self.ancestry,
+                            &mut cache,
+                        )?
                     }
                     None => crate::turns::messages_json(
                         &a0,
                         enc,
+                        self.prog.pragmas.iter().any(|p| p == "safe_text"),
                         window,
                         &self.prog.styles,
                         &self.ancestry,

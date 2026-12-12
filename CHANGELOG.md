@@ -41,7 +41,8 @@
   (`in_think`); a reply journaled before reads with the registry's flag, as it did then. Formats
   that write their generation prompt whatever they are asked (ERNIE 4.5 Thinking), inside the
   last message's turn (Sarvam-M), or before an assistant message the reply continues (Nemotron
-  Nano 9B v2) are read by the last thinking marker the format writes after the last message.
+  Nano 9B v2) are read by the last thinking marker the format writes after the last message,
+  found by writing the conversation twice with the message ending differently.
 - A template app checks its past replies against one render of the conversation. Each reply
   records the publisher prompt it answered (its length and digest, `publisher` on the protocol
   span, `prompt` in the log), and one pass checks that the publisher writes each reply, and
@@ -54,8 +55,9 @@
   kept reply's last token is its stop token, and it holds a control token only where its
   publisher writes one (counted in the text as laid out: a clipped box, a picture as one place),
   and no media placeholder. In a `"use safe_text"` program, a reply on a format that gives only
-  its text keeps no control token but its stop token. Held content is hashed by what the model
-  reads: its text, its control tokens, its pictures' and sounds' files, its boxes as laid out.
+  its text keeps no added token but its stop token. A prompt's digest holds what the model
+  reads: its text, its control tokens where they are, ids that are not their text's usual
+  encoding, each picture's and sound's file, kind and size rule where it is, and each box's rules.
   The prompt a reply answered is journaled with it (`publisher`).
 
 - 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,

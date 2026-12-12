@@ -744,6 +744,7 @@ pub(crate) fn last_control(v: &Value, ids: &[u32]) -> Result<Option<u32>, String
 pub(crate) fn flatten(
     v: &Value,
     enc: &crate::emit::Encoder,
+    safe: bool,
     window: Option<usize>,
     position: &mut Option<(usize, usize)>,
     cache: &mut crate::emit::RunCache,
@@ -770,6 +771,7 @@ pub(crate) fn flatten(
                 }
                 let mut live = Live::new(enc, cache);
                 live.window = window;
+                live.safe = safe;
                 live.start_in_prompt();
                 live.replay(sub)?;
                 let (ids, spans) = live.finish()?;
@@ -790,6 +792,7 @@ pub(crate) fn flatten(
                 {
                     let mut live = Live::new(enc, cache);
                     live.window = window;
+                live.safe = safe;
                     live.start_in_prompt();
                     live.replay(&cap.items)?;
                     let (ids, spans) = live.finish()?;
@@ -806,6 +809,7 @@ pub(crate) fn flatten(
             // so its runs are encoded once, not on every render.
             let mut live = Live::new(enc, cache);
             live.window = window;
+            live.safe = safe;
             // Graded results count across the history's messages (see `messages_json`).
             if let Some(p) = *position {
                 live.positions.push(p);
@@ -929,6 +933,7 @@ pub(crate) fn handlers_in(v: &Value, out: &mut std::collections::HashSet<u64>) {
 pub fn messages_json(
     input: &Value,
     enc: &crate::emit::Encoder,
+    safe: bool,
     window: Option<usize>,
     rules: &[crate::style::Rule],
     ancestry: &crate::style::Ancestry,
@@ -977,7 +982,7 @@ pub fn messages_json(
         let position = if j < history { &mut running } else { &mut none };
         let mut n = Map::default();
         for (k, v) in t.read().iter() {
-            n.insert(k.clone(), flatten(v, enc, window, position, cache)?);
+            n.insert(k.clone(), flatten(v, enc, safe, window, position, cache)?);
         }
         out.push(Value::map(n));
     }
