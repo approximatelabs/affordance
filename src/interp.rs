@@ -2817,6 +2817,58 @@ impl<'p> Interp<'p> {
                     .collect::<RResult<Vec<u32>>>()?;
                 Value::Frag(Rc::new(vec![Item::Tokens(ids.into(), Rc::from(Vec::new()))]))
             }
+            // controlTokens(ids): the control tokens among exact ids, as their text, in order.
+            "controlTokens" => {
+                let enc = self.encoder.ok_or("controlTokens requires a bound encoder")?;
+                let ids: Vec<u32> = match token_run(&a0) {
+                    Some(run) => run.to_vec(),
+                    None => iterate(&a0)?
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::Int(n) => Some(*n as u32),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+                let names: std::collections::HashMap<u32, &str> =
+                    enc.special_strings.iter().map(|(s, id)| (*id, s.as_str())).collect();
+                Value::list(
+                    ids.iter()
+                        .filter_map(|id| names.get(id).map(|s| Value::str(s)))
+                        .collect(),
+                )
+            }
+            // controlsIn(text): the control tokens text holds, as dynamic text without
+            // `"use safe_text"` reads them (the tokenizer's added vocabulary), in order.
+            "controlsIn" => {
+                let enc = self.encoder.ok_or("controlsIn requires a bound encoder")?;
+                let text = crate::jsvalue::to_string(&a0);
+                Value::list(match &enc.special_ac {
+                    Some(ac) => ac
+                        .find_iter(text.as_str())
+                        .map(|m| Value::str(&enc.special_strings[m.pattern().as_usize()].0))
+                        .collect(),
+                    None => vec![],
+                })
+            }
+            // publisherDigest(parts): a publisher prompt's length and digest, from its parts (text,
+            // and held content: one unit each, hashed by what it holds), for a reply to record.
+            "publisherDigest" => {
+                let parts = iterate(&a0)?;
+                let (len, digest) = crate::publisher::digest(&parts);
+                let mut m = Map::default();
+                m.insert(Rc::from("len"), Value::Int(len as i64));
+                m.insert(Rc::from("digest"), Value::str(&digest));
+                Value::map(m)
+            }
+            // publisherReplies(parts, replies): whether every past reply is still written as it
+            // was generated (`crate::publisher::replies`), and the parts with each reply's span
+            // as `{reply: i}`.
+            "publisherReplies" => {
+                let parts = iterate(&a0)?;
+                let replies = iterate(a.get(1).unwrap_or(&Value::Undef))?;
+                crate::publisher::replies(&parts, &replies)?
+            }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {
                 let enc = self.encoder.ok_or("countTokens requires a bound encoder")?;

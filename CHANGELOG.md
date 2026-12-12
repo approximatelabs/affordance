@@ -34,6 +34,16 @@
 
 ### Fixed
 
+- A template app checks its past replies against one render of the conversation. Each reply
+  records the publisher prompt it answered (its length and digest, `publisher` on the protocol
+  span, `prompt` in the log), and one pass checks that the publisher writes each reply, and
+  everything before it, as it was generated (`publisherReplies`). Before, every reply was checked
+  against renders of the conversation's prefixes: a registered model's conversation of 100
+  exchanges ran out of steps rendered from scratch; 300 now render. A registered DeepSeek V4.1
+  session's turn at 24k tokens went from 68 ms to 8 ms, and the dedicated app's from 4.5 ms to
+  2.8 ms (9.1 ms to 5.1 ms at 100k). A reply logged before this records nothing and is checked as
+  before. A kept reply may hold a control token only where its publisher writes one.
+
 - 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,
   Kimi K3 and K3.1, ERNIE 5.5, Mistral Small 3.2, Magistral) wrote their control tokens as text:
   their formats are now laid out as their elements, and each first prompt is the format's own.

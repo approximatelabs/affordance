@@ -43,6 +43,69 @@ export function said(m) {
 // a list of values compared by identity): a change checks every reply again.
 export function publisherTurns(turns, keep_replies, write, deps = null) {
   if (keep_replies || !turns.some(m => m.generated)) return turns;
+  return prefixChecked(turns, write, deps);
+}
+
+// The format's text: `write` gives a string, the format's parts (`{parts, text}`), or content
+// parts (text and laid-out media, from `textContent`; a picture reads as "[image]").
+const textOf = r => typeof r === "string" ? r : Array.isArray(r) ? contentText(r) : r.text;
+const partsOf = r => typeof r === "string" ? [r] : Array.isArray(r) ? r : r.parts;
+
+// The conversation as a template app gives it to its format (`given`: the turns, or the turns
+// with past replies written as their publisher writes them), and the publisher's prompt for it:
+// `rendered`, what `write` gave for it, and `publisher`, its length and digest, which a model
+// call records with its reply (`turnRecords`). `kept`, when past replies are kept and the check
+// below ran: the publisher prompt's parts with each reply's span as `{reply: i}` (i counts the
+// generated turns), where its tokens go.
+//
+// When every past reply recorded the publisher prompt it answered, one render of the conversation
+// checks them all (src/publisher.rs): the publisher's prompt now must start, at each reply, with the
+// prompt that reply answered (its digest), and continue with the reply's text and stop token. A
+// format that rewrites earlier text, drops a past reply's thinking or writes it in its own way
+// fails there. `how`: `stops`, the stop tokens' texts; `allowed`, the control tokens a kept reply
+// may hold (its grammar's, for a format whose message text is safe text), or null for those the
+// reply's text reads as. A reply without a recorded prompt (an older log) is checked as before.
+export function publisherState(turns, keep_replies, write, deps = null, how = null) {
+  const generated = turns.some(m => m.generated);
+  const written = generated ? memoScan(turns, null, (s, m) => [null, said(m)], null).outs : turns;
+  const rendered = write(written, true);
+  const publisher = publisherDigest(partsOf(rendered));
+  const base = {rendered, publisher, kept: null};
+  if (keep_replies || !generated) return {...base, given: turns};
+  if (how && turns.every(m => !m.generated || m.reply?.prompt)) {
+    const replies = [];
+    for (const m of turns) {
+      if (!m.generated) continue;
+      const r = keptReply(m, how);
+      if (!r) return {...base, given: written};
+      replies.push(r);
+    }
+    const check = publisherReplies(partsOf(rendered), replies);
+    return check.kept ? {...base, given: turns, kept: check.parts} : {...base, given: written};
+  }
+  return {...base, given: prefixChecked(turns, write, deps)};
+}
+
+// What a past reply is checked with: its recorded prompt, its text and the stop token that ended
+// it; null when it cannot be kept (cut off, aborted, no stop token, or a control token where the
+// publisher would write text).
+function keptReply(m, how) {
+  if (m.reply?.cut_off || m.reply?.aborted) return null;
+  const all = textContent(m.content);
+  const stop = how.stops.find(s => s && all.endsWith(s));
+  if (stop === undefined) return null;
+  const text = all.slice(0, all.length - stop.length);
+  const controls = controlTokens(m.ids);
+  if (controls.length && controls[controls.length - 1] === stop) controls.pop();
+  const fits = how.allowed ? controls.every(c => how.allowed.includes(c))
+    : JSON.stringify(controls) === JSON.stringify(controlsIn(text));
+  return fits ? {len: m.reply.prompt.len, digest: m.reply.prompt.digest, text, stop} : null;
+}
+
+// The checks for a conversation whose replies recorded no prompt: each reply against renders of
+// the conversation's prefixes, kept between renders.
+function prefixChecked(turns, given_write, deps) {
+  const write = (messages, generate) => textOf(given_write(messages, generate));
   // Each reply as written, kept between renders: the format's scans downstream recognize the
   // conversation's unchanged prefix by identity, so a new object per reply per render would make
   // them redo the whole history every render.

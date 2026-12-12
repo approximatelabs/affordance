@@ -17,7 +17,9 @@
 //   prompt the model saw, its reply, and what the format writes after a reply), for a
 //   deployment that prefers reuse to the publisher's rewriting.
 import { contentText } from "../lib/log.tsx";
-import { prepareTemplateInput, publisherTurns } from "./input.tsx";
+import { prepareTemplateInput, publisherState } from "./input.tsx";
+
+const tokens_of = ids => tokens(ids);
 
 // Held content is marked in the format's text by two private-use characters that occur nowhere
 // in what the format is given (a message may hold any character), nor as a JSON escape a format
@@ -150,9 +152,10 @@ function withMedia(piece, kind, token, sources, next, metrics) {
 
 // The pieces from `from` on as content: held content in place, and each media placeholder the
 // format wrote as the image or clip itself.
-function emit({parts, sources, tokens, metrics}, from = 0) {
+// `replies`: with kept past replies, each reply's ids, for the parts' `{reply: i}`.
+function emit({parts, sources, tokens, metrics, replies}, from = 0) {
   const before = parts.slice(0, from).filter(x => typeof x === "string").join("");
-  let pieces = parts.slice(from).map(x => typeof x === "string" ? x : {held: x.held});
+  let pieces = parts.slice(from).map(x => typeof x === "string" ? x : "reply" in x ? {held: tokens_of(replies[x.reply])} : {held: x.held});
   for (const kind of ["image", "audio", "video"]) {
     const token = tokens[kind];
     if (!token) continue;
@@ -245,7 +248,7 @@ function heldReply(m) {
 // writes them, or as generated where `publisherTurns` finds them written so. A picture, sound or
 // video is laid out where the format writes its placeholder, carrying its file, when the model
 // has a placeholder token for that kind; otherwise it is given as text ("[image]").
-function elementPrompt(Format, turns, tools, options, keep_replies) {
+function elementPrompt(Format, turns, tools, options, keep_replies, stop, syntax) {
   const {content_parts, media, media_metrics, ...kwargs} = options;
   const tokens = media ?? {};
   // A media part the format can lay out (its kind has a token and the part a file) is given as
@@ -269,9 +272,10 @@ function elementPrompt(Format, turns, tools, options, keep_replies) {
     const t = textContent(<>{format(messages, generate)}</>);
     return typeof t === "string" ? t : contentText(t);
   };
-  const given = publisherTurns(turns, keep_replies, text,
-    [Format, tools, JSON.stringify(options ?? null)]);
-  return format(given, true);
+  const state = publisherState(turns, keep_replies, text, [Format, tools, JSON.stringify(options ?? null)],
+    {stops: stop, allowed: GRAMMAR[syntax] ?? []});
+  // Kept replies are written by the format itself, as their ids (its `generated` turns).
+  return {prompt: format(state.given, true), publisher: state.publisher};
 }
 
 // What a format laid out as elements writes for a picture, sound or video part: the media
@@ -313,10 +317,28 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
     }
   }
   const options = {...given_options, held_marks, anything_held};
-  const given = publisherTurns(turns, keep_replies, (messages, generate) => written(Format, messages, tools, options, generate).text,
-    [Format, tools, JSON.stringify(given_options ?? null)]);
-  return given.some(m => m.generated) ? keeping(Format, given, tools, options, stop) : emit(written(Format, given, tools, options, true));
+  const write = (messages, generate) => written(Format, messages, tools, options, generate);
+  // `keep_replies` keeps every reply in the prompt it extends (`keeping`, a render per reply).
+  if (keep_replies && turns.some(m => m.generated)) return {prompt: keeping(Format, turns, tools, options, stop), publisher: null};
+  const state = publisherState(turns, false, write, [Format, tools, JSON.stringify(given_options ?? null)],
+    {stops: stop, allowed: null});
+  const ids = () => turns.filter(m => m.generated).map(m => m.ids);
+  // Kept and checked in one render: the publisher's prompt with each reply's own tokens in place.
+  // Kept by the older checks (a reply with no recorded prompt): as before, a render per reply.
+  // Written as their publisher writes them: the publisher's prompt.
+  const prompt = state.kept ? emit({...state.rendered, parts: state.kept, replies: ids()})
+    : state.given.some(m => m.generated) ? keeping(Format, state.given, tools, options, stop)
+    : emit(state.rendered);
+  return {prompt, publisher: state.publisher};
 }
+
+// The control tokens a reply may hold in each reply syntax a format laid out as its elements
+// uses: its grammar's (thinking and calls). A kept reply with any other is written as its
+// publisher writes it, which writes a message's text as text.
+const GRAMMAR = {xml: ["<think>", "</think>", "<tool_call>", "</tool_call>"],
+  xtml: ["<|open|>", "<|close|>", "<|sep|>"],
+  ernie: ["<ernie:think>", "</ernie:think>", "<ernie:tool_call>", "</ernie:tool_call>"],
+  mistral_args: ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"]};
 
 // How the format writes a tool call, for the reply reader (src/reply_pattern.rs). The format is
 // asked to write calls whose every piece is a string that occurs nowhere else, so where each
@@ -398,13 +420,14 @@ export function ChatApp({ children, system = "Use the available tools to interac
   // laid out as its text, its replies kept in place (the same function while the format is).
   const flat = text || !keep_replies ? null
     : memoScan([Format], null, (s, F) => [null, props => textContent(<>{F(props)}</>)], null).outs[0];
-  const prompt = text || flat ? chatPrompt(flat ?? Format, turns, tools ? input.tools : NO_TOOLS, all, stop, keep_replies)
-    : elementPrompt(Format, turns, tools ? input.tools : NO_TOOLS, all, keep_replies);
+  const {prompt, publisher} = text || flat ? chatPrompt(flat ?? Format, turns, tools ? input.tools : NO_TOOLS, all, stop, keep_replies)
+    : elementPrompt(Format, turns, tools ? input.tools : NO_TOOLS, all, keep_replies, stop, syntax);
   const stops = stop.map(s => tok[s]?.id).filter(id => id !== undefined);
-  // A format with no way to write a tool call: its reply is text.
-  if (syntax !== "pattern") return [prompt, <span label="protocol" syntax={syntax ?? "text"} stop={stops} in_think={in_think}/>];
+  // A format with no way to write a tool call: its reply is text. `publisher`: the publisher
+  // prompt's length and digest, which the reply carries back to the log.
+  if (syntax !== "pattern") return [prompt, <span label="protocol" syntax={syntax ?? "text"} stop={stops} in_think={in_think} publisher={publisher}/>];
   // Measured once for a set of tools.
   const calls = memoScan([JSON.stringify(input.tools)], null,
     (s, json) => [null, callProbe(Format, all, JSON.parse(json), stop, id_name)], null).outs[0];
-  return [prompt, <span label="protocol" syntax="pattern" calls={calls} stop={stops} in_think={in_think}/>];
+  return [prompt, <span label="protocol" syntax="pattern" calls={calls} stop={stops} in_think={in_think} publisher={publisher}/>];
 }

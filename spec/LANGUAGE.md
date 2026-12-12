@@ -622,6 +622,10 @@ JavaScript APIs or sparse arrays; `Array(n).fill(x)` remains a supported dense c
 
 **Affordance builtins.** `useState(init)` (a function initializer is called only when the hook mounts), `isFragment(x)`, `isPlainObject(x)`,
 `countTokens(text)` (tokens under the bound tokenizer), `tokens(ids)` (exact ids as a fragment),
+`controlTokens(ids)` and `controlsIn(text)` (the control tokens among ids, and those text reads as,
+each as its text), `publisherDigest(parts)` and `publisherReplies(parts, replies)` (a publisher
+prompt's length and digest, and past replies checked against one render of a conversation:
+`src/publisher.rs`),
 `textOrToken(s)` (6.4), `formatNow(fmt)` (the render clock, strftime format), `asChatTools`
 (5.1), `turnStrategy`, `templateInput`, `messagesJson`, `asContent`, `textContent(content)` (the
 text laid-out content stands for, like the browser's `Node.textContent`: for a template whose model

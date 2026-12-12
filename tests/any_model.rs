@@ -1036,3 +1036,174 @@ fn a_message_holding_every_private_use_character_renders() {
     let (prompt, enc) = render_log("Qwen__Qwen3.6-27B", "log_chat.tsx", &json!({}), log);
     assert!(enc.tok.decode(&prompt.ids, false).unwrap().contains(&every));
 }
+
+/// The conversation of `steps` on `model`, `n` exchanges long, with each reply recording the
+/// publisher prompt it answered (`publisher` on the protocol span), as a run records it.
+fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder), String> {
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+    let view = View::load_model(
+        &root().join("tests/fixtures/log_chat.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        options,
+    )?;
+    let protocols = load(root().join("views/reply_protocols.json"));
+    let key = format!("{}::{}", e["view"].as_str().unwrap(), e["entry"].as_str().unwrap());
+    let row = protocols.get(&key).unwrap_or(&e["agent"]);
+    let stops: Vec<&str> = row["stop"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(J::as_str)
+        .collect();
+    let stop = if protocols.get(&key).is_some() {
+        stops.first()
+    } else {
+        stops.last()
+    }
+    .copied()
+    .unwrap_or_default();
+    let think = if row["in_think"] == true {
+        "I should answer.</think>\n\n"
+    } else {
+        ""
+    };
+    let mut log = vec![json!({"kind": "input", "content": "Build it."})];
+    for i in 0..n {
+        let rendered = render_with(&view, &enc, &J::Array(log.clone()))?;
+        let protocol = rendered
+            .spans
+            .iter()
+            .find(|s| s.label == "protocol")
+            .ok_or("no protocol span")?;
+        let ids = enc
+            .tok
+            .encode(format!("{think}Done {i}.{stop}"), false)
+            .map_err(|e| e.to_string())?
+            .get_ids()
+            .to_vec();
+        let mut record = json!({"kind": "model", "ids": ids, "content": format!("Done {i}."), "calls": [],
+            "reasoning": if think.is_empty() { J::Null } else { json!("I should answer.") }});
+        if !protocol.meta["publisher"].is_null() {
+            record["prompt"] = protocol.meta["publisher"].clone();
+        }
+        log.push(record);
+        log.push(json!({"kind": "input", "content": format!("Next {i}.")}));
+    }
+    Ok((J::Array(log), enc))
+}
+
+fn render_with(view: &View, enc: &Encoder, log: &J) -> Result<affordance::Rendered, String> {
+    let Value::Map(state) = Value::from_json(&json!({"log": log})) else {
+        unreachable!()
+    };
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    view.render(enc, std::rc::Rc::new(state.into_data()), &mut RunCache::new(false), now)
+        .map_err(|e| {
+            affordance::error_message(&e)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+}
+
+/// "A past reply is checked against one render of the conversation, and the prompt is the same."
+/// On registered models (every twentieth, and all laid out as their elements), a conversation whose
+/// replies recorded the publisher prompt they answered renders, token for token, as the same
+/// conversation does without the records (checked by renders of its prefixes).
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
+    let index = load(root().join("views/index.json"));
+    let all = std::env::var_os("AFFORDANCE_ALL_MODELS").is_some();
+    let models: Vec<(&String, &J)> = index
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, e)| !k.starts_with('_') && e["agent"].is_object())
+        .enumerate()
+        .filter(|(i, (_, e))| all || i % 20 == 0 || e["converted"] != true)
+        .map(|(_, m)| m)
+        .collect();
+    let results = each::in_parallel(&models, |(model, e)| {
+        let check = || -> Result<(), String> {
+            let (log, enc) = recorded_log(model, e, 3, &json!({}))?;
+            let view = View::load_model(
+                &root().join("tests/fixtures/log_chat.tsx"),
+                "default",
+                &enc,
+                &model.replacen("__", "/", 1),
+                &json!({}),
+            )?;
+            let recorded = render_with(&view, &enc, &log)?;
+            let mut bare = log.clone();
+            for r in bare.as_array_mut().unwrap() {
+                r.as_object_mut().unwrap().remove("prompt");
+            }
+            let older = render_with(&view, &enc, &bare)?;
+            if recorded.ids != older.ids {
+                let at = recorded.ids.iter().zip(&older.ids).take_while(|(a, b)| a == b).count();
+                return Err(format!(
+                    "{} ids against {}, parting at {at}",
+                    recorded.ids.len(),
+                    older.ids.len()
+                ));
+            }
+            Ok(())
+        };
+        (model.to_string(), check())
+    });
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|(m, r)| r.as_ref().err().map(|e| format!("{m}: {e}")))
+        .collect();
+    eprintln!(
+        "{} of {} models gave the same prompt",
+        results.len() - failed.len(),
+        results.len()
+    );
+    assert!(failed.is_empty(), "{} differ:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// "A long conversation renders from scratch." With its replies' prompts recorded, a conversation
+/// of 300 exchanges renders under the step limit in one render, on models laid out as text and
+/// as their elements, with past replies kept and rewritten.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_long_conversation_with_recorded_prompts_renders_from_scratch() {
+    let index = load(root().join("views/index.json"));
+    let models = [
+        "Qwen__Qwen4-35B-A3B",
+        "moonshotai__Kimi-K3",
+        "baidu__ERNIE-5.5-Flash-Preview",
+        "mistralai__Mistral-Small-3.2-24B-Instruct-2506",
+        "mistralai__Magistral-Small-2509",
+        "Qwen__Qwen3.6-27B",
+        "deepseek-ai__DeepSeek-V4.1-Flash",
+    ];
+    let results = each::in_parallel(&models, |model| {
+        let check = || -> Result<usize, String> {
+            let e = &index[*model];
+            let (log, enc) = recorded_log(model, e, 300, &json!({}))?;
+            let view = View::load_model(
+                &root().join("tests/fixtures/log_chat.tsx"),
+                "default",
+                &enc,
+                &model.replacen("__", "/", 1),
+                &json!({}),
+            )?;
+            Ok(render_with(&view, &enc, &log)?.ids.len())
+        };
+        (model.to_string(), check())
+    });
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|(m, r)| r.as_ref().err().map(|e| format!("{m}: {e}")))
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

@@ -22,7 +22,7 @@ export type ToolCall = {type: "function"; id?: string; function: {name: string; 
 export type RecordFields = {id?: string; ids?: number[] | null; released?: boolean; [key: string]: unknown};
 export type InputRecord = RecordFields & {kind: "input"; content: Content};
 export type ScreenRecord = RecordFields & {kind: "screen"; content?: Content; images?: {at: number; n: number; src: string}[]};
-export type ModelRecord = RecordFields & {kind: "model"; reasoning?: string; provider_state?: string | null; content: Content; calls: ToolCall[]; problems?: unknown[]; cut_off?: boolean};
+export type ModelRecord = RecordFields & {kind: "model"; reasoning?: string; provider_state?: string | null; content: Content; calls: ToolCall[]; problems?: unknown[]; cut_off?: boolean; prompt?: {len: number; digest: string}};
 export type ActionRecord = RecordFields & {kind: "action"; name: string; tool_call_id?: string; result: Content; error?: boolean};
 export type LogRecord = InputRecord | ScreenRecord | ModelRecord | ActionRecord | (RecordFields & {kind: "metric" | "event"});
 export type ReleasedRecord = {kind: string; id: string; released: true};
@@ -72,6 +72,9 @@ export function turnRecords(out) {
   const calls = out.calls.map(c => ({type: "function", id: c.id, function: {name: c.name, arguments: c.args}}));
   const record = {kind: "model", ids: hosted ? null : out.ids, reasoning: out.reasoning, content: out.text, calls, problems: out.problems, cut_off: out.cut_off};
   if (out.provider_state != null) record.provider_state = out.provider_state;
+  // The publisher prompt the reply answered (its length and digest): a later prompt checks the
+  // reply against one render of the conversation instead of renders of its prefixes.
+  if (out.publisher != null) record.prompt = out.publisher;
   // Stopped by its signal: the content is what was generated before.
   if (out.aborted) record.aborted = true;
   return [...screen, record];

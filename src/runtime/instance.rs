@@ -388,6 +388,10 @@ struct ModelCall {
     /// (`{at, n, src}`), or for a hosted prompt the content sent.
     screen: Option<J>,
     usage: J,
+    /// The protocol's `publisher` (the publisher prompt's length and digest, `chat.tsx`): given
+    /// back with the reply, so the app's log can check later whether the reply is still written
+    /// as generated without rendering the conversation's prefixes.
+    publisher: Option<J>,
 }
 
 /// A page call's output kept for dispatch: the view its calls' handlers run from and the context

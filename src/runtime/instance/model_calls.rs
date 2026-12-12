@@ -197,6 +197,7 @@ impl Instance {
             stop,
             screen,
             usage,
+            publisher: protocol.meta.get("publisher").filter(|p| p.is_object()).cloned(),
         });
         let (state, ctx, clock_ms) = (self.state.clone(), self.context(), self.clock_ms);
         self.kept.insert(
@@ -303,6 +304,9 @@ impl Instance {
             "usage": usage, "__call": n});
         if let Some(state) = reply.provider_state {
             value["provider_state"] = json!(state);
+        }
+        if let Some(publisher) = &call.publisher {
+            value["publisher"] = publisher.clone();
         }
         if let Some(k) = self.kept.get_mut(&n) {
             // A reply with no calls has nothing to dispatch: its view is released now, and a
