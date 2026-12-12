@@ -38,7 +38,10 @@
   as a hand-written format's own tokens leave it (or as it declares it), or as the format's
   generation prompt does, read when the model is called. With thinking turned off, Qwen3.5, 3.6
   and 4 read the answer as unfinished thinking. The decision is journaled with the reply
-  (`in_think`); a reply journaled before reads with the registry's flag, as it did then.
+  (`in_think`); a reply journaled before reads with the registry's flag, as it did then. Formats
+  that write their generation prompt whatever they are asked (ERNIE 4.5 Thinking), inside the
+  last message's turn (Sarvam-M), or before an assistant message the reply continues (Nemotron
+  Nano 9B v2) are read by the last thinking marker the format writes after the last message.
 - A template app checks its past replies against one render of the conversation. Each reply
   records the publisher prompt it answered (its length and digest, `publisher` on the protocol
   span, `prompt` in the log), and one pass checks that the publisher writes each reply, and
@@ -49,8 +52,11 @@
   2.8 ms (9.1 ms to 5.1 ms at 100k). The replies after the last one that is not written as
   generated are kept, so a fold or a reply logged before this costs only the replies before it. A
   kept reply's last token is its stop token, and it holds a control token only where its
-  publisher writes one, and no media placeholder. The prompt a reply answered is journaled with it
-  (`publisher`).
+  publisher writes one (counted in the text as laid out: a clipped box, a picture as one place),
+  and no media placeholder. In a `"use safe_text"` program, a reply on a format that gives only
+  its text keeps no control token but its stop token. Held content is hashed by what the model
+  reads: its text, its control tokens, its pictures' and sounds' files, its boxes as laid out.
+  The prompt a reply answered is journaled with it (`publisher`).
 
 - 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,
   Kimi K3 and K3.1, ERNIE 5.5, Mistral Small 3.2, Magistral) wrote their control tokens as text:

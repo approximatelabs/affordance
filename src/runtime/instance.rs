@@ -2526,7 +2526,12 @@ pub fn starts_in_think(spans: &[crate::emit::Span], ids: &[u32], enc: &crate::em
         return registry;
     };
     let tail = &ids[region.start.min(ids.len())..region.end.min(ids.len())];
-    if let Some(found) = marks.iter().map(|m| enc.token_id(m)).collect::<Option<Vec<u32>>>() {
+    // A marker that is one added token is matched by id; one the tokenizer splits, in the text.
+    if let Some(found) = marks
+        .iter()
+        .map(|m| enc.added.get(*m).copied())
+        .collect::<Option<Vec<u32>>>()
+    {
         let last = |id: u32| tail.iter().rposition(|t| *t == id);
         let closed = found[1..].iter().filter_map(|id| last(*id)).max();
         let opened = last(found[0]);

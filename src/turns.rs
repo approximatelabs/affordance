@@ -715,7 +715,8 @@ fn drop_history(
 
 /// The meta of the first span labelled `label` in content (`spanMeta`), as written, unlaid out.
 pub(crate) fn span_meta(v: &Value, label: &str) -> Result<Option<serde_json::Value>, String> {
-    if !matches!(v, Value::Frag(_)) {
+    // Content as a fragment, or a list of pieces (a format that returns its items, ERNIE's).
+    if !matches!(v, Value::Frag(_) | Value::List(_)) {
         return Ok(None);
     }
     let mut cap = Capture::default();
@@ -728,7 +729,8 @@ pub(crate) fn span_meta(v: &Value, label: &str) -> Result<Option<serde_json::Val
 
 /// The last of `ids` that content writes as a token value (`lastControl`), unlaid out.
 pub(crate) fn last_control(v: &Value, ids: &[u32]) -> Result<Option<u32>, String> {
-    if !matches!(v, Value::Frag(_)) {
+    // Content as a fragment, or a list of pieces (a format that returns its items, ERNIE's).
+    if !matches!(v, Value::Frag(_) | Value::List(_)) {
         return Ok(None);
     }
     let mut cap = Capture::default();

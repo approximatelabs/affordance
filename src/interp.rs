@@ -2880,8 +2880,17 @@ impl<'p> Interp<'p> {
             // controlMap(content): where a format's own tokens are in its text (`src/publisher.rs`).
             "controlMap" => {
                 let enc = self.encoder.ok_or("controlMap requires a bound encoder")?;
+                let safe = self.prog.pragmas.iter().any(|p| p == "safe_text");
+                let found = match self.projection_cache {
+                    Some((cache, enabled)) => {
+                        let mut cache = cache.borrow_mut();
+                        cache.enabled = enabled;
+                        crate::publisher::control_map(&a0, enc, safe, &mut cache)?
+                    }
+                    None => crate::publisher::control_map(&a0, enc, safe, &mut crate::emit::RunCache::new(false))?,
+                };
                 Value::list(
-                    crate::publisher::control_map(&a0, enc, self.prog.pragmas.iter().any(|p| p == "safe_text"))?
+                    found
                         .into_iter()
                         .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
                         .collect(),
@@ -2892,7 +2901,12 @@ impl<'p> Interp<'p> {
             "publisherDigest" => {
                 let enc = self.encoder.ok_or("publisherDigest requires a bound encoder")?;
                 let parts = iterate(&a0)?;
-                let (len, digest) = crate::publisher::digest(&parts, enc);
+                let cx = crate::publisher::Cx::new(
+                    enc,
+                    self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                    self.projection_cache,
+                );
+                let (len, digest) = crate::publisher::digest(&parts, &cx);
                 let mut m = Map::default();
                 m.insert(Rc::from("len"), Value::Int(len as i64));
                 m.insert(Rc::from("digest"), Value::str(&digest));
@@ -2905,7 +2919,12 @@ impl<'p> Interp<'p> {
                 let enc = self.encoder.ok_or("publisherReplies requires a bound encoder")?;
                 let parts = iterate(&a0)?;
                 let replies = iterate(a.get(1).unwrap_or(&Value::Undef))?;
-                crate::publisher::replies(&parts, &replies, a.get(2).unwrap_or(&Value::None), enc)?
+                let cx = crate::publisher::Cx::new(
+                    enc,
+                    self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                    self.projection_cache,
+                );
+                crate::publisher::replies(&parts, &replies, a.get(2).unwrap_or(&Value::None), &cx)?
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {

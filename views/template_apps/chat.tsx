@@ -53,7 +53,6 @@ function sourceOf(p, kind) {
   if (p.input_audio?.data) return `data:audio/${p.input_audio.format ?? "wav"};base64,${p.input_audio.data}`;
   return null;
 }
-const count = (text, token) => token ? text.split(token).length - 1 : 0;
 
 // Whether a turn's content is held back from the format (more than text and media parts).
 const isHeld = m => !(m.content === null || m.content === undefined || typeof m.content === "string" || isParts(m.content));
@@ -117,7 +116,18 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
       out.push({held: held[x], raw: String(x).length + 2});
     }
   }
-  return {clean: true, parts: out, sources, tokens, text, content, metrics: options.media_metrics ?? {}};
+  // Each media placeholder the format wrote, as its own part: the picture, sound or video in its
+  // place (`at`: its number among those of its kind; `src`: its file), so a prompt's digest holds
+  // where each is and which file it is.
+  let parts = out;
+  for (const kind of ["image", "audio", "video"]) {
+    const token = tokens[kind];
+    if (!token) continue;
+    let n = 0;
+    parts = parts.flatMap(x => typeof x !== "string" || x.indexOf(token) < 0 ? [x]
+      : x.split(token).flatMap((piece, i) => i === 0 ? [piece] : [{media: kind, at: n, src: sources[kind][n++] ?? null, raw: token.length}, piece]));
+  }
+  return {clean: true, parts, sources, tokens, text, content, metrics: options.media_metrics ?? {}};
 }
 
 // A media element: the format's placeholder token, carrying the image or the clip to the
@@ -134,38 +144,31 @@ function Media({ kind, src, t, metrics, last }) {
   return <img src={src} t={t} metrics={metrics} last={last}/>;
 }
 
-// One piece of the format's text with each of `kind`'s placeholders as the media itself.
-// `next`: the index of the first one's source (a holder, counted on).
-function withMedia(piece, kind, token, sources, next, metrics) {
-  if (typeof piece !== "string") return Array.isArray(piece) ? piece.map(x => withMedia(x, kind, token, sources, next, metrics)) : piece;
-  if (piece.indexOf(token) < 0) return piece;
-  return piece.split(token).map((text, i) => {
-    if (i === 0) return text;
-    const at = next.n++;
-    const src = sources[at];
-    // `index`: the file's place in the prompt, for a rule that numbers its pictures (MiniCPM-V).
-    const placed = isPlainObject(metrics) ? {...metrics, index: at} : metrics;
-    // `after`: text the processor adds behind the token that closes a file (Ling-VL's newline
-    // after its end marker), where the format wrote that token.
-    const after = src && isPlainObject(metrics) && metrics.after;
-    const rest = after && text.startsWith(after[0]) ? after[0] + after[1] + text.slice(after[0].length) : text;
-    return [src ? <Media kind={kind} src={src} t={token} metrics={placed} last={at === sources.length - 1}/> : token, rest];
-  });
-}
-
-// The pieces from `from` on as content: held content in place, and each media placeholder the
-// format wrote as the image or clip itself.
-// `replies`: with kept past replies, each reply's ids, for the parts' `{reply: i}`.
+// The parts from `from` on as content: held content in place, each media part as the picture,
+// sound or video itself (its placeholder token when it has no file), and each kept reply as its
+// tokens (`replies`: each reply's ids, for the parts' `{reply: i}`).
 function emit({parts, sources, tokens, metrics, replies}, from = 0) {
-  const before = parts.slice(0, from).filter(x => typeof x === "string").join("");
-  let pieces = parts.slice(from).map(x => typeof x === "string" ? x : "reply" in x ? {held: tokens_of(replies[x.reply])} : {held: x.held});
-  for (const kind of ["image", "audio", "video"]) {
-    const token = tokens[kind];
-    if (!token) continue;
-    const next = {n: count(before, token)};
-    pieces = pieces.map(x => isPlainObject(x) && "held" in x ? x : withMedia(x, kind, token, sources[kind], next, metrics[kind]));
+  const out = [];
+  // Text the processor adds behind the token that closes a file (Ling-VL's newline after its end
+  // marker), where the format wrote that token: put in front of the text that follows.
+  let after = null;
+  for (const x of parts.slice(from)) {
+    if (typeof x === "string") {
+      out.push(after && x.startsWith(after[0]) ? after[0] + after[1] + x.slice(after[0].length) : x);
+      after = null;
+      continue;
+    }
+    after = null;
+    if ("reply" in x) out.push(tokens_of(replies[x.reply]));
+    else if ("media" in x) {
+      const m = metrics[x.media];
+      // `index`: the file's place in the prompt, for a rule that numbers its pictures (MiniCPM-V).
+      const placed = isPlainObject(m) ? {...m, index: x.at} : m;
+      out.push(x.src ? <Media kind={x.media} src={x.src} t={tokens[x.media]} metrics={placed} last={x.at === sources[x.media].length - 1}/> : tokens[x.media]);
+      after = x.src && isPlainObject(m) && m.after ? m.after : null;
+    } else out.push(x.held);
   }
-  return pieces.map(x => isPlainObject(x) && "held" in x ? x.held : x);
+  return out;
 }
 
 // The format's rendering. Formats differ on what an assistant turn must have: one with calls
@@ -326,24 +329,57 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   }
   const options = {...given_options, held_marks, anything_held};
   const write = (messages, generate) => written(Format, messages, tools, options, generate);
-  // `keep_replies` keeps every reply in the prompt it extends (`keeping`, a render per reply).
-  if (keep_replies && turns.some(m => m.generated)) return {prompt: keeping(Format, turns, tools, options, stop), publisher: null, declared: undefined};
-  const state = publisherState(turns, false, write, [Format, tools, JSON.stringify(given_options ?? null)],
+  const state = publisherState(turns, keep_replies, write, [Format, tools, JSON.stringify(given_options ?? null)],
     {stops: stop.map(idOf).filter(id => id !== undefined), refuse: mediaIds(given_options.media)});
   const ids = () => turns.filter(m => m.generated).map(m => m.ids);
+  // `keep_replies` keeps every reply in the prompt it extends (`keeping`, a render per reply).
   // Kept and checked in one render: the publisher's prompt with each reply's own tokens in place.
   // Kept by the older checks (a reply with no recorded prompt): as before, a render per reply.
   // Written as their publisher writes them: the publisher's prompt.
-  const prompt = state.kept ? emit({...state.rendered, parts: state.kept, replies: ids()})
+  const prompt = keep_replies && turns.some(m => m.generated) ? keeping(Format, turns, tools, options, stop)
+    : state.kept ? emit({...state.rendered, parts: state.kept, replies: ids()})
     : state.given.some(m => m.generated) ? keeping(Format, state.given, tools, options, stop)
     : emit(state.rendered);
+  // The publisher refused the conversation as said (a kept reply it would not write): where the
+  // reply starts is the registry's.
+  if (!state.rendered) return {prompt, publisher: null, declared: undefined};
   // The generation prompt: what the format adds when asked for one (it holds no message unless the
   // format puts one there). Not found when the format writes no more, or writes something else.
-  const R = state.rendered.text;
-  const without = written(Format, state.written, tools, options, false).text;
-  const tail = R.length > without.length && R.startsWith(without) ? R.slice(without.length) : "";
-  return {prompt: withRegion(prompt, tail) ?? prompt, publisher: state.publisher,
-    declared: declaredThinking(state.rendered.content, marks, stop)};
+  // (Only asked when the format can think and did not say where the reply starts.)
+  let declared = declaredThinking(state.rendered.content, marks, stop);
+  let tail = "";
+  if (marks && declared === undefined) {
+    const R = state.rendered.text;
+    const without = written(Format, state.written, tools, options, false).text;
+    tail = R.length > without.length && R.startsWith(without) ? R.slice(without.length) : "";
+    if (!tail) declared = thinkingAfterLast(Format, state.written, tools, options, marks);
+  }
+  return {prompt: withRegion(prompt, tail) ?? prompt, publisher: state.publisher, declared};
+}
+
+// Where a format that writes its generation prompt whatever it is asked (ERNIE 4.5 Thinking),
+// inside the last message's turn (Sarvam-M), or before an assistant message the reply continues
+// (Nemotron Nano 9B v2) leaves the reply's thinking: by the last thinking marker the format itself
+// writes after the last message that is not the assistant's. The messages from there on are held
+// (their text is not searched); undefined when no marker is there.
+function thinkingAfterLast(Format, turns, tools, options, marks) {
+  if (!marks || !turns.length) return undefined;
+  let from = turns.length - 1;
+  while (from > 0 && turns[from].role === "assistant") from--;
+  const held = turns.map((m, i) => i >= from && m.content !== null && m.content !== undefined ? {...m, content: <>{m.content}</>} : m);
+  let r;
+  try {
+    const held_marks = options.held_marks ?? markers(turns, tools, options, "");
+    r = written(Format, held, tools, {...options, held_marks, anything_held: true}, true);
+  } catch (e) {
+    return undefined;
+  }
+  const at = r.parts.findIndex(x => isPlainObject(x) && x.held === held[from].content);
+  if (at < 0) return undefined;
+  const after = r.parts.slice(at + 1).filter(x => typeof x === "string").join("");
+  const opened = after.lastIndexOf(marks[0]);
+  const closed = Math.max(...marks.slice(1).map(m => after.lastIndexOf(m)));
+  return opened < 0 && closed < 0 ? undefined : opened > closed;
 }
 
 // The prompt with its generation prompt, the text `tail` at its end, in a `generation` span (no

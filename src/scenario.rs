@@ -62,7 +62,9 @@ struct Run<'a> {
     clock: i64,
     syntax: String,
     /// Open model calls: (task, prompt ids, stop ids).
-    model: Vec<(u64, Vec<u32>, Vec<u32>)>,
+    /// Model calls waiting for a reply: task, prompt, stop tokens, and what the reply carries into
+    /// the journal (whether it starts in thinking, the publisher prompt it answers).
+    model: Vec<(u64, Vec<u32>, Vec<u32>, Option<bool>, Option<J>)>,
     /// Open calls: (task, name, args).
     calls: Vec<(u64, String, J)>,
     /// Calls issued since the last `expect`.
@@ -128,10 +130,17 @@ impl<'a> Run<'a> {
     fn absorb(&mut self, cmds: Vec<Command>) {
         for c in cmds {
             match c {
-                Command::Generate { task, ids, stop, .. } => {
+                Command::Generate {
+                    task,
+                    ids,
+                    stop,
+                    in_think,
+                    publisher,
+                    ..
+                } => {
                     self.log
                         .push(format!("model call (task {task}, {} prompt tokens)", ids.len()));
-                    self.model.push((task, ids.to_vec(), stop));
+                    self.model.push((task, ids.to_vec(), stop, in_think, publisher));
                 }
                 Command::Call { task, name, args } => {
                     self.log.push(format!("call {name} {args}"));
@@ -282,7 +291,7 @@ impl<'a> Run<'a> {
         }
         if !step["model"].is_null() {
             let i = self.pick(step["where"].as_str())?;
-            let (task, _, stop) = self.model.remove(i);
+            let (task, _, stop, in_think, publisher) = self.model.remove(i);
             let ids = self.reply_ids(&step["model"], &stop)?;
             let clock = self.tick();
             return self.feed(Input::Reply {
@@ -293,8 +302,8 @@ impl<'a> Run<'a> {
                 clock_ms: clock,
                 prompt: None,
                 aborted: step["aborted"].as_bool().unwrap_or(false),
-                in_think: None,
-                publisher: None,
+                in_think,
+                publisher,
             });
         }
         if !step["result"].is_null() || !step["error"].is_null() {
