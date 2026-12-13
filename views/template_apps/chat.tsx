@@ -84,14 +84,16 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   const messages = turns.map(m => {
     if (m.content === null || m.content === undefined || typeof m.content === "string") return m;
     if (isParts(m.content)) {
-      // A kind the format has no placeholder for is given as text ("[image]" where one was).
-      if (m.content.some(p => kindOf(p) && !tokens[kindOf(p)])) return {...m, content: contentText(m.content)};
-      return {...m, content: m.content.map(p => {
+      // A kind the format has no placeholder for is given as text ("[audio]" where one was); the
+      // parts it can place stay.
+      const content = m.content.map(p => {
         const kind = kindOf(p);
         if (!kind) return p;
+        if (!tokens[kind]) return {type: "text", text: "[" + kind + "]"};
         sources[kind].push(sourceOf(p, kind));
         return {type: kind};
-      })};
+      });
+      return {...m, content: content.every(p => p.type === "text") ? contentText(content) : content};
     }
     held.push(m.content);
     return {...m, content: OPEN + (held.length - 1) + CLOSE};
@@ -437,7 +439,7 @@ function withSystem(system, content) {
 }
 
 export function ChatApp({ children, system = "Use the available tools to interact with the app.", format, text = true, stop = [],
-                          syntax = null, in_think = false, alternate = false, system_role = true, tools = true, parts = false, id_name = null, media = null, media_metrics = null, special = {}, keep_replies = false, think_after = null, options = {} }) {
+                          syntax = null, in_think = false, alternate = false, system_role = true, tools = true, parts = false, id_name = null, media = null, media_metrics = null, special = {}, keep_replies = false, think_after = null, args_json = false, options = {} }) {
   // The turns keep their identity between renders (the system turn too), so the scans over them
   // (`publisherState`) redo only what is new.
   const input = prepareTemplateInput(children, system_role ? system : null, true, alternate);
@@ -448,6 +450,11 @@ export function ChatApp({ children, system = "Use the available tools to interac
     const merged = first < 0 ? null : memoScan([turns[first]], null, (s, m) => [null, {...m, content: withSystem(system, m.content)}], [system]).outs[0];
     if (first >= 0) turns = [...turns.slice(0, first), merged, ...turns.slice(first + 1)];
   }
+  // A format whose encoder reads a call's arguments as a JSON string (`args_json`: DeepSeek
+  // V3.2's and V4's) is given them so; a log holds them as an object.
+  if (args_json) turns = memoScan(turns, null, (s, m) => [null, !m.tool_calls ? m
+    : {...m, tool_calls: m.tool_calls.map(c => typeof c.function?.arguments === "string" || c.function?.arguments === undefined ? c
+      : {...c, function: {...c.function, arguments: formatJSON(c.function.arguments)}})}], null).outs;
   const all = {...special, ...options, content_parts: parts, media, media_metrics};
   // With `keep_replies` a prompt must extend the last one, which a format laid out as its
   // elements does not promise (Mistral's moves its tool list to the last user message): it is then

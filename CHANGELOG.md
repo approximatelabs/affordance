@@ -34,6 +34,10 @@
 
 ### Fixed
 
+- DeepSeek V3.2's and V4's encoders get a logged call's arguments as the JSON string they read
+  (V3.2 raised on the object a log holds; V4 wrote it as one argument named `arguments`).
+- A message with a picture and a sound, on a model that takes pictures only, lays out the picture
+  and writes the sound as `[audio]`; before, the whole message was text and the sound its data.
 - A registered model's reply starts inside its thinking exactly when its prompt leaves it open,
   read when the model is called from the format's generation prompt: the span a hand-written
   format wraps it in (`<span label="generation">`, with `think` where its markers cannot say), or

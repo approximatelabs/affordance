@@ -2088,3 +2088,45 @@ fn a_refused_reply_keeps_where_the_next_reply_starts() {
     assert_eq!(seen[0].0, seen[1].0, "the same prompt");
     assert_eq!((seen[0].1, seen[1].1), (false, false));
 }
+
+/// "A logged call reads to DeepSeek's encoders as its arguments." DeepSeek V3.2's and V4's encoders
+/// read a call's arguments as a JSON string; a log holds them as an object. A conversation with a
+/// call renders, and the call's argument is written by its name.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_logged_call_reads_to_deepseeks_encoders_as_its_arguments() {
+    for model in ["deepseek-ai__DeepSeek-V3.2", "deepseek-ai__DeepSeek-V4-Flash"] {
+        let log = json!([
+            {"kind": "input", "content": "Hi"},
+            {"kind": "model", "content": "", "calls": [{"type": "function", "id": "c1", "function": {"name": "set_notes", "arguments": {"text": "Hi"}}}]},
+            {"kind": "action", "name": "set_notes", "result": "ok"},
+        ]);
+        let (prompt, enc) = render_log(model, "log_chat.tsx", &json!({}), log);
+        let text = enc.tok.decode(&prompt.ids, false).unwrap();
+        assert!(
+            text.contains("parameter name=\"text\" string=\"true\">Hi<"),
+            "{model}: {text}"
+        );
+    }
+}
+
+/// "A sound a model cannot hear beside a picture it can see leaves the picture." On Qwen3-VL (a
+/// picture placeholder, none for sound), a message with a picture and a sound lays out the
+/// picture, and writes the sound as `[audio]`, not its data.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_sound_a_model_cannot_hear_leaves_the_picture_beside_it() {
+    let picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let log = json!([{"kind": "input", "content": [
+        {"type": "text", "text": "What is this?"},
+        {"type": "image_url", "image_url": {"url": picture}},
+        {"type": "input_audio", "input_audio": {"data": "UklGRiQAAABXQVZF", "format": "wav"}},
+    ]}]);
+    let (prompt, enc) = render_log("Qwen__Qwen3-VL-8B-Instruct", "log_chat.tsx", &json!({}), log);
+    let text = enc.tok.decode(&prompt.ids, false).unwrap();
+    assert!(
+        prompt.spans.iter().any(|s| s.meta.get("img").is_some()),
+        "the picture is laid out: {text}"
+    );
+    assert!(text.contains("[audio]") && !text.contains("UklGRi"), "{text}");
+}
