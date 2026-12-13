@@ -132,20 +132,20 @@ function makeRenderer(tools, enable_thinking, effort, options, sortKeys) {
   }
 
   function messages(msgs) {
-    let out = [];
+    const out = [];
     msgs.forEach((m, i) => {
       const role = m.role;
       // The content of a leading system message is rendered (and its media counted) again here.
       const body = content(m.content, role, "reasoning_content" in m);
-      if (role === "user" || (role === "system" && i > 0)) out = [...out, START, role + "\n", ...body, END, "\n"];
+      if (role === "user" || (role === "system" && i > 0)) out.push(START, role + "\n", ...body, END, "\n");
       else if (role === "assistant" && m.generated) {
         // A model turn logged with exact ids: the generation prompt, then what the model wrote.
-        out = [...out, START, "assistant\n", ...(thinkingOff ? [THINK, THINK_END] : [THINK]), tokens(m.ids), ...(m.ids.at(-1) === END.id ? [] : [END]), "\n"];
-      } else if (role === "assistant") out = [...out, ...assistant(m, body)];
+        out.push(START, "assistant\n", ...(thinkingOff ? [THINK, THINK_END] : [THINK]), tokens(m.ids), ...(m.ids.at(-1) === END.id ? [] : [END]), "\n");
+      } else if (role === "assistant") out.push(...assistant(m, body));
       else if (role === "tool") {
-        if (i === 0 || msgs[i - 1].role !== "tool") out = [...out, START, "tool"];
-        out = [...out, "\n", tok.ernie_tool_output, ...body, tok.ernie_tool_output_end];
-        if (i === msgs.length - 1 || msgs[i + 1].role !== "tool") out = [...out, END, "\n"];
+        if (i === 0 || msgs[i - 1].role !== "tool") out.push(START, "tool");
+        out.push("\n", tok.ernie_tool_output, ...body, tok.ernie_tool_output_end);
+        if (i === msgs.length - 1 || msgs[i + 1].role !== "tool") out.push(END, "\n");
       }
     });
     return out;
@@ -181,7 +181,8 @@ function makeRenderer(tools, enable_thinking, effort, options, sortKeys) {
     out = [...out, "\n", tok.ernie_global_setting_end];
     if (tools.length > 0) out = [...out, "\n", tok.ernie_tool_list, "\n[", tools.map(t => jsonText(t, sortKeys)).join(", "), "]\n", tok.ernie_tool_list_end];
     out = [...out, END, "\n", ...stripNewlines(messages(msgs))];
-    if (add_generation_prompt) out = [...out, "\n", START, "assistant\n", ...(thinkingOff ? [THINK, THINK_END] : [THINK])];
+    // The generation prompt, in a span the chat app reads (it changes no ids).
+    if (add_generation_prompt) out = [...out, "\n", START, "assistant\n", <span label="generation">{thinkingOff ? [THINK, THINK_END] : [THINK]}</span>];
     return out;
   }
 

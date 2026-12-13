@@ -230,6 +230,8 @@ enum InputKind {
         stats: J,
         prompt: String,
         aborted: bool,
+        in_think: Option<bool>,
+        publisher: Option<Box<J>>,
     },
     ModelError {
         task: u64,
@@ -2701,6 +2703,8 @@ fn feed(
             stats,
             prompt,
             aborted,
+            in_think,
+            publisher,
         } => {
             // A watcher sees the call's statistics too (time to first token, tokens per second).
             if let Some(f) = &shared.cfg.observer {
@@ -2721,6 +2725,8 @@ fn feed(
                 prompt: Some(prompt),
                 aborted,
                 server: Some(server),
+                in_think,
+                publisher: publisher.map(|p| *p),
             }
         }
         InputKind::ModelError {
@@ -3081,7 +3087,17 @@ fn dispatch(
                 .iter()
                 .position(|(_, held)| matches!(held, Held::Command(Command::Generate { task: t, .. }) if *t == task));
             if let Some(i) = found {
-                let Some((_, Held::Command(Command::Generate { ids, prompt_hash, .. }))) = slot.held.remove(i) else {
+                let Some((
+                    _,
+                    Held::Command(Command::Generate {
+                        ids,
+                        prompt_hash,
+                        in_think,
+                        publisher,
+                        ..
+                    }),
+                )) = slot.held.remove(i)
+                else {
                     unreachable!()
                 };
                 shared.inflight.fetch_sub(1, Ordering::SeqCst);
@@ -3092,6 +3108,8 @@ fn dispatch(
                     aborted: true,
                     stats: json!({"t": "generate", "task": task, "tokens": 0, "aborted": true}),
                     prompt: prompt_hash.unwrap_or_else(|| super::instance::prompt_hash(&ids)),
+                    in_think,
+                    publisher: publisher.map(Box::new),
                 };
                 return push_local(shared, local, (slot.spec.id.clone(), reply));
             }
@@ -3191,6 +3209,8 @@ fn dispatch_now(
             prompt_hash,
             images,
             media,
+            in_think,
+            publisher,
         } => {
             if shared.closing.load(Ordering::SeqCst) {
                 return;
@@ -3349,6 +3369,8 @@ fn dispatch_now(
                                 aborted,
                                 stats,
                                 prompt: prompt_hash.unwrap_or_else(|| super::instance::prompt_hash(&req.ids)),
+                                in_think,
+                                publisher: publisher.map(Box::new),
                             }
                         }
                         // A reply partly written to a pipe cannot be started again: whoever reads

@@ -113,6 +113,8 @@ fn run(tss: &str, name: &str, turns: usize) -> (Vec<Vec<u32>>, Encoder, Instance
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think: None,
+                    publisher: None,
                 },
             )
             .unwrap();

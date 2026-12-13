@@ -118,6 +118,8 @@ impl Rig {
             clock_ms: clock,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         })
     }
     fn kinds(&self) -> Vec<String> {
@@ -345,6 +347,8 @@ fn the_chat_replays_from_its_journal() {
             clock_ms: T0 + 30,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         },
     );
     let cfg = InstanceConfig {

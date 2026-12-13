@@ -231,7 +231,7 @@ export default function Qwen4({ messages, tools, add_generation_prompt = true, e
       else { sp(segs, tok.im_start + "tool\n"); renderContent(segs, m.content, media); sp(segs, "\n" + tok.im_end + "\n"); }
       return segs.map(s => <box>{s.s}</box>);
     })}
-    {add_generation_prompt && <><box>{tok.im_start + "assistant\n"}</box><box>{tok.think}</box>{effort === "off" && <box>{tok.think_end}</box>}</>}
+    {add_generation_prompt && <span label="generation"><box>{tok.im_start + "assistant\n"}</box><box>{tok.think}</box>{effort === "off" && <box>{tok.think_end}</box>}</span>}
   </>;
 }
 

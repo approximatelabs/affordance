@@ -135,6 +135,9 @@ export default function DeepSeekV4({ messages, tools, thinking, enable_thinking,
   const lu = last_user_index(msgs);
   const responseFormat = m => templateTruthy(m.response_format) && "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n" + formatJSON(m.response_format);
   let out = [p`${tok.begin_of_sentence}`];
+  // The assistant's opening after the last message is the generation prompt: a span the chat app
+  // reads (it changes no ids).
+  const opening = (i, x) => i === msgs.length - 1 ? <span label="generation">{x}</span> : x;
   for (const [i, m] of msgs.entries()) {
     const content = m.content ?? null;
     if (i === 0 && think && effort === "max") out.push(DEEPSEEK_V4_EFFORT_MAX);
@@ -167,9 +170,9 @@ export default function DeepSeekV4({ messages, tools, thinking, enable_thinking,
       const task = m.task;
       if (!isNone(task)) {
         if (!(task in TASK_TOKENS)) throw new Error("Invalid task");
-        out.push(task !== "action" ? TASK_TOKENS[task] : p`${tok.Assistant}${!think ? tok.think_end : tok.think}${TASK_TOKENS[task]}`);
+        out.push(task !== "action" ? TASK_TOKENS[task] : opening(i, p`${tok.Assistant}${!think ? tok.think_end : tok.think}${TASK_TOKENS[task]}`));
       } else if (["user", "developer"].includes(m.role)) {
-        out.push(p`${tok.Assistant}${(!drop && think) || (drop && think && i >= lu) ? tok.think : tok.think_end}`);
+        out.push(opening(i, p`${tok.Assistant}${(!drop && think) || (drop && think && i >= lu) ? tok.think : tok.think_end}`));
       }
     }
   }

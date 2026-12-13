@@ -448,11 +448,10 @@ impl Interp<'_> {
                 let spans = spans
                     .into_iter()
                     .filter(|s| {
-                        (s.label == "protocol" && s.kind == "label")
+                        (s.kind == "label" && matches!(&*s.label, "protocol" | "hosted"))
                             || (s.kind == "affordance" && s.meta.get("handler").is_some())
                             || s.meta.get("img").is_some()
                             || s.kind == "box"
-                            || (s.label == "hosted" && s.kind == "label")
                     })
                     .collect();
                 let options = args.get(1).map(Value::to_wire).unwrap_or(J::Null);

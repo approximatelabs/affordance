@@ -466,6 +466,23 @@ fn err<T>(m: impl Into<String>) -> RResult<T> {
 }
 
 impl<'p> Interp<'p> {
+    /// Whether the program has `"use safe_text"` (dynamic text never becomes a control token).
+    fn safe_text(&self) -> bool {
+        self.prog.pragmas.iter().any(|p| p == "safe_text")
+    }
+
+    /// What `src/publisher.rs` hashes a prompt with: the tokenizer, safe text, the layout window
+    /// and the program's media rules.
+    fn publisher_cx<'e>(&'e self, enc: &'e crate::emit::Encoder) -> crate::publisher::Cx<'e> {
+        crate::publisher::Cx::new(
+            enc,
+            self.safe_text(),
+            self.window.map(crate::emit::Window::tokens),
+            &self.prog.styles,
+            &self.ancestry,
+        )
+    }
+
     fn finish_document_jobs(&self) -> RResult<()> {
         if self.acting || crate::microtasks::current().is_some() {
             return Ok(());
@@ -2690,7 +2707,7 @@ impl<'p> Interp<'p> {
             }
             "asChatTools" => {
                 let enc = self.encoder.ok_or("asChatTools requires a bound encoder")?;
-                let safe = self.prog.pragmas.iter().any(|p| p == "safe_text");
+                let safe = self.safe_text();
                 let callable = match a.get(1) {
                     None | Some(Value::Undef) => true,
                     Some(Value::Map(options)) => {
@@ -2817,6 +2834,86 @@ impl<'p> Interp<'p> {
                     .collect::<RResult<Vec<u32>>>()?;
                 Value::Frag(Rc::new(vec![Item::Tokens(ids.into(), Rc::from(Vec::new()))]))
             }
+            // laidText(content): what a template app needs of a format's laid-out content, read
+            // in one pass (`turns::laid_text`): `text` as textContent reads it, `controls`, where
+            // the format's own tokens are in it ([offset, text] pairs), and its `generation` span:
+            // `generation`, the generation prompt's text, and `think`, where it declares the reply
+            // starts.
+            "laidText" => {
+                let enc = self.encoder.ok_or("laidText requires a bound encoder")?;
+                // A format that returns its pieces as a list (ERNIE 5.5's) is read as their fragment.
+                let content = match &a0 {
+                    Value::List(_) => {
+                        let mut cap = crate::emit::Capture::default();
+                        emit_child(&a0, &mut cap)?;
+                        Value::Frag(Rc::new(cap.items))
+                    }
+                    v => v.clone(),
+                };
+                let names = crate::publisher::controls_of(enc);
+                let window = self.window.map(crate::emit::Window::tokens);
+                let run = |cache: &mut crate::emit::RunCache| {
+                    crate::turns::laid_text(&content, enc, self.safe_text(), window, &mut None, cache, Some(&*names))
+                };
+                let laid = match self.projection_cache {
+                    Some((cache, enabled)) => {
+                        let mut cache = cache.borrow_mut();
+                        cache.enabled = enabled;
+                        run(&mut cache)?
+                    }
+                    None => run(&mut crate::emit::RunCache::new(false))?,
+                };
+                let mut m = Map::default();
+                m.insert(Rc::from("text"), laid.text);
+                m.insert(
+                    Rc::from("controls"),
+                    Value::list(
+                        laid.controls
+                            .into_iter()
+                            .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
+                            .collect(),
+                    ),
+                );
+                m.insert(Rc::from("think"), laid.think.map_or(Value::Undef, Value::Bool));
+                m.insert(
+                    Rc::from("generation"),
+                    laid.generation.map_or(Value::Undef, |g| Value::str(&g)),
+                );
+                Value::map(m)
+            }
+            // thinkingMarks(syntax): the text that opens a reply's thinking and those that end it,
+            // as the reply syntax reads them, or null (`reply::Syntax::thinking`).
+            "thinkingMarks" => {
+                let name = crate::jsvalue::to_string(&a0);
+                match crate::reply::Syntax::parse(&name).ok().and_then(|s| s.thinking()) {
+                    Some((open, ends)) => Value::list(
+                        std::iter::once(open)
+                            .chain(ends.iter().copied())
+                            .map(Value::str)
+                            .collect(),
+                    ),
+                    None => Value::None,
+                }
+            }
+            // publisherCheck(parts, controls, replies, splice): a publisher prompt's length and
+            // digest, the past replies it writes as generated, and with `splice` its parts with
+            // each kept reply's span as `{reply: i}` (`crate::publisher::check`).
+            "publisherCheck" => {
+                let enc = self.encoder.ok_or("publisherCheck requires a bound encoder")?;
+                let parts = iterate(&a0)?;
+                let replies = match a.get(2) {
+                    None | Some(Value::Undef) | Some(Value::None) => vec![],
+                    Some(v) => iterate(v)?,
+                };
+                let splice = a.get(3).is_some_and(crate::jsvalue::truthy);
+                crate::publisher::check(
+                    &parts,
+                    a.get(1).unwrap_or(&Value::None),
+                    &replies,
+                    splice,
+                    &self.publisher_cx(enc),
+                )?
+            }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {
                 let enc = self.encoder.ok_or("countTokens requires a bound encoder")?;
@@ -2837,9 +2934,16 @@ impl<'p> Interp<'p> {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::turns::flatten(&a0, enc, window, &mut None, &mut cache)?
+                        crate::turns::flatten(&a0, enc, self.safe_text(), window, &mut None, &mut cache)?
                     }
-                    None => crate::turns::flatten(&a0, enc, window, &mut None, &mut crate::emit::RunCache::new(false))?,
+                    None => crate::turns::flatten(
+                        &a0,
+                        enc,
+                        self.safe_text(),
+                        window,
+                        &mut None,
+                        &mut crate::emit::RunCache::new(false),
+                    )?,
                 }
             }
             "messagesJson" => {
@@ -2849,11 +2953,20 @@ impl<'p> Interp<'p> {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::turns::messages_json(&a0, enc, window, &self.prog.styles, &self.ancestry, &mut cache)?
+                        crate::turns::messages_json(
+                            &a0,
+                            enc,
+                            self.safe_text(),
+                            window,
+                            &self.prog.styles,
+                            &self.ancestry,
+                            &mut cache,
+                        )?
                     }
                     None => crate::turns::messages_json(
                         &a0,
                         enc,
+                        self.safe_text(),
                         window,
                         &self.prog.styles,
                         &self.ancestry,

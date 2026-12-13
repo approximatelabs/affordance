@@ -2555,7 +2555,8 @@
     "bos_token": "<s>",
     "eos_token": "<SPECIAL_12>",
     "unk_token": "<unk>"
-   }
+   },
+   "think_after": "<SPECIAL_11>Assistant\n"
   }
  },
  "ibm-granite__granite-4.2-8b": {
@@ -2896,7 +2897,8 @@
     "sys_end_token": "<mask:5>",
     "header_start_token": "<mask:6>",
     "header_end_token": "<mask:7>"
-   }
+   },
+   "think_after": "<|im_start|>assistant\n"
   }
  },
  "Nanbeige__Nanbeige4.2-3B": {
@@ -6323,7 +6325,8 @@
     "bos_token": "<s>",
     "eos_token": "</s>",
     "unk_token": "<unk>"
-   }
+   },
+   "think_after": "[/INST]"
   }
  },
  "skt__A.X-K2": {
@@ -6725,7 +6728,8 @@
     "cls_token": "<|cls|>",
     "mask_token": "<|mask|>",
     "eod_token": "<|endoftext|>"
-   }
+   },
+   "think_after": "<|im_start|>assistant\n"
   }
  },
  "ZJU-AI4H__Hulu-Med-7B": {
@@ -6840,7 +6844,8 @@
     "bos_token": "<s>",
     "eos_token": "<SPECIAL_12>",
     "unk_token": "<unk>"
-   }
+   },
+   "think_after": "<SPECIAL_11>Assistant\n"
   }
  },
  "Nanbeige__Nanbeige4-3B-Thinking-2511": {
@@ -7799,7 +7804,8 @@
     "bos_token": "<|beginoftext|>",
     "eos_token": "<|endoftext|>",
     "pad_token": "<|endoftext|>"
-   }
+   },
+   "think_after": "<|startofturn|><|assistant|>"
   }
  },
  "meituan-longcat__LongCat-Flash-Lite": {
@@ -14491,7 +14497,8 @@
     "bos_token": "<s>",
     "eos_token": "<SPECIAL_12>",
     "unk_token": "<unk>"
-   }
+   },
+   "think_after": "<SPECIAL_11>Assistant\n"
   }
  },
  "LiquidAI__LFM2-VL-3B": {

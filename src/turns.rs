@@ -75,7 +75,7 @@ fn image_spans(e: &Map, len: usize, i: usize, kind: &str) -> Result<Vec<Span>, S
     let images = images.to_wire();
     let bad = || {
         format!(
-            "{}: `images` must be a list of {{at, n, src}} within the ids",
+            "{}: `images` must be a list of {{at, n, src}} (with media, size, clip, placeholder) within the ids",
             at(i, kind)
         )
     };
@@ -98,7 +98,15 @@ fn image_spans(e: &Map, len: usize, i: usize, kind: &str) -> Result<Vec<Span>, S
                 start,
                 end: start + n,
                 straddle: false,
-                meta: serde_json::json!({"img": true, "tok_size": n, "src": src}),
+                meta: {
+                    let mut meta = serde_json::json!({"img": true, "tok_size": n, "src": src});
+                    for key in ["media", "size", "clip", "placeholder"] {
+                        if let Some(v) = img.get(key).filter(|v| !v.is_null()) {
+                            meta[key] = v.clone();
+                        }
+                    }
+                    meta
+                },
             })
         })
         .collect()
@@ -351,7 +359,7 @@ pub fn log_turns(
                 // What the reply said, as it was read: for a template app that writes a past
                 // reply the way the model's publisher writes one, from its text.
                 let mut reply = Map::default();
-                for key in ["content", "reasoning", "cut_off"] {
+                for key in ["content", "reasoning", "cut_off", "aborted", "prompt"] {
                     if let Some(v) = e.get(key) {
                         reply.insert(Rc::from(key), v.clone());
                     }
@@ -581,48 +589,52 @@ pub(crate) fn token_content(ids: &[u32], spans: &[Span], enc: &crate::emit::Enco
     let dec = |a: usize, b: usize| enc.decode(ids.get(a..b).ok_or("an <img> span lies outside its turn")?);
     let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
     if imgs.is_empty() {
-        Ok(Value::string(dec(0, ids.len())?))
-    } else {
-        // Hosted APIs take pixels as content parts; placeholder tokens carry none.
-        imgs.sort_by_key(|s| s.start);
-        let mut parts = Vec::new();
-        let mut at = 0;
-        for s in imgs {
-            let text = dec(at, s.start)?;
-            if !text.is_empty() {
-                parts.push(serde_json::json!({"type": "text", "text": text}));
-            }
-            let element = s.meta.get("media").and_then(|v| v.as_str()).unwrap_or("img");
-            let url = s
-                .meta
-                .get("src")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("<{element}> in a messages turn needs src="))?;
-            // The part a chat API takes for each kind: an image and a video by URL (a data URL
-            // here), a sound as its bytes and format where that is wav or mp3 (the form every
-            // OpenAI-compatible server takes) and by URL otherwise.
-            parts.push(match element {
-                "audio" => match url
-                    .strip_prefix("data:audio/")
-                    .and_then(|rest| rest.split_once(";base64,"))
-                    .filter(|(format, _)| matches!(*format, "wav" | "mp3"))
-                {
-                    Some((format, data)) => {
-                        serde_json::json!({"type": "input_audio", "input_audio": {"data": data, "format": format}})
-                    }
-                    None => serde_json::json!({"type": "audio_url", "audio_url": {"url": url}}),
-                },
-                "video" => serde_json::json!({"type": "video_url", "video_url": {"url": url}}),
-                _ => serde_json::json!({"type": "image_url", "image_url": {"url": url}}),
-            });
-            at = s.end;
-        }
-        let text = dec(at, ids.len())?;
+        return Ok(Value::string(dec(0, ids.len())?));
+    }
+    // Hosted APIs take pixels as content parts; placeholder tokens carry none.
+    imgs.sort_by_key(|s| s.start);
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for s in imgs {
+        let text = dec(at, s.start)?;
         if !text.is_empty() {
             parts.push(serde_json::json!({"type": "text", "text": text}));
         }
-        Ok(Value::from_json(&serde_json::Value::Array(parts)))
+        parts.push(media_part(s)?);
+        at = s.end;
     }
+    let text = dec(at, ids.len())?;
+    if !text.is_empty() {
+        parts.push(serde_json::json!({"type": "text", "text": text}));
+    }
+    Ok(Value::from_json(&serde_json::Value::Array(parts)))
+}
+
+/// The content part a chat API takes for a laid-out picture, sound or video (its span).
+fn media_part(s: &Span) -> Result<serde_json::Value, String> {
+    let element = s.meta.get("media").and_then(|v| v.as_str()).unwrap_or("img");
+    let url = s
+        .meta
+        .get("src")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("<{element}> in a messages turn needs src="))?;
+    // The part a chat API takes for each kind: an image and a video by URL (a data URL here), a
+    // sound as its bytes and format where that is wav or mp3 (the form every OpenAI-compatible
+    // server takes) and by URL otherwise.
+    Ok(match element {
+        "audio" => match url
+            .strip_prefix("data:audio/")
+            .and_then(|rest| rest.split_once(";base64,"))
+            .filter(|(format, _)| matches!(*format, "wav" | "mp3"))
+        {
+            Some((format, data)) => {
+                serde_json::json!({"type": "input_audio", "input_audio": {"data": data, "format": format}})
+            }
+            None => serde_json::json!({"type": "audio_url", "audio_url": {"url": url}}),
+        },
+        "video" => serde_json::json!({"type": "video_url", "video_url": {"url": url}}),
+        _ => serde_json::json!({"type": "image_url", "image_url": {"url": url}}),
+    })
 }
 
 /// A message's size in tokens, as `drop_history` measures it. Each render measures the whole
@@ -716,113 +728,293 @@ fn drop_history(
 pub(crate) fn flatten(
     v: &Value,
     enc: &crate::emit::Encoder,
+    safe: bool,
     window: Option<usize>,
     position: &mut Option<(usize, usize)>,
     cache: &mut crate::emit::RunCache,
 ) -> Result<Value, String> {
+    Ok(laid_text(v, enc, safe, window, position, cache, None)?.text)
+}
+
+/// What `textContent` reads in content, and, when asked, what else a template app needs of a
+/// format's content: where its control tokens are in that text (code points, a picture one
+/// place) and whether it declares where the reply starts (`<span label="generation" think>`).
+pub(crate) struct Laid {
+    pub text: Value,
+    pub controls: Vec<(usize, String)>,
+    pub think: Option<bool>,
+    /// The text of the format's generation prompt, where it wraps it in a `generation` span.
+    pub generation: Option<String>,
+}
+
+/// Content read as `textContent` reads it. With `controls` (a tokenizer's control tokens), their
+/// places in the text are found in the same pass.
+pub(crate) fn laid_text(
+    v: &Value,
+    enc: &crate::emit::Encoder,
+    safe: bool,
+    window: Option<usize>,
+    position: &mut Option<(usize, usize)>,
+    cache: &mut crate::emit::RunCache,
+    controls: Option<&crate::publisher::Controls>,
+) -> Result<Laid, String> {
     use crate::emit::{Live, Out};
-    Ok(match v {
-        Value::Frag(_) => {
-            let mut cap = Capture::default();
-            emit_child(v, &mut cap)?;
-            // Nothing in it is laid out differently from its text: the text as written, as a
-            // browser's Node.textContent reads it. Laying it out through the tokenizer and back
-            // would lose what the tokenizer cannot write (a private-use character a template app
-            // marks held content with), and the model's own template hands its tokenizer the
-            // raw string too.
-            // A box (a limit, a drop) is laid out on its own and the rest kept as written: a box
-            // is a hard tokenization boundary in layout, encoded on its own, so its ids are the
-            // same as in the whole. A conversation with one limited screen is not laid out whole.
-            // (Graded results count across a history's messages: with a position, a box is laid
-            // out with the whole.)
-            let graded = position.is_some();
-            let boxes = |sub: &[crate::emit::Item], cache: &mut crate::emit::RunCache| -> Result<Vec<u32>, String> {
-                if graded {
-                    return Err(String::new());
-                }
-                let mut live = Live::new(enc, cache);
-                live.window = window;
-                live.start_in_prompt();
-                live.replay(sub)?;
-                let (ids, spans) = live.finish()?;
-                if spans.iter().any(|s| s.meta.get("img").is_some()) {
-                    return Err(String::new());
-                }
-                Ok(ids)
+    let Value::Frag(_) = v else {
+        return Ok(Laid {
+            text: v.clone(),
+            controls: vec![],
+            think: None,
+            generation: None,
+        });
+    };
+    let mut cap = Capture::default();
+    emit_child(v, &mut cap)?;
+    // The format's `generation` span: what it declares, and the text it holds.
+    let (think, generation) = match controls.and(
+        cap.items
+            .iter()
+            .rposition(|i| matches!(i, crate::emit::Item::Open(s) if &*s.label == "generation")),
+    ) {
+        Some(at) => {
+            let crate::emit::Item::Open(spec) = &cap.items[at] else {
+                unreachable!()
             };
-            if let Some(text) = written_text(&cap.items, enc, &mut |sub| boxes(sub, cache))? {
-                // A history under positional result rules grades its results by their place in
-                // the prompt; its text, laid out here on its own, is not graded.
-                let graded = cap.items.iter().any(
-                    |i| matches!(i, crate::emit::Item::Open(s) if &*s.label == "history" && s.meta["graded"] == true),
-                );
-                if *VERIFY_TEXT.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some())
-                    && !graded
-                    && cap.items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance)))
-                {
-                    let mut live = Live::new(enc, cache);
-                    live.window = window;
-                    live.start_in_prompt();
-                    live.replay(&cap.items)?;
-                    let (ids, spans) = live.finish()?;
-                    let whole = token_content(&ids, &spans, enc)?;
-                    assert_eq!(
-                        whole.as_str().map(|s| s.to_string()),
-                        Some(text.clone()),
-                        "textContent with its boxes laid out alone differs from the whole laid out"
-                    );
+            let (mut depth, mut end) = (1, at + 1);
+            while end < cap.items.len() && depth > 0 {
+                match &cap.items[end] {
+                    crate::emit::Item::Open(_) => depth += 1,
+                    crate::emit::Item::Close => depth -= 1,
+                    _ => {}
                 }
-                return Ok(Value::string(text));
+                end += 1;
             }
-            // The agent's run cache when it has one: a history's text is the same every render,
-            // so its runs are encoded once, not on every render.
+            let mut text = TextOut::new(enc, safe, None);
+            for item in &cap.items[at + 1..end.saturating_sub(1).max(at + 1)] {
+                match item {
+                    crate::emit::Item::Text(t) => text.text(t)?,
+                    crate::emit::Item::Tok(id) => text.ids(&[*id]),
+                    crate::emit::Item::Tokens(ids, _) => text.ids(ids),
+                    _ => {}
+                }
+            }
+            (spec.meta["think"].as_bool(), Some(text.finish()?))
+        }
+        None => (None, None),
+    };
+    // Nothing in it is laid out differently from its text: the text as written, as a browser's
+    // Node.textContent reads it. Laying it out through the tokenizer and back would lose what the
+    // tokenizer cannot write (a private-use character a template app marks held content with),
+    // and the model's own template hands its tokenizer the raw string too.
+    // A box (a limit, a drop) is laid out on its own and the rest kept as written: a box is a hard
+    // tokenization boundary in layout, encoded on its own, so its ids are the same as in the
+    // whole. A conversation with one limited screen is not laid out whole. (Graded results count
+    // across a history's messages: with a position, a box is laid out with the whole.)
+    let graded = position.is_some();
+    let boxes = |sub: &[crate::emit::Item], cache: &mut crate::emit::RunCache| -> Result<Vec<u32>, String> {
+        if graded {
+            return Err(String::new());
+        }
+        let mut live = Live::new(enc, cache);
+        live.window = window;
+        live.safe = safe;
+        live.start_in_prompt();
+        live.replay(sub)?;
+        let (ids, spans) = live.finish()?;
+        if spans.iter().any(|s| s.meta.get("img").is_some()) {
+            return Err(String::new());
+        }
+        Ok(ids)
+    };
+    let mut out = TextOut::new(enc, safe, controls);
+    if written_text(&cap.items, &mut out, &mut |sub| boxes(sub, cache))? {
+        let text = out.finish()?;
+        if *VERIFY_TEXT.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some())
+            && cap.items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance)))
+        {
             let mut live = Live::new(enc, cache);
             live.window = window;
-            // Graded results count across the history's messages (see `messages_json`).
-            if let Some(p) = *position {
-                live.positions.push(p);
-            }
+            live.safe = safe;
             live.start_in_prompt();
             live.replay(&cap.items)?;
-            if position.is_some() {
-                *position = live.positions.pop();
-            }
             let (ids, spans) = live.finish()?;
-            token_content(&ids, &spans, enc)?
+            let whole = token_content(&ids, &spans, enc)?;
+            assert_eq!(
+                whole.as_str().map(|s| s.to_string()),
+                Some(text.clone()),
+                "textContent with its boxes laid out alone differs from the whole laid out"
+            );
         }
-        v => v.clone(),
+        return Ok(Laid {
+            text: Value::string(text),
+            controls: out.found,
+            think,
+            generation,
+        });
+    }
+    // The agent's run cache when it has one: a history's text is the same every render, so its
+    // runs are encoded once, not on every render.
+    let mut live = Live::new(enc, cache);
+    live.window = window;
+    live.safe = safe;
+    // Graded results count across the history's messages (see `messages_json`).
+    if let Some(p) = *position {
+        live.positions.push(p);
+    }
+    live.start_in_prompt();
+    live.replay(&cap.items)?;
+    if position.is_some() {
+        *position = live.positions.pop();
+    }
+    let (ids, spans) = live.finish()?;
+    let Some(controls) = controls else {
+        return Ok(Laid {
+            text: token_content(&ids, &spans, enc)?,
+            controls: vec![],
+            think,
+            generation,
+        });
+    };
+    // As `token_content` reads it, in one pass: the text between pictures, each picture one place,
+    // with its control tokens.
+    let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
+    imgs.sort_by_key(|s| s.start);
+    let mut out = TextOut::new(enc, safe, Some(controls));
+    let (mut parts, mut from) = (vec![], 0);
+    let text_part = |text: String| serde_json::json!({"type": "text", "text": text});
+    for s in &imgs {
+        out.ids(&ids[from.min(ids.len())..s.start.min(ids.len())]);
+        let text = out.finish()?;
+        if !text.is_empty() {
+            parts.push(text_part(text));
+        }
+        out.n += 1;
+        // With how it was laid out, which its content part does not say (its tokens, size, cut).
+        let mut part = media_part(s)?;
+        part["laid"] =
+            serde_json::json!({"tokens": s.end - s.start, "size": s.meta.get("size"), "clip": s.meta.get("clip")});
+        parts.push(part);
+        from = s.end;
+    }
+    out.ids(&ids[from.min(ids.len())..]);
+    let text = out.finish()?;
+    let text = if imgs.is_empty() {
+        Value::string(text)
+    } else {
+        if !text.is_empty() {
+            parts.push(text_part(text));
+        }
+        Value::from_json(&serde_json::Value::Array(parts))
+    };
+    Ok(Laid {
+        text,
+        controls: out.found,
+        think,
+        generation,
     })
 }
 
-/// The text a fragment is written as, or `None` when something in it is laid out differently
-/// from its text: a box (a limit, a size, a drop), something hidden, a picture, a turn plan.
+/// Text built as `textContent` reads it: text as written, and ids between pieces of text decoded
+/// together (a character can span two tokens). With `controls`, each control token's place in
+/// it (code points), its text decoded after the token before it as the whole run reads it.
+struct TextOut<'a> {
+    enc: &'a crate::emit::Encoder,
+    safe: bool,
+    controls: Option<&'a crate::publisher::Controls>,
+    out: String,
+    n: usize,
+    run: Vec<u32>,
+    found: Vec<(usize, String)>,
+}
+
+impl<'a> TextOut<'a> {
+    fn new(enc: &'a crate::emit::Encoder, safe: bool, controls: Option<&'a crate::publisher::Controls>) -> Self {
+        TextOut {
+            enc,
+            safe,
+            controls,
+            out: String::new(),
+            n: 0,
+            run: vec![],
+            found: vec![],
+        }
+    }
+    fn text(&mut self, t: &str) -> Result<(), String> {
+        self.flush()?;
+        if let Some(names) = self.controls {
+            // Without safe text, text that holds a control token's text is that token.
+            if !self.safe {
+                let at = self.n;
+                self.found
+                    .extend(names.in_text(t).into_iter().map(|(o, s)| (at + o, s)));
+            }
+            self.n += t.chars().count();
+        }
+        self.out.push_str(t);
+        Ok(())
+    }
+    fn ids(&mut self, ids: &[u32]) {
+        self.run.extend_from_slice(ids);
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        if self.run.is_empty() {
+            return Ok(());
+        }
+        let text = self.enc.decode(&self.run)?;
+        if let Some(names) = self.controls {
+            let (mut from, mut after, mut at) = (0, None, self.n);
+            for (k, id) in self.run.iter().enumerate() {
+                if let Some(name) = names.get(id) {
+                    at += crate::publisher::decode_after(self.enc, after, &self.run[from..k])
+                        .chars()
+                        .count();
+                    self.found.push((at, name.clone()));
+                    at += self.enc.decode(&[*id])?.chars().count();
+                    (from, after) = (k + 1, Some(*id));
+                }
+            }
+            self.n += text.chars().count();
+        }
+        self.out.push_str(&text);
+        self.run.clear();
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<String, String> {
+        self.flush()?;
+        Ok(std::mem::take(&mut self.out))
+    }
+}
+
+/// `AFFORDANCE_RENDER_VERIFY`: check that text read with its boxes laid out alone is the text of
+/// the whole laid out.
 static VERIFY_TEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// `boxes` lays out a box's items (its open to its close) and gives its ids; an error with no
-/// message: it holds something that is not text (a picture).
+/// Whether a span (not a box) leaves its content read as written: a label or an affordance, but
+/// not a picture, nor a history whose results are styled by their place (`result:nth-last`),
+/// which only the whole history laid out shows.
+pub(crate) fn written_as_text(spec: &crate::emit::SpanSpec) -> bool {
+    use crate::emit::SpanKind;
+    matches!(spec.kind, SpanKind::Label | SpanKind::Affordance)
+        && spec.meta.get("img").is_none()
+        && !(&*spec.label == "history" && spec.meta["graded"] == true)
+}
+
+/// Content written into `out` as text (`true`), or `false` when something in it is laid out
+/// differently from its text. `boxes` lays out a box's items (its open to its close) and gives its
+/// ids; an error with no message: it holds something that is not text (a picture).
 fn written_text(
     items: &[crate::emit::Item],
-    enc: &crate::emit::Encoder,
+    out: &mut TextOut,
     boxes: &mut dyn FnMut(&[crate::emit::Item]) -> Result<Vec<u32>, String>,
-) -> Result<Option<String>, String> {
+) -> Result<bool, String> {
     use crate::emit::{Item, SpanKind};
-    let mut out = String::new();
-    // Ids between pieces of text are decoded together: a character can span two tokens.
-    let mut ids: Vec<u32> = vec![];
     let mut at = 0;
     while at < items.len() {
         let item = &items[at];
         at += 1;
         match item {
             Item::Text(t) if t.is_empty() => {}
-            Item::Text(t) => {
-                if !ids.is_empty() {
-                    out.push_str(&enc.decode(&ids)?);
-                    ids.clear();
-                }
-                out.push_str(t)
-            }
-            Item::Tok(id) => ids.push(*id),
+            Item::Text(t) => out.text(t)?,
+            Item::Tok(id) => out.ids(&[*id]),
             Item::Open(spec) if matches!(spec.kind, SpanKind::Box { .. }) && spec.meta.get("img").is_none() => {
                 let start = at - 1;
                 let mut depth = 1;
@@ -835,33 +1027,30 @@ fn written_text(
                     at += 1;
                 }
                 if depth > 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 match boxes(&items[start..at]) {
-                    Ok(laid) => ids.extend(laid),
-                    Err(e) if e.is_empty() => return Ok(None),
+                    Ok(laid) => out.ids(&laid),
+                    Err(e) if e.is_empty() => return Ok(false),
                     Err(e) => return Err(e),
                 }
             }
             Item::Open(spec) => {
-                if !matches!(spec.kind, SpanKind::Label | SpanKind::Affordance) || spec.meta.get("img").is_some() {
-                    return Ok(None);
+                if !written_as_text(spec) {
+                    return Ok(false);
                 }
             }
             Item::Close | Item::Segment => {}
             Item::Tokens(laid, spans) => {
                 if spans.iter().any(|s| s.meta.get("img").is_some()) {
-                    return Ok(None);
+                    return Ok(false);
                 }
-                ids.extend(laid.iter());
+                out.ids(laid);
             }
-            Item::Turns(_) => return Ok(None),
+            Item::Turns(_) => return Ok(false),
         }
     }
-    if !ids.is_empty() {
-        out.push_str(&enc.decode(&ids)?);
-    }
-    Ok(Some(out))
+    Ok(true)
 }
 
 /// The model-callable actions on a plan's screen, as zero-width spans. They belong to the screen,
@@ -901,6 +1090,7 @@ pub(crate) fn handlers_in(v: &Value, out: &mut std::collections::HashSet<u64>) {
 pub fn messages_json(
     input: &Value,
     enc: &crate::emit::Encoder,
+    safe: bool,
     window: Option<usize>,
     rules: &[crate::style::Rule],
     ancestry: &crate::style::Ancestry,
@@ -949,7 +1139,7 @@ pub fn messages_json(
         let position = if j < history { &mut running } else { &mut none };
         let mut n = Map::default();
         for (k, v) in t.read().iter() {
-            n.insert(k.clone(), flatten(v, enc, window, position, cache)?);
+            n.insert(k.clone(), flatten(v, enc, safe, window, position, cache)?);
         }
         out.push(Value::map(n));
     }

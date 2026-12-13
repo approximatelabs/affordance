@@ -623,6 +623,8 @@ mod tests {
             clock_ms,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         }
     }
     #[test]
@@ -830,6 +832,8 @@ export default function Main(){const log=useLog();useConversation(log);
                 prompt: None,
                 clock_ms: 101 + i as i64,
                 aborted: false,
+                in_think: None,
+                publisher: None,
             };
             journal.push(input.clone());
             commands = a.handle(&view, &enc, input).unwrap();
@@ -1020,7 +1024,7 @@ export default function Main(){
                         1 => json!({"content":"","tool_calls":[{"name":"shell","arguments":{"cmd":format!("echo {i}")}}]}),
                         _ => json!({"content":format!("thought {i}"),"tool_calls":[]}) };
                     let ids = enc.tok.encode(reply.to_string().as_str(), false).unwrap().get_ids().to_vec();
-                    Some(Input::Reply { server: None, task: *task, ids, cut_off: false, prompt: None, clock_ms, aborted: false })
+                    Some(Input::Reply { server: None, task: *task, ids, cut_off: false, prompt: None, clock_ms, aborted: false, in_think: None, publisher: None })
                 }
                 Command::Call { task, name, .. } if name.starts_with("machine:") => Some(Input::Result { task: *task, outcome: Outcome::Ok(json!({"output": format!("out {i}"), "exit": 0})), clock_ms }),
                 _ => None,

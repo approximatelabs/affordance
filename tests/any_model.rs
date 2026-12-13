@@ -1036,3 +1036,1055 @@ fn a_message_holding_every_private_use_character_renders() {
     let (prompt, enc) = render_log("Qwen__Qwen3.6-27B", "log_chat.tsx", &json!({}), log);
     assert!(enc.tok.decode(&prompt.ids, false).unwrap().contains(&every));
 }
+
+/// The conversation of `steps` on `model`, `n` exchanges long, with each reply recording the
+/// publisher prompt it answered (`publisher` on the protocol span), as a run records it. Each
+/// reply's ids are what the format itself writes for it after the prompt (its text, then the turn's
+/// stop token), the ids a model gives when its publisher writes its replies as generated; where
+/// the format writes the reply elsewhere, the reply's text and stop token, encoded.
+fn recorded_log(model: &str, e: &J, n: usize, options: &J) -> Result<(J, Encoder), String> {
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+    let view = View::load_model(
+        &root().join("tests/fixtures/log_chat.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        options,
+    )?;
+    let _ = e;
+    let log = recorded_with(&enc, n, false, &|log| render_with(&view, &enc, log))?;
+    Ok((log, enc))
+}
+
+/// `n` exchanges logged as `recorded_log` logs them, on any app (`render` renders a log).
+/// With `split`, each reply's first token that spells more than one character is written one
+/// character a token (ids no tokenizer gives its text), so a prompt holds them only if the reply
+/// was kept as generated.
+fn recorded_with(
+    enc: &Encoder,
+    n: usize,
+    split: bool,
+    render: &dyn Fn(&J) -> Result<affordance::Rendered, String>,
+) -> Result<J, String> {
+    let mut log = vec![json!({"kind": "input", "content": "Build it."})];
+    for i in 0..n {
+        let rendered = render(&J::Array(log.clone()))?;
+        let protocol = rendered
+            .spans
+            .iter()
+            .find(|s| s.label == "protocol")
+            .ok_or("no protocol span")?;
+        let stops: Vec<u32> = protocol.meta["stop"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().map(|x| x as u32))
+            .collect();
+        let stop = *stops.first().ok_or("no stop token")?;
+        // The screen the model saw, logged as its ids before the reply (as a harness client logs it).
+        if let Some(screen) = rendered.current_turn_ids() {
+            log.push(json!({"kind": "screen", "ids": screen}));
+        }
+        let content = format!("Done {i}.");
+        // The publisher's writing of the reply: the prompt with the reply logged as text.
+        let mut said = log.clone();
+        said.push(json!({"kind": "model", "content": content, "calls": []}));
+        said.push(json!({"kind": "input", "content": "x"}));
+        let written = render(&J::Array(said))?;
+        let ids: Vec<u32> = match written.ids.strip_prefix(rendered.ids.as_slice()).and_then(|rest| {
+            rest.iter()
+                .position(|t| stops.contains(t))
+                .map(|at| rest[..=at].to_vec())
+        }) {
+            Some(ids) => ids,
+            // The format writes the reply elsewhere, or ends it with another token than the one that
+            // stops a reply (gpt-oss's `<|end|>`).
+            None => {
+                let mut ids = enc
+                    .tok
+                    .encode(content.as_str(), false)
+                    .map_err(|e| e.to_string())?
+                    .get_ids()
+                    .to_vec();
+                ids.push(stop);
+                ids
+            }
+        };
+        // (`plain`: the publisher's own ids for the reply, beside its split ones; the app ignores it.)
+        let plain = ids.clone();
+        let ids = if split { split_first_word(enc, ids) } else { ids };
+        let mut record = json!({"kind": "model", "ids": ids, "plain": plain, "content": content, "calls": []});
+        if !protocol.meta["publisher"].is_null() {
+            record["prompt"] = protocol.meta["publisher"].clone();
+        }
+        log.push(record);
+        log.push(json!({"kind": "input", "content": format!("Next {i}.")}));
+    }
+    Ok(J::Array(log))
+}
+
+fn render_with(view: &View, enc: &Encoder, log: &J) -> Result<affordance::Rendered, String> {
+    let Value::Map(state) = Value::from_json(&json!({"log": log})) else {
+        unreachable!()
+    };
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    view.render(enc, std::rc::Rc::new(state.into_data()), &mut RunCache::new(false), now)
+        .map_err(|e| {
+            affordance::error_message(&e)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+}
+
+/// "A past reply is kept as generated when its publisher writes it so, and written as its
+/// publisher writes it otherwise." On registered models (every twentieth, and all laid out as
+/// their elements), a conversation whose replies recorded the publisher prompt they answered, each
+/// reply's first word written one character a token, renders either as the last prompt and the
+/// reply's own ids, or as the publisher's prompt (the replies logged as text). Most extend.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
+    let index = load(root().join("views/index.json"));
+    let all = std::env::var_os("AFFORDANCE_ALL_MODELS").is_some();
+    let models: Vec<(&String, &J)> = index
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, e)| !k.starts_with('_') && e["agent"].is_object())
+        .enumerate()
+        .filter(|(i, (_, e))| all || i % 20 == 0 || e["converted"] != true)
+        .map(|(_, m)| m)
+        .collect();
+    let extended = std::sync::atomic::AtomicUsize::new(0);
+    let results = each::in_parallel(&models, |(model, _)| {
+        let check = || -> Result<(), String> {
+            let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+            let view = View::load_model(
+                &root().join("tests/fixtures/log_chat.tsx"),
+                "default",
+                &enc,
+                &model.replacen("__", "/", 1),
+                &json!({}),
+            )?;
+            let render = |log: &J| render_with(&view, &enc, log);
+            // (A model that advertises no stop token cannot say where a reply ends: nothing to keep.)
+            let log = match recorded_with(&enc, 3, true, &render) {
+                Err(e) if e == "no stop token" => return Ok(()),
+                r => r?,
+            };
+            let items = log.as_array().unwrap();
+            let last = render(&log)?;
+            // The last prompt, and the prompt before the last reply with that reply's ids.
+            let reply_at = items.len() - 2;
+            let before = render(&J::Array(items[..reply_at].to_vec()))?;
+            let reply: Vec<u32> = serde_json::from_value(items[reply_at]["ids"].clone()).unwrap();
+            // The publisher's prompt: the replies logged as text.
+            let mut said = log.clone();
+            for r in said.as_array_mut().unwrap() {
+                let r = r.as_object_mut().unwrap();
+                r.remove("prompt");
+                r.remove("ids");
+            }
+            let publisher = render(&said)?;
+            // A reply is eligible when the publisher writes the prompt it answered and then the
+            // reply's own ids: it must be kept (the last prompt extends that prompt and its split
+            // ids). Otherwise the last prompt is the publisher's.
+            let head = [before.ids, reply].concat();
+            let read = |ids: &[u32]| enc.tok.decode(ids, false).unwrap_or_default();
+            // (A tokenizer whose ids do not keep the text's spaces, DeepSeek LLM's, cannot say: the
+            // check compares text, and the publisher's writing is then the same ids or the
+            // tokenizer's own split.)
+            let keeps_text = read(&enc.encode_run("a b", false, true)) == "a b";
+            let plain: Vec<u32> = serde_json::from_value(items[reply_at]["plain"].clone()).unwrap();
+            let publisher_before = render(&J::Array(said.as_array().unwrap()[..reply_at].to_vec()))?;
+            // (Read as text: the publisher may merge the reply's first token with the prompt's last,
+            // a space or a colon, as BitNet's and UI-TARS' tokenizers do.)
+            let eligible = read(&publisher.ids).starts_with(&read(&[&publisher_before.ids[..], &plain[..]].concat()));
+            if keeps_text && eligible {
+                if !last.ids.starts_with(&head) {
+                    return Err("an eligible reply was not kept".into());
+                }
+                extended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if last.ids != publisher.ids && (keeps_text || !last.ids.starts_with(&head)) {
+                let at = last.ids.iter().zip(&publisher.ids).take_while(|(a, b)| a == b).count();
+                return Err(format!(
+                    "not eligible, yet not the publisher's prompt: {} ids against {}, parting at {at}",
+                    last.ids.len(),
+                    publisher.ids.len()
+                ));
+            }
+            Ok(())
+        };
+        (model.to_string(), check())
+    });
+    let extended = extended.into_inner();
+    assert!(
+        extended * 2 > results.len(),
+        "only {extended} of {} models kept their replies",
+        results.len()
+    );
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|(m, r)| r.as_ref().err().map(|e| format!("{m}: {e}")))
+        .collect();
+    eprintln!(
+        "{extended} of {} models kept their replies; the rest wrote them as their publisher does",
+        results.len()
+    );
+    assert!(failed.is_empty(), "{} differ:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// "A long conversation renders from scratch." With its replies' prompts recorded, a conversation
+/// of 300 exchanges renders under the step limit in one render, on models laid out as text and
+/// as their elements, with past replies kept and rewritten.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_long_conversation_with_recorded_prompts_renders_from_scratch() {
+    let index = load(root().join("views/index.json"));
+    let models = [
+        "Qwen__Qwen4-35B-A3B",
+        "moonshotai__Kimi-K3",
+        "baidu__ERNIE-5.5-Flash-Preview",
+        "mistralai__Mistral-Small-3.2-24B-Instruct-2506",
+        "mistralai__Magistral-Small-2509",
+        "Qwen__Qwen3.6-27B",
+        "deepseek-ai__DeepSeek-V4.1-Flash",
+    ];
+    let results = each::in_parallel(&models, |model| {
+        let check = || -> Result<usize, String> {
+            let e = &index[*model];
+            let (log, enc) = recorded_log(model, e, 300, &json!({}))?;
+            let view = View::load_model(
+                &root().join("tests/fixtures/log_chat.tsx"),
+                "default",
+                &enc,
+                &model.replacen("__", "/", 1),
+                &json!({}),
+            )?;
+            Ok(render_with(&view, &enc, &log)?.ids.len())
+        };
+        (model.to_string(), check())
+    });
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|(m, r)| r.as_ref().err().map(|e| format!("{m}: {e}")))
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// "A reply is read as thinking exactly when its prompt left the thinking open." Whether a reply
+/// starts inside its thinking is decided from the prompt it answers (`starts_in_think`): options
+/// that close the thinking or open it, a hand-written format's own tokens, a format's generation
+/// prompt. A message that only holds a marker's text does not open it.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_reply_starts_in_thinking_exactly_when_its_prompt_left_it_open() {
+    use affordance::reply::{ActionSet, Syntax, parse_reply_typed};
+    for (model, options, message, thinks) in [
+        ("Qwen__Qwen3.6-27B", json!({}), "Hi.", true),
+        ("Qwen__Qwen3.6-27B", json!({"enable_thinking": false}), "Hi.", false),
+        ("Qwen__Qwen3.5-9B", json!({}), "Hi.", true),
+        ("Qwen__Qwen3.5-9B", json!({"enable_thinking": false}), "Hi.", false),
+        ("Qwen__Qwen4-35B-A3B", json!({}), "Hi.", true),
+        ("Qwen__Qwen4-35B-A3B", json!({"enable_thinking": false}), "Hi.", false),
+        ("moonshotai__Kimi-K3", json!({}), "Hi.", true),
+        ("moonshotai__Kimi-K3", json!({"thinking": false}), "Hi.", false),
+        ("nvidia__NVIDIA-Nemotron-3-Nano-4B-BF16", json!({}), "Hi.", true),
+        (
+            "nvidia__NVIDIA-Nemotron-3-Nano-4B-BF16",
+            json!({"enable_thinking": false}),
+            "Hi.",
+            false,
+        ),
+        ("deepseek-ai__DeepSeek-V4-Flash", json!({}), "Hi.", false),
+        ("deepseek-ai__DeepSeek-V4-Flash", json!({"thinking": true}), "Hi.", true),
+        ("deepseek-ai__DeepSeek-V3", json!({}), "Explain <think>.", false),
+        // Formats that write their generation prompt whatever they are asked, or inside the
+        // last message's turn.
+        ("sarvamai__sarvam-m", json!({}), "Hi.", true),
+        ("baidu__ERNIE-4.5-21B-A3B-Thinking", json!({}), "Hi.", true),
+        (
+            "baidu__ERNIE-5.5-Flash-Preview",
+            json!({"enable_thinking": false}),
+            "Hi.",
+            false,
+        ),
+        ("nvidia__NVIDIA-Nemotron-Nano-9B-v2", json!({}), "Hi /no_think", false),
+        // Formats whose render without a generation prompt differs before it.
+        (
+            "Motif-Technologies__Motif-3",
+            json!({"enable_thinking": false}),
+            "What is 2+2?",
+            false,
+        ),
+        ("Motif-Technologies__Motif-3", json!({}), "What is 2+2?", true),
+        ("skt__A.X-K1", json!({"enable_thinking": true}), "Hello", true),
+    ] {
+        let (prompt, enc) = render_log(
+            model,
+            "log_chat.tsx",
+            &options,
+            json!([{"kind": "input", "content": message}]),
+        );
+        let starts = affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc);
+        assert_eq!(starts, thinks, "{model} {options}");
+        let protocol = prompt.spans.iter().find(|s| s.label == "protocol").unwrap();
+        let actions = ActionSet::from_spans(&prompt.spans)
+            .unwrap()
+            .with_protocol(&protocol.meta)
+            .unwrap();
+        let syntax = Syntax::parse(protocol.meta["syntax"].as_str().unwrap()).unwrap();
+        let reply = parse_reply_typed("Hello.", syntax, &actions, starts, false);
+        assert_eq!(
+            reply.prose.trim(),
+            if thinks { "" } else { "Hello." },
+            "{model} {options}"
+        );
+    }
+}
+
+/// "A conversation logged before replies recorded their prompts stays cheap." A log whose first
+/// reply recorded nothing and whose 300 later replies did renders from scratch under the step
+/// limit: the replies after the one that recorded nothing are checked in one render.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_mixed_log_renders_from_scratch() {
+    let index = load(root().join("views/index.json"));
+    for model in ["Qwen__Qwen3-4B-Instruct-2507", "Qwen__Qwen4-35B-A3B"] {
+        let (mut log, enc) = recorded_log(model, &index[model], 300, &json!({})).unwrap();
+        log.as_array_mut().unwrap()[1].as_object_mut().unwrap().remove("prompt");
+        let view = View::load_model(
+            &root().join("tests/fixtures/log_chat.tsx"),
+            "default",
+            &enc,
+            &model.replacen("__", "/", 1),
+            &json!({}),
+        )
+        .unwrap();
+        render_with(&view, &enc, &log).unwrap_or_else(|e| panic!("{model}: {e}"));
+    }
+}
+
+/// "A kept reply holds a control token only where its publisher writes one." On Qwen4 (its
+/// message text is safe text), a reply whose prose holds the `<think>` token, a reply holding a
+/// picture's placeholder token, and a reply whose end only reads like its stop token are written
+/// as the publisher writes them: the prompt is the one the same conversation gives with the
+/// replies logged as text.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_kept_reply_holds_a_control_token_only_where_its_publisher_writes_one() {
+    let model = "Qwen__Qwen4-35B-A3B";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let view = View::load_model(
+        &root().join("tests/fixtures/log_chat.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        &json!({}),
+    )
+    .unwrap();
+    let id = |s: &str| enc.token_id(s).unwrap();
+    let text = |s: &str| enc.tok.encode(s, false).unwrap().get_ids().to_vec();
+    let first = render_with(&view, &enc, &json!([{"kind": "input", "content": "Hi."}])).unwrap();
+    let publisher = first.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone();
+    // Qwen4 writes a past reply as `<think>` (in the prompt), its thinking, `</think>`, its text.
+    let think = |rest: Vec<u32>| [text("ok"), vec![id("</think>")], rest].concat();
+    for (what, ids, content, kept) in [
+        // Its own split of "hello" (not the tokenizer's): kept as generated.
+        (
+            "a reply written as generated",
+            think([text("hel"), text("lo"), vec![id("<|im_end|>")]].concat()),
+            "hello",
+            true,
+        ),
+        (
+            "<think> in prose",
+            think([text("say "), vec![id("<think>")], text(" here"), vec![id("<|im_end|>")]].concat()),
+            "say <think> here",
+            false,
+        ),
+        (
+            "a picture's placeholder",
+            think([text("see "), vec![id("<|image_pad|>")], vec![id("<|im_end|>")]].concat()),
+            "see <|image_pad|>",
+            false,
+        ),
+        (
+            "a stop token spelled as text",
+            think(enc.encode_run("fine<|im_end|>", false, true)),
+            "fine<|im_end|>",
+            false,
+        ),
+    ] {
+        let log = |with_ids: bool| {
+            let mut reply = json!({"kind": "model", "content": content, "reasoning": "ok", "calls": []});
+            if with_ids {
+                reply["ids"] = json!(ids);
+                reply["prompt"] = publisher.clone();
+            }
+            json!([{"kind": "input", "content": "Hi."}, reply, {"kind": "input", "content": "Next."}])
+        };
+        let with = render_with(&view, &enc, &log(true)).unwrap();
+        let written = render_with(&view, &enc, &log(false)).unwrap();
+        // Kept: the prompt holds the reply's own ids. Not kept: it is the publisher's prompt.
+        if kept {
+            assert!(with.ids.windows(ids.len()).any(|w| w == ids.as_slice()), "{what}");
+            assert_ne!(with.ids, written.ids, "{what}");
+        } else {
+            assert_eq!(with.ids, written.ids, "{what}");
+        }
+    }
+}
+
+/// The first prompt for one message, the publisher digest it records, and the log with a reply
+/// (`ids`, said as `content`) and a next message, recorded (`with_ids`) or not.
+fn one_reply(
+    fixture: &str,
+    model: &str,
+    options: &J,
+    first: J,
+    ids: &[u32],
+    content: &str,
+    reasoning: Option<&str>,
+) -> (impl Fn(bool) -> J + use<>, Encoder) {
+    let (prompt, enc) = render_log(
+        model,
+        fixture,
+        options,
+        json!([{"kind": "input", "content": first.clone()}]),
+    );
+    let publisher = prompt.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone();
+    let (ids, content, reasoning) = (ids.to_vec(), content.to_string(), reasoning.map(str::to_string));
+    (
+        move |with_ids: bool| {
+            let mut reply = json!({"kind": "model", "content": content, "calls": []});
+            if let Some(r) = &reasoning {
+                reply["reasoning"] = json!(r);
+            }
+            if with_ids {
+                reply["ids"] = json!(ids);
+                reply["prompt"] = publisher.clone();
+            }
+            json!([{"kind": "input", "content": first.clone()}, reply, {"kind": "input", "content": "Next."}])
+        },
+        enc,
+    )
+}
+
+/// "With `keep_replies` and thinking turned off, a later reply is read as an answer." Qwen3.6's
+/// prompt after a kept reply still says where the reply starts.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_kept_reply_leaves_the_thinking_decision_in_place() {
+    let model = "Qwen__Qwen3.6-27B";
+    let options = json!({"keep_replies": true, "enable_thinking": false});
+    let enc0 = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let mut ids = enc0.tok.encode("hello", false).unwrap().get_ids().to_vec();
+    ids.push(enc0.token_id("<|im_end|>").unwrap());
+    let (log, enc) = one_reply("log_chat.tsx", model, &options, json!("x"), &ids, "hello", None);
+    let (prompt, _) = render_log(model, "log_chat.tsx", &options, log(true));
+    assert!(!affordance::runtime::instance::starts_in_think(
+        &prompt.spans,
+        &prompt.ids,
+        &enc
+    ));
+}
+
+/// "In a program with safe text, a reply that spelled a control token in its prose is written as
+/// its publisher writes it." Qwen3-VL's format gives only its text, so which control tokens in
+/// it are the format's own is not known: a kept reply holds none but its stop token.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_safe_program_keeps_no_control_token_a_reply_spelled() {
+    let model = "Qwen__Qwen3-VL-8B-Instruct";
+    let enc0 = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let id = |s: &str| enc0.token_id(s).unwrap();
+    for (ids, content, kept) in [
+        (vec![id("<|im_start|>"), id("<|im_end|>")], "<|im_start|>", false),
+        (
+            [
+                enc0.tok.encode("hello", false).unwrap().get_ids().to_vec(),
+                vec![id("<|im_end|>")],
+            ]
+            .concat(),
+            "hello",
+            true,
+        ),
+    ] {
+        let (log, _) = one_reply("log_chat_safe.tsx", model, &json!({}), json!("x"), &ids, content, None);
+        let (kept_prompt, _) = render_log(model, "log_chat_safe.tsx", &json!({}), log(true));
+        let (written, _) = render_log(model, "log_chat_safe.tsx", &json!({}), log(false));
+        let has = |p: &affordance::Rendered| p.ids.windows(ids.len()).any(|w| w == ids.as_slice());
+        assert_eq!(has(&kept_prompt), kept, "{content}");
+        if !kept {
+            assert_eq!(kept_prompt.ids, written.ids, "{content}");
+        }
+    }
+}
+
+/// "A screen holding a control token and one spelling its text are different prompts", and "a
+/// picture with its file and one without are different prompts": the digest a reply recorded
+/// does not match the other, so the reply is not kept on a prompt it did not answer.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_prompt_digest_tells_apart_what_a_model_reads_differently() {
+    let digest = |model: &str, content: J| {
+        let (p, _) = render_log(
+            model,
+            "log_chat.tsx",
+            &json!({}),
+            json!([{"kind": "input", "content": content}]),
+        );
+        p.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone()
+    };
+    let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let with = digest(
+        "Qwen__Qwen3.6-27B",
+        json!([{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": url}}]),
+    );
+    let without = digest(
+        "Qwen__Qwen3.6-27B",
+        json!([{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": ""}}]),
+    );
+    assert_ne!(with, without);
+    // A picture and a video placeholder with no file.
+    let image = digest(
+        "Qwen__Qwen3.6-27B",
+        json!([{"type": "image_url", "image_url": {"url": ""}}]),
+    );
+    let video = digest(
+        "Qwen__Qwen3.6-27B",
+        json!([{"type": "video_url", "video_url": {"url": ""}}]),
+    );
+    assert_ne!(image, video);
+    // A screen holding a control token and the same screen spelling it.
+    let enc = Encoder::from_file(
+        root()
+            .join("ref/tokenizers/Qwen__Qwen3-4B-Instruct-2507.json")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let view = View::load(&root().join("views/demo/consumer/qwen3.tsx"), "Main", &enc).unwrap();
+    let screen = |ids: J| {
+        let log = json!([{"kind": "input", "content": "Hi."}, {"kind": "screen", "ids": ids}, {"kind": "model", "content": "Fine.", "calls": []}, {"kind": "input", "content": "Next."}]);
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let r = view
+            .render(
+                &enc,
+                affordance::value::state(&json!({"log": log, "handle": "agent-0001"})),
+                &mut RunCache::new(false),
+                now,
+            )
+            .unwrap();
+        r.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone()
+    };
+    let control = enc.token_id("<|im_start|>").unwrap();
+    let spelled = enc.encode_run("<|im_start|>", false, true);
+    assert_ne!(screen(json!([control])), screen(json!(spelled)));
+}
+
+/// "A reply after a picture is kept as generated." On the DeepSeek V4.1 app, a conversation that
+/// starts with a picture keeps a later reply written in its own split of the text (each letter a
+/// token): the picture counts as one place in the prompt both where the reply's prompt is
+/// measured and where the format's own tokens are found.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_reply_after_a_picture_is_kept_as_generated() {
+    let enc = Encoder::from_file(
+        root()
+            .join("ref/tokenizers/deepseek-ai__DeepSeek-V4.1-Flash.json")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let view = View::load(&root().join("tests/fixtures/turns_deepseek_v41.tsx"), "Main", &enc).unwrap();
+    let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let id = |s: &str| enc.token_id(s).unwrap();
+    let text = |s: &str| enc.tok.encode(s, false).unwrap().get_ids().to_vec();
+    for picture in [true, false] {
+        let first = if picture {
+            json!([{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": url}}])
+        } else {
+            json!("What is this?")
+        };
+        let p0 = render_with(&view, &enc, &json!([{"kind": "input", "content": first}])).unwrap();
+        let publisher = p0.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone();
+        let ids = [
+            text("a"),
+            vec![id("</think>")],
+            text("h"),
+            text("e"),
+            text("l"),
+            text("l"),
+            text("o"),
+            vec![id("<｜end▁of▁sentence｜>")],
+        ]
+        .concat();
+        let log = json!([
+            {"kind": "input", "content": first},
+            {"kind": "model", "content": "hello", "reasoning": "a", "calls": [], "ids": ids, "prompt": publisher},
+            {"kind": "input", "content": "Next."},
+        ]);
+        let p = render_with(&view, &enc, &log).unwrap();
+        assert!(
+            p.ids.windows(ids.len()).any(|w| w == ids.as_slice()),
+            "picture {picture}"
+        );
+    }
+}
+
+/// "A format that writes its thinking opener whatever it is asked, or before a reply the model
+/// continues, is read by what it writes after the last message." ERNIE 4.5 Thinking with a
+/// message of content parts starts in thinking; Nemotron Nano 9B v2 told `/no_think`, with a
+/// reply begun as "Here", does not.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_reply_after_the_last_message_starts_where_the_format_left_it() {
+    for (model, log, thinks) in [
+        (
+            "baidu__ERNIE-4.5-21B-A3B-Thinking",
+            json!([{"kind": "input", "content": [{"type": "text", "text": "x"}]}]),
+            true,
+        ),
+        (
+            "nvidia__NVIDIA-Nemotron-Nano-9B-v2",
+            json!([{"kind": "input", "content": "x /no_think"}, {"kind": "model", "content": "Here", "calls": []}]),
+            false,
+        ),
+        // A past reply that only mentions a marker does not open the thinking.
+        (
+            "sarvamai__sarvam-m",
+            json!([{"kind": "input", "content": "Hi"}, {"kind": "model", "content": "mention <think>", "calls": []}]),
+            false,
+        ),
+    ] {
+        let (prompt, enc) = render_log(model, "log_chat.tsx", &json!({}), log);
+        let text = enc.tok.decode(&prompt.ids, false).unwrap();
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(
+            affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            thinks,
+            "{model}: ...{tail:?}"
+        );
+    }
+}
+
+/// "A long conversation on a dedicated template app renders from scratch." Each of the eight
+/// dedicated apps (each reply checked, not kept by `keep_replies`), given 300 exchanges whose
+/// replies recorded their prompts, renders the whole conversation cold under the step limit, with
+/// every reply kept: the last prompt extends the one before and its reply.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_long_conversation_on_a_dedicated_app_renders_from_scratch() {
+    let apps = [
+        ("tests/fixtures/turns_glm53.tsx", "zai-org__GLM-5.3"),
+        ("tests/fixtures/turns_qwen36.tsx", "Qwen__Qwen3.6-27B"),
+        ("tests/fixtures/turns_qwen3.tsx", "Qwen__Qwen3-4B-Instruct-2507"),
+        ("tests/fixtures/turns_llama31.tsx", "meta-llama__Llama-3.1-8B-Instruct"),
+        ("tests/fixtures/turns_mimo25.tsx", "XiaomiMiMo__MiMo-V2.5"),
+        ("tests/fixtures/turns_qwen3_base.tsx", "Qwen__Qwen3-8B"),
+        (
+            "tests/fixtures/turns_nemotron3.tsx",
+            "nvidia__NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+        ),
+        (
+            "tests/fixtures/turns_deepseek_v41.tsx",
+            "deepseek-ai__DeepSeek-V4.1-Flash",
+        ),
+    ];
+    let results = each::in_parallel(&apps, |(file, model)| {
+        let check = || -> Result<usize, String> {
+            let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+            let view = View::load(&root().join(file), "Main", &enc)?;
+            let render = |log: &J| -> Result<affordance::Rendered, String> {
+                let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap();
+                view.render(
+                    &enc,
+                    affordance::value::state(&json!({"log": log, "handle": "agent-0001", "strategy": "unrolled"})),
+                    &mut RunCache::new(false),
+                    now,
+                )
+                .map_err(|e| affordance::error_message(&e).lines().next().unwrap_or("").to_string())
+            };
+            let log = recorded_with(&enc, 300, true, &render)?;
+            let last = render(&log)?;
+            // The prompt before the last reply, and that reply's ids.
+            let items = log.as_array().unwrap();
+            let reply_at = items.len() - 2;
+            // Before the reply (and the screen logged for it).
+            let cut = if items[reply_at - 1]["kind"] == "screen" {
+                reply_at - 1
+            } else {
+                reply_at
+            };
+            let before = render(&J::Array(items[..cut].to_vec()))?;
+            let reply: Vec<u32> = serde_json::from_value(items[reply_at]["ids"].clone()).unwrap();
+            let head = [before.ids.clone(), reply].concat();
+            // (Qwen3's template writes a past reply without the empty thinking its generation
+            // prompt opens with: that prompt follows the publisher, not the last one.)
+            if !file.ends_with("turns_qwen3_base.tsx") && !last.ids.starts_with(&head) {
+                return Err("the last prompt does not extend the one before and its reply".into());
+            }
+            Ok(last.ids.len())
+        };
+        (file.to_string(), check())
+    });
+    let failed: Vec<String> = results
+        .into_iter()
+        .filter_map(|(file, r)| r.err().map(|e| format!("{file}: {e}")))
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// "A format that writes its thinking opener whatever it is asked starts the reply in thinking
+/// after an app's screen too", and "a format given its system text in the first message takes a
+/// message of parts": ERNIE 4.5 Thinking and Sarvam-M under an agent with a live screen and no
+/// log start in thinking; Llama Guard 4 with a picture in its first message renders.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_reply_after_a_screen_starts_where_the_format_left_it() {
+    for model in ["baidu__ERNIE-4.5-21B-A3B-Thinking", "sarvamai__sarvam-m"] {
+        let (prompt, enc) = render_log(model, "any_model_agent.tsx", &json!({}), json!([]));
+        assert!(
+            affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            "{model}"
+        );
+    }
+    let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    render_log(
+        "meta-llama__Llama-Guard-4-12B",
+        "log_chat.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": [{"type": "text", "text": "Hi."}, {"type": "image_url", "image_url": {"url": url}}]}]),
+    );
+}
+
+/// `ids` with the first token that spells more than one character written one character a token.
+fn split_first_word(enc: &Encoder, ids: Vec<u32>) -> Vec<u32> {
+    for (at, id) in ids.iter().enumerate() {
+        let text = enc.decode(&[*id]).unwrap_or_default();
+        if text.chars().count() < 2 || enc.tok.get_added_tokens_decoder().contains_key(id) {
+            continue;
+        }
+        let pieces: Vec<u32> = text
+            .chars()
+            .flat_map(|c| enc.encode_run(&c.to_string(), false, true))
+            .collect();
+        // Only where the pieces read in place as the token does (after other text, and before
+        // what follows it).
+        let context: Vec<u32> = ["a", "x", "."]
+            .iter()
+            .find_map(|s| enc.token_id(s))
+            .into_iter()
+            .collect();
+        let reads = |mid: &[u32]| {
+            enc.tok
+                .decode(&[&context[..], mid, &ids[at + 1..]].concat(), false)
+                .unwrap_or_default()
+        };
+        if pieces.len() > 1 && reads(&pieces) == reads(&[*id]) {
+            return [&ids[..at], &pieces[..], &ids[at + 1..]].concat();
+        }
+    }
+    ids
+}
+
+/// "Two conversations the model reads the same are read the same, and rightly." A screen and an
+/// input giving the same ids, before a reply that mentions a marker (Sarvam-M) or continues one
+/// that closed its thinking (Nemotron Nano 9B v2), start the next reply outside thinking both
+/// times; a user who types `<think>` on a model that does not think does not open thinking.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn identical_prompts_start_their_replies_alike() {
+    // (Sarvam-M in a safe program, where `</s>` in a reply is text; Nemotron in an ordinary one:
+    // a converted format in a safe program spells its own control tokens until Part C.)
+    for (model, fixture, first, reply) in [
+        ("sarvamai__sarvam-m", "log_chat_safe.tsx", "Hi", "mention <think>"),
+        (
+            "nvidia__NVIDIA-Nemotron-Nano-9B-v2",
+            "log_chat.tsx",
+            "x",
+            "done</think>Here",
+        ),
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        let screen = enc.encode_run(first, false, true);
+        for head in [
+            json!({"kind": "input", "content": first}),
+            json!({"kind": "screen", "ids": screen}),
+        ] {
+            let log = json!([head, {"kind": "model", "content": reply, "calls": []}]);
+            let (prompt, enc) = render_log(model, fixture, &json!({"enable_thinking": false}), log);
+            assert!(
+                !affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+                "{model} {head}"
+            );
+        }
+    }
+    for model in [
+        "meta-llama__Llama-2-7b-chat-hf",
+        "deepseek-ai__DeepSeek-V3-0324",
+        "mistralai__Mistral-7B-Instruct-v0.3",
+    ] {
+        let (prompt, enc) = render_log(
+            model,
+            "log_chat.tsx",
+            &json!({}),
+            json!([{"kind": "input", "content": "Explain <think>."}]),
+        );
+        assert!(
+            !affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            "{model}"
+        );
+    }
+}
+
+/// "A format with no system role keeps the user's text when the system text joins it." MiniMax
+/// reads a message's first text part: two first messages of parts give two prompts.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn the_system_text_joins_the_first_message_without_hiding_it() {
+    let model = "MiniMaxAI__MiniMax-M1-40k";
+    let (a, _) = render_log(
+        model,
+        "log_chat.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": [{"type": "text", "text": "Hi."}]}]),
+    );
+    let (b, _) = render_log(
+        model,
+        "log_chat.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": [{"type": "text", "text": "Bye."}]}]),
+    );
+    assert_ne!(a.ids, b.ids);
+}
+
+/// "In a program with safe text, a reply starts in thinking where its format leaves it open." The
+/// formats that name the text opening the reply's turn (Sarvam-M, ERNIE 4.5 Thinking, Motif-3),
+/// DeepSeek V3.2, which marks its own generation prompt, and models whose tokenizer merges a word
+/// with the marker before it (an input and a screen with the same ids) read alike under safe text.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn under_safe_text_a_reply_starts_where_its_format_left_it() {
+    for (model, options, thinks) in [
+        ("sarvamai__sarvam-m", json!({}), true),
+        ("baidu__ERNIE-4.5-21B-A3B-Thinking", json!({}), true),
+        ("Motif-Technologies__Motif-3", json!({"enable_thinking": false}), false),
+        ("deepseek-ai__DeepSeek-V3.2", json!({"thinking": true}), true),
+    ] {
+        let (prompt, enc) = render_log(
+            model,
+            "log_chat_safe.tsx",
+            &options,
+            json!([{"kind": "input", "content": "Hi"}]),
+        );
+        assert_eq!(
+            affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            thinks,
+            "{model}"
+        );
+    }
+    for model in [
+        "deepseek-ai__DeepSeek-R1-Distill-Llama-8B",
+        "Skywork__Skywork-R1V-38B",
+        "stepfun-ai__Step-3.7-Flash",
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        let mut seen = vec![];
+        for first in [
+            json!({"kind": "input", "content": "Hi"}),
+            json!({"kind": "screen", "ids": enc.encode_run("Hi", false, true)}),
+        ] {
+            let (prompt, enc) = render_log(model, "log_chat_safe.tsx", &json!({}), json!([first]));
+            seen.push(affordance::runtime::instance::starts_in_think(
+                &prompt.spans,
+                &prompt.ids,
+                &enc,
+            ));
+        }
+        assert_eq!(seen, [true, true], "{model}");
+    }
+}
+
+/// "A screen that starts with a space and one that does not are different prompts." On Mistral 7B
+/// (SentencePiece), held ids reading "Hi" and " Hi" after text digest apart.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_screens_leading_space_is_part_of_its_digest() {
+    let model = "mistralai__Mistral-7B-Instruct-v0.1";
+    let digest = |ids: J| {
+        let (p, _) = render_log(
+            model,
+            "log_chat.tsx",
+            &json!({}),
+            json!([{"kind": "screen", "ids": ids}, {"kind": "model", "content": "ok", "calls": []}, {"kind": "input", "content": "Next."}]),
+        );
+        p.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone()
+    };
+    assert_ne!(digest(json!([23809])), digest(json!([15359])));
+}
+
+/// "A reply's control tokens are kept only as control tokens." On KORMo (whose `</think>` the
+/// tokenizer matches after normalizing), a reply with its own split of a word is kept, and the same
+/// reply with `</think>` spelled in ordinary tokens is written as its publisher writes it.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_normalized_control_token_is_kept_only_as_itself() {
+    let model = "KORMo-VL__KORMo-Web-11B";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let view = View::load_model(
+        &root().join("tests/fixtures/log_chat.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        &json!({}),
+    )
+    .unwrap();
+    let before = render_with(&view, &enc, &json!([{"kind": "input", "content": "Hi"}])).unwrap();
+    let protocol = &before.spans.iter().find(|s| s.label == "protocol").unwrap().meta;
+    let stops: Vec<u32> = serde_json::from_value(protocol["stop"].clone()).unwrap();
+    let said = |ids: Option<&[u32]>| {
+        let mut reply = json!({"kind": "model", "content": "ok", "reasoning": "a", "calls": [{"type": "function", "function": {"name": "shell", "arguments": {"command": "make"}}}]});
+        if let Some(ids) = ids {
+            reply["ids"] = json!(ids);
+            reply["prompt"] = protocol["publisher"].clone();
+        }
+        json!([{"kind": "input", "content": "Hi"}, reply, {"kind": "action", "name": "shell", "result": "Done"}])
+    };
+    // The publisher's writing of the reply, up to its stop token, with its first word split.
+    let written = render_with(&view, &enc, &said(None)).unwrap();
+    let rest = &written.ids[before.ids.len()..];
+    let end = rest.iter().position(|t| stops.contains(t)).unwrap();
+    let own = split_first_word(&enc, rest[..=end].to_vec());
+    let close = enc.token_id("</think>").unwrap();
+    assert!(own.contains(&close));
+    let spelled: Vec<u32> = own
+        .iter()
+        .flat_map(|id| {
+            if *id == close {
+                enc.encode_run("</think>", false, true)
+            } else {
+                vec![*id]
+            }
+        })
+        .collect();
+    let holds = |ids: &[u32]| {
+        let p = render_with(&view, &enc, &said(Some(ids))).unwrap();
+        p.ids.windows(ids.len()).any(|w| w == ids)
+    };
+    assert!(holds(&own), "the reply as generated is kept");
+    assert!(!holds(&spelled), "a spelled </think> is not kept");
+}
+
+/// "A picture an ancestor's props size differently is a different prompt." The same picture under
+/// `Policy[mode="short"] img { max-tokens: 64tok; }` and under the long mode gives prompts of
+/// different lengths, and digests apart: placed by the chat app (Qwen3-VL), and laid out in a
+/// format's own content (the DeepSeek V4.1 app).
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_picture_sized_by_an_ancestor_digests_with_its_size() {
+    let white = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let url = affordance::media::resized(&affordance::media::bytes(white).unwrap(), 640, 352).unwrap();
+    // On the chat app's text path (Qwen3-VL) and in a format's own content (the DeepSeek V4.1 app).
+    let mut sized = 0;
+    for (model, fixture) in [
+        ("Qwen__Qwen3-VL-8B-Instruct", "policy_media.tsx"),
+        ("deepseek-ai__DeepSeek-V4.1-Flash", "policy_media_deepseek.tsx"),
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        let path = root().join("tests/fixtures").join(fixture);
+        let view = if fixture == "policy_media.tsx" {
+            View::load_model(&path, "default", &enc, &model.replacen("__", "/", 1), &json!({})).unwrap()
+        } else {
+            View::load(&path, "Main", &enc).unwrap()
+        };
+        let render = |mode: &str| {
+            let log = json!([{"kind": "input", "content": [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": url}}]}]);
+            let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap();
+            let p = view
+                .render(
+                    &enc,
+                    affordance::value::state(&json!({"log": log, "mode": mode})),
+                    &mut RunCache::new(false),
+                    now,
+                )
+                .unwrap();
+            (
+                p.ids.len(),
+                p.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"]["digest"].clone(),
+            )
+        };
+        let (long, short) = (render("long"), render("short"));
+        if long.0 != short.0 {
+            sized += 1;
+            assert_ne!(long.1, short.1, "{model}");
+        }
+    }
+    assert_eq!(sized, 2, "each path sizes the picture by the ancestor's props");
+}
+
+/// "With `keep_replies`, a reply the publisher would not write leaves where the next reply starts
+/// as it was." On Qwen3.6 with thinking off, the same generated call logged with arguments the
+/// publisher writes and with arguments it refuses gives the same prompt, and the next reply
+/// starts outside thinking both times.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_refused_reply_keeps_where_the_next_reply_starts() {
+    let model = "Qwen__Qwen3.6-35B-A3B";
+    let options = json!({"keep_replies": true, "enable_thinking": false});
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let view = View::load_model(
+        &root().join("tests/fixtures/log_chat.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        &options,
+    )
+    .unwrap();
+    let log = |args: J, ids: Option<&[u32]>| {
+        let mut reply = json!({"kind": "model", "content": "", "calls": [{"type": "function", "function": {"name": "shell", "arguments": args}}]});
+        if let Some(ids) = ids {
+            reply["ids"] = json!(ids);
+        }
+        json!([{"kind": "input", "content": "Hi"}, reply, {"kind": "action", "name": "shell", "result": "Done"}])
+    };
+    // The reply's ids: the publisher's writing of the call, up to its stop token.
+    let before = render_with(&view, &enc, &json!([{"kind": "input", "content": "Hi"}])).unwrap();
+    let written = render_with(&view, &enc, &log(json!({}), None)).unwrap();
+    let stop = enc.token_id("<|im_end|>").unwrap();
+    let rest = &written.ids[before.ids.len()..];
+    let ids = &rest[..=rest.iter().position(|t| *t == stop).unwrap()];
+    let mut seen = vec![];
+    for args in [json!({}), json!("[]")] {
+        let p = render_with(&view, &enc, &log(args, Some(ids))).unwrap();
+        seen.push((
+            p.ids.clone(),
+            affordance::runtime::instance::starts_in_think(&p.spans, &p.ids, &enc),
+        ));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the same prompt");
+    assert_eq!((seen[0].1, seen[1].1), (false, false));
+}

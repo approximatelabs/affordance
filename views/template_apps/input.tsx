@@ -28,45 +28,59 @@ export function said(m) {
   return message;
 }
 
-// The turns a template app gives its format, so that a past reply is written the way the
-// model's publisher writes one. A publisher's template may write a past reply differently from
-// what the model generated (drop its thinking, change its last token): that is the publisher's
-// decision about what the model reads, and the default. Where the format writes every past
-// reply as exactly the text the model generated, the replies stay as generated turns (their own
-// tokens are kept, so the prompt extends the last one and a server reuses its work).
-// `keep_replies` keeps them always. `write(messages, generate)` is the format's text for a
-// conversation. A publisher may write a reply as generated while it is the last turn and rewrite
-// it once a newer user message follows (Qwen 3.6, DeepSeek V4.1 drop a past reply's thinking
-// then): each reply is checked when it arrives, and again, against the conversation up to that
-// message, when the next user message arrives. Earlier turns do not change, so a check is kept.
-// `deps`: what `write` depends on besides the messages (the tool table, the format's options, as
-// a list of values compared by identity): a change checks every reply again.
-export function publisherTurns(turns, keep_replies, write, deps = null) {
-  if (keep_replies || !turns.some(m => m.generated)) return turns;
-  // Each reply as written, kept between renders: the format's scans downstream recognize the
-  // conversation's unchanged prefix by identity, so a new object per reply per render would make
-  // them redo the whole history every render.
-  const written = memoScan(turns, null, (s, m) => [null, said(m)], null).outs;
-  // Reply `i` is written as generated in the conversation's first `end` turns: as the last turn,
-  // or (with a newer user message) in the prompt that message asks for, generation prompt and all.
-  const asGenerated = (i, end) => {
-    // A reply cut off by its length limit is unfinished: its publisher writes it as a complete
-    // turn (it closes the thinking the reply left open), not as the text it stopped in.
-    if (turns[i].reply?.cut_off) return false;
-    try {
-      return write(written.slice(0, end), end > i + 1).startsWith(write(written.slice(0, i), true) + textContent(turns[i].content));
-    } catch (e) {
-      return false;
-    }
-  };
-  // State: whether every reply so far is written as generated, and the replies since the last
-  // user message (checked again when the next one arrives).
-  const scan = memoScan(turns, null, (s, m, i) => {
-    const {ok, pending} = s ?? {ok: true, pending: []};
-    if (!ok) return [{ok, pending: []}, null];
-    if (m.generated) return [{ok: asGenerated(i, i + 1), pending: [...pending, i]}, null];
-    if (m.role === "user" && pending.length) return [{ok: pending.every(j => asGenerated(j, i + 1)), pending: []}, null];
-    return [{ok, pending}, null];
-  }, deps);
-  return scan.state?.ok === false ? written : turns;
+// The format's text as parts: `write` gives a string, the format's parts (`{parts, text}`),
+// content parts (text and laid-out media, from `textContent`; a picture reads as "[image]"), or
+// a format's laid-out content read by `laidText` (`{text, controls, think, generation}`).
+const partsOf = r => typeof r === "string" ? [r]
+  : Array.isArray(r) ? r.map(p => isPlainObject(p) && p.type === "text" && typeof p.text === "string" ? p.text : p)
+  : r.parts ?? partsOf(r.text);
+
+// The conversation as a template app gives it to its format (`given`: the turns, with each past
+// reply kept as generated or written as its publisher writes it), and the publisher's prompt for
+// it: `rendered`, what `write` gave for it, and `publisher`, its length and digest, which a model
+// call records with its reply (`turnRecords`). With `splice`, `kept`: the publisher prompt's parts
+// with each kept reply's span as `{reply: i}` (i counts the generated turns).
+//
+// A publisher's template may write a past reply differently from what the model generated (drop
+// its thinking, change its last token): that is the publisher's decision about what the model
+// reads, and the default. A reply it writes exactly as generated keeps its own tokens, so the
+// prompt extends the last one and a server reuses its work. One render of the conversation checks
+// every reply (`publisherCheck`, src/publisher.rs): the publisher's prompt now must start, at a
+// reply, with the prompt that reply answered (the digest it recorded), and continue with the
+// reply's text, its control tokens where the publisher writes them (the format's own tokens, when
+// it gives them) and its stop token. The replies after the last one that fails are kept: a fold
+// that rewrote earlier history, or a reply that recorded no prompt, costs only the replies before
+// it. `keep_replies` keeps every reply. `how`: `stops`, the stop tokens' ids; `refuse`, tokens a
+// kept reply may not hold (the model's media placeholders).
+export function publisherState(turns, keep_replies, write, how = null, splice = false) {
+  const generated = turns.some(m => m.generated);
+  const written = generated ? memoScan(turns, null, (s, m) => [null, said(m)], null).outs : turns;
+  let rendered;
+  try {
+    rendered = write(written, true);
+  } catch (e) {
+    // Kept as generated, a reply is not written by the publisher (which may refuse its text).
+    if (keep_replies && generated) return {rendered: null, publisher: null, kept: null, written, given: turns};
+    throw e;
+  }
+  const keeping = !keep_replies && generated;
+  // A reply cut off or aborted is unfinished: its publisher writes it as a complete turn.
+  const replies = !keeping ? [] : turns.filter(m => m.generated).map(({ids, reply: r}) => r?.prompt && !r.cut_off && !r.aborted
+    ? {len: r.prompt.len, digest: r.prompt.digest, ids, stops: how?.stops ?? [], refuse: how?.refuse ?? []} : {});
+  const check = publisherCheck(partsOf(rendered), isPlainObject(rendered) ? rendered.controls ?? null : null, replies, keeping && splice);
+  const publisher = {len: check.len, digest: check.digest};
+  if (!keeping) return {rendered, publisher, kept: null, written, given: turns};
+  const keep = replies.map(() => false);
+  for (const i of check.kept) keep[i] = true;
+  let n = 0;
+  const given = turns.map((m, i) => !m.generated ? m : keep[n++] ? m : written[i]);
+  return {rendered, publisher, kept: check.parts ?? null, written, given};
 }
+
+// A format laid out as content, as `publisherState` writes it: what `laidText` reads in it.
+export const laidOut = format => (messages, generate) => laidText(format(messages, generate));
+
+// Where a format laid out as content says its reply starts, for the protocol span: its
+// declaration (`think_declared`) and its generation prompt's text (`generation`), as `laidText`
+// reads them (`runtime::instance::starts_in_think`).
+export const thinkingOf = state => ({think_declared: state.rendered?.think, generation: state.rendered?.generation});

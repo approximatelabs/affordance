@@ -105,6 +105,8 @@ impl Rig {
             clock_ms: self.clock,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         })
     }
     fn check_restore(&self) {
@@ -194,6 +196,8 @@ return <GLM53App><TurnStrategy strategy='unrolled' log={log.records}>hello</Turn
         clock_ms: 1,
         prompt: None,
         aborted: false,
+        in_think: None,
+        publisher: None,
     });
     let trace = rig.agent.take_trace();
     assert_eq!(
@@ -250,6 +254,8 @@ fn changing_mcp_endpoint_or_selection_hides_old_tools_until_discovered() {
         clock_ms: rig.clock,
         prompt: None,
         aborted: false,
+        in_think: None,
+        publisher: None,
     });
     let Command::Call { args, .. } = call(&dispatched) else {
         unreachable!()
@@ -445,6 +451,8 @@ export default function Main(){const log=useLog();const [out,setOut]=useState(nu
         clock_ms: 1,
         prompt: None,
         aborted: false,
+        in_think: None,
+        publisher: None,
     });
     assert_eq!(rig.agent.state()["__ui"]["~log~turn"]["phase"], "dispatching");
     rig.event("close");
@@ -797,6 +805,8 @@ export default function Main(){
         clock_ms: rig.clock + 1,
         prompt: None,
         aborted: false,
+        in_think: None,
+        publisher: None,
     });
     let state = rig.agent.state();
     assert_eq!(state["__ui"]["@runs"], 1);
@@ -1029,6 +1039,8 @@ export default function Main(){
             clock_ms: clock,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         });
         let observed = &rig.agent.state()["__ui"]["@observed"];
         if by == 3 {
@@ -1178,6 +1190,8 @@ return <GLM53App><TurnStrategy strategy='unrolled' log={[]}>hello</TurnStrategy>
         clock_ms: 1,
         prompt: None,
         aborted: false,
+        in_think: None,
+        publisher: None,
     });
     assert_eq!(rig.agent.state()["__ui"]["@seen"], server);
     rig.check_restore();
@@ -1186,4 +1200,46 @@ return <GLM53App><TurnStrategy strategy='unrolled' log={[]}>hello</TurnStrategy>
         serde_json::from_value(json!({"input": "reply", "task": 0, "ids": [1], "cut_off": false, "clock_ms": 1}))
             .unwrap();
     assert!(matches!(old, Input::Reply { server: None, .. }));
+}
+
+/// "A replay reads a reply the way it was read." A reply's journal line says whether it was read
+/// as starting inside thinking (`in_think`); a replay reads it so, whatever the format says now.
+/// A line from before it says nothing, and is read with the format's registry flag, as it was then.
+#[test]
+fn a_reply_is_read_with_the_thinking_its_journal_line_records() {
+    let source = r#"
+import { GLM53App } from '@ROOT@/views/template_apps/glm53.tsx';
+import { TurnStrategy } from '@ROOT@/views/strategies/turn_strategy.tsx';
+export default function Main() {
+  const [got, setGot] = useState(null, 'got');
+  useEffect(() => { (async () => { const o = await model(); setGot({text: o.text, reasoning: o.reasoning}); })(); }, []);
+  return <GLM53App><TurnStrategy strategy='unrolled' log={[]}>hi</TurnStrategy></GLM53App>;
+}
+"#;
+    for (recorded, text) in [(Some(false), "plain answer"), (None, "")] {
+        let (mut rig, commands) = Rig::new(Some(source), json!({}));
+        let task = commands
+            .iter()
+            .find_map(|c| match c {
+                Command::Generate { task, .. } => Some(*task),
+                _ => None,
+            })
+            .expect("a model call");
+        let mut ids = rig.enc.tok.encode("plain answer", false).unwrap().get_ids().to_vec();
+        ids.push(rig.enc.token_id("<|user|>").unwrap());
+        rig.clock += 1;
+        rig.input(Input::Reply {
+            server: None,
+            task,
+            ids,
+            cut_off: false,
+            clock_ms: rig.clock,
+            prompt: None,
+            aborted: false,
+            in_think: recorded,
+            publisher: None,
+        });
+        let got = rig.agent.state()["__ui"]["@got"].clone();
+        assert_eq!(got["text"], json!(text), "{recorded:?}: {got}");
+    }
 }

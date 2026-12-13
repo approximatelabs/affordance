@@ -105,6 +105,8 @@ fn begin(v: &View, e: &Encoder) -> (Instance, Vec<Input>, Vec<Command>) {
             clock_ms: T0 + 100,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         },
     );
     assert!(cmds.iter().any(|c| matches!(c,Command::Timer{at_ms} if *at_ms==T0+150)));
@@ -417,6 +419,8 @@ fn pure_notes_send_wait_and_unavailable_or_undispatched_calls() {
             clock_ms: T0 + 100,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         },
     )
     .unwrap();
@@ -472,6 +476,8 @@ fn session_shell_keeps_structured_timeout_through_inline_and_spilled_answers() {
                     clock_ms: T0 + 100,
                     prompt: None,
                     aborted: false,
+                    in_think: None,
+                    publisher: None,
                 },
             )
             .unwrap();
@@ -682,6 +688,8 @@ fn concurrent_calls_keep_distinct_identities_without_counting_subcalls() {
             clock_ms: T0 + 100,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         },
     )
     .unwrap();
@@ -758,6 +766,8 @@ fn long_names_are_bounded_without_colliding_or_retaining_payloads() {
                 clock_ms: T0 + 100,
                 prompt: None,
                 aborted: false,
+                in_think: None,
+                publisher: None,
             },
         )
         .unwrap();

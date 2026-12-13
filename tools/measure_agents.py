@@ -7,7 +7,7 @@ from the model's own format by tools/protocol_survey.rs:
 Each model's entry gets an `agent` row: `stop` (the tokens that end a reply), `in_think`
 (the prompt ends inside open thinking), `syntax` (the reply parser that reads back the tool
 calls the format renders, or null), `alternate` (user and assistant turns must alternate),
-`system_role` (false: the format has no system turn), `tools` (false: the format refuses tools), `parts` (the format reads content as a list of parts), `media` (the token the format writes where an image, an audio clip or a video goes) and `special` (the tokenizer's named
+`system_role` (false: the format has no system turn), `think_after` (kept: set by hand), `tools` (false: the format refuses tools), `parts` (the format reads content as a list of parts), `media` (the token the format writes where an image, an audio clip or a video goes) and `special` (the tokenizer's named
 tokens, which the template reads by name). A hand-written view's syntax, stop and in_think
 stay in views/reply_protocols.json, by view; its row here has the rest.
 """
@@ -24,7 +24,7 @@ for model, entry in index.items():
     if model.startswith("_"): continue
     s = survey.get(model)
     if partial and s is None: continue
-    entry.pop("agent", None)
+    before = entry.pop("agent", None) or {}
     if not s or "error" in s:
         unreadable += 1
         continue
@@ -42,8 +42,11 @@ for model, entry in index.items():
     if s.get("special"): row["special"] = s["special"]
     # A model's picture metrics come from its processor (tools/measure_media.py), not from
     # the survey: they stay.
-    kept = (entry.get("agent") or {}).get("media_metrics")
+    kept = before.get("media_metrics")
     if kept and (row.get("media") or {}).get("image"): row["media_metrics"] = kept
+    # Where a format's reply turn opens, for one whose generation prompt differencing cannot find
+    # (it writes it whatever it is asked, or inside the last message): set by hand, it stays.
+    if before.get("think_after"): row["think_after"] = before["think_after"]
     entry["agent"] = row
     written += 1
 open("views/index.json", "w").write(json.dumps(index, indent=1) + "\n")

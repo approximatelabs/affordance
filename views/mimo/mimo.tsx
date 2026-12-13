@@ -78,7 +78,7 @@ export default function MiMoV2({ messages, tools, add_generation_prompt, enable_
       </>;
       return tok.im_start + m.role + "\n" + render(m.content) + tok.im_end;
     }}/>
-    {add_generation_prompt && p`${tok.im_start}assistant\n${!thinkOn && (tok.think + tok.think_end)}`}
+    {add_generation_prompt && <span label="generation">{p`${tok.im_start}assistant\n${!thinkOn && (tok.think + tok.think_end)}`}</span>}
   </>;
 }
 
@@ -129,7 +129,7 @@ export function MiMoV26({ messages, tools, add_generation_prompt, enable_thinkin
               Array.isArray(m.tools) && m.tools.length > 0 && (body ? "\n\n" : "") + v26Tools(m.tools),
               p`${tok.im_end}`];
     })}
-    {add_generation_prompt && p`${tok.im_start}assistant\n${enable_thinking === false && (tok.think + tok.think_end)}`}
+    {add_generation_prompt && <span label="generation">{p`${tok.im_start}assistant\n${enable_thinking === false && (tok.think + tok.think_end)}`}</span>}
   </>;
 }
 

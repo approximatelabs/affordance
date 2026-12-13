@@ -34,6 +34,36 @@
 
 ### Fixed
 
+- A registered model's reply starts inside its thinking exactly when its prompt leaves it open,
+  read when the model is called from the format's generation prompt: the span a hand-written
+  format wraps it in (`<span label="generation">`, with `think` where its markers cannot say), or
+  what a converted format adds when asked for one (nothing added: outside thinking). Before, with
+  thinking turned off, Qwen3.5, 3.6 and 4 read the answer as unfinished thinking. The decision is
+  journaled with the reply (`in_think`); a reply journaled before reads with the registry's flag,
+  as it did then. Converted formats whose generation prompt two renders do not isolate (Sarvam-M,
+  ERNIE 4.5 Thinking, Nemotron Nano 9B and 12B v2, A.X-K1, Motif-3) name the text that opens the
+  reply's turn in their registry row (`think_after`). The thinking markers are the reply syntax's.
+- A template app checks its past replies against one render of the conversation. Each reply
+  records the publisher prompt it answered (its length and digest, `publisher` on the protocol
+  span, `prompt` in the log), and one pass checks that the publisher writes each reply, and
+  everything before it, as it was generated (`publisherReplies`). Before, every reply was checked
+  against renders of the conversation's prefixes: a registered model's conversation of 100
+  exchanges ran out of steps rendered from scratch; 300 now render. A registered DeepSeek V4.1
+  session's turn at 24k tokens went from 68 ms to 8 ms, and the dedicated app's from 4.5 ms to
+  2.8 ms (9.1 ms to 5.1 ms at 100k). The replies after the last one that is not written as
+  generated are kept, so a fold costs only the replies before it. A reply logged without the
+  prompt it answered (before this, or by a client that writes its own log) is written as its
+  publisher writes it; `keep_replies` keeps every reply. A
+  kept reply's last token is its stop token, and it holds a control token only where its
+  publisher writes one (counted in the text as laid out: a clipped box, a picture as one place),
+  and no media placeholder. In a `"use safe_text"` program, a reply on a format that gives only
+  its text keeps no added token but its stop token. A prompt's digest holds what the model
+  reads: its text, its control tokens where they are, each picture's and sound's file and how it
+  is laid out (its resolved style, or its laid-out tokens), each box's resolved kind, and the
+  window. Content whose results are styled by their place (`result:nth-last`) is read laid out
+  whole, as the model reads it.
+  The prompt a reply answered is journaled with it (`publisher`).
+
 - 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,
   Kimi K3 and K3.1, ERNIE 5.5, Mistral Small 3.2, Magistral) wrote their control tokens as text:
   their formats are now laid out as their elements, and each first prompt is the format's own.

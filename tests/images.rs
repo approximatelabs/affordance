@@ -103,6 +103,8 @@ fn run(pinned: bool) -> (Vec<(Vec<u32>, Vec<String>)>, Instance) {
                     clock_ms: clock,
                     prompt: None,
                     aborted: false,
+                    in_think: None,
+                    publisher: None,
                 }
             }
             Command::Call { task, .. } => Input::Result {

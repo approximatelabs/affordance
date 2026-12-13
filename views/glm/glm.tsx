@@ -152,7 +152,7 @@ export function GLM4_0414({ messages, tools, add_generation_prompt, z1 = false }
         : m.role === "assistant" ? p`${tok.assistant}${formatPythonValue(meta)}\n${formatPythonValue(content)}`
         : m.role === "observation" && p`${tok.observation}\n${formatPythonValue(content)}`;
     }),
-    add_generation_prompt && p`${tok.assistant}${z1 && ("\n" + textOrToken("<think>"))}`];
+    add_generation_prompt && <span label="generation">{p`${tok.assistant}${z1 && ("\n" + textOrToken("<think>"))}`}</span>];
 }
 
 export const GLMZ1_0414 = state => GLM4_0414({...state, z1: true});
@@ -290,7 +290,7 @@ export function GLM45(state) {
   let start = 0;
   while (start < messages.length && messages[start].role === "system") start++;
   return [<Turns messages={messages} header={out} items={r.outs} start={start} joins={i => messages[i].role === "tool"} tail={last}/>,
-          add_generation_prompt && generation_prompt(v, enable_thinking)];
+          add_generation_prompt && <span label="generation">{generation_prompt(v, enable_thinking)}</span>];
 }
 
 function generation_prompt(v, enable_thinking) {

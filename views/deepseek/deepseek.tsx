@@ -108,7 +108,10 @@ export function DeepSeekR1({ messages, bos_token, add_generation_prompt }) {
       else out.push(tok.tool_output_begin + textOperand(m.content) + tok.tool_output_end);
     }
   }
-  out.push(isTool && p`${tok.tool_outputs_end}`, add_generation_prompt && !isTool && p`${tok.Assistant}${tok.think}\n`);
+  // After a tool's output the reply goes on outside its thinking (a zero-width span the app
+  // reads; it changes no ids).
+  out.push(isTool && p`${tok.tool_outputs_end}`, isTool && add_generation_prompt && <span label="generation" think={false}/>,
+    add_generation_prompt && !isTool && <span label="generation">{p`${tok.Assistant}${tok.think}\n`}</span>);
   return out;
 }
 

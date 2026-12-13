@@ -106,7 +106,7 @@ export default function Qwen35({ messages, tools, add_generation_prompt, enable_
   const items = r.outs.map((o, i) => o.either ? (i > lqi ? o.shown : o.hidden) : o);
   return <>
     <Turns messages={messages} header={head} items={items} tail={r.state?.prev === "tool" && p`${tok.im_end}\n`}/>
-    {add_generation_prompt && generationPrompt(enable_thinking)}
+    {add_generation_prompt && <span label="generation">{generationPrompt(enable_thinking)}</span>}
   </>;
 }
 

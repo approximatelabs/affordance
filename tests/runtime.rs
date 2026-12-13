@@ -132,6 +132,8 @@ impl<'a> Host<'a> {
                                 clock_ms: self.clock,
                                 prompt: None,
                                 aborted: false,
+                                in_think: None,
+                                publisher: None,
                             },
                         );
                     }
@@ -746,6 +748,8 @@ fn cut_off_replies_are_classified_not_misread() {
                 clock_ms: T0,
                 prompt: None,
                 aborted: false,
+                in_think: None,
+                publisher: None,
             },
         )
         .unwrap();
@@ -779,6 +783,8 @@ fn cut_off_replies_are_classified_not_misread() {
                 clock_ms: T0 + 1,
                 prompt: None,
                 aborted: false,
+                in_think: None,
+                publisher: None,
             },
         )
         .unwrap();
@@ -1213,6 +1219,8 @@ fn a_render_rate_limited_is_retried_not_failed() {
             clock_ms: T0,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         },
     );
     let [Command::Generate { task, ids, .. }] = out.as_slice() else {
@@ -1267,6 +1275,8 @@ fn a_render_rate_limited_is_retried_not_failed() {
                 clock_ms: clock,
                 prompt: None,
                 aborted: false,
+                in_think: None,
+                publisher: None,
             },
         )
         .unwrap();
@@ -1309,6 +1319,8 @@ fn a_render_has_its_own_options_and_respects_max_prompt() {
                 clock_ms: T0,
                 prompt: None,
                 aborted: false,
+                in_think: None,
+                publisher: None,
             },
         )
         .unwrap();
@@ -1351,6 +1363,8 @@ fn a_render_has_its_own_options_and_respects_max_prompt() {
                 clock_ms: T0,
                 prompt: None,
                 aborted: false,
+                in_think: None,
+                publisher: None,
             },
         )
         .unwrap();
@@ -2691,6 +2705,8 @@ fn a_message_during_the_turn_wakes_the_wait_that_turn_chose() {
             clock_ms: T0 + 200,
             prompt: None,
             aborted: false,
+            in_think: None,
+            publisher: None,
         },
     );
     let t = affordance::scenario::log_records(&agent.state());

@@ -181,15 +181,19 @@ const TASK_TOKENS = {action: tok.action, query: tok.query, authority: tok.author
 
 // What follows message `m` (at idx) when `next` is the message after it (null after the last):
 // its task's tokens, or the generation prompt after a user message or a later system message.
+// The assistant's opening after the last message is the generation prompt: a span the chat app
+// reads (it changes no ids).
+const opening = (next, x) => next === null ? <span label="generation">{x}</span> : x;
+
 function after(m, idx, next, c, add_generation_prompt) {
   if (next !== null && !["assistant", "latest_reminder"].includes(next.role)) return [];
   const task = getOr(m, "task", null);
   if (task !== null) {
     if (!(task in TASK_TOKENS)) throw new Error("Invalid task: '" + pyText(task) + "'");
-    return [task === "action" && p`${tok.Assistant}${c.think ? tok.think : tok.think_end}`, TASK_TOKENS[task]];
+    return [opening(next, [task === "action" && p`${tok.Assistant}${c.think ? tok.think : tok.think_end}`, TASK_TOKENS[task]])];
   }
   if ((m.role === "user" || (m.role === "system" && idx > 0)) && (next !== null || templateTruthy(add_generation_prompt))) {
-    return [p`${tok.Assistant}${c.think && (!c.effectiveDrop || idx >= c.lastUser) ? tok.think : tok.think_end}`];
+    return [opening(next, p`${tok.Assistant}${c.think && (!c.effectiveDrop || idx >= c.lastUser) ? tok.think : tok.think_end}`)];
   }
   return [];
 }

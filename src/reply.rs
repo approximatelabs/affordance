@@ -98,6 +98,22 @@ impl Syntax {
         )
     }
 
+    /// The text that opens a reply's thinking and the texts that end it, as this syntax's reader
+    /// reads them (Kimi K3's response channel also ends it); none for a syntax with no thinking
+    /// block, or a pattern format (its measured markers are not reliable).
+    pub fn thinking(self) -> Option<(&'static str, &'static [&'static str])> {
+        match self {
+            Syntax::Harmony | Syntax::Atem | Syntax::Lumine | Syntax::Choice | Syntax::Chat | Syntax::Pattern => None,
+            Syntax::MistralArgs => Some(("[THINK]", &["[/THINK]"])),
+            Syntax::Ernie => Some(("<ernie:think>", &["</ernie:think>"])),
+            Syntax::Xtml => Some((
+                "<|open|>think<|sep|>",
+                &["<|close|>think<|sep|>", "<|open|>response<|sep|>"],
+            )),
+            _ => Some(("<think>", &["</think>"])),
+        }
+    }
+
     /// By the name a template adapter declares (`<span label="protocol" syntax="glm" .../>`).
     pub fn parse(name: &str) -> Result<Syntax, String> {
         match name {

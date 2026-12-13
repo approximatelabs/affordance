@@ -43,6 +43,9 @@ const dsmlCalls = (m, block) => {
 
 export default function DeepSeekV32({ messages, tools, thinking, enable_thinking }) {
   const think = templateTruthy(thinking) || templateTruthy(enable_thinking);
+  // The template writes the reply's opening after every user turn and tool result; after the last
+  // message it is the generation prompt (a span the chat app reads; it changes no ids).
+  const generation = (i, x) => i === msgs.length - 1 ? <span label="generation">{x}</span> : x;
   let msgs = adapt_messages(messages, tools);
   const lu = last_user_index(msgs);
   if (think) {
@@ -62,9 +65,9 @@ export default function DeepSeekV32({ messages, tools, thinking, enable_thinking
     } else if (m.role === "developer") {
       if (!templateTruthy(content)) throw new Error("Invalid message for role `" + m.role + "`: " + formatPythonValue(m));
       const dev = (templateTruthy(m.tools) ? "\n\n" + render_tools_v32(m.tools) : "") + (templateTruthy(m.response_format) ? response_format(m) : "");
-      out.push(tok.User + dev + "\n\n# The user's message is: " + formatPythonValue(content) + tok.Assistant, i === lu && think ? tok.think : tok.think_end);
+      out.push(tok.User + dev + "\n\n# The user's message is: " + formatPythonValue(content) + tok.Assistant, generation(i, i === lu && think ? tok.think : tok.think_end));
     } else if (m.role === "user") {
-      out.push(tok.User + formatPythonValue(content) + tok.Assistant, i === lu && think ? tok.think : tok.think_end);
+      out.push(tok.User + formatPythonValue(content) + tok.Assistant, generation(i, i === lu && think ? tok.think : tok.think_end));
     } else if (m.role === "tool") {
       let pi = i - 1;
       while (pi >= 0 && msgs.at(pi).role === "tool") pi -= 1;
@@ -73,7 +76,7 @@ export default function DeepSeekV32({ messages, tools, thinking, enable_thinking
       const order = i - pi;
       if (!(templateTruthy(a.tool_calls) && a.tool_calls.length >= order)) throw new Error("No tool calls but found tool output");
       out.push(order === 1 && "\n\n<function_results>", "\n<result>" + formatPythonValue(content) + "</result>",
-               order === a.tool_calls.length && "\n</function_results>" + (i >= lu && think ? ("\n\n" + tok.think) : ("\n\n" + tok.think_end)));
+               order === a.tool_calls.length && generation(i, "\n</function_results>" + (i >= lu && think ? ("\n\n" + tok.think) : ("\n\n" + tok.think_end))));
     } else if (m.role === "assistant" && m.generated) {
       // A model turn logged with exact ids: the turn before it already wrote the generation prompt
       // (Assistant and the think tag), so the ids follow verbatim, then the end unless they have it.

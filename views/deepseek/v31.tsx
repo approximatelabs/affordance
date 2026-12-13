@@ -39,7 +39,10 @@ export default function DeepSeekV31({ messages, bos_token, add_generation_prompt
       [afterUser, afterTool] = [false, true];
     }
   }
-  if (add_generation_prompt && afterUser && !afterTool) out.push(p`${tok.Assistant}${thinking ? tok.think : tok.think_end}`);
+  // The generation prompt, in a span the chat app reads (it changes no ids): after a tool's output
+  // the template adds nothing, and the reply goes on outside its thinking.
+  if (add_generation_prompt && afterUser && !afterTool) out.push(<span label="generation">{p`${tok.Assistant}${thinking ? tok.think : tok.think_end}`}</span>);
+  if (add_generation_prompt && afterTool) out.push(<span label="generation"/>);
   return out;
 }
 
