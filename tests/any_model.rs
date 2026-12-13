@@ -1139,10 +1139,11 @@ fn render_with(view: &View, enc: &Encoder, log: &J) -> Result<affordance::Render
         })
 }
 
-/// "A past reply is checked against one render of the conversation, and the prompt is the same."
-/// On registered models (every twentieth, and all laid out as their elements), a conversation whose
-/// replies recorded the publisher prompt they answered renders, token for token, as the same
-/// conversation does without the records (checked by renders of its prefixes).
+/// "A past reply is kept as generated when its publisher writes it so, and written as its
+/// publisher writes it otherwise." On registered models (every twentieth, and all laid out as
+/// their elements), a conversation whose replies recorded the publisher prompt they answered, each
+/// reply's first word written one character a token, renders either as the last prompt and the
+/// reply's own ids, or as the publisher's prompt (the replies logged as text). Most extend.
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
@@ -1157,9 +1158,10 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
         .filter(|(i, (_, e))| all || i % 20 == 0 || e["converted"] != true)
         .map(|(_, m)| m)
         .collect();
-    let results = each::in_parallel(&models, |(model, e)| {
+    let extended = std::sync::atomic::AtomicUsize::new(0);
+    let results = each::in_parallel(&models, |(model, _)| {
         let check = || -> Result<(), String> {
-            let (log, enc) = recorded_log(model, e, 3, &json!({}))?;
+            let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
             let view = View::load_model(
                 &root().join("tests/fixtures/log_chat.tsx"),
                 "default",
@@ -1167,31 +1169,50 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
                 &model.replacen("__", "/", 1),
                 &json!({}),
             )?;
-            let recorded = render_with(&view, &enc, &log)?;
-            let mut bare = log.clone();
-            for r in bare.as_array_mut().unwrap() {
-                r.as_object_mut().unwrap().remove("prompt");
+            let render = |log: &J| render_with(&view, &enc, log);
+            let log = recorded_with(&enc, 3, true, &render)?;
+            let items = log.as_array().unwrap();
+            let last = render(&log)?;
+            // The last prompt, and the prompt before the last reply with that reply's ids.
+            let reply_at = items.len() - 2;
+            let before = render(&J::Array(items[..reply_at].to_vec()))?;
+            let reply: Vec<u32> = serde_json::from_value(items[reply_at]["ids"].clone()).unwrap();
+            if last.ids.starts_with(&[before.ids, reply].concat()) {
+                extended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
             }
-            let older = render_with(&view, &enc, &bare)?;
-            if recorded.ids != older.ids {
-                let at = recorded.ids.iter().zip(&older.ids).take_while(|(a, b)| a == b).count();
+            // Else the publisher's prompt: the replies as text.
+            let mut said = log.clone();
+            for r in said.as_array_mut().unwrap() {
+                let r = r.as_object_mut().unwrap();
+                r.remove("prompt");
+                r.remove("ids");
+            }
+            let publisher = render(&said)?;
+            if last.ids != publisher.ids {
+                let at = last.ids.iter().zip(&publisher.ids).take_while(|(a, b)| a == b).count();
                 return Err(format!(
-                    "{} ids against {}, parting at {at}",
-                    recorded.ids.len(),
-                    older.ids.len()
+                    "neither an extension nor the publisher's prompt: {} ids against {}, parting at {at}",
+                    last.ids.len(),
+                    publisher.ids.len()
                 ));
             }
             Ok(())
         };
         (model.to_string(), check())
     });
+    let extended = extended.into_inner();
+    assert!(
+        extended * 2 > results.len(),
+        "only {extended} of {} models kept their replies",
+        results.len()
+    );
     let failed: Vec<String> = results
         .iter()
         .filter_map(|(m, r)| r.as_ref().err().map(|e| format!("{m}: {e}")))
         .collect();
     eprintln!(
-        "{} of {} models gave the same prompt",
-        results.len() - failed.len(),
+        "{extended} of {} models kept their replies; the rest wrote them as their publisher does",
         results.len()
     );
     assert!(failed.is_empty(), "{} differ:\n{}", failed.len(), failed.join("\n"));
@@ -1273,6 +1294,15 @@ fn a_reply_starts_in_thinking_exactly_when_its_prompt_left_it_open() {
             false,
         ),
         ("nvidia__NVIDIA-Nemotron-Nano-9B-v2", json!({}), "Hi /no_think", false),
+        // Formats whose render without a generation prompt differs before it.
+        (
+            "Motif-Technologies__Motif-3",
+            json!({"enable_thinking": false}),
+            "What is 2+2?",
+            false,
+        ),
+        ("Motif-Technologies__Motif-3", json!({}), "What is 2+2?", true),
+        ("skt__A.X-K1", json!({"enable_thinking": true}), "Hello", true),
     ] {
         let (prompt, enc) = render_log(
             model,

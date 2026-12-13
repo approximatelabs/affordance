@@ -34,15 +34,15 @@
 
 ### Fixed
 
-- A registered model's reply starts inside its thinking exactly when its prompt leaves it open:
-  as a hand-written format's own tokens leave it (or as it declares it), or as the format's
-  generation prompt does, read when the model is called. Before, with thinking turned off,
-  Qwen3.5, 3.6 and 4 read the answer as unfinished thinking. The decision is journaled with the
-  reply (`in_think`); a reply journaled before reads with the registry's flag, as it did then.
-  Formats whose generation prompt is not found by asking for one (ERNIE 4.5 Thinking writes it
-  whatever it is asked, Sarvam-M inside the last message's turn, Nemotron Nano 9B v2 before a
-  reply the model continues) name the text that opens the reply's turn in their registry row
-  (`think_after`), and are read by the thinking markers after it.
+- A registered model's reply starts inside its thinking exactly when its prompt leaves it open,
+  read when the model is called from the format's generation prompt: the span a hand-written
+  format wraps it in (`<span label="generation">`, with `think` where its markers cannot say), or
+  what a converted format adds when asked for one (nothing added: outside thinking). Before, with
+  thinking turned off, Qwen3.5, 3.6 and 4 read the answer as unfinished thinking. The decision is
+  journaled with the reply (`in_think`); a reply journaled before reads with the registry's flag,
+  as it did then. Converted formats whose generation prompt two renders do not isolate (Sarvam-M,
+  ERNIE 4.5 Thinking, Nemotron Nano 9B and 12B v2, A.X-K1, Motif-3) name the text that opens the
+  reply's turn in their registry row (`think_after`). The thinking markers are the reply syntax's.
 - A template app checks its past replies against one render of the conversation. Each reply
   records the publisher prompt it answered (its length and digest, `publisher` on the protocol
   span, `prompt` in the log), and one pass checks that the publisher writes each reply, and

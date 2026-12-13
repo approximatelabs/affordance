@@ -466,6 +466,13 @@ fn the_newest_picture_gets_more_room_than_the_ones_before_it() {
     pictures.sort_by_key(|s| s.start);
     let sizes: Vec<usize> = pictures.iter().map(|s| s.end - s.start).collect();
     assert_eq!(sizes, [64, 64, 64, 220]);
+    // The digest a reply records of this prompt (its text, pictures and their size rules) is
+    // fixed: a change to what the digest takes in, or how, is deliberate (src/publisher.rs).
+    let publisher = &prompt.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"];
+    assert_eq!(
+        publisher,
+        &json!({"len": 1877, "digest": "223cc4e324599a2eb2baa6dc470677fa7a6d43cf486c4706802f21ed1126ecbe"})
+    );
 }
 
 #[test]

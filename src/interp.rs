@@ -2833,105 +2833,85 @@ impl<'p> Interp<'p> {
                     .collect::<RResult<Vec<u32>>>()?;
                 Value::Frag(Rc::new(vec![Item::Tokens(ids.into(), Rc::from(Vec::new()))]))
             }
-            // spanMeta(content, label): the meta of the first span with `label` in laid-out content
-            // (a format's declared generation prompt), or undefined.
-            "spanMeta" => {
-                let label = crate::jsvalue::to_string(a.get(1).unwrap_or(&Value::Undef));
-                match crate::turns::span_meta(&a0, &label)? {
-                    Some(meta) => Value::from_json(&meta),
-                    None => Value::Undef,
-                }
-            }
-            // lastControl(content, ids): the last of `ids` that content writes as a token value
-            // (`tok.x`, never a message's text), or undefined: where a hand-written format left its
-            // thinking (its opener, its close, or a stop before either).
-            "lastControl" => {
-                let ids: Vec<u32> = iterate(a.get(1).unwrap_or(&Value::Undef))?
-                    .iter()
-                    .filter_map(|v| match v {
-                        Value::Int(n) => Some(*n as u32),
-                        _ => None,
-                    })
-                    .collect();
-                match crate::turns::last_control(&a0, &ids)? {
-                    Some(id) => Value::Int(id as i64),
-                    None => Value::Undef,
-                }
-            }
-            // splitMarked(text, open, close): text cut at held-content markers (`open`, digits,
-            // `close`), as strings and marker numbers, in one pass; null when a marker is malformed
-            // (the format wrote a marker character of its own).
-            "splitMarked" => {
-                let text = crate::jsvalue::to_string(&a0);
-                let open = crate::jsvalue::to_string(a.get(1).unwrap_or(&Value::Undef));
-                let close = crate::jsvalue::to_string(a.get(2).unwrap_or(&Value::Undef));
-                let (mut out, mut rest) = (vec![], text.as_str());
-                let mut ok = !open.is_empty() && !close.is_empty();
-                while ok && let Some(at) = rest.find(open.as_str()) {
-                    out.push(Value::str(&rest[..at]));
-                    let after = &rest[at + open.len()..];
-                    // A number as the app writes one: digits, no leading zero.
-                    let number = after.find(close.as_str()).map(|end| &after[..end]).filter(|n| {
-                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (*n == "0" || !n.starts_with('0'))
-                    });
-                    match number.and_then(|n| n.parse::<i64>().ok()) {
-                        Some(n) => {
-                            out.push(Value::Int(n));
-                            rest = &after[number.unwrap().len() + close.len()..];
-                        }
-                        None => ok = false,
+            // laidText(content): what a template app needs of a format's laid-out content, read
+            // in one pass (`turns::laid_text`): `text` as textContent reads it, `controls`, where
+            // the format's own tokens are in it ([offset, text] pairs), and its `generation` span:
+            // `generation`, the generation prompt's text, and `think`, where it declares the reply
+            // starts.
+            "laidText" => {
+                let enc = self.encoder.ok_or("laidText requires a bound encoder")?;
+                // A format that returns its pieces as a list (ERNIE 5.5's) is read as their fragment.
+                let content = match &a0 {
+                    Value::List(_) => {
+                        let mut cap = crate::emit::Capture::default();
+                        emit_child(&a0, &mut cap)?;
+                        Value::Frag(Rc::new(cap.items))
                     }
-                }
-                if !ok {
-                    Value::None
-                } else {
-                    out.push(Value::str(rest));
-                    Value::list(out)
-                }
-            }
-            // controlMap(content): where a format's own tokens are in its text (`src/publisher.rs`).
-            "controlMap" => {
-                let enc = self.encoder.ok_or("controlMap requires a bound encoder")?;
-                let safe = self.safe_text();
+                    v => v.clone(),
+                };
+                let names = crate::publisher::controls_of(enc);
                 let window = self.window.map(crate::emit::Window::tokens);
-                let found = match self.projection_cache {
+                let run = |cache: &mut crate::emit::RunCache| {
+                    crate::turns::laid_text(&content, enc, self.safe_text(), window, &mut None, cache, Some(&names))
+                };
+                let laid = match self.projection_cache {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::publisher::control_map(&a0, enc, safe, window, &mut cache)?
+                        run(&mut cache)?
                     }
-                    None => {
-                        crate::publisher::control_map(&a0, enc, safe, window, &mut crate::emit::RunCache::new(false))?
-                    }
+                    None => run(&mut crate::emit::RunCache::new(false))?,
                 };
-                Value::list(
-                    found
-                        .into_iter()
-                        .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
-                        .collect(),
-                )
-            }
-            // publisherDigest(parts): a publisher prompt's length and digest, from its parts (text,
-            // and held content: one unit each, hashed by what it holds), for a reply to record.
-            "publisherDigest" => {
-                let enc = self.encoder.ok_or("publisherDigest requires a bound encoder")?;
-                let parts = iterate(&a0)?;
-                let cx = self.publisher_cx(enc);
-                let (len, digest) = crate::publisher::digest(&parts, a.get(1).unwrap_or(&Value::None), &cx);
                 let mut m = Map::default();
-                m.insert(Rc::from("len"), Value::Int(len as i64));
-                m.insert(Rc::from("digest"), Value::str(&digest));
+                m.insert(Rc::from("text"), laid.text);
+                m.insert(
+                    Rc::from("controls"),
+                    Value::list(
+                        laid.controls
+                            .into_iter()
+                            .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
+                            .collect(),
+                    ),
+                );
+                m.insert(Rc::from("think"), laid.think.map_or(Value::Undef, Value::Bool));
+                m.insert(
+                    Rc::from("generation"),
+                    laid.generation.map_or(Value::Undef, |g| Value::str(&g)),
+                );
                 Value::map(m)
             }
-            // publisherReplies(parts, replies): whether every past reply is still written as it
-            // was generated (`crate::publisher::replies`), and the parts with each reply's span
-            // as `{reply: i}`.
-            "publisherReplies" => {
-                let enc = self.encoder.ok_or("publisherReplies requires a bound encoder")?;
+            // thinkingMarks(syntax): the text that opens a reply's thinking and those that end it,
+            // as the reply syntax reads them, or null (`reply::Syntax::thinking`).
+            "thinkingMarks" => {
+                let name = crate::jsvalue::to_string(&a0);
+                match crate::reply::Syntax::parse(&name).ok().and_then(|s| s.thinking()) {
+                    Some((open, ends)) => Value::list(
+                        std::iter::once(open)
+                            .chain(ends.iter().copied())
+                            .map(Value::str)
+                            .collect(),
+                    ),
+                    None => Value::None,
+                }
+            }
+            // publisherCheck(parts, controls, replies, splice): a publisher prompt's length and
+            // digest, the past replies it writes as generated, and with `splice` its parts with
+            // each kept reply's span as `{reply: i}` (`crate::publisher::check`).
+            "publisherCheck" => {
+                let enc = self.encoder.ok_or("publisherCheck requires a bound encoder")?;
                 let parts = iterate(&a0)?;
-                let replies = iterate(a.get(1).unwrap_or(&Value::Undef))?;
-                let cx = self.publisher_cx(enc);
-                crate::publisher::replies(&parts, &replies, a.get(2).unwrap_or(&Value::None), &cx)?
+                let replies = match a.get(2) {
+                    None | Some(Value::Undef) | Some(Value::None) => vec![],
+                    Some(v) => iterate(v)?,
+                };
+                let splice = a.get(3).is_some_and(crate::jsvalue::truthy);
+                crate::publisher::check(
+                    &parts,
+                    a.get(1).unwrap_or(&Value::None),
+                    &replies,
+                    splice,
+                    &self.publisher_cx(enc),
+                )?
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {

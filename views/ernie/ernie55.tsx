@@ -181,7 +181,8 @@ function makeRenderer(tools, enable_thinking, effort, options, sortKeys) {
     out = [...out, "\n", tok.ernie_global_setting_end];
     if (tools.length > 0) out = [...out, "\n", tok.ernie_tool_list, "\n[", tools.map(t => jsonText(t, sortKeys)).join(", "), "]\n", tok.ernie_tool_list_end];
     out = [...out, END, "\n", ...stripNewlines(messages(msgs))];
-    if (add_generation_prompt) out = [...out, "\n", START, "assistant\n", ...(thinkingOff ? [THINK, THINK_END] : [THINK])];
+    // The generation prompt, in a span the chat app reads (it changes no ids).
+    if (add_generation_prompt) out = [...out, "\n", START, "assistant\n", <span label="generation">{thinkingOff ? [THINK, THINK_END] : [THINK]}</span>];
     return out;
   }
 

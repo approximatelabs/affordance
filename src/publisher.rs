@@ -13,7 +13,6 @@
 //! as one unit and is hashed by everything it holds, so how the app marked it in the format's text
 //! does not matter. Lengths count code points, as the language's strings do.
 
-use crate::emit::Out as _;
 use crate::emit::{Encoder, Item};
 use crate::value::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -95,31 +94,46 @@ fn write_text(s: &str, cx: &Cx, out: &mut Vec<u8>) {
         return tag(out, b't', s.as_bytes());
     }
     let mut byte = 0;
-    if let Some(ac) = &cx.enc.special_ac {
-        for m in ac.find_iter(s) {
-            tag(out, b't', &s.as_bytes()[byte..m.start()]);
-            tag(
-                out,
-                b'k',
-                &cx.enc.special_strings[m.pattern().as_usize()].1.to_le_bytes(),
-            );
-            byte = m.end();
-        }
+    for (at, len, id) in control_matches(cx.enc, &cx.names, s) {
+        tag(out, b't', &s.as_bytes()[byte..at]);
+        tag(out, b'k', &id.to_le_bytes());
+        byte = at + len;
     }
     tag(out, b't', &s.as_bytes()[byte..]);
 }
 
+/// The control tokens text holds where `"use safe_text"` is off (dynamic text that spells one is
+/// that token): byte offset, byte length and id of each.
+fn control_matches(enc: &Encoder, names: &HashMap<u32, String>, text: &str) -> Vec<(usize, usize, u32)> {
+    let Some(ac) = &enc.special_ac else { return vec![] };
+    ac.find_iter(text)
+        .map(|m| (m.start(), m.len(), enc.special_strings[m.pattern().as_usize()].1))
+        .filter(|(_, _, id)| names.contains_key(id))
+        .collect()
+}
+
 /// Exact ids as the model reads them: control tokens as themselves, the rest as text.
 fn write_ids(ids: &[u32], cx: &Cx, out: &mut Vec<u8>) {
-    let mut from = 0;
+    let (mut from, mut after) = (0, None);
     for (at, id) in ids.iter().enumerate() {
         if cx.names.contains_key(id) {
-            tag(out, b't', cx.enc.decode(&ids[from..at]).unwrap_or_default().as_bytes());
+            tag(out, b't', decode_after(cx.enc, after, &ids[from..at]).as_bytes());
             tag(out, b'k', &id.to_le_bytes());
-            from = at + 1;
+            (from, after) = (at + 1, Some(*id));
         }
     }
-    tag(out, b't', cx.enc.decode(&ids[from..]).unwrap_or_default().as_bytes());
+    tag(out, b't', decode_after(cx.enc, after, &ids[from..]).as_bytes());
+}
+
+/// `ids` decoded as they read after `before` (a control token; none at the start of text): a
+/// tokenizer that drops a word's leading space at the start of text (SentencePiece) keeps it.
+pub(crate) fn decode_after(enc: &Encoder, before: Option<u32>, ids: &[u32]) -> String {
+    let Some(c) = before.filter(|_| !ids.is_empty()) else {
+        return enc.decode(ids).unwrap_or_default();
+    };
+    let alone = enc.decode(&[c]).unwrap_or_default();
+    let both = enc.decode(&[&[c], ids].concat()).unwrap_or_default();
+    both.strip_prefix(alone.as_str()).map(str::to_string).unwrap_or(both)
 }
 
 /// Laid-out ids, each picture's (sound's, video's) file where it starts.
@@ -280,49 +294,30 @@ fn hex(hasher: &Sha256) -> String {
     hasher.clone().finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The length (code points, a held part one) and digest of a publisher prompt's parts, with
-/// its control tokens where they are (`controls`, as `replies` takes them): text that spells a
-/// control token and the token itself digest apart.
-pub(crate) fn digest(parts: &[Value], controls: &Value, cx: &Cx) -> (usize, String) {
-    let marks = marks_of(parts, controls, cx.enc);
-    let len: usize = parts
-        .iter()
-        .map(|p| match p {
-            Value::Str(s) => s.chars().count(),
-            _ => 1,
-        })
-        .sum();
-    let mut walk = Walk::new(cx, parts, &marks);
-    walk.advance(len, &mut None);
-    (len, hex(&walk.hasher))
-}
-
-/// The control tokens a tokenizer has, by id (its added tokens that dynamic text can match).
-fn controls_of(enc: &Encoder) -> HashMap<u32, String> {
-    enc.special_strings.iter().map(|(s, id)| (*id, s.clone())).collect()
-}
-
-/// Every added token's id, those the tokenizer matches after normalizing too.
-fn added_ids(enc: &Encoder) -> std::collections::HashSet<u32> {
-    let mut out: std::collections::HashSet<u32> = enc.tok.get_added_tokens_decoder().keys().copied().collect();
-    out.extend(enc.special_strings.iter().map(|(_, id)| *id));
-    out
-}
-
-/// `ids` decoded as text that follows other text (a reply after its prompt): a tokenizer that
-/// writes a leading space for a word at the start of text (SentencePiece's `▁`) writes it here.
-fn decode_after(enc: &Encoder, ids: &[u32]) -> Result<String, String> {
-    if ids.is_empty() {
-        return Ok(String::new());
-    }
-    let Some(ctx) = ["a", "x", "."].iter().find_map(|s| enc.token_id(s)) else {
-        return enc.decode(ids);
+/// A tokenizer's control tokens, by id, with their text: its added tokens that are `special`, or
+/// whose text is delimited (`<...>`, `[...]`, `<｜...｜>`, or holding `|` or `｜`). Other added
+/// tokens (a run of newlines, a normalized word) are text.
+pub(crate) fn controls_of(enc: &Encoder) -> HashMap<u32, String> {
+    let delimited = |s: &str| {
+        (s.starts_with('<') || s.starts_with('[')) && (s.ends_with('>') || s.ends_with(']'))
+            || s.contains('|')
+            || s.contains('｜')
     };
-    let alone = enc.decode(&[ctx])?;
-    let mut with = vec![ctx];
-    with.extend_from_slice(ids);
-    let both = enc.decode(&with)?;
-    Ok(both.strip_prefix(alone.as_str()).map(str::to_string).unwrap_or(both))
+    enc.tok
+        .get_added_tokens_decoder()
+        .into_iter()
+        .filter(|(_, t)| t.special || delimited(&t.content))
+        .map(|(id, t)| (id, t.content))
+        .collect()
+}
+
+/// A reply's `ids` decoded as text that follows other text (after its prompt): decoded after an
+/// ordinary token, so a leading space a tokenizer drops at the start of text is kept.
+fn reply_piece(enc: &Encoder, ids: &[u32]) -> Result<String, String> {
+    Ok(match ["a", "x", "."].iter().find_map(|s| enc.token_id(s)) {
+        Some(ctx) => decode_after(enc, Some(ctx), ids),
+        None => enc.decode(ids)?,
+    })
 }
 
 /// A reply's text and where its control tokens are in it (code points from its start, and their
@@ -339,7 +334,7 @@ fn reply_text(
     // The text, its length in code points, the controls found, and the ids since the last.
     let (mut text, mut n, mut found, mut run) = (String::new(), 0usize, vec![], vec![]);
     let flush = |text: &mut String, n: &mut usize, run: &mut Vec<u32>| -> Result<(), String> {
-        let piece = decode_after(enc, run)?;
+        let piece = reply_piece(enc, run)?;
         *n += piece.chars().count();
         text.push_str(&piece);
         run.clear();
@@ -368,173 +363,15 @@ fn reply_text(
     Ok(Some((text, found)))
 }
 
-/// Control tokens counted in text as `textContent` reads it: where each is (code points, a
-/// picture one unit) and its text. Ids between pieces of text are decoded together, as
-/// `textContent` decodes them; a run is cut at its control tokens and each piece decoded after
-/// the token before it, so the offsets are those of the whole run's text.
-struct Mapper<'a> {
-    enc: &'a Encoder,
-    names: &'a HashMap<u32, String>,
-    safe: bool,
-    at: usize,
-    run: Vec<u32>,
-    out: Vec<(usize, String)>,
-}
-
-impl Mapper<'_> {
-    fn text(&mut self, s: &str) -> Result<(), String> {
-        self.flush()?;
-        if !self.safe {
-            let at = self.at;
-            self.out.extend(
-                controls_in_text(self.enc, s)
-                    .into_iter()
-                    .map(|(o, name)| (at + o, name)),
-            );
-        }
-        self.at += s.chars().count();
-        Ok(())
-    }
-    fn piece(&mut self, after: Option<u32>, ids: &[u32]) -> Result<(), String> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        // After the id before: what decoding both adds to decoding it alone (a character split
-        // across the two counts once, as decoding the whole run counts it).
-        self.at += match after {
-            None => self.enc.decode(ids)?.chars().count(),
-            Some(c) => {
-                let alone = self.enc.decode(&[c])?.chars().count();
-                let mut with = vec![c];
-                with.extend_from_slice(ids);
-                self.enc.decode(&with)?.chars().count().saturating_sub(alone)
-            }
-        };
-        Ok(())
-    }
-    fn flush(&mut self) -> Result<(), String> {
-        let run = std::mem::take(&mut self.run);
-        let (mut from, mut after) = (0usize, None);
-        for (k, id) in run.iter().enumerate() {
-            if let Some(name) = self.names.get(id) {
-                self.piece(after, &run[from..k])?;
-                self.out.push((self.at, name.clone()));
-                self.at += self.enc.decode(&[*id])?.chars().count();
-                (from, after) = (k + 1, Some(*id));
-            }
-        }
-        self.piece(after, &run[from..])
-    }
-}
-
-/// Where a format's own tokens are in its text (`controlMap`), as `textContent` reads the
-/// content: each token value it writes (`tok.x`, never a message's text) and each control token
-/// in content laid out as ids (a screen), at its offset in code points, with its text. The two
-/// ways `turns::flatten` reads content: its text as written, a box laid out on its own; or, when
-/// something in it is laid out differently from its text (a picture, something hidden, a graded
-/// history), the whole laid out, each picture one unit.
-/// `safe`: the program has `"use safe_text"`. Without it, text a format writes that holds a
-/// control token's text is that token too (as dynamic text is laid out), so those count.
-pub(crate) fn control_map(
-    v: &Value,
-    enc: &Encoder,
-    safe: bool,
-    window: Option<usize>,
-    cache: &mut crate::emit::RunCache,
-) -> Result<Vec<(usize, String)>, String> {
-    use crate::emit::SpanKind;
-    if !matches!(v, Value::Frag(_) | Value::List(_)) {
-        return Ok(vec![]);
-    }
-    let mut cap = crate::emit::Capture::default();
-    crate::interp::emit_child(v, &mut cap)?;
-    let items = &cap.items;
-    let names = controls_of(enc);
-    let mut lay = |items: &[Item]| -> Result<(Vec<u32>, Vec<crate::emit::Span>), String> {
-        let mut live = crate::emit::Live::new(enc, cache);
-        live.safe = safe;
-        live.window = window;
-        live.start_in_prompt();
-        live.replay(items)?;
-        live.finish()
-    };
-    let mapper = || Mapper {
-        enc,
-        names: &names,
-        safe,
-        at: 0,
-        run: vec![],
-        out: vec![],
-    };
-    // As written (`turns::written_text`).
-    let mut m = mapper();
-    let mut written = true;
-    let mut at = 0;
-    while written && at < items.len() {
-        let item = &items[at];
-        at += 1;
-        match item {
-            Item::Text(t) if t.is_empty() => {}
-            Item::Text(t) => m.text(t)?,
-            Item::Tok(id) => m.run.push(*id),
-            Item::Open(spec) if matches!(spec.kind, SpanKind::Box { .. }) && spec.meta.get("img").is_none() => {
-                let start = at - 1;
-                let mut depth = 1;
-                while depth > 0 && at < items.len() {
-                    match &items[at] {
-                        Item::Open(_) => depth += 1,
-                        Item::Close => depth -= 1,
-                        _ => {}
-                    }
-                    at += 1;
-                }
-                let (ids, spans) = lay(&items[start..at])?;
-                written = depth == 0 && !spans.iter().any(|s| s.meta.get("img").is_some());
-                m.run.extend(ids);
-            }
-            Item::Open(spec) => written = crate::turns::written_as_text(spec),
-            Item::Close | Item::Segment => {}
-            Item::Tokens(laid, spans) => {
-                written = !spans.iter().any(|s| s.meta.get("img").is_some());
-                m.run.extend(laid.iter());
-            }
-            Item::Turns(_) => written = false,
-        }
-    }
-    if written {
-        m.flush()?;
-        return Ok(m.out);
-    }
-    // Laid out whole (`turns::token_content`): the text between pictures, each picture one unit.
-    let (ids, spans) = lay(items)?;
-    let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
-    imgs.sort_by_key(|s| s.start);
-    let mut m = mapper();
-    let mut from = 0;
-    for s in imgs {
-        m.run
-            .extend_from_slice(&ids[from.min(ids.len())..s.start.min(ids.len())]);
-        m.flush()?;
-        m.at += 1;
-        from = s.end;
-    }
-    m.run.extend_from_slice(&ids[from.min(ids.len())..]);
-    m.flush()?;
-    Ok(m.out)
-}
-
-/// The control tokens dynamic text holds where `"use safe_text"` is off (the tokenizer's added
-/// vocabulary), at their offsets in code points.
-fn controls_in_text(enc: &Encoder, text: &str) -> Vec<(usize, String)> {
-    let Some(ac) = &enc.special_ac else { return vec![] };
-    let mut out = vec![];
-    let (mut byte, mut at) = (0usize, 0usize);
-    for m in ac.find_iter(text) {
-        at += text[byte..m.start()].chars().count();
-        let name = enc.special_strings[m.pattern().as_usize()].0.clone();
-        out.push((at, name.clone()));
-        at += name.chars().count();
-        byte = m.end();
+/// The control tokens text holds where `"use safe_text"` is off, at their offsets in code points,
+/// with their text.
+pub(crate) fn controls_in_text(enc: &Encoder, names: &HashMap<u32, String>, text: &str) -> Vec<(usize, String)> {
+    let (mut byte, mut at, mut out) = (0usize, 0usize, vec![]);
+    for (start, len, id) in control_matches(enc, names, text) {
+        at += text[byte..start].chars().count();
+        out.push((at, names[&id].clone()));
+        at += text[start..start + len].chars().count();
+        byte = start + len;
     }
     out
 }
@@ -609,7 +446,7 @@ fn ids_of(v: Option<&Value>) -> Vec<u32> {
 
 fn reply_of(v: &Value) -> Result<Reply, String> {
     let Value::Map(m) = v else {
-        return Err("publisherReplies: each reply is {len, digest, ids, stops}".into());
+        return Err("publisherCheck: each reply is {len, digest, ids, stops, refuse} or {}".into());
     };
     let m = m.read();
     let len = match m.get("len") {
@@ -660,8 +497,8 @@ impl<'a> Walk<'a> {
             hasher: cx.hasher(),
         }
     }
-    /// Pass `n` units, hashing them; `out` gets the parts passed (text as it is, held parts).
-    fn advance(&mut self, n: usize, out: &mut Option<&mut Vec<Value>>) -> bool {
+    /// Pass `n` units, hashing them; false when the parts end first.
+    fn advance(&mut self, n: usize) -> bool {
         let mut left = n;
         while left > 0 {
             let Some(p) = self.parts.get(self.part) else {
@@ -693,11 +530,6 @@ impl<'a> Walk<'a> {
                         (until, rest.char_indices().nth(until).map_or(rest.len(), |(i, _)| i))
                     };
                     self.hasher.update(&rest.as_bytes()[..end]);
-                    if let Some(out) = out.as_deref_mut()
-                        && end > 0
-                    {
-                        out.push(Value::str(&rest[..end]));
-                    }
                     self.byte += end;
                     self.pos += taken;
                     left -= taken;
@@ -710,9 +542,6 @@ impl<'a> Walk<'a> {
                 }
                 held => {
                     self.hasher.update(held_bytes(held, self.cx, self.part));
-                    if let Some(out) = out.as_deref_mut() {
-                        out.push(held.clone());
-                    }
                     self.pos += 1;
                     left -= 1;
                     self.part += 1;
@@ -727,7 +556,7 @@ impl<'a> Walk<'a> {
 /// The publisher's control tokens in `parts` (offsets in units): `controls`, the format's own
 /// tokens in its text (`controlMap`, offsets in its text), or, when it gives none, those its text
 /// reads as.
-fn marks_of(parts: &[Value], controls: &Value, enc: &Encoder) -> Vec<(usize, String)> {
+fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> {
     match controls {
         Value::List(l) => to_units(
             parts,
@@ -753,31 +582,36 @@ fn marks_of(parts: &[Value], controls: &Value, enc: &Encoder) -> Vec<(usize, Str
                     _ => "\u{FFFC}".to_string(),
                 })
                 .collect();
-            controls_in_text(enc, &text)
+            controls_in_text(cx.enc, &cx.names, &text)
         }
     }
 }
 
-/// `{kept: [i], parts}`: the replies kept as their tokens and the parts with each kept reply's
-/// span as `{reply: i}`. A reply is written as generated when its prompt is the start of `parts`
-/// (by its digest) and `parts` continue there with its text, its control tokens where the
-/// publisher writes them (`controls`, the publisher's own tokens in its text: a format's token
-/// values, or `null` for those its text reads as) and its stop token. The replies kept are those
-/// after the last that is not (a reply with no recorded prompt is not), so a fold that rewrote
-/// earlier history, or an older reply, costs only the replies before it. Two passes over the
-/// parts, whatever the number of replies.
-pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: &Cx) -> Result<Value, String> {
+/// The publisher's prompt checked against its past replies, in one walk over its parts:
+/// `{len, digest}`, the prompt's length (code points, a held part one) and digest, with its
+/// control tokens where they are (`controls`, the format's own tokens in its text from
+/// `laidText`, or `null` for those its text reads as), which a reply records; `kept`, the replies
+/// written as generated; and, with `splice`, `parts`: the parts with each kept reply's span as
+/// `{reply: i}`. A reply is written as generated when its recorded prompt is the start of the
+/// prompt now (by its digest) and the prompt continues there with its text, its control tokens
+/// where the publisher writes them, and its stop token. The replies kept are those after the last
+/// that is not (a reply with no recorded prompt is not), so a fold that rewrote earlier history,
+/// or an older reply, costs only the replies before it.
+pub(crate) fn check(
+    parts: &[Value],
+    controls: &Value,
+    replies: &[Value],
+    splice: bool,
+    cx: &Cx,
+) -> Result<Value, String> {
     let enc = cx.enc;
     let replies: Vec<Reply> = replies.iter().map(reply_of).collect::<Result<_, _>>()?;
-    let names = &cx.names;
     // A format that gives only its text, in a program with `"use safe_text"`: which control tokens
     // its text reads as the format's own and which a message's text spelled is not known, so a
     // kept reply may hold none but its stop token.
     let unsure = cx.safe && !matches!(controls, Value::List(_));
-    let added = if unsure { added_ids(enc) } else { Default::default() };
-    let publisher = marks_of(parts, controls, enc);
-    // Pass 1: the digest of the prompt, and where the walk stands, at each length a reply recorded
-    // (each reply is checked on its own: a fold leaves earlier replies whose prompts are gone).
+    let publisher = marks_of(parts, controls, cx);
+    // The walk: the digest and where it stands at each length a reply recorded, then at the end.
     let mut lens: Vec<usize> = replies
         .iter()
         .filter_map(|r| r.at.as_ref().map(|(len, _)| *len))
@@ -787,14 +621,25 @@ pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: 
     let mut at: HashMap<usize, (String, usize, usize)> = HashMap::new();
     let mut walk = Walk::new(cx, parts, &publisher);
     for len in lens {
-        if !walk.advance(len - walk.pos, &mut None) {
+        if !walk.advance(len - walk.pos) {
             break;
         }
         at.insert(len, (hex(&walk.hasher), walk.part, walk.byte));
     }
-    let mut spans: Vec<Option<(usize, String)>> = vec![];
+    let total: usize = parts
+        .iter()
+        .map(|p| match p {
+            Value::Str(s) => s.chars().count(),
+            _ => 1,
+        })
+        .sum();
+    if total >= walk.pos {
+        walk.advance(total - walk.pos);
+    }
+    // Each reply: where its span is (its part, and the bytes it takes from where its prompt ends).
+    let mut spans: Vec<Option<(usize, usize, usize, usize)>> = vec![];
     for r in &replies {
-        let span = (|| -> Result<Option<(usize, String)>, String> {
+        let span = (|| -> Result<Option<(usize, usize, usize, usize)>, String> {
             let Some((len, digest)) = &r.at else { return Ok(None) };
             if r.ids.iter().any(|id| r.refuse.contains(id)) {
                 return Ok(None);
@@ -805,7 +650,7 @@ pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: 
             if found != digest {
                 return Ok(None);
             }
-            let Some((text, own)) = reply_text(enc, names, &r.ids, &r.stops)? else {
+            let Some((text, own)) = reply_text(enc, &cx.names, &r.ids, &r.stops)? else {
                 return Ok(None);
             };
             let here = match parts.get(*part) {
@@ -815,11 +660,11 @@ pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: 
             if !here.starts_with(text.as_str()) {
                 return Ok(None);
             }
-            let n = text.chars().count();
-            // Any added token but the last (its stop).
-            if unsure && r.ids[..r.ids.len() - 1].iter().any(|id| added.contains(id)) {
+            // Under `unsure`, no control token but the last (its stop).
+            if unsure && r.ids[..r.ids.len() - 1].iter().any(|id| cx.names.contains_key(id)) {
                 return Ok(None);
             }
+            let n = text.chars().count();
             let from = publisher.partition_point(|(at, _)| *at < *len);
             let to = publisher.partition_point(|(at, _)| *at < len + n);
             let theirs: Vec<(usize, String)> = publisher[from..to]
@@ -829,7 +674,7 @@ pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: 
             if theirs != own {
                 return Ok(None);
             }
-            Ok(Some((*len, text)))
+            Ok(Some((*len, n, *part, *byte + text.len())))
         })()?;
         spans.push(span);
     }
@@ -837,37 +682,45 @@ pub(crate) fn replies(parts: &[Value], replies: &[Value], controls: &Value, cx: 
     let mut first = spans.iter().rposition(Option::is_none).map_or(0, |i| i + 1);
     let mut end = 0usize;
     for (i, span) in spans.iter().enumerate().skip(first) {
-        let (len, text) = span.as_ref().unwrap();
-        if *len < end {
+        let (len, n, ..) = span.unwrap();
+        if len < end {
             first = i;
         }
-        end = len + text.chars().count();
+        end = len + n;
     }
-    let mut walk = Walk::new(cx, parts, &publisher);
-    // Pass 2: the parts, with each kept reply's span in place.
-    let mut out: Vec<Value> = vec![];
-    let mut kept = vec![];
-    for (i, span) in spans.iter().enumerate().skip(first) {
-        let Some((len, text)) = span else { continue };
-        walk.advance(len - walk.pos, &mut Some(&mut out));
-        let mut m = Map::default();
-        m.insert(Rc::from("reply"), Value::Int(i as i64));
-        out.push(Value::map(m));
-        walk.advance(text.chars().count(), &mut None);
-        kept.push(Value::Int(i as i64));
-    }
-    // The rest, as it is.
-    if let Some(Value::Str(s)) = parts.get(walk.part)
-        && walk.byte > 0
-    {
-        if walk.byte < s.len() {
-            out.push(Value::str(&s[walk.byte..]));
-        }
-        walk.part += 1;
-    }
-    out.extend(parts.iter().skip(walk.part).cloned());
+    let kept: Vec<usize> = (first..spans.len()).collect();
     let mut m = Map::default();
-    m.insert(Rc::from("kept"), Value::list(kept));
-    m.insert(Rc::from("parts"), Value::list(out));
+    m.insert(Rc::from("len"), Value::Int(total as i64));
+    m.insert(Rc::from("digest"), Value::str(&hex(&walk.hasher)));
+    m.insert(
+        Rc::from("kept"),
+        Value::list(kept.iter().map(|i| Value::Int(*i as i64)).collect()),
+    );
+    if splice {
+        // The parts cut around each kept reply's span (its text is in one text part).
+        let (mut out, mut part, mut byte) = (vec![], 0usize, 0usize);
+        for i in &kept {
+            let (len, _, at_part, end) = spans[*i].unwrap();
+            let start = at[&len].2;
+            out.extend(parts[part..at_part].iter().enumerate().filter_map(|(k, p)| match p {
+                Value::Str(s) if k == 0 && byte > 0 => (byte < s.len()).then(|| Value::str(&s[byte..])),
+                p => Some(p.clone()),
+            }));
+            let Value::Str(s) = &parts[at_part] else { unreachable!() };
+            let from = if at_part == part { byte } else { 0 };
+            if start > from {
+                out.push(Value::str(&s[from..start]));
+            }
+            let mut r = Map::default();
+            r.insert(Rc::from("reply"), Value::Int(*i as i64));
+            out.push(Value::map(r));
+            (part, byte) = (at_part, end);
+        }
+        out.extend(parts[part..].iter().enumerate().filter_map(|(k, p)| match p {
+            Value::Str(s) if k == 0 && byte > 0 => (byte < s.len()).then(|| Value::str(&s[byte..])),
+            p => Some(p.clone()),
+        }));
+        m.insert(Rc::from("parts"), Value::list(out));
+    }
     Ok(Value::map(m))
 }

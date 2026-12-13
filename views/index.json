@@ -6728,7 +6728,8 @@
     "cls_token": "<|cls|>",
     "mask_token": "<|mask|>",
     "eod_token": "<|endoftext|>"
-   }
+   },
+   "think_after": "<|im_start|>assistant\n"
   }
  },
  "ZJU-AI4H__Hulu-Med-7B": {
@@ -7803,7 +7804,8 @@
     "bos_token": "<|beginoftext|>",
     "eos_token": "<|endoftext|>",
     "pad_token": "<|endoftext|>"
-   }
+   },
+   "think_after": "<|startofturn|><|assistant|>"
   }
  },
  "meituan-longcat__LongCat-Flash-Lite": {
