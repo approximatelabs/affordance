@@ -867,8 +867,7 @@ pub(crate) fn laid_text(
         });
     };
     // As `token_content` reads it, in one pass: the text between pictures, each picture one place,
-    // with its control tokens; each picture marked with how it is laid out (its tokens and how
-    // they were cut), which its content part does not say.
+    // with its control tokens.
     let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
     imgs.sort_by_key(|s| s.start);
     let mut out = TextOut::new(enc, safe, Some(controls));
@@ -880,10 +879,12 @@ pub(crate) fn laid_text(
         if !text.is_empty() {
             parts.push(text_part(text));
         }
-        out.found
-            .push((out.n, format!("\u{0}media {} {}", s.end - s.start, s.meta["clip"])));
         out.n += 1;
-        parts.push(media_part(s)?);
+        // With how it was laid out, which its content part does not say (its tokens, size, cut).
+        let mut part = media_part(s)?;
+        part["laid"] =
+            serde_json::json!({"tokens": s.end - s.start, "size": s.meta.get("size"), "clip": s.meta.get("clip")});
+        parts.push(part);
         from = s.end;
     }
     out.ids(&ids[from.min(ids.len())..]);

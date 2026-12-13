@@ -140,9 +140,15 @@ fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u
 /// screen logged as the ids the model saw read the same; two screens a model reads differently
 /// (a control token and the same text, a picture with and without its file) do not.
 fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
+    // A picture's (sound's, video's) file, and how it was laid out (its size, how it was cut).
     let src = |out: &mut Vec<u8>, meta: &serde_json::Value| {
         if let Some(s) = meta.get("src").and_then(serde_json::Value::as_str) {
             tag(out, b'm', s.as_bytes());
+            for key in ["size", "clip"] {
+                if let Some(v) = meta.get(key) {
+                    tag(out, b'm', v.to_string().as_bytes());
+                }
+            }
         }
     };
     match v {
@@ -165,9 +171,10 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                             || spec.meta.get("img").is_some();
                         boxes.push(laid_apart);
                         if laid_apart {
-                            let mut b = spec.label.as_bytes().to_vec();
+                            tag(out, b'b', spec.label.as_bytes());
+                            let mut b = vec![];
                             kind_bytes(&spec.kind, &mut b);
-                            tag(out, b'b', &b);
+                            tag(out, b'k', &b);
                         }
                         src(out, &spec.meta);
                     }
@@ -198,13 +205,18 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                     _ => "image",
                 };
                 let mut b = kind.as_bytes().to_vec();
+                // With no file it is its placeholder token, whatever sizes pictures.
                 if let Some(Value::Str(src)) = m.get("src") {
                     tag(&mut b, b'm', src.as_bytes());
+                    b.extend(cx.media.get(&(kind, last)).cloned().unwrap_or_default());
                 }
-                b.extend(cx.media.get(&(kind, last)).cloned().unwrap_or_default());
                 return tag(out, b'p', &b);
             }
-            // A content part: its text, or its picture's (sound's, video's) source.
+            // A content part: its text, or its picture's (sound's, video's) source, and how it was
+            // laid out (`laid`, from `laidText`).
+            if let Some(laid) = m.get("laid") {
+                tag(out, b'l', laid.to_wire().to_string().as_bytes());
+            }
             for key in ["text", "held", "content"] {
                 if let Some(x) = m.get(key) {
                     write_value(x, cx, out);
@@ -379,7 +391,9 @@ pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
                 .filter(|(_, t)| t.special || delimited(&t.content))
                 .map(|(id, t)| (id, t.content))
                 .collect();
-            let (ids, texts): (Vec<u32>, Vec<&String>) = names.iter().map(|(id, t)| (*id, t)).unzip();
+            let mut sorted: Vec<(u32, &String)> = names.iter().map(|(id, t)| (*id, t)).collect();
+            sorted.sort();
+            let (ids, texts): (Vec<u32>, Vec<&String>) = sorted.into_iter().unzip();
             let ac = aho_corasick::AhoCorasick::builder()
                 .match_kind(aho_corasick::MatchKind::LeftmostLongest)
                 .build(&texts)
@@ -466,7 +480,7 @@ fn to_units(parts: &[Value], raw: Vec<(usize, String)>) -> Vec<(usize, String)> 
         }
     }
     // One pass over both, in order: each offset shifted by the held parts before it; one inside a
-    // marker is not text.
+    // marker (its placeholder) is the held part's, not text.
     let (mut h, mut shift, mut out) = (0usize, 0usize, vec![]);
     for (at, s) in raw {
         while h < held.len() && held[h].0 + held[h].1 <= at {

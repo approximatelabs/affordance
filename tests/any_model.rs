@@ -1202,9 +1202,10 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
             let keeps_text = read(&enc.encode_run("a b", false, true)) == "a b";
             let plain: Vec<u32> = serde_json::from_value(items[reply_at]["plain"].clone()).unwrap();
             let publisher_before = render(&J::Array(said.as_array().unwrap()[..reply_at].to_vec()))?;
-            let eligible = publisher
-                .ids
-                .starts_with(&[&publisher_before.ids[..], &plain[..]].concat());
+            // (Read as text: the publisher may merge the reply's first token with the prompt's last,
+            // a space or a colon, as BitNet's and UI-TARS' tokenizers do.)
+            let read = |ids: &[u32]| enc.tok.decode(ids, false).unwrap_or_default();
+            let eligible = read(&publisher.ids).starts_with(&read(&[&publisher_before.ids[..], &plain[..]].concat()));
             if keeps_text && eligible {
                 if !last.ids.starts_with(&head) {
                     return Err("an eligible reply was not kept".into());
@@ -1996,44 +1997,95 @@ fn a_normalized_control_token_is_kept_only_as_itself() {
     assert!(!holds(&spelled), "a spelled </think> is not kept");
 }
 
-/// "A picture an ancestor's props size differently is a different prompt." On Qwen3-VL, the same
-/// picture under `Policy[mode="short"] img { max-tokens: 64tok; }` and under the long mode gives
-/// prompts of different lengths, and digests apart.
+/// "A picture an ancestor's props size differently is a different prompt." The same picture under
+/// `Policy[mode="short"] img { max-tokens: 64tok; }` and under the long mode gives prompts of
+/// different lengths, and digests apart: placed by the chat app (Qwen3-VL), and laid out in a
+/// format's own content (the DeepSeek V4.1 app).
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn a_picture_sized_by_an_ancestor_digests_with_its_size() {
-    let model = "Qwen__Qwen3-VL-8B-Instruct";
+    let white = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let url = affordance::media::resized(&affordance::media::bytes(white).unwrap(), 640, 352).unwrap();
+    // On the chat app's text path (Qwen3-VL) and in a format's own content (the DeepSeek V4.1 app).
+    let mut sized = 0;
+    for (model, fixture) in [
+        ("Qwen__Qwen3-VL-8B-Instruct", "policy_media.tsx"),
+        ("deepseek-ai__DeepSeek-V4.1-Flash", "policy_media_deepseek.tsx"),
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        let path = root().join("tests/fixtures").join(fixture);
+        let view = if fixture == "policy_media.tsx" {
+            View::load_model(&path, "default", &enc, &model.replacen("__", "/", 1), &json!({})).unwrap()
+        } else {
+            View::load(&path, "Main", &enc).unwrap()
+        };
+        let render = |mode: &str| {
+            let log = json!([{"kind": "input", "content": [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": url}}]}]);
+            let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap();
+            let p = view
+                .render(
+                    &enc,
+                    affordance::value::state(&json!({"log": log, "mode": mode})),
+                    &mut RunCache::new(false),
+                    now,
+                )
+                .unwrap();
+            (
+                p.ids.len(),
+                p.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"]["digest"].clone(),
+            )
+        };
+        let (long, short) = (render("long"), render("short"));
+        if long.0 != short.0 {
+            sized += 1;
+            assert_ne!(long.1, short.1, "{model}");
+        }
+    }
+    assert_eq!(sized, 2, "each path sizes the picture by the ancestor's props");
+}
+
+/// "With `keep_replies`, a reply the publisher would not write leaves where the next reply starts
+/// as it was." On Qwen3.6 with thinking off, the same generated call logged with arguments the
+/// publisher writes and with arguments it refuses gives the same prompt, and the next reply
+/// starts outside thinking both times.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_refused_reply_keeps_where_the_next_reply_starts() {
+    let model = "Qwen__Qwen3.6-35B-A3B";
+    let options = json!({"keep_replies": true, "enable_thinking": false});
     let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
     let view = View::load_model(
-        &root().join("tests/fixtures/policy_media.tsx"),
+        &root().join("tests/fixtures/log_chat.tsx"),
         "default",
         &enc,
         &model.replacen("__", "/", 1),
-        &json!({}),
+        &options,
     )
     .unwrap();
-    let white = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
-    let url = affordance::media::resized(&affordance::media::bytes(white).unwrap(), 640, 352).unwrap();
-    let render = |mode: &str| {
-        let log = json!([{"kind": "input", "content": [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": url}}]}]);
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap();
-        let p = view
-            .render(
-                &enc,
-                affordance::value::state(&json!({"log": log, "mode": mode})),
-                &mut RunCache::new(false),
-                now,
-            )
-            .unwrap();
-        (
-            p.ids.len(),
-            p.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"]["digest"].clone(),
-        )
+    let log = |args: J, ids: Option<&[u32]>| {
+        let mut reply = json!({"kind": "model", "content": "", "calls": [{"type": "function", "function": {"name": "shell", "arguments": args}}]});
+        if let Some(ids) = ids {
+            reply["ids"] = json!(ids);
+        }
+        json!([{"kind": "input", "content": "Hi"}, reply, {"kind": "action", "name": "shell", "result": "Done"}])
     };
-    let (long, short) = (render("long"), render("short"));
-    assert!(long.0 > short.0, "{long:?} {short:?}");
-    assert_ne!(long.1, short.1);
+    // The reply's ids: the publisher's writing of the call, up to its stop token.
+    let before = render_with(&view, &enc, &json!([{"kind": "input", "content": "Hi"}])).unwrap();
+    let written = render_with(&view, &enc, &log(json!({}), None)).unwrap();
+    let stop = enc.token_id("<|im_end|>").unwrap();
+    let rest = &written.ids[before.ids.len()..];
+    let ids = &rest[..=rest.iter().position(|t| *t == stop).unwrap()];
+    let mut seen = vec![];
+    for args in [json!({}), json!("[]")] {
+        let p = render_with(&view, &enc, &log(args, Some(ids))).unwrap();
+        seen.push((
+            p.ids.clone(),
+            affordance::runtime::instance::starts_in_think(&p.spans, &p.ids, &enc),
+        ));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the same prompt");
+    assert_eq!((seen[0].1, seen[1].1), (false, false));
 }

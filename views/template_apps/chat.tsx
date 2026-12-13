@@ -335,18 +335,21 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   const prompt = keep_replies && turns.some(m => m.generated) ? keeping(Format, turns, tools, options, stop, read)
     : state.kept ? emit({...state.rendered, parts: state.kept, replies: turns.filter(m => m.generated).map(m => m.ids)})
     : emit(state.rendered);
-  // The publisher refused the conversation as said (a kept reply it would not write): where the
-  // reply starts is as the render that kept the replies says.
-  if (!state.rendered) return {prompt, publisher: null, declared: read.think, generation: read.generation};
   // Where the reply starts: as the format declares it, else its generation prompt, as the format
   // marks it (a `generation` span), else what it adds when asked for one (nothing added: an empty
   // generation prompt; something else written: none found). Asked only when the format can think.
-  const {think: declared, generation: marked} = state.rendered;
+  // The conversation as said, or, when the publisher refuses it (a kept reply it would not write),
+  // as the render that kept the replies has it.
+  const said = state.rendered ? {rendered: state.rendered, turns: state.written, write: written}
+    : {rendered: read, turns: turns.map(heldReply), write: rendered};
+  const {think: declared, generation: marked} = said.rendered;
   let generation = marked;
   if (thinks && declared === undefined && marked === undefined) {
-    const R = state.rendered.text;
-    const without = written(Format, state.written, tools, options, false).text;
-    if (R.startsWith(without)) generation = R.slice(without.length);
+    try {
+      const R = state.rendered ? state.rendered.text : said.write(Format, said.turns, tools, options, true).text;
+      const without = said.write(Format, said.turns, tools, options, false).text;
+      if (R.startsWith(without)) generation = R.slice(without.length);
+    } catch (e) {}
   }
   return {prompt, publisher: state.publisher, declared, generation};
 }
