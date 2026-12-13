@@ -2522,32 +2522,33 @@ pub fn starts_in_think(spans: &[crate::emit::Span], ids: &[u32], enc: &crate::em
     let Some((open, ends)) = marks.split_first().filter(|(_, ends)| !ends.is_empty()) else {
         return registry;
     };
-    let Some(region) = regions.last() else {
-        // No generation prompt was found (a format that writes its thinking opener whatever it
-        // is asked, or inside the last message's turn, or before a reply the model continues):
-        // the last of the thinking markers and stop tokens in the prompt, as the model reads it,
-        // when each marker is one added token. A stop token last says nothing.
-        // (Markers the tokenizer splits: the last in the text after the last stop token, which
-        // the model reads alike whoever wrote it.)
+    // A format whose generation prompt is not found by asking for it: the markers after the
+    // last text that opens the reply's turn, unless a stop token follows it (a finished turn).
+    if let Some(after) = meta["think_after"].as_str() {
+        let opener = enc.encode_run(after, false, false);
         let stops: Vec<u32> = meta["stop"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect())
             .unwrap_or_default();
-        let found: Option<Vec<u32>> = marks.iter().map(|m| enc.added.get(*m).copied()).collect();
-        let Some(found) = found else {
-            let from = ids.iter().rposition(|id| stops.contains(id)).map_or(0, |at| at + 1);
-            let text = enc.decode(&ids[from..]).unwrap_or_default();
-            let closed = ends.iter().filter_map(|m| text.rfind(m)).max();
-            let opened = text.rfind(open);
-            return match (opened, closed) {
-                (None, None) => registry,
-                (o, c) => o > c,
-            };
-        };
-        return match ids.iter().rev().find(|id| found.contains(id) || stops.contains(id)) {
-            Some(id) if *id == found[0] => true,
-            Some(id) if found[1..].contains(id) => false,
-            _ => registry,
+        if let Some(at) = (!opener.is_empty())
+            .then(|| ids.windows(opener.len()).rposition(|w| w == opener))
+            .flatten()
+        {
+            let tail = &ids[at + opener.len()..];
+            if !tail.iter().any(|id| stops.contains(id)) {
+                let text = enc.decode(tail).unwrap_or_default();
+                let closed = ends.iter().filter_map(|m| text.rfind(m)).max();
+                let opened = text.rfind(open);
+                return opened.is_some() && opened > closed;
+            }
+        }
+    }
+    let Some(region) = regions.last() else {
+        // Asked for a generation prompt, the format writes nothing more: outside thinking.
+        return if meta["generation_empty"] == true {
+            false
+        } else {
+            registry
         };
     };
     let tail = &ids[region.start.min(ids.len())..region.end.min(ids.len())];

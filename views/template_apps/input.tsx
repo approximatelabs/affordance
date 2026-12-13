@@ -28,10 +28,9 @@ export function said(m) {
   return message;
 }
 
-// The format's text: `write` gives a string, the format's parts (`{parts, text}`), content parts
-// (text and laid-out media, from `textContent`; a picture reads as "[image]"), or its text with its
-// laid-out content (`{text, content}`, where the format's own tokens are).
-const textOf = r => typeof r === "string" ? r : Array.isArray(r) ? contentText(r) : r.parts ? r.text : textOf(r.text);
+// The format's text as parts: `write` gives a string, the format's parts (`{parts, text}`),
+// content parts (text and laid-out media, from `textContent`; a picture reads as "[image]"), or
+// its text with its laid-out content (`{text, content}`, where the format's own tokens are).
 const partsOf = r => typeof r === "string" ? [r]
   : Array.isArray(r) ? r.map(p => isPlainObject(p) && p.type === "text" && typeof p.text === "string" ? p.text : p)
   : r.parts ?? partsOf(r.text);
@@ -51,10 +50,9 @@ const partsOf = r => typeof r === "string" ? [r]
 // control tokens where the publisher writes them (the format's own tokens, when it gives its
 // content) and its stop token. The replies after the last one that fails are kept: a fold that
 // rewrote earlier history, or a reply that recorded no prompt, costs only the replies before it.
-// `keep_replies` keeps every reply. `deps`: what `write` depends on besides the messages. `how`:
-// `stops`, the stop tokens' ids; `refuse`, tokens a kept reply may not hold (the model's media
-// placeholders).
-export function publisherState(turns, keep_replies, write, deps = null, how = null) {
+// `keep_replies` keeps every reply. `how`: `stops`, the stop tokens' ids; `refuse`, tokens a kept
+// reply may not hold (the model's media placeholders).
+export function publisherState(turns, keep_replies, write, how = null) {
   const generated = turns.some(m => m.generated);
   const written = generated ? memoScan(turns, null, (s, m) => [null, said(m)], null).outs : turns;
   let rendered;
@@ -72,19 +70,19 @@ export function publisherState(turns, keep_replies, write, deps = null, how = nu
   const publisher = publisherDigest(parts, controls);
   const base = {rendered, publisher, kept: null, written};
   if (keep_replies || !generated) return {...base, given: turns};
-  {
-    const replies = [];
-    for (const m of turns) {
-      if (!m.generated) continue;
-      const r = m.reply;
-      replies.push(r?.prompt && !r.cut_off && !r.aborted
-        ? {len: r.prompt.len, digest: r.prompt.digest, ids: m.ids, stops: how?.stops ?? [], refuse: how?.refuse ?? []} : {});
-    }
-    const check = publisherReplies(parts, replies, controls);
-    const keep = replies.map(() => false);
-    for (const i of check.kept) keep[i] = true;
-    let n = 0;
-    const given = turns.map((m, i) => !m.generated ? m : keep[n++] ? m : written[i]);
-    return {...base, given, kept: check.parts};
-  }
+  // A reply cut off or aborted is unfinished: its publisher writes it as a complete turn.
+  const replies = turns.filter(m => m.generated).map(({ids, reply: r}) => r?.prompt && !r.cut_off && !r.aborted
+    ? {len: r.prompt.len, digest: r.prompt.digest, ids, stops: how?.stops ?? [], refuse: how?.refuse ?? []} : {});
+  const check = publisherReplies(parts, replies, controls);
+  const keep = replies.map(() => false);
+  for (const i of check.kept) keep[i] = true;
+  let n = 0;
+  const given = turns.map((m, i) => !m.generated ? m : keep[n++] ? m : written[i]);
+  return {...base, given, kept: check.parts};
 }
+
+// A format laid out as content, as `publisherState` writes it: its text and the content itself.
+export const laidOut = format => (messages, generate) => {
+  const content = format(messages, generate);
+  return {text: textContent(content), content};
+};

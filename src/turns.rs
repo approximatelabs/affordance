@@ -830,6 +830,16 @@ pub(crate) fn flatten(
 /// from its text: a box (a limit, a size, a drop), something hidden, a picture, a turn plan.
 static VERIFY_TEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+/// Whether a span (not a box) leaves its content read as written: a label or an affordance, but
+/// not a picture, nor a history whose results are styled by their place (`result:nth-last`),
+/// which only the whole history laid out shows.
+pub(crate) fn written_as_text(spec: &crate::emit::SpanSpec) -> bool {
+    use crate::emit::SpanKind;
+    matches!(spec.kind, SpanKind::Label | SpanKind::Affordance)
+        && spec.meta.get("img").is_none()
+        && !(&*spec.label == "history" && spec.meta["graded"] == true)
+}
+
 /// `boxes` lays out a box's items (its open to its close) and gives its ids; an error with no
 /// message: it holds something that is not text (a picture).
 fn written_text(
@@ -876,7 +886,7 @@ fn written_text(
                 }
             }
             Item::Open(spec) => {
-                if !matches!(spec.kind, SpanKind::Label | SpanKind::Affordance) || spec.meta.get("img").is_some() {
+                if !written_as_text(spec) {
                     return Ok(None);
                 }
             }

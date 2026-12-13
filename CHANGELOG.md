@@ -36,13 +36,13 @@
 
 - A registered model's reply starts inside its thinking exactly when its prompt leaves it open:
   as a hand-written format's own tokens leave it (or as it declares it), or as the format's
-  generation prompt does, read when the model is called. With thinking turned off, Qwen3.5, 3.6
-  and 4 read the answer as unfinished thinking. The decision is journaled with the reply
-  (`in_think`); a reply journaled before reads with the registry's flag, as it did then. Formats
-  that write their generation prompt whatever they are asked (ERNIE 4.5 Thinking), inside the
-  last message's turn (Sarvam-M), or before an assistant message the reply continues (Nemotron
-  Nano 9B v2) are read by the prompt's ids: the last thinking marker or stop token in them (in
-  the text after the last stop token, where the tokenizer splits the markers).
+  generation prompt does, read when the model is called. Before, with thinking turned off,
+  Qwen3.5, 3.6 and 4 read the answer as unfinished thinking. The decision is journaled with the
+  reply (`in_think`); a reply journaled before reads with the registry's flag, as it did then.
+  Formats whose generation prompt is not found by asking for one (ERNIE 4.5 Thinking writes it
+  whatever it is asked, Sarvam-M inside the last message's turn, Nemotron Nano 9B v2 before a
+  reply the model continues) name the text that opens the reply's turn in their registry row
+  (`think_after`), and are read by the thinking markers after it.
 - A template app checks its past replies against one render of the conversation. Each reply
   records the publisher prompt it answered (its length and digest, `publisher` on the protocol
   span, `prompt` in the log), and one pass checks that the publisher writes each reply, and
@@ -59,7 +59,8 @@
   and no media placeholder. In a `"use safe_text"` program, a reply on a format that gives only
   its text keeps no added token but its stop token. A prompt's digest holds what the model
   reads: its text, its control tokens where they are, each picture's and sound's file, kind and
-  size rule where it is, each box's rules, and whether each graded result takes its style.
+  size rule where it is, and each box's rules. Content whose results are styled by their place
+  (`result:nth-last`) is read laid out whole, as the model reads it.
   The prompt a reply answered is journaled with it (`publisher`).
 
 - 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,

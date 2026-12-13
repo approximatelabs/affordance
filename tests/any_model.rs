@@ -1745,33 +1745,53 @@ fn split_first_word(enc: &Encoder, ids: Vec<u32>) -> Vec<u32> {
     ids
 }
 
-/// "Two conversations the model reads the same are read the same": with no generation prompt
-/// found, whether a reply starts in thinking is the last thinking marker or stop token in the
-/// prompt's ids, so a screen and an input giving the same ids give the same answer.
+/// "Two conversations the model reads the same are read the same, and rightly." A screen and an
+/// input giving the same ids, before a reply that mentions a marker (Sarvam-M) or continues one
+/// that closed its thinking (Nemotron Nano 9B v2), start the next reply outside thinking both
+/// times; a user who types `<think>` on a model that does not think does not open thinking.
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn identical_prompts_start_their_replies_alike() {
-    for (model, first, reply) in [
-        ("sarvamai__sarvam-m", "Hi", "mention <think>"),
-        ("nvidia__NVIDIA-Nemotron-Nano-9B-v2", "x", "done</think>Here"),
+    // (Sarvam-M in a safe program, where `</s>` in a reply is text; Nemotron in an ordinary one:
+    // a converted format in a safe program spells its own control tokens until Part C.)
+    for (model, fixture, first, reply) in [
+        ("sarvamai__sarvam-m", "log_chat_safe.tsx", "Hi", "mention <think>"),
+        (
+            "nvidia__NVIDIA-Nemotron-Nano-9B-v2",
+            "log_chat.tsx",
+            "x",
+            "done</think>Here",
+        ),
     ] {
         let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
         let screen = enc.encode_run(first, false, true);
-        let mut seen = vec![];
         for head in [
             json!({"kind": "input", "content": first}),
             json!({"kind": "screen", "ids": screen}),
         ] {
             let log = json!([head, {"kind": "model", "content": reply, "calls": []}]);
-            let (prompt, enc) = render_log(model, "log_chat_safe.tsx", &json!({}), log);
-            seen.push((
-                prompt.ids.clone(),
-                affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
-            ));
+            let (prompt, enc) = render_log(model, fixture, &json!({"enable_thinking": false}), log);
+            assert!(
+                !affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+                "{model} {head}"
+            );
         }
-        if seen[0].0 == seen[1].0 {
-            assert_eq!(seen[0].1, seen[1].1, "{model}");
-        }
+    }
+    for model in [
+        "meta-llama__Llama-2-7b-chat-hf",
+        "deepseek-ai__DeepSeek-V3-0324",
+        "mistralai__Mistral-7B-Instruct-v0.3",
+    ] {
+        let (prompt, enc) = render_log(
+            model,
+            "log_chat.tsx",
+            &json!({}),
+            json!([{"kind": "input", "content": "Explain <think>."}]),
+        );
+        assert!(
+            !affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            "{model}"
+        );
     }
 }
 

@@ -466,6 +466,22 @@ fn err<T>(m: impl Into<String>) -> RResult<T> {
 }
 
 impl<'p> Interp<'p> {
+    /// Whether the program has `"use safe_text"` (dynamic text never becomes a control token).
+    fn safe_text(&self) -> bool {
+        self.prog.pragmas.iter().any(|p| p == "safe_text")
+    }
+
+    /// What `src/publisher.rs` hashes a prompt with: the tokenizer, safe text, the layout window
+    /// and the program's media rules.
+    fn publisher_cx<'e>(&'e self, enc: &'e crate::emit::Encoder) -> crate::publisher::Cx<'e> {
+        crate::publisher::Cx::new(
+            enc,
+            self.safe_text(),
+            self.window.map(crate::emit::Window::tokens),
+            &self.prog.styles,
+        )
+    }
+
     fn finish_document_jobs(&self) -> RResult<()> {
         if self.acting || crate::microtasks::current().is_some() {
             return Ok(());
@@ -2690,7 +2706,7 @@ impl<'p> Interp<'p> {
             }
             "asChatTools" => {
                 let enc = self.encoder.ok_or("asChatTools requires a bound encoder")?;
-                let safe = self.prog.pragmas.iter().any(|p| p == "safe_text");
+                let safe = self.safe_text();
                 let callable = match a.get(1) {
                     None | Some(Value::Undef) => true,
                     Some(Value::Map(options)) => {
@@ -2854,20 +2870,16 @@ impl<'p> Interp<'p> {
                 while ok && let Some(at) = rest.find(open.as_str()) {
                     out.push(Value::str(&rest[..at]));
                     let after = &rest[at + open.len()..];
-                    match after.find(close.as_str()) {
-                        Some(end)
-                            if end > 0
-                                && after[..end].bytes().all(|b| b.is_ascii_digit())
-                                && !after[..end].starts_with('0')
-                                || after.get(..end) == Some("0") =>
-                        {
-                            match after[..end].parse::<i64>() {
-                                Ok(n) => out.push(Value::Int(n)),
-                                Err(_) => ok = false,
-                            }
-                            rest = &after[end + close.len()..];
+                    // A number as the app writes one: digits, no leading zero.
+                    let number = after.find(close.as_str()).map(|end| &after[..end]).filter(|n| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (*n == "0" || !n.starts_with('0'))
+                    });
+                    match number.and_then(|n| n.parse::<i64>().ok()) {
+                        Some(n) => {
+                            out.push(Value::Int(n));
+                            rest = &after[number.unwrap().len() + close.len()..];
                         }
-                        _ => ok = false,
+                        None => ok = false,
                     }
                 }
                 if !ok {
@@ -2880,7 +2892,7 @@ impl<'p> Interp<'p> {
             // controlMap(content): where a format's own tokens are in its text (`src/publisher.rs`).
             "controlMap" => {
                 let enc = self.encoder.ok_or("controlMap requires a bound encoder")?;
-                let safe = self.prog.pragmas.iter().any(|p| p == "safe_text");
+                let safe = self.safe_text();
                 let window = self.window.map(crate::emit::Window::tokens);
                 let found = match self.projection_cache {
                     Some((cache, enabled)) => {
@@ -2904,12 +2916,7 @@ impl<'p> Interp<'p> {
             "publisherDigest" => {
                 let enc = self.encoder.ok_or("publisherDigest requires a bound encoder")?;
                 let parts = iterate(&a0)?;
-                let cx = crate::publisher::Cx::new(
-                    enc,
-                    self.prog.pragmas.iter().any(|p| p == "safe_text"),
-                    self.window.map(crate::emit::Window::tokens),
-                    &self.prog.styles,
-                );
+                let cx = self.publisher_cx(enc);
                 let (len, digest) = crate::publisher::digest(&parts, a.get(1).unwrap_or(&Value::None), &cx);
                 let mut m = Map::default();
                 m.insert(Rc::from("len"), Value::Int(len as i64));
@@ -2923,12 +2930,7 @@ impl<'p> Interp<'p> {
                 let enc = self.encoder.ok_or("publisherReplies requires a bound encoder")?;
                 let parts = iterate(&a0)?;
                 let replies = iterate(a.get(1).unwrap_or(&Value::Undef))?;
-                let cx = crate::publisher::Cx::new(
-                    enc,
-                    self.prog.pragmas.iter().any(|p| p == "safe_text"),
-                    self.window.map(crate::emit::Window::tokens),
-                    &self.prog.styles,
-                );
+                let cx = self.publisher_cx(enc);
                 crate::publisher::replies(&parts, &replies, a.get(2).unwrap_or(&Value::None), &cx)?
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
@@ -2951,19 +2953,12 @@ impl<'p> Interp<'p> {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::turns::flatten(
-                            &a0,
-                            enc,
-                            self.prog.pragmas.iter().any(|p| p == "safe_text"),
-                            window,
-                            &mut None,
-                            &mut cache,
-                        )?
+                        crate::turns::flatten(&a0, enc, self.safe_text(), window, &mut None, &mut cache)?
                     }
                     None => crate::turns::flatten(
                         &a0,
                         enc,
-                        self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                        self.safe_text(),
                         window,
                         &mut None,
                         &mut crate::emit::RunCache::new(false),
@@ -2980,7 +2975,7 @@ impl<'p> Interp<'p> {
                         crate::turns::messages_json(
                             &a0,
                             enc,
-                            self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                            self.safe_text(),
                             window,
                             &self.prog.styles,
                             &self.ancestry,
@@ -2990,7 +2985,7 @@ impl<'p> Interp<'p> {
                     None => crate::turns::messages_json(
                         &a0,
                         enc,
-                        self.prog.pragmas.iter().any(|p| p == "safe_text"),
+                        self.safe_text(),
                         window,
                         &self.prog.styles,
                         &self.ancestry,
