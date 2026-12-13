@@ -38,7 +38,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t((J.eq(J.item(J.item(messages_0, 0), "role"), "system")))) {
     system_message_0 = J.item(J.item(messages_0, 0), "content");
@@ -163,5 +163,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<_bot>", J.str((J.t(((v) => J.t(v) ? !J.t(enable_thinking_0) : v)((enable_thinking_0 !== undefined))) ? "</think>" : "<think>\n")));
   }
-  return out.join("");
+  return J.join(out);
 }

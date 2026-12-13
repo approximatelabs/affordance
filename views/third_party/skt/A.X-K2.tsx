@@ -52,7 +52,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_2));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -79,7 +79,7 @@ export default function Main(ctx) {
         out.push(J.str("}\n</tool_call>"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_user_index": J.neg(1)}));
   {
@@ -164,5 +164,5 @@ export default function Main(ctx) {
       out.push(J.str("</think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

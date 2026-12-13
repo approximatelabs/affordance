@@ -25,7 +25,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.filter("tojson", value_1, J.kw({"ensure_ascii": false}))));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -54,7 +54,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -71,7 +71,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n</tools>"));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -108,7 +108,7 @@ export default function Main(ctx) {
         out.push(J.str("</function></tool_call>"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_assistant_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -124,7 +124,7 @@ export default function Main(ctx) {
       }
       out.push(J.str("<|im_end|>"));
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(((v) => J.t(v) ? (J.gt(J.filter("length", tools_0), 0)) : v)(((v) => J.t(v) ? J.test("iterable", tools_0) : v)((tools_0 !== undefined))))) {
     out.push(J.str(J.concat("<|im_start|>system\n", J.call(render_tools_0, tools_0), "<|im_end|>")));
@@ -156,5 +156,5 @@ export default function Main(ctx) {
       out.push(J.str("<think></think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

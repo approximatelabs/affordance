@@ -37,5 +37,5 @@ export default function Main(ctx) {
     }
   }
   out.push(J.str("### Response:\n"));
-  return out.join("");
+  return J.join(out);
 }

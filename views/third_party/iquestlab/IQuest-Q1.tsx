@@ -44,7 +44,7 @@ export default function Main(ctx) {
         }
       }
       out.push(J.str("}"));
-      return out.join("");
+      return J.join(out);
     };
     render_extra_keys_0 = (...args) => {
       const [p, k] = J.args(args);
@@ -67,7 +67,7 @@ export default function Main(ctx) {
           }
         }
       }
-      return out.join("");
+      return J.join(out);
     };
     out.push(J.str("<|iquest_system|>\n# Tools\n\nYou have access to the following functions:\n\n<tools>"));
     {
@@ -171,7 +171,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_19));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_user_index": J.neg(1)}));
   {
@@ -356,5 +356,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|iquest_assistant|>"), J.str((J.t(((v) => J.t(v) ? !J.t(enable_thinking_0) : v)((enable_thinking_0 !== undefined))) ? "<think></think>" : "<think>")));
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -138,5 +138,5 @@ export default function Main(ctx) {
       out.push(J.str("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

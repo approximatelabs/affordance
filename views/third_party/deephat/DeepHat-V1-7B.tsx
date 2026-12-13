@@ -21,7 +21,7 @@ export default function Main(ctx) {
       const captured = (() => {
       const out = [];
       out.push("You have access to a set of tools. When using tools, make calls in a single JSON array:\n\n[{\"name\": \"tool_call_name\", \"arguments\": {\"arg1\": \"value1\", \"arg2\": \"value2\"}}, ... (additional parallel tool calls as needed)]\n\nThe output MUST strictly adhere to the following format, and NO other text MUST be included.\nThe example format is as follows. Please make sure the parameter type is correct. If no function call is needed, please make the tool calls an empty list '[]':\n\n<tool_call>[\n{\"name\": \"func_name1\", \"arguments\": {\"argument1\": \"value1\", \"argument2\": \"value2\"}},\n... (more tool calls as required)\n]</tool_call>\n\nIf no tool is suitable, state that explicitly. If the user's input lacks required parameters, ask for clarification. Do not interpret or respond until tool results are returned. Once they are available, process them or make additional calls if needed. For tasks that don't require tools, such as casual conversation or general advice, respond directly in plain text. The available tools are:");
-      return out.join("");
+      return J.join(out);
       })();
       format_instruction_0 = captured;
     }
@@ -85,5 +85,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

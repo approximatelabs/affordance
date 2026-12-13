@@ -39,7 +39,7 @@ export default function Main(ctx) {
         }
       }
       out.push(J.str("\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>"));
-      return out.join("");
+      return J.join(out);
       })();
       tool_definitions_0 = captured;
     }
@@ -146,7 +146,7 @@ export default function Main(ctx) {
                     }
                   }
                   out.push(J.str("</function>"));
-                  return out.join("");
+                  return J.join(out);
                   })();
                   single_tool_xml_15 = captured;
                 }
@@ -192,7 +192,7 @@ export default function Main(ctx) {
                     }
                   }
                   out.push(J.str("</function>"));
-                  return out.join("");
+                  return J.join(out);
                   })();
                   remaining_tool_xml_22 = captured;
                 }
@@ -274,5 +274,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

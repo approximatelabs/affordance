@@ -63,5 +63,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str(J.add("<|im_start|>assistant\n", (J.t(think_0) ? "<think>\n" : "<think>\n\n</think>\n\n"))));
   }
-  return out.join("");
+  return J.join(out);
 }

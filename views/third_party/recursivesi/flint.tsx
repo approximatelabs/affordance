@@ -20,7 +20,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(t_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   {
     const captured = (() => {
@@ -39,7 +39,7 @@ export default function Main(ctx) {
       }
       out.push("</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>\n");
     }
-    return out.join("");
+    return J.join(out);
     })();
     tool_preamble_0 = captured;
   }
@@ -99,5 +99,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|assistant|>");
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -71,7 +71,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, "Unexpected content type.")));
     }
-    return out.join("");
+    return J.join(out);
   };
   num_sys_0 = 0;
   merged_system_0 = "";
@@ -227,5 +227,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

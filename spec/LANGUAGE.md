@@ -455,13 +455,22 @@ expressions. If the view wants a boundary without a token, it uses a `box` (or a
 ### 6.3 `"use safe_text"`
 By default, text that contains a special-token string (a user typing `<|im_end|>`) is tokenized as
 that special token, exactly like every Jinja chat template does (prompt injection by design).
-With `"use safe_text";` all dynamic text is encoded with added-token matching off, whether the
-tokenizer marks the token special or not (DeepSeek's `<｜User｜>`, GLM's `<tool_call>` and both
-models' `<think>` are not special); special tokens can then only come from the view's own literal
-text and `tok.*` values. This holds for every run, including runs after the start on a
-position-dependent tokenizer (6.1 rule 1), and is the browser's `textContent`: text is never
-markup. `mistral_common` (Mistral Small 3.2, Magistral) behaves this way, and those two views need
-the directive to match it.
+With `"use safe_text";` dynamic text never becomes a control token. A control token is an added
+token that is special or has a control/protocol shape (`<..>`, `[..]`, `｜..｜`, `|..|`, `**..**`,
+an angle-tag prefix such as `<dsml:` or `<function=`, an inverted tag such as `]<]minimax[>[`, or
+a slash switch such as `/think` or `/nothink`), whether the tokenizer marks it special or not. Its
+spelling is read as text, and a vocabulary that could build it from pieces (a BPE merge, a BPE
+whole-word `ignore_merges` entry, or a Unigram piece) does not. Other added tokens (a word, a
+digit, punctuation, or `\n\n`) are read as the tokenizer reads them. Control tokens can then only
+come from the view's own literal text and `tok.*` values. This holds for every run, including runs
+after the start on a position-dependent tokenizer (6.1 rule 1), and is the browser's
+`textContent`: text is never markup. `mistral_common` (Mistral Small 3.2, Magistral) behaves this
+way, and those two views need the directive to match it. A registered model's template app in such a program gives a format converted from a Jinja template
+the conversation as data (`J.data`) while keeping tool parameter names and schema keys as the
+app's text, and writes the control tokens in the template's own text as tokens, so the prompt is
+the publisher's.
+One tokenizer gives a control token the id of ordinary text: MiniCPM-Llama3-V-2.5's padding token
+is its `!` (id 0), which safe text writes for `!` as the publisher does.
 
 ### 6.4 Special tokens are values, not text (`"use strict_tokens"`)
 A special token is a value of its own kind, never a string:
@@ -625,8 +634,10 @@ JavaScript APIs or sparse arrays; `Array(n).fill(x)` remains a supported dense c
 `laidText(content)` (what `textContent` reads in a format's content, with where the format's own
 tokens are in it and its `generation` span), `publisherCheck(parts, controls, replies, splice)` (a
 publisher prompt's length and digest, and the past replies it writes as generated:
-`src/publisher.rs`), `thinkingMarks(syntax)` (the text that opens a reply's thinking and those that
-end it, for a reply syntax),
+`src/publisher.rs`), `pieceControls(pieces)` (the control tokens in a converted format's own
+pieces of text, `J.join`'s, where the tokenizer reads them), `safeText()` (whether the program
+says `"use safe_text"`), `thinkingMarks(syntax)` (the text that opens a reply's thinking and those
+that end it, for a reply syntax),
 `textOrToken(s)` (6.4), `formatNow(fmt)` (the render clock, strftime format), `asChatTools`
 (5.1), `turnStrategy`, `templateInput`, `messagesJson`, `asContent`, `textContent(content)` (the
 text laid-out content stands for, like the browser's `Node.textContent`: for a template whose model

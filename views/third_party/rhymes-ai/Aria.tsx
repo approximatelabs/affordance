@@ -36,5 +36,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|im_start|>assistant\n");
   }
-  return out.join("");
+  return J.join(out);
 }

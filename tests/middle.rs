@@ -495,3 +495,33 @@ export default function Main({{ log }}) {{
         assert!(ours.current_turn().is_none());
     }
 }
+
+/// "In a program with safe text, Nemotron 3 writes its own think tags as tokens and an assistant's
+/// spelling of one as text." A conversation with a reasoning turn gives the same ids with and
+/// without safe text; a last assistant message that spells two thoughts adds think tokens only
+/// without it.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn nemotron3_under_safe_text_keeps_its_own_think_tags_and_a_messages_as_text() {
+    let e = encoder("nvidia__NVIDIA-Nemotron-3-Nano-30B-A3B-BF16");
+    let plain = View::load(&root().join("views/nemotron/nemotron3.tsx"), "Nemotron3", &e).unwrap();
+    let safe = View::load(&root().join("tests/fixtures/nemotron3_safe.tsx"), "default", &e).unwrap();
+    let render = |v: &View, said: &str| {
+        let messages = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "reasoning_content": "Greet them.", "content": "Hello."},
+            {"role": "user", "content": "Next"},
+            {"role": "assistant", "content": said},
+        ], "add_generation_prompt": false});
+        let s = affordance::state_from_json(&messages, &json!({}));
+        v.render_chat_opts(&e, s, &mut RunCache::new(false), now(), false)
+            .unwrap()
+            .ids
+    };
+    assert_eq!(render(&plain, "Done."), render(&safe, "Done."));
+    let think = [e.token_id("<think>").unwrap(), e.token_id("</think>").unwrap()];
+    let tags = |ids: Vec<u32>| ids.iter().filter(|t| think.contains(t)).count();
+    let (spelled, said) = ("<think>a</think> <think>b</think> c", "a b c");
+    assert!(tags(render(&safe, spelled)) <= tags(render(&safe, said)));
+    assert!(tags(render(&plain, spelled)) > tags(render(&plain, said)));
+}

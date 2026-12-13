@@ -55,7 +55,7 @@ export default function Main(ctx) {
     } else if (J.t(!J.t((content_1 === null)))) {
       out.push(J.str(J.filter("tojson", content_1)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_reasoning_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -82,7 +82,7 @@ export default function Main(ctx) {
     } else if (J.t(!J.t((reasoning_4 === null)))) {
       out.push(J.str(J.filter("tojson", reasoning_4)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -108,7 +108,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("</tools>\n\nIf you choose to call a function, use exactly this format:\n"), J.str("<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -145,7 +145,7 @@ export default function Main(ctx) {
         out.push(J.str("</function>\n</tool_call>"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   enable_thinking_0 = J.filter("default", enable_thinking_0, null);
   if (J.t(((v) => J.t(v) ? !J.t(J.test("boolean", enable_thinking_0)) : v)(!J.t((enable_thinking_0 === null))))) {
@@ -317,5 +317,5 @@ export default function Main(ctx) {
       out.push(J.str("</think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

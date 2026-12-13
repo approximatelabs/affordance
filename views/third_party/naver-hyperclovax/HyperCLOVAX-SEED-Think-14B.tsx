@@ -135,5 +135,5 @@ export default function Main(ctx) {
       out.push(J.str("<|im_start|>assistant"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

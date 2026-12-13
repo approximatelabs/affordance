@@ -38,5 +38,5 @@ export default function Main(ctx) {
     }
     out.push(J.str("<|end_of_role|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

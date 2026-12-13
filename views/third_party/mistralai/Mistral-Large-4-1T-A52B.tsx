@@ -135,7 +135,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, J.concat(context_name_6, " must have non-empty content."))));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_agg_0 = J.call(J.namespace, J.kw({"messages": [], "current_group": [], "current_role": null}));
   {
@@ -342,5 +342,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -41,7 +41,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   enable_thinking_0 = (J.t((enable_thinking_0 !== undefined)) ? enable_thinking_0 : true);
   medium_effort_0 = (J.t((medium_effort_0 !== undefined)) ? medium_effort_0 : false);
@@ -235,7 +235,7 @@ export default function Main(ctx) {
               }
             }
           }
-          return out.join("");
+          return J.join(out);
           })();
           turn_14 = captured;
         }
@@ -288,5 +288,5 @@ export default function Main(ctx) {
       out.push(J.str("<|im_start|>assistant\n<think></think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

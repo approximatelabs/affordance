@@ -137,7 +137,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("any"));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_namespace_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -191,7 +191,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.add("} // namespace ", namespace_name_12)));
-    return out.join("");
+    return J.join(out);
   };
   render_builtin_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -205,7 +205,7 @@ export default function Main(ctx) {
     if (J.t(python_tool_19)) {
       out.push(J.str("## python\n\n"), J.str("Use this tool to execute Python code in your chain of thought. The code will not be shown to the user. This tool should be used for internal reasoning, but not for code that is intended to be visible to the user (e.g. when creating plots, tables, or files).\n\n"), J.str("When you send a message containing Python code to python, it will be executed in a stateful Jupyter notebook environment. python will respond with the output of the execution or time out after 120.0 seconds. The drive at '/mnt/data' can be used to save and persist user files. Internet access for this session is UNKNOWN. Depends on the cluster.\n\n"));
     }
-    return out.join("");
+    return J.join(out);
   };
   build_system_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -243,7 +243,7 @@ export default function Main(ctx) {
     if (J.t(tools_0)) {
       out.push(J.str("\nCalls to these tools must go to the commentary channel: 'functions'."));
     }
-    return out.join("");
+    return J.join(out);
   };
   out.push(J.str("<|start|>system<|message|>"), J.str(J.call(build_system_message_0)), J.str("<|end|>"));
   if (J.t(((v) => J.t(v) ? v : (J.eq(J.attr(J.item(messages_0, 0), "role"), "system")))((J.eq(J.attr(J.item(messages_0, 0), "role"), "developer"))))) {
@@ -329,5 +329,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|start|>assistant");
   }
-  return out.join("");
+  return J.join(out);
 }

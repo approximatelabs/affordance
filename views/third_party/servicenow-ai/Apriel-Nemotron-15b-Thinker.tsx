@@ -29,7 +29,7 @@ export default function Main(ctx) {
         }
       }
       out.push("</available_tools>.\n\nReturn all function calls as a list of json objects within <tool_calls></tool_calls> XML tags. Each json object should contain a function name and arguments as follows: <tool_calls>[{\"name\": <function-name-1>, \"arguments\": <args-dict-1>}, {\"name\": <function-name-2>, \"arguments\": <args-dict-2>},...]</tool_calls>");
-      return out.join("");
+      return J.join(out);
       })();
       available_tools_string_0 = captured;
     }
@@ -95,5 +95,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

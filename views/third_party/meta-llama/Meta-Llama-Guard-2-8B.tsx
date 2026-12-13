@@ -32,5 +32,5 @@ export default function Main(ctx) {
     }
   }
   out.push(J.str(J.add(J.add("<END CONVERSATION>\n\nProvide your safety assessment for ONLY THE LAST ", role_0), " message in the above conversation:\n - First line must read 'safe' or 'unsafe'.\n - If unsafe, a second line must include a comma-separated list of violated categories. [/INST]")));
-  return out.join("");
+  return J.join(out);
 }

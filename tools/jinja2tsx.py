@@ -104,8 +104,8 @@ class Converter:
         parts = [self.expr(a) for a in node.args]
         if node.dyn_args is not None: parts.append(f"...J.iter({self.expr(node.dyn_args)})")
         named = [f"{json.dumps(k.key)}: {self.expr(k.value)}" for k in node.kwargs]
-        if node.dyn_kwargs is not None: named.append(f"...{self.expr(node.dyn_kwargs)}")
-        if named: parts.append("J.kw({" + ", ".join(named) + "})")
+        dyn = f", {self.expr(node.dyn_kwargs)}" if node.dyn_kwargs is not None else ""
+        if named or dyn: parts.append("J.kw({" + ", ".join(named) + "}" + dyn + ")")
         return parts
 
     def expr(self, n):
@@ -156,7 +156,8 @@ class Converter:
             if any(isinstance(p.key, nodes.Const) and not isinstance(p.key.value, str) for p in n.items):
                 # keys that are not strings: a Map, which keeps each key's own type
                 return "J.pairs([" + ", ".join(f"[{e(p.key)}, {e(p.value)}]" for p in n.items) + "])"
-            return "({" + ", ".join(f"[{e(p.key)}]: {e(p.value)}" for p in n.items) + "})"
+            # computed keys: read as text, and the dict holds data when a key or value does
+            return "J.obj([" + ", ".join(f"[{e(p.key)}, {e(p.value)}]" for p in n.items) + "])"
         if isinstance(n, nodes.MarkSafe): return e(n.expr)
         raise Unsupported(type(n).__name__)
 
@@ -182,7 +183,7 @@ class Converter:
         if scoped: self.open_scope(body)
         self.block(body)
         if scoped: self.scopes.pop()
-        self.emit('return out.join("");')
+        self.emit('return J.join(out);')
         self.depth -= 1
         return "})()"
 
@@ -268,7 +269,7 @@ class Converter:
             self.open_scope(s.body, extra=set(params))
             self.block(s.body)
             self.scopes.pop(); self.scopes.pop()
-            self.emit('return out.join("");')
+            self.emit('return J.join(out);')
             self.depth -= 1; self.emit("};")
         elif isinstance(s, nodes.CallBlock):
             if s.args: raise Unsupported("a call block with arguments")
@@ -332,7 +333,7 @@ class Converter:
             # Hugging Face always passes `tools` and `documents`: None when there are none.
             default = " ?? null" if input in ("tools", "documents") else ""
             head.append(f"  let {input}_0 = ctx[{json.dumps(input)}]{default};")
-        return "\n".join(head + self.lines + ['  return out.join("");', "}", ""])
+        return "\n".join(head + self.lines + ['  return J.join(out);', "}", ""])
 
 
 def convert(source, origin, runtime="../common/jinja.tsx", prepare=None, imports=""):

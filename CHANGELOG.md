@@ -32,10 +32,35 @@
   in Python, so a publisher's change to Qwen4's, Kimi K3's, ERNIE 5.5's or DeepSeek V4's encoder
   fails the weekly check like a template change does.
 
+### Changed
+
+- In a program with `"use safe_text"`, a registered model's prompt is its publisher's prompt,
+  token for token, and nothing in the conversation can become one of its control tokens (a special
+  token, or one shaped like `<think>`, `[INST]`, `<｜User｜>`, `<dsml:`, `<function=`, `/nothink`,
+  `]<]minimax[>[`, `**NOW STOP THINKING**`, or `|||PHONE_NUMBER|||`). This holds for all 981
+  registered formats. A format converted from a Jinja template tracks which text came from the
+  conversation (`J.data`): messages, call arguments and their keys, tool text, and caller options
+  stay data (tool parameter names and schema words stay the app's), and join, slice, split,
+  replace, strip, and case keep character origins. Hand-written formats get the registry's
+  `bos_token` and the like as tokens.
+- Safe text turns off control tokens while keeping ordinary added tokens (words, digits,
+  punctuation, whitespace runs such as `\n\n`) as the tokenizer reads them. A vocabulary that
+  would otherwise build a control token from text (a BPE merge, a Unigram piece such as EKA-1's
+  `<im>`, or an `ignore_merges` whole-word entry such as ERNIE 4.5 VL's `<think>` and Xing 4.0's
+  control tokens) removes or down-scores those entries only when a load-time check shows safe text
+  would emit them, keeping the `Direct` fast path on models that do not leak.
+- A message that spells a media placeholder such as `<|image_pad|>` before a real picture, in a
+  safe program, leaves the picture in its place instead of letting the spelled text claim the slot.
+  A message with media of two kinds that share a placeholder (K-EXAONE's `</vision>`) places each
+  in message order.
+
 ### Fixed
 
+- `replace` with an empty pattern in a converted template inserts at every position, as Python
+  does (`"hi"` gave `hxi`, not `xhxix`).
 - DeepSeek V3.2's and V4's encoders get a logged call's arguments as the JSON string they read
-  (V3.2 raised on the object a log holds; V4 wrote it as one argument named `arguments`).
+  (V3.2 raised on the object a log holds; V4 wrote it as one argument named `arguments`), kept
+  replies too.
 - A message with a picture and a sound, on a model that takes pictures only, lays out the picture
   and writes the sound as `[audio]`; before, the whole message was text and the sound its data.
 - A registered model's reply starts inside its thinking exactly when its prompt leaves it open,

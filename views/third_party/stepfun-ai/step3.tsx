@@ -35,7 +35,7 @@ export default function Main(ctx) {
       }
     }
     out.push(" ");
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(!J.t((add_generation_prompt_0 !== undefined)))) {
     add_generation_prompt_0 = false;
@@ -121,5 +121,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|BOT|>assistant\n<think>\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

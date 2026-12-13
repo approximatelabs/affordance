@@ -45,7 +45,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(tools_0)) {
     out.push("<|system|>\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
@@ -128,7 +128,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_10));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_user_index": J.neg(1)}));
   {
@@ -254,5 +254,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|assistant|>", J.str((J.t(((v) => J.t(v) ? !J.t(enable_thinking_0) : v)((enable_thinking_0 !== undefined))) ? "<think></think>" : "<think>")));
   }
-  return out.join("");
+  return J.join(out);
 }

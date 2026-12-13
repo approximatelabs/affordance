@@ -43,7 +43,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, "Unexpected content type.")));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_assistant_body_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -94,7 +94,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("<|im_end|>"));
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(!J.t(messages_0))) {
     out.push(J.str(J.call(J.raise_exception, "No messages provided.")));
@@ -195,5 +195,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

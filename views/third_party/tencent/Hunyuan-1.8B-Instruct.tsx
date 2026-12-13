@@ -133,5 +133,5 @@ export default function Main(ctx) {
   if (J.t(((v) => J.t(v) ? !J.t(enable_thinking_0) : v)((enable_thinking_0 !== undefined)))) {
     out.push(J.str("<think>\n\n</think>\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -40,7 +40,7 @@ export default function Main(ctx) {
         out.push(J.str("<tool>"), J.str(J.filter("safe", J.filter("tojson", tool_3, J.kw({"ensure_ascii": false})))), J.str("</tool>\n"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_query_index": J.sub(J.filter("length", messages_0), 1), "last_query_index_not_yet_determined": true}));
   {
@@ -186,5 +186,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n\n</think>\n\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

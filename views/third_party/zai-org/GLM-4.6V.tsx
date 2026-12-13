@@ -53,7 +53,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_2));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_user_index": J.neg(1)}));
   {
@@ -191,5 +191,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|assistant|>\n", J.str((J.t(((v) => J.t(v) ? !J.t(enable_thinking_0) : v)((enable_thinking_0 !== undefined))) ? "<think></think>\n" : "")));
   }
-  return out.join("");
+  return J.join(out);
 }

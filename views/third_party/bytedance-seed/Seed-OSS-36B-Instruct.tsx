@@ -74,7 +74,7 @@ export default function Main(ctx) {
     } else {
       out.push("Any");
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t((system_message_0 !== undefined))) {
     out.push(J.str(J.add(J.add(bos_token_0, "system\n"), system_message_0)));
@@ -210,5 +210,5 @@ export default function Main(ctx) {
       out.push(J.str(J.add(J.add(J.add(J.add(J.add(J.add(think_begin_token_0, "\n"), budget_begin_token_0), "The current thinking budget is 0, so I will directly start answering the question."), budget_end_token_0), "\n"), think_end_token_0)));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

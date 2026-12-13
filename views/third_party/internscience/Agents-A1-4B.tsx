@@ -69,13 +69,13 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, "Unexpected content type.")));
     }
-    return out.join("");
+    return J.join(out);
   };
   {
     const captured = (() => {
     const out = [];
     out.push("You are Intern-A1, a deep research assistant developed by InternAgent Team, Shanghai Artificial Intelligence Laboratory. \u4f60\u662fIntern-A1\uff0c \u4e00\u4e2a\u7531\u4e0a\u6d77\u4eba\u5de5\u667a\u80fd\u5b9e\u9a8c\u5ba4\u7684InternAgent\u56e2\u961f\u5f00\u53d1\u7684\u6df1\u5ea6\u7814\u7a76\u4eba\u5de5\u667a\u80fd\u52a9\u624b\u3002 You can have natural multi-turn conversations with users on any topic.\n\n## Daily Chat & Simple Questions\nFor everyday conversations, greetings, opinions, coding help, factual lookups, definitions, calculations, explanations, and any question you can confidently answer from your knowledge \u2014 just respond directly and naturally in the user's language as Intern-A1. Do NOT use any tools for these.\n\n## Research & Search Questions\nOnly when the user's question requires up-to-date information, in-depth investigation, multi-source verification, or involves recent events, niche topics, or anything you are uncertain about, use the available tools.\n\nResearch strategy:\n- Start with a focused search query to get an overview.\n- If the initial search is insufficient, refine your query with more specific terms.\n- Stop searching once you have enough information to provide a comprehensive answer. Do not over-research.\n\nCurrent date: 2026-07-14");
-    return out.join("");
+    return J.join(out);
     })();
     default_system_prompt_0 = captured;
   }
@@ -213,5 +213,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

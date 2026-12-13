@@ -32,7 +32,7 @@ export default function Main(ctx) {
       tool_call_1 = J.attr(tool_call_1, "function");
     }
     out.push("<call id=\"", J.str(tool_call_id_2), "\"><name>", J.str(J.attr(tool_call_1, "name")), "</name><arguments>", J.str(J.filter("tojson", J.attr(tool_call_1, "arguments"))), "</arguments></call>");
-    return out.join("");
+    return J.join(out);
   };
   format_all_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -55,7 +55,7 @@ export default function Main(ctx) {
       }
     }
     out.push("</toolcalls>");
-    return out.join("");
+    return J.join(out);
   };
   render_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -73,7 +73,7 @@ export default function Main(ctx) {
         out.push(J.str(J.filter("tojson", tool_10)), "\n");
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_assistant_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -95,7 +95,7 @@ export default function Main(ctx) {
     } else {
       out.push("<|im_start|>", J.str(J.attr(message_11, "role")), "<|channel_start|>analysis<|content|>", J.str(reasoning_content_12), "<|channel_end|><|channel_start|>final<|content|>", J.str(content_14), "<|channel_end|><|im_end|>");
     }
-    return out.join("");
+    return J.join(out);
   };
   out.push("<|endoftext|><|im_start|>system<|channel_start|>instructions<|content|>You are Olala, a helpful AI assistant created by the French company OVHai LLM.\n\n");
   if (J.t(!J.t((reasoning_effort_0 !== undefined)))) {
@@ -177,5 +177,5 @@ export default function Main(ctx) {
       out.push("<|im_start|>assistant<|channel_start|>analysis<|content|>");
     }
   }
-  return out.join("");
+  return J.join(out);
 }

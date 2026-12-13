@@ -46,5 +46,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|start_header_id|>assistant<|end_header_id|>\n\n");
   }
-  return out.join("");
+  return J.join(out);
 }

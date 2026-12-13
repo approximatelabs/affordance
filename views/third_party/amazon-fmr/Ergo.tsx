@@ -46,7 +46,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   tool_definitions_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -84,7 +84,7 @@ export default function Main(ctx) {
           const _loop3 = J.loop(_items3);
           for (let _i3 = 0; _i3 < _items3.length; _i3++) {
             _loop3.index0 = _i3; const _it3 = _items3[_i3]; let [key_12, value_13] = J.unpack(_it3, 2);
-            J.setattr(schema_10, "value", J.call(J.dict, J.attr(schema_10, "value"), J.kw({...({[key_12]: value_13})})));
+            J.setattr(schema_10, "value", J.call(J.dict, J.attr(schema_10, "value"), J.kw({}, J.obj([[key_12, value_13]]))));
             if (J.t(((v) => J.t(v) ? (!J.has("properties", parameters_9)) : v)((J.eq(key_12, "type"))))) {
               J.setattr(schema_10, "value", J.call(J.dict, J.attr(schema_10, "value"), J.kw({"properties": ({})})));
             }
@@ -95,7 +95,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.concat("\nThe tool definition is:\n\n```json\n", J.filter("tojson", J.attr(out_6, "definitions"), J.kw({"ensure_ascii": false, "separators": [",", ":"], "sort_keys": false})), "\n```")));
-    return out.join("");
+    return J.join(out);
   };
   turn_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -132,7 +132,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("<ctrl100>"));
-    return out.join("");
+    return J.join(out);
   };
   state_0 = J.call(J.namespace, J.kw({"started": false, "tools": tools_0, "answered": false}));
   if (J.t((J.eq(J.filter("length", J.filter("list", J.filter("selectattr", messages_0, "role", "in", ["system", "developer"]))), 0)))) {
@@ -199,5 +199,5 @@ export default function Main(ctx) {
       out.push(J.str("<ctrl2>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

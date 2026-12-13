@@ -47,7 +47,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   out.push(J.str(bos_token_0));
   if (J.t(tools_0)) {
@@ -164,5 +164,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n<think>\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

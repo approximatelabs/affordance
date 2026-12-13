@@ -467,7 +467,7 @@ export default function Main(ctx) {
         out.push(J.str("any"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_namespace_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -523,7 +523,7 @@ export default function Main(ctx) {
     }
     J.setattr(ns_52, "sections", J.add(J.attr(ns_52, "sections"), [J.concat("} // namespace ", namespace_name_49)]));
     out.push(J.str(J.filter("join", J.attr(ns_52, "sections"), "\n")));
-    return out.join("");
+    return J.join(out);
   };
   align_json_order_to_schema_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -610,7 +610,7 @@ export default function Main(ctx) {
         out.push(J.str(json_obj_61));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_examples_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -650,7 +650,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.attr(ns_prompt_79, "prompt")));
-    return out.join("");
+    return J.join(out);
   };
   render_role_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -692,7 +692,7 @@ export default function Main(ctx) {
       message_final_content_91 = message_content_89;
     }
     out.push(J.str(J.add(J.add(J.add(role_86, (J.t(role_86) ? J.attr(add_tokens_0, "role_sep") : "")), message_final_content_91), (J.t(add_message_sep_token_87) ? J.attr(add_tokens_0, "message_sep") : ""))));
-    return out.join("");
+    return J.join(out);
   };
   render_function_descriptions_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -729,7 +729,7 @@ export default function Main(ctx) {
     }
     content_99 = J.add(J.call(render_tool_namespace_0, "functions", J.attr(ns_current_tools_98, "tools")), J.call(render_examples_0, J.attr(ns_current_tools_98, "tools")));
     out.push(J.str(J.call(render_role_message_0, ({"role": "function descriptions", "content": content_99}))));
-    return out.join("");
+    return J.join(out);
   };
   render_gcml_parameter_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -742,7 +742,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.concat("<\uff5cGCML\uff5cparameter name=\"", name_104, "\" string=\"false\">", J.filter("tojson", value_105, J.kw({"ensure_ascii": false})), "</\uff5cGCML\uff5cparameter>")));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_gcml_invoke_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -774,7 +774,7 @@ export default function Main(ctx) {
       out.push(J.str(J.filter("join", J.attr(ns_params_111, "lines"), "\n")), J.str("\n"));
     }
     out.push(J.str("</\uff5cGCML\uff5cinvoke>"));
-    return out.join("");
+    return J.join(out);
   };
   render_gcml_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -792,7 +792,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("<\uff5cGCML\uff5ctool_calls>\n"), J.str(J.filter("join", J.attr(ns_inv_116, "blocks"), "\n")), J.str("\n</\uff5cGCML\uff5ctool_calls>"));
-    return out.join("");
+    return J.join(out);
   };
   render_function_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -831,7 +831,7 @@ export default function Main(ctx) {
       body_123 = J.filter("tojson", item_119, J.kw({"ensure_ascii": false}));
     }
     out.push(J.str(J.concat("<function_response name=\"", name_118, "\">", body_123, "</function_response>")));
-    return out.join("");
+    return J.join(out);
   };
   render_function_responses_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -873,7 +873,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.filter("join", J.attr(ns_resp_133, "blocks"), "\n")));
-    return out.join("");
+    return J.join(out);
   };
   add_tokens_0 = J.call(J.namespace, J.kw({"role_sep": "<|role_sep|>\n", "message_sep": "<|message_sep|>\n\n", "file_start": "<|file|>", "file_end": "<|/file|>", "image": "[image_token]", "audio": "[audio_token]", "video": "[video_image_token]", "video_audio": "[video_image_token][video_audio_token]"}));
   if (J.t(tools_0)) {
@@ -1239,5 +1239,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

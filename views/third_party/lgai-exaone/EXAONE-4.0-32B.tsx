@@ -37,7 +37,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\nFor each function call you want to make, return a JSON object with function name and arguments within <tool_call> and </tool_call> tags, like:"), J.str("\n<tool_call>{\"name\": function_1_name, \"arguments\": {argument_1_name: argument_1_value, argument_2_name: argument_2_value}}</tool_call>"), J.str("\n<tool_call>{\"name\": function_2_name, \"arguments\": {...}}</tool_call>\n..."), J.str("\nNote that if no argument name is specified for a tool, you can just print the argument value directly, without the argument name or JSON formatting."));
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_query_index": J.sub(J.filter("length", messages_0), 1)}));
   {
@@ -153,5 +153,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n\n</think>\n\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

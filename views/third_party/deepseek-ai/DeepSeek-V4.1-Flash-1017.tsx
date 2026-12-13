@@ -109,7 +109,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.filter("join", J.attr(jt_3, "parts"), "\n\n")));
-    return out.join("");
+    return J.join(out);
   };
   qualified_name_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -136,7 +136,7 @@ export default function Main(ctx) {
       out.push(J.str(J.call(J.raise_exception, J.concat("Tool namespace must not contain '::': ", ns_6))));
     }
     out.push(J.str((J.t((ns_6 === null)) ? name_5 : J.concat(ns_6, "::", name_5))));
-    return out.join("");
+    return J.join(out);
   };
   render_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -162,7 +162,7 @@ export default function Main(ctx) {
           const _loop3 = J.loop(_items3);
           for (let _i3 = 0; _i3 < _items3.length; _i3++) {
             _loop3.index0 = _i3; const _it3 = _items3[_i3]; let [k_16, v_17] = J.unpack(_it3, 2);
-            J.setattr(schema_15, "d", J.call(J.dict, J.attr(schema_15, "d"), J.kw({...({[k_16]: v_17})})));
+            J.setattr(schema_15, "d", J.call(J.dict, J.attr(schema_15, "d"), J.kw({}, J.obj([[k_16, v_17]]))));
           }
         }
         J.setattr(schema_15, "d", J.call(J.dict, J.attr(schema_15, "d"), J.kw({"name": J.call(qualified_name_0, J.attr(fn_13, "name"), ns_14)})));
@@ -173,7 +173,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\uff5cDSML\uff5c calls>\" block like the following:\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"$TOOL_NAME\">\n<\uff5cDSML\uff5c parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\uff5cDSML\uff5c parameter>\n...\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"$TOOL_NAME2\">\n...\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n"), J.str(J.filter("join", J.attr(ts_11, "schemas"), "\n")), J.str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"));
-    return out.join("");
+    return J.join(out);
   };
   mns_0 = J.call(J.namespace, J.kw({"list": []}));
   {
@@ -475,5 +475,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

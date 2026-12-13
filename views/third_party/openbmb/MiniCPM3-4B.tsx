@@ -46,7 +46,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("Any"));
     }
-    return out.join("");
+    return J.join(out);
   };
   object_to_fields_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -77,7 +77,7 @@ export default function Main(ctx) {
             const caller = () => (() => {
             const out = [];
             out.push(J.str(J.add(J.add("\n\nclass ", J.filter("title", param_name_10)), "(BaseModel):\n")));
-            return out.join("");
+            return J.join(out);
             })();
             out.push(J.str(J.call(object_to_fields_0, param_fields_11, "    ", J.kw({caller: caller}))));
           }
@@ -86,7 +86,7 @@ export default function Main(ctx) {
             const caller = () => (() => {
             const out = [];
             out.push(J.str(J.add(J.add("\n\nclass ", J.filter("title", param_name_10)), "(BaseModel):\n")));
-            return out.join("");
+            return J.join(out);
             })();
             out.push(J.str(J.call(object_to_fields_0, J.item(param_fields_11, "items"), "    ", J.kw({caller: caller}))));
           }
@@ -107,7 +107,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.attr(o_ns_9, "f")));
-    return out.join("");
+    return J.join(out);
   };
   tool_parser_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -142,7 +142,7 @@ export default function Main(ctx) {
               }
             }
             out.push(J.str("):\n    \"\"\""), J.str(J.attr(tool_16, "description")), J.str((J.t(tool_params_17) ? "\n\n    Args:\n" : "\n")));
-            return out.join("");
+            return J.join(out);
             })();
             out.push(J.str(J.call(object_to_fields_0, tool_params_17, "        ", J.kw({caller: caller}))));
           }
@@ -150,7 +150,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t((J.eq(J.item(J.item(messages_0, 0), "role"), "system")))) {
     loop_messages_0 = J.slice(messages_0, 1, undefined, undefined);
@@ -206,5 +206,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

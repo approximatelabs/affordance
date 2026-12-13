@@ -35,7 +35,7 @@ export default function Main(ctx) {
         out.push("<tool>", J.str(J.filter("tojson", J.attr(tool_4, "function"), J.kw({"ensure_ascii": false}))), "</tool>\n");
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   visible_text_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -60,7 +60,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_5));
     }
-    return out.join("");
+    return J.join(out);
   };
   build_system_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -82,7 +82,7 @@ export default function Main(ctx) {
     if (J.t(((v) => J.t(v) ? J.attr(system_message_8, "current_location") : v)(system_message_8))) {
       out.push(J.str(J.add(J.concat("\n", "Current location: "), J.attr(system_message_8, "current_location"))));
     }
-    return out.join("");
+    return J.join(out);
   };
   system_message_0 = null;
   conversation_messages_0 = messages_0;
@@ -192,5 +192,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str(J.concat("]~b]ai", "\n", "<think>", "\n")));
   }
-  return out.join("");
+  return J.join(out);
 }

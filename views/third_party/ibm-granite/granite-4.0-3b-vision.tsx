@@ -83,7 +83,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(text_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -106,7 +106,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   tools_system_message_prefix_0 = "You are a helpful assistant with access to the following tools. You may call one or more tools to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
   tools_system_message_suffix_0 = "\n</tools>\n\nFor each tool call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>. If a tool does not exist in the provided list of tools, notify the user that you do not have the ability to fulfill the request.";
@@ -249,5 +249,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|start_of_role|>assistant<|end_of_role|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

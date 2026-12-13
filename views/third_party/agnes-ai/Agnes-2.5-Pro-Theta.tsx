@@ -26,7 +26,7 @@ export default function Main(ctx) {
     const caller_2 = k.caller;
     let role_1 = p.length > 0 ? p[0] : "role" in k ? k["role"] : undefined;
     out.push(J.str(J.add(J.add("<|im_start|>", role_1), "\n")));
-    return out.join("");
+    return J.join(out);
   };
   pictures_0 = J.call(J.namespace, J.kw({"value": 0}));
   clips_0 = J.call(J.namespace, J.kw({"value": 0}));
@@ -79,7 +79,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, "Unexpected content type.")));
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(!J.t(messages_0))) {
     out.push(J.str(J.call(J.raise_exception, "No messages provided.")));
@@ -234,5 +234,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

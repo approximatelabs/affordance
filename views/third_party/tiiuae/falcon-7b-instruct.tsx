@@ -35,5 +35,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("\n\nAssistant:"));
   }
-  return out.join("");
+  return J.join(out);
 }

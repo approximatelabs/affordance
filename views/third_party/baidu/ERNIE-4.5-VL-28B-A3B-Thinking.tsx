@@ -65,7 +65,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   build_messages_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -138,7 +138,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(!J.t((add_generation_prompt_0 !== undefined)))) {
     add_generation_prompt_0 = true;
@@ -199,5 +199,5 @@ export default function Main(ctx) {
     }
     out.push(J.str((J.t(append_think_label_0) ? "\n</think>\n\n" : "")));
   }
-  return out.join("");
+  return J.join(out);
 }

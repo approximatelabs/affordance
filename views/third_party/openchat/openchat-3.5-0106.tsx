@@ -18,5 +18,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("GPT4 Correct Assistant:"));
   }
-  return out.join("");
+  return J.join(out);
 }

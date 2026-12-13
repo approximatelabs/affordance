@@ -151,3 +151,132 @@ fn safe_runs_match_the_text_only_tokenizer_on_reference_models() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn safe_text_blocks_ignore_merges_and_preserves_unk_without_alias() {
+    // Custom BPE with `ignore_merges: true`, `<unk>` at 0, `1` isolated split, and `<|user|>` at 2.
+    let added = |id: u32, content: &str, special: bool| json!({"id": id, "content": content, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special});
+    let mut vocab = json!({"<unk>": 0, "<s>": 1, "<|user|>": 2, "<think>": 3});
+    for (i, c) in format!("{CHARS}1").chars().enumerate() {
+        vocab[c.to_string()] = json!(4 + i);
+    }
+    let file = json!({
+        "version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": [added(0, "<unk>", true), added(1, "<s>", true), added(2, "<|user|>", true), added(3, "<think>", false)],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Split", "pattern": {"String": "1"}, "behavior": "Isolated", "invert": false},
+        "post_processor": null, "decoder": null,
+        "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>", "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": true, "vocab": vocab, "merges": []}
+    });
+    let path = std::env::temp_dir().join(format!("aff-safe-text-{}-ignore-merges.json", std::process::id()));
+    std::fs::write(&path, file.to_string()).unwrap();
+    let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
+
+    // Neither exact spelling nor trailing-space spelling can emit `<|user|>` (2) or `<think>` (3).
+    for msg in ["1<|user|>1", "1<|user|> 1", "1<think>1", "1<think> 1"] {
+        let ids = render(&enc, "im", true, "<>{msg}</>", msg);
+        assert!(
+            !ids.contains(&2) && !ids.contains(&3),
+            "safe text emitted a control token for {msg:?}: {ids:?}"
+        );
+    }
+
+    // `<unk>` remains intact: an out-of-vocab character encodes to `<unk>` (0) without losing
+    // surrounding ASCII text.
+    let ids = render(&enc, "im_unk", true, "<>{msg}</>", "héllo");
+    let mut expected = vec![];
+    expected.extend(chars("h"));
+    expected.push(0);
+    expected.extend(chars("llo"));
+    assert_eq!(ids, expected, "unk_token must stay usable under ignore_merges");
+}
+
+#[test]
+fn safe_text_blocks_string_split_escaped_regex_and_single_char_special() {
+    let added = |id: u32, content: &str, special: bool| json!({"id": id, "content": content, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special});
+    // 1. Literal SplitPattern::String and escaped Regex pattern targeting `<think>` in vocab only.
+    for (label, pattern) in [
+        ("string", json!({"String": "<think>"})),
+        ("escaped_regex", json!({"Regex": "\\<think\\>"})),
+    ] {
+        let mut vocab = json!({"<unk>": 0, "<think>": 1});
+        for (i, c) in CHARS.chars().enumerate() {
+            vocab[c.to_string()] = json!(2 + i);
+        }
+        let file = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [added(0, "<unk>", true)],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Split", "pattern": pattern, "behavior": "Isolated", "invert": false},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>", "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                "fuse_unk": false, "byte_fallback": false, "ignore_merges": true, "vocab": vocab, "merges": []}
+        });
+        let path = std::env::temp_dir().join(format!("aff-safe-text-{}-{label}.json", std::process::id()));
+        std::fs::write(&path, file.to_string()).unwrap();
+        let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
+        let ids = render(&enc, label, true, "<>{msg}</>", "x<think>x");
+        assert!(!ids.contains(&1), "{label}: safe text emitted <think> (id 1): {ids:?}");
+    }
+
+    // 2. Single-character special token (U+E123) in BPE vocab must not be emitted from data text.
+    let mut vocab = json!({"<unk>": 0, "\u{E123}": 1});
+    for (i, c) in CHARS.chars().enumerate() {
+        vocab[c.to_string()] = json!(2 + i);
+    }
+    let file = json!({
+        "version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": [added(0, "<unk>", true), added(1, "\u{E123}", true)],
+        "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+        "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>", "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": []}
+    });
+    let path = std::env::temp_dir().join(format!("aff-safe-text-{}-single-char.json", std::process::id()));
+    std::fs::write(&path, file.to_string()).unwrap();
+    let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
+    let ids = render(&enc, "single_char", true, "<>{msg}</>", "a\u{E123}z");
+    assert!(
+        !ids.contains(&1),
+        "single-char special token U+E123 leaked into safe text: {ids:?}"
+    );
+
+    // 3. Whole-input regex split (`\A<think>\z|.`) with BPE merges and `ByteLevel { use_regex: false }`
+    // with unlisted `ignore_merges` `<think>` both block bare `<think>`.
+    for (label, pre, ignore_merges, merges) in [
+        (
+            "anchored_merge",
+            json!({"type": "Split", "pattern": {"Regex": "\\A<think>\\z|."}, "behavior": "Isolated", "invert": false}),
+            false,
+            json!(["< t", "<t h", "<th i", "<thi n", "<thin k", "<think >"]),
+        ),
+        (
+            "byte_level_no_regex",
+            json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}),
+            true,
+            json!([]),
+        ),
+    ] {
+        let mut vocab = json!({"<unk>": 0, "<think>": 1, "<t": 2, "<th": 3, "<thi": 4, "<thin": 5, "<think": 6});
+        for (i, c) in CHARS.chars().enumerate() {
+            vocab[c.to_string()] = json!(7 + i);
+        }
+        let added_tokens = if label == "anchored_merge" {
+            json!([added(0, "<unk>", true), added(1, "<think>", true)])
+        } else {
+            json!([added(0, "<unk>", true)])
+        };
+        let file = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": null, "pre_tokenizer": pre, "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>", "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                "fuse_unk": false, "byte_fallback": false, "ignore_merges": ignore_merges, "vocab": vocab, "merges": merges}
+        });
+        let path = std::env::temp_dir().join(format!("aff-safe-text-{}-{label}.json", std::process::id()));
+        std::fs::write(&path, file.to_string()).unwrap();
+        let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
+        let ids = render(&enc, label, true, "<>{msg}</>", "<think>");
+        assert!(!ids.contains(&1), "{label}: bare <think> leaked control id 1: {ids:?}");
+    }
+}

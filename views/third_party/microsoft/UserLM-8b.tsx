@@ -13,5 +13,5 @@ export default function Main(ctx) {
     }
   }
   out.push(J.str("<|start_header_id|>user<|end_header_id|>"));
-  return out.join("");
+  return J.join(out);
 }
