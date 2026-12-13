@@ -89,7 +89,17 @@ impl Instance {
                     .spans
                     .iter()
                     .filter(|s| s.meta.get("img").is_some() && s.start >= range.start && s.end <= range.end)
-                    .map(|s| json!({"at": s.start - range.start, "n": s.end - s.start, "src": s.meta["src"]}))
+                    .map(|s| {
+                        // Where it is, its file, and how it was laid out (a sound or video's kind,
+                        // its size, how it was cut), so the logged screen reads as the live one.
+                        let mut img = json!({"at": s.start - range.start, "n": s.end - s.start, "src": s.meta["src"]});
+                        for key in ["media", "size", "clip"] {
+                            if let Some(v) = s.meta.get(key).filter(|v| !v.is_null()) {
+                                img[key] = v.clone();
+                            }
+                        }
+                        img
+                    })
                     .collect();
                 let mut screen = json!({"ids": ids});
                 if !imgs.is_empty() {

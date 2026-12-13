@@ -1204,7 +1204,6 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
             let publisher_before = render(&J::Array(said.as_array().unwrap()[..reply_at].to_vec()))?;
             // (Read as text: the publisher may merge the reply's first token with the prompt's last,
             // a space or a colon, as BitNet's and UI-TARS' tokenizers do.)
-            let read = |ids: &[u32]| enc.tok.decode(ids, false).unwrap_or_default();
             let eligible = read(&publisher.ids).starts_with(&read(&[&publisher_before.ids[..], &plain[..]].concat()));
             if keeps_text && eligible {
                 if !last.ids.starts_with(&head) {

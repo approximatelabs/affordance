@@ -127,12 +127,24 @@ fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u
     for sp in media {
         let start = sp.start.clamp(at, ids.len());
         write_ids(&ids[at..start], cx, out);
-        if let Some(s) = sp.meta.get("src").and_then(serde_json::Value::as_str) {
-            tag(out, b'm', s.as_bytes());
-        }
+        write_media(&sp.meta, out);
         at = start;
     }
     write_ids(&ids[at..], cx, out);
+}
+
+/// A picture's (sound's, video's) file, and how it was laid out: its kind, its size, how it was
+/// cut (its tokens are in the ids around it).
+fn write_media(meta: &serde_json::Value, out: &mut Vec<u8>) {
+    let Some(src) = meta.get("src").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    tag(out, b'm', src.as_bytes());
+    for key in ["media", "size", "clip"] {
+        if let Some(v) = meta.get(key).filter(|v| !v.is_null()) {
+            tag(out, b'm', v.to_string().as_bytes());
+        }
+    }
 }
 
 /// What a held value reads as, written for hashing: its text, its control tokens as themselves,
@@ -140,17 +152,6 @@ fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u
 /// screen logged as the ids the model saw read the same; two screens a model reads differently
 /// (a control token and the same text, a picture with and without its file) do not.
 fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
-    // A picture's (sound's, video's) file, and how it was laid out (its size, how it was cut).
-    let src = |out: &mut Vec<u8>, meta: &serde_json::Value| {
-        if let Some(s) = meta.get("src").and_then(serde_json::Value::as_str) {
-            tag(out, b'm', s.as_bytes());
-            for key in ["size", "clip"] {
-                if let Some(v) = meta.get(key) {
-                    tag(out, b'm', v.to_string().as_bytes());
-                }
-            }
-        }
-    };
     match v {
         Value::Str(s) => write_text(s, cx, out),
         // A fragment: its text, ids and pictures, and each box (something laid out other than as
@@ -176,7 +177,7 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                             kind_bytes(&spec.kind, &mut b);
                             tag(out, b'k', &b);
                         }
-                        src(out, &spec.meta);
+                        write_media(&spec.meta, out);
                     }
                     Item::Close => {
                         if boxes.pop() == Some(true) {
@@ -206,7 +207,7 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                 };
                 let mut b = kind.as_bytes().to_vec();
                 // With no file it is its placeholder token, whatever sizes pictures.
-                if let Some(Value::Str(src)) = m.get("src") {
+                if let Some(Value::Str(src)) = m.get("src").filter(|s| !matches!(s, Value::Str(s) if s.is_empty())) {
                     tag(&mut b, b'm', src.as_bytes());
                     b.extend(cx.media.get(&(kind, last)).cloned().unwrap_or_default());
                 }

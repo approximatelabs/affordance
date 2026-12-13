@@ -216,19 +216,21 @@ function otherwiseAccepted(turns, write, first) {
 
 // The prompt with every reply's own tokens: the prompt the model saw, its reply, and what the
 // format writes after a reply. `read` gets what the last render says of where the reply starts
-// (its `think` and `generation`).
+// (its `think` and `generation`), and the turns it rendered (`turns`).
 function keeping(Format, turns, tools, options, stop, read = {}) {
   let last = -1;
   turns.forEach((m, i) => { if (m.generated) last = i; });
-  const held = turns.map(heldReply);
+  let held = turns.map(heldReply);
   let all;
   try {
     all = rendered(Format, held, tools, options, true);
   } catch (e) {
-    all = rendered(Format, held.map(unthought), tools, options, true);
+    held = held.map(unthought);
+    all = rendered(Format, held, tools, options, true);
   }
   read.think = all.think;
   read.generation = all.generation;
+  read.turns = held;
   if (last < 0) return emit(all);
   const reply = turns[last];
   // What the format writes after this reply: everything after its marker.
@@ -341,7 +343,7 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   // The conversation as said, or, when the publisher refuses it (a kept reply it would not write),
   // as the render that kept the replies has it.
   const said = state.rendered ? {rendered: state.rendered, turns: state.written, write: written}
-    : {rendered: read, turns: turns.map(heldReply), write: rendered};
+    : {rendered: read, turns: read.turns ?? turns.map(heldReply), write: rendered};
   const {think: declared, generation: marked} = said.rendered;
   let generation = marked;
   if (thinks && declared === undefined && marked === undefined) {
