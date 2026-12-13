@@ -471,7 +471,7 @@ fn the_newest_picture_gets_more_room_than_the_ones_before_it() {
     let publisher = &prompt.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"];
     assert_eq!(
         publisher,
-        &json!({"len": 1877, "digest": "660c429d55ddfe363dd36fc3c36cf1e194b3137a4475af2b40478d246404fa6f"})
+        &json!({"len": 1877, "digest": "9948a702b096507d3a0d81fa47a39247d885a436c21ae33f48a7f7719b0360cc"})
     );
 }
 

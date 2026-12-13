@@ -1110,8 +1110,10 @@ fn recorded_with(
                 ids
             }
         };
+        // (`plain`: the publisher's own ids for the reply, beside its split ones; the app ignores it.)
+        let plain = ids.clone();
         let ids = if split { split_first_word(enc, ids) } else { ids };
-        let mut record = json!({"kind": "model", "ids": ids, "content": content, "calls": []});
+        let mut record = json!({"kind": "model", "ids": ids, "plain": plain, "content": content, "calls": []});
         if !protocol.meta["publisher"].is_null() {
             record["prompt"] = protocol.meta["publisher"].clone();
         }
@@ -1170,7 +1172,11 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
                 &json!({}),
             )?;
             let render = |log: &J| render_with(&view, &enc, log);
-            let log = recorded_with(&enc, 3, true, &render)?;
+            // (A model that advertises no stop token cannot say where a reply ends: nothing to keep.)
+            let log = match recorded_with(&enc, 3, true, &render) {
+                Err(e) if e == "no stop token" => return Ok(()),
+                r => r?,
+            };
             let items = log.as_array().unwrap();
             let last = render(&log)?;
             // The last prompt, and the prompt before the last reply with that reply's ids.
@@ -1185,16 +1191,21 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
                 r.remove("ids");
             }
             let publisher = render(&said)?;
-            // A reply is eligible when the publisher writes, as text, the prompt it answered and
-            // then the reply: it must be kept (the last prompt extends that prompt and its ids).
-            // Otherwise the last prompt is the publisher's.
+            // A reply is eligible when the publisher writes the prompt it answered and then the
+            // reply's own ids: it must be kept (the last prompt extends that prompt and its split
+            // ids). Otherwise the last prompt is the publisher's.
             let head = [before.ids, reply].concat();
             let read = |ids: &[u32]| enc.tok.decode(ids, false).unwrap_or_default();
             // (A tokenizer whose ids do not keep the text's spaces, DeepSeek LLM's, cannot say: the
             // check compares text, and the publisher's writing is then the same ids or the
             // tokenizer's own split.)
             let keeps_text = read(&enc.encode_run("a b", false, true)) == "a b";
-            if keeps_text && read(&publisher.ids).starts_with(&read(&head)) {
+            let plain: Vec<u32> = serde_json::from_value(items[reply_at]["plain"].clone()).unwrap();
+            let publisher_before = render(&J::Array(said.as_array().unwrap()[..reply_at].to_vec()))?;
+            let eligible = publisher
+                .ids
+                .starts_with(&[&publisher_before.ids[..], &plain[..]].concat());
+            if keeps_text && eligible {
                 if !last.ids.starts_with(&head) {
                     return Err("an eligible reply was not kept".into());
                 }
@@ -1983,4 +1994,46 @@ fn a_normalized_control_token_is_kept_only_as_itself() {
     };
     assert!(holds(&own), "the reply as generated is kept");
     assert!(!holds(&spelled), "a spelled </think> is not kept");
+}
+
+/// "A picture an ancestor's props size differently is a different prompt." On Qwen3-VL, the same
+/// picture under `Policy[mode="short"] img { max-tokens: 64tok; }` and under the long mode gives
+/// prompts of different lengths, and digests apart.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_picture_sized_by_an_ancestor_digests_with_its_size() {
+    let model = "Qwen__Qwen3-VL-8B-Instruct";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let view = View::load_model(
+        &root().join("tests/fixtures/policy_media.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        &json!({}),
+    )
+    .unwrap();
+    let white = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let url = affordance::media::resized(&affordance::media::bytes(white).unwrap(), 640, 352).unwrap();
+    let render = |mode: &str| {
+        let log = json!([{"kind": "input", "content": [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": url}}]}]);
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 10, 5)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let p = view
+            .render(
+                &enc,
+                affordance::value::state(&json!({"log": log, "mode": mode})),
+                &mut RunCache::new(false),
+                now,
+            )
+            .unwrap();
+        (
+            p.ids.len(),
+            p.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"]["digest"].clone(),
+        )
+    };
+    let (long, short) = (render("long"), render("short"));
+    assert!(long.0 > short.0, "{long:?} {short:?}");
+    assert_ne!(long.1, short.1);
 }

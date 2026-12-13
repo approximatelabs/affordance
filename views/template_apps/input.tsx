@@ -30,7 +30,7 @@ export function said(m) {
 
 // The format's text as parts: `write` gives a string, the format's parts (`{parts, text}`),
 // content parts (text and laid-out media, from `textContent`; a picture reads as "[image]"), or
-// a format's laid-out content read by `laidText` (`{text, controls, think, content}`).
+// a format's laid-out content read by `laidText` (`{text, controls, think, generation}`).
 const partsOf = r => typeof r === "string" ? [r]
   : Array.isArray(r) ? r.map(p => isPlainObject(p) && p.type === "text" && typeof p.text === "string" ? p.text : p)
   : r.parts ?? partsOf(r.text);
@@ -77,12 +77,8 @@ export function publisherState(turns, keep_replies, write, how = null, splice = 
   return {rendered, publisher, kept: check.parts ?? null, written, given};
 }
 
-// A format laid out as content, as `publisherState` writes it: the content, and what `laidText`
-// reads in it.
-export const laidOut = format => (messages, generate) => {
-  const content = format(messages, generate);
-  return {...laidText(content), content};
-};
+// A format laid out as content, as `publisherState` writes it: what `laidText` reads in it.
+export const laidOut = format => (messages, generate) => laidText(format(messages, generate));
 
 // Where a format laid out as content says its reply starts, for the protocol span: its
 // declaration (`think_declared`) and its generation prompt's text (`generation`), as `laidText`

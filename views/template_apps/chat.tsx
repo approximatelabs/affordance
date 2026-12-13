@@ -215,8 +215,9 @@ function otherwiseAccepted(turns, write, first) {
 }
 
 // The prompt with every reply's own tokens: the prompt the model saw, its reply, and what the
-// format writes after a reply.
-function keeping(Format, turns, tools, options, stop) {
+// format writes after a reply. `read` gets what the last render says of where the reply starts
+// (its `think` and `generation`).
+function keeping(Format, turns, tools, options, stop, read = {}) {
   let last = -1;
   turns.forEach((m, i) => { if (m.generated) last = i; });
   const held = turns.map(heldReply);
@@ -226,6 +227,8 @@ function keeping(Format, turns, tools, options, stop) {
   } catch (e) {
     all = rendered(Format, held.map(unthought), tools, options, true);
   }
+  read.think = all.think;
+  read.generation = all.generation;
   if (last < 0) return emit(all);
   const reply = turns[last];
   // What the format writes after this reply: everything after its marker.
@@ -328,12 +331,13 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
     {stops: stop.map(idOf).filter(id => id !== undefined), refuse: mediaIds(given_options.media)}, true);
   // `keep_replies` keeps every reply in the prompt it extends (`keeping`, a render per reply);
   // otherwise the publisher's prompt, with each reply it writes as generated in its own tokens.
-  const prompt = keep_replies && turns.some(m => m.generated) ? keeping(Format, turns, tools, options, stop)
+  const read = {};
+  const prompt = keep_replies && turns.some(m => m.generated) ? keeping(Format, turns, tools, options, stop, read)
     : state.kept ? emit({...state.rendered, parts: state.kept, replies: turns.filter(m => m.generated).map(m => m.ids)})
     : emit(state.rendered);
   // The publisher refused the conversation as said (a kept reply it would not write): where the
-  // reply starts is the registry's.
-  if (!state.rendered) return {prompt, publisher: null};
+  // reply starts is as the render that kept the replies says.
+  if (!state.rendered) return {prompt, publisher: null, declared: read.think, generation: read.generation};
   // Where the reply starts: as the format declares it, else its generation prompt, as the format
   // marks it (a `generation` span), else what it adds when asked for one (nothing added: an empty
   // generation prompt; something else written: none found). Asked only when the format can think.
@@ -444,7 +448,7 @@ export function ChatApp({ children, system = "Use the available tools to interac
   // elements does not promise (Mistral's moves its tool list to the last user message): it is then
   // laid out as its text, its replies kept in place (the same function while the format is).
   const flat = text || !keep_replies ? null
-    : memoScan([Format], null, (s, F) => [null, props => { const el = <>{F(props)}</>; return {...laidText(el), content: el}; }], null).outs[0];
+    : memoScan([Format], null, (s, F) => [null, props => laidText(<>{F(props)}</>)], null).outs[0];
   // A format whose generation prompt two renders do not isolate names where its reply turn
   // opens (`think_after`), and is not rendered twice.
   const thinks = !think_after && thinkingMarks(syntax ?? "text") !== null;

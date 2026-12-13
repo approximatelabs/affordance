@@ -448,7 +448,7 @@ impl Interp<'_> {
                 let spans = spans
                     .into_iter()
                     .filter(|s| {
-                        (s.kind == "label" && matches!(&*s.label, "protocol" | "generation" | "hosted"))
+                        (s.kind == "label" && matches!(&*s.label, "protocol" | "hosted"))
                             || (s.kind == "affordance" && s.meta.get("handler").is_some())
                             || s.meta.get("img").is_some()
                             || s.kind == "box"

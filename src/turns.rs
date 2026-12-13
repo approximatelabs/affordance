@@ -581,48 +581,52 @@ pub(crate) fn token_content(ids: &[u32], spans: &[Span], enc: &crate::emit::Enco
     let dec = |a: usize, b: usize| enc.decode(ids.get(a..b).ok_or("an <img> span lies outside its turn")?);
     let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
     if imgs.is_empty() {
-        Ok(Value::string(dec(0, ids.len())?))
-    } else {
-        // Hosted APIs take pixels as content parts; placeholder tokens carry none.
-        imgs.sort_by_key(|s| s.start);
-        let mut parts = Vec::new();
-        let mut at = 0;
-        for s in imgs {
-            let text = dec(at, s.start)?;
-            if !text.is_empty() {
-                parts.push(serde_json::json!({"type": "text", "text": text}));
-            }
-            let element = s.meta.get("media").and_then(|v| v.as_str()).unwrap_or("img");
-            let url = s
-                .meta
-                .get("src")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("<{element}> in a messages turn needs src="))?;
-            // The part a chat API takes for each kind: an image and a video by URL (a data URL
-            // here), a sound as its bytes and format where that is wav or mp3 (the form every
-            // OpenAI-compatible server takes) and by URL otherwise.
-            parts.push(match element {
-                "audio" => match url
-                    .strip_prefix("data:audio/")
-                    .and_then(|rest| rest.split_once(";base64,"))
-                    .filter(|(format, _)| matches!(*format, "wav" | "mp3"))
-                {
-                    Some((format, data)) => {
-                        serde_json::json!({"type": "input_audio", "input_audio": {"data": data, "format": format}})
-                    }
-                    None => serde_json::json!({"type": "audio_url", "audio_url": {"url": url}}),
-                },
-                "video" => serde_json::json!({"type": "video_url", "video_url": {"url": url}}),
-                _ => serde_json::json!({"type": "image_url", "image_url": {"url": url}}),
-            });
-            at = s.end;
-        }
-        let text = dec(at, ids.len())?;
+        return Ok(Value::string(dec(0, ids.len())?));
+    }
+    // Hosted APIs take pixels as content parts; placeholder tokens carry none.
+    imgs.sort_by_key(|s| s.start);
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for s in imgs {
+        let text = dec(at, s.start)?;
         if !text.is_empty() {
             parts.push(serde_json::json!({"type": "text", "text": text}));
         }
-        Ok(Value::from_json(&serde_json::Value::Array(parts)))
+        parts.push(media_part(s)?);
+        at = s.end;
     }
+    let text = dec(at, ids.len())?;
+    if !text.is_empty() {
+        parts.push(serde_json::json!({"type": "text", "text": text}));
+    }
+    Ok(Value::from_json(&serde_json::Value::Array(parts)))
+}
+
+/// The content part a chat API takes for a laid-out picture, sound or video (its span).
+fn media_part(s: &Span) -> Result<serde_json::Value, String> {
+    let element = s.meta.get("media").and_then(|v| v.as_str()).unwrap_or("img");
+    let url = s
+        .meta
+        .get("src")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("<{element}> in a messages turn needs src="))?;
+    // The part a chat API takes for each kind: an image and a video by URL (a data URL here), a
+    // sound as its bytes and format where that is wav or mp3 (the form every OpenAI-compatible
+    // server takes) and by URL otherwise.
+    Ok(match element {
+        "audio" => match url
+            .strip_prefix("data:audio/")
+            .and_then(|rest| rest.split_once(";base64,"))
+            .filter(|(format, _)| matches!(*format, "wav" | "mp3"))
+        {
+            Some((format, data)) => {
+                serde_json::json!({"type": "input_audio", "input_audio": {"data": data, "format": format}})
+            }
+            None => serde_json::json!({"type": "audio_url", "audio_url": {"url": url}}),
+        },
+        "video" => serde_json::json!({"type": "video_url", "video_url": {"url": url}}),
+        _ => serde_json::json!({"type": "image_url", "image_url": {"url": url}}),
+    })
 }
 
 /// A message's size in tokens, as `drop_history` measures it. Each render measures the whole
@@ -854,26 +858,47 @@ pub(crate) fn laid_text(
         *position = live.positions.pop();
     }
     let (ids, spans) = live.finish()?;
-    // Its control tokens: in the text between pictures, each picture one place.
-    let mut found = vec![];
-    if controls.is_some() {
-        let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
-        imgs.sort_by_key(|s| s.start);
-        let mut out = TextOut::new(enc, safe, controls);
-        let mut from = 0;
-        for s in imgs {
-            out.ids(&ids[from.min(ids.len())..s.start.min(ids.len())]);
-            out.flush()?;
-            out.n += 1;
-            from = s.end;
+    let Some(controls) = controls else {
+        return Ok(Laid {
+            text: token_content(&ids, &spans, enc)?,
+            controls: vec![],
+            think,
+            generation,
+        });
+    };
+    // As `token_content` reads it, in one pass: the text between pictures, each picture one place,
+    // with its control tokens; each picture marked with how it is laid out (its tokens and how
+    // they were cut), which its content part does not say.
+    let mut imgs: Vec<_> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
+    imgs.sort_by_key(|s| s.start);
+    let mut out = TextOut::new(enc, safe, Some(controls));
+    let (mut parts, mut from) = (vec![], 0);
+    let text_part = |text: String| serde_json::json!({"type": "text", "text": text});
+    for s in &imgs {
+        out.ids(&ids[from.min(ids.len())..s.start.min(ids.len())]);
+        let text = out.finish()?;
+        if !text.is_empty() {
+            parts.push(text_part(text));
         }
-        out.ids(&ids[from.min(ids.len())..]);
-        out.finish()?;
-        found = out.found;
+        out.found
+            .push((out.n, format!("\u{0}media {} {}", s.end - s.start, s.meta["clip"])));
+        out.n += 1;
+        parts.push(media_part(s)?);
+        from = s.end;
     }
+    out.ids(&ids[from.min(ids.len())..]);
+    let text = out.finish()?;
+    let text = if imgs.is_empty() {
+        Value::string(text)
+    } else {
+        if !text.is_empty() {
+            parts.push(text_part(text));
+        }
+        Value::from_json(&serde_json::Value::Array(parts))
+    };
     Ok(Laid {
-        text: token_content(&ids, &spans, enc)?,
-        controls: found,
+        text,
+        controls: out.found,
         think,
         generation,
     })

@@ -58,9 +58,10 @@
   publisher writes one (counted in the text as laid out: a clipped box, a picture as one place),
   and no media placeholder. In a `"use safe_text"` program, a reply on a format that gives only
   its text keeps no added token but its stop token. A prompt's digest holds what the model
-  reads: its text, its control tokens where they are, each picture's and sound's file, kind and
-  size rule where it is, and each box's rules. Content whose results are styled by their place
-  (`result:nth-last`) is read laid out whole, as the model reads it.
+  reads: its text, its control tokens where they are, each picture's and sound's file and how it
+  is laid out (its resolved style, or its laid-out tokens), each box's resolved kind, and the
+  window. Content whose results are styled by their place (`result:nth-last`) is read laid out
+  whole, as the model reads it.
   The prompt a reply answered is journaled with it (`publisher`).
 
 - 16 registered models whose publisher encodes the prompt in pieces (Qwen4 and its fine-tunes,

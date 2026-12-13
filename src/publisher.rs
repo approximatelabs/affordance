@@ -26,33 +26,46 @@ pub(crate) struct Cx<'a> {
     safe: bool,
     /// The layout window, which a held box's layout depends on.
     window: Option<usize>,
-    /// The kinds of media a rule sizes the newest of apart (`img[last]`).
-    last_kinds: Vec<&'static str>,
+    /// How a picture, sound or video the chat app places is laid out, for each kind and whether it
+    /// is the newest of its kind (`last`): its style as the program's rules give it where the app
+    /// lays it out (an ancestor's props count), as the bytes a digest takes.
+    media: HashMap<(&'static str, bool), Vec<u8>>,
 }
 
 impl<'a> Cx<'a> {
-    pub(crate) fn new(enc: &'a Encoder, safe: bool, window: Option<usize>, rules: &[crate::style::Rule]) -> Self {
+    pub(crate) fn new(
+        enc: &'a Encoder,
+        safe: bool,
+        window: Option<usize>,
+        rules: &[crate::style::Rule],
+        ancestry: &crate::style::Ancestry,
+    ) -> Self {
+        let mut media = HashMap::new();
+        for (kind, tag) in [("image", "img"), ("audio", "audio"), ("video", "video")] {
+            for last in [false, true] {
+                let props = [(Rc::from("last"), Value::Bool(last))];
+                let mut b = vec![];
+                if let Ok(style) = crate::style::compute(rules, tag, &props, true, ancestry) {
+                    kind_bytes(&crate::interp::document::box_kind(&style, None, None), &mut b);
+                    opt_u64(&mut b, style.min_tokens.map(|n| n as u64));
+                    b.push(match style.object_fit {
+                        crate::media::ObjectFit::ScaleDown => 0,
+                        crate::media::ObjectFit::Contain => 1,
+                        crate::media::ObjectFit::None => 2,
+                    });
+                    b.push(style.hidden as u8);
+                }
+                opt_u64(&mut b, window.map(|w| w as u64));
+                media.insert((kind, last), b);
+            }
+        }
         Cx {
             enc,
             names: controls_of(enc),
             safe,
             window,
-            last_kinds: rules
-                .iter()
-                .filter(|r| r.sel.attrs.iter().any(|(a, _)| a == "last"))
-                .flat_map(|r| match r.sel.name.as_deref() {
-                    Some("img") => vec!["image"],
-                    Some("audio") => vec!["audio"],
-                    Some("video") => vec!["video"],
-                    None => vec!["image", "audio", "video"],
-                    Some(_) => vec![],
-                })
-                .collect(),
+            media,
         }
-    }
-    /// Whether a rule sizes the newest of `kind` apart.
-    fn last_matters(&self, kind: Option<&str>) -> bool {
-        kind.is_some_and(|k| self.last_kinds.contains(&k))
     }
 }
 
@@ -122,25 +135,6 @@ fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u
     write_ids(&ids[at..], cx, out);
 }
 
-/// A held media part's kind (picture, sound, video), as rules size each kind apart.
-fn media_kind(v: &Value) -> Option<&'static str> {
-    let Value::Map(m) = v else { return None };
-    let m = m.read();
-    if let Some(Value::Str(k)) = m.get("media") {
-        return Some(match &**k {
-            "audio" => "audio",
-            "video" => "video",
-            _ => "image",
-        });
-    }
-    m.keys().find_map(|k| match &**k {
-        "input_audio" | "audio_url" | "audio" => Some("audio"),
-        "video_url" | "video" => Some("video"),
-        "image_url" | "image" => Some("image"),
-        _ => None,
-    })
-}
-
 /// What a held value reads as, written for hashing: its text, its control tokens as themselves,
 /// and the source of each picture, sound or video in it. A screen laid out live and the same
 /// screen logged as the ids the model saw read the same; two screens a model reads differently
@@ -176,14 +170,6 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                             tag(out, b'b', &b);
                         }
                         src(out, &spec.meta);
-                        let kind = match spec.meta.get("media").and_then(serde_json::Value::as_str) {
-                            Some("audio") => "audio",
-                            Some("video") => "video",
-                            _ => "image",
-                        };
-                        if cx.last_matters(Some(kind)) && spec.meta.get("last").is_some() {
-                            tag(out, b'l', spec.meta["last"].to_string().as_bytes());
-                        }
                     }
                     Item::Close => {
                         if boxes.pop() == Some(true) {
@@ -202,15 +188,21 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
         }
         Value::Map(m) => {
             let m = m.read();
-            // A picture, sound or video the chat app placed: which, its file, and its size rule.
-            if m.contains_key("media") {
-                let mut part = v.to_wire();
-                if !cx.last_matters(media_kind(v))
-                    && let Some(o) = part.as_object_mut()
-                {
-                    o.remove("last");
+            // A picture, sound or video the chat app placed: which, its file, and how it is laid out
+            // (its style, newest of its kind or not, and the window).
+            if let Some(Value::Str(kind)) = m.get("media") {
+                let last = matches!(m.get("last"), Some(Value::Bool(true)));
+                let kind = match &**kind {
+                    "audio" => "audio",
+                    "video" => "video",
+                    _ => "image",
+                };
+                let mut b = kind.as_bytes().to_vec();
+                if let Some(Value::Str(src)) = m.get("src") {
+                    tag(&mut b, b'm', src.as_bytes());
                 }
-                return tag(out, b'p', part.to_string().as_bytes());
+                b.extend(cx.media.get(&(kind, last)).cloned().unwrap_or_default());
+                return tag(out, b'p', &b);
             }
             // A content part: its text, or its picture's (sound's, video's) source.
             for key in ["text", "held", "content"] {
@@ -320,13 +312,9 @@ fn kind_bytes(kind: &SpanKind, out: &mut Vec<u8>) {
 
 /// What a held part contributes to the digest: a byte no UTF-8 text holds, then the digest of
 /// what it reads as.
-fn held_bytes(v: &Value, cx: &Cx, newest: bool) -> Vec<u8> {
+fn held_bytes(v: &Value, cx: &Cx) -> Vec<u8> {
     let mut body = vec![];
     write_value(v, cx, &mut body);
-    // The newest picture of its kind, where a rule sizes it apart.
-    if cx.last_matters(media_kind(v)) {
-        tag(&mut body, b'l', &[newest as u8]);
-    }
     let mut out = vec![0xFF, 0x00];
     out.extend_from_slice(&Sha256::digest(&body));
     out
@@ -553,8 +541,7 @@ struct Walk<'a> {
     mark: usize,
     /// Code points left in the current text part, once counted.
     left_in_part: Option<usize>,
-    /// The last held picture's (sound's, video's) part, of each kind.
-    newest: HashMap<&'static str, usize>,
+
     part: usize,
     byte: usize,
     pos: usize,
@@ -564,19 +551,12 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     /// A walk from the start of `parts`, with their control tokens (`marks`, in order).
     fn new(cx: &'a Cx<'a>, parts: &'a [Value], marks: &'a [(usize, String)]) -> Self {
-        let mut newest = HashMap::new();
-        for (at, p) in parts.iter().enumerate() {
-            if let Some(kind) = media_kind(p) {
-                newest.insert(kind, at);
-            }
-        }
         Walk {
             cx,
             parts,
             marks,
             mark: 0,
             left_in_part: None,
-            newest,
             part: 0,
             byte: 0,
             pos: 0,
@@ -627,8 +607,7 @@ impl<'a> Walk<'a> {
                     }
                 }
                 held => {
-                    let newest = media_kind(held).is_some_and(|k| self.newest.get(k) == Some(&self.part));
-                    self.hasher.update(held_bytes(held, self.cx, newest));
+                    self.hasher.update(held_bytes(held, self.cx));
                     self.pos += 1;
                     left -= 1;
                     self.part += 1;
@@ -877,6 +856,43 @@ mod tests {
         want.extend(n(1));
         want.push(1);
         assert_eq!(bytes(&full), want);
+        // Every other variant of each field, and a scroll offset.
+        let action = Rc::new(crate::emit::SpanSpec {
+            label: Rc::from("scroll"),
+            kind: SpanKind::Affordance,
+            meta: serde_json::Value::Null,
+        });
+        let rest = |clip, drop, step| {
+            bytes(&SpanKind::Box {
+                max_tokens: None,
+                tok_size: None,
+                clip,
+                pad: None,
+                more: None,
+                drop,
+                drop_step: Some(step),
+                scroll: Some(crate::emit::Scroll {
+                    offset: 12,
+                    action: action.clone(),
+                }),
+                graded: None,
+            })
+        };
+        let tail = |clip: u8, drop: u8, step: [u8; 9]| {
+            let mut want = vec![4, 0, 0, clip, 0, 0, drop];
+            want.extend(step);
+            want.push(1);
+            want.extend(n(12));
+            want.push(0);
+            want
+        };
+        let tokens = |k: u64| {
+            let mut s = [1u8; 9];
+            s[1..].copy_from_slice(&k.to_le_bytes());
+            s
+        };
+        assert_eq!(rest(Clip::Start, Drop::Start, Step::Tokens(8)), tail(1, 1, tokens(8)));
+        assert_eq!(rest(Clip::Elide, Drop::End, Step::Tokens(0)), tail(3, 2, tokens(0)));
         let window = SpanKind::Box {
             max_tokens: Some(Size::Window(5000)),
             tok_size: None,

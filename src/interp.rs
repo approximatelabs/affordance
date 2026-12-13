@@ -479,6 +479,7 @@ impl<'p> Interp<'p> {
             self.safe_text(),
             self.window.map(crate::emit::Window::tokens),
             &self.prog.styles,
+            &self.ancestry,
         )
     }
 
