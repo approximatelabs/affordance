@@ -744,7 +744,7 @@ pub(crate) fn laid_text(
     window: Option<usize>,
     position: &mut Option<(usize, usize)>,
     cache: &mut crate::emit::RunCache,
-    controls: Option<&std::collections::HashMap<u32, String>>,
+    controls: Option<&crate::publisher::Controls>,
 ) -> Result<Laid, String> {
     use crate::emit::{Live, Out};
     let Value::Frag(_) = v else {
@@ -885,7 +885,7 @@ pub(crate) fn laid_text(
 struct TextOut<'a> {
     enc: &'a crate::emit::Encoder,
     safe: bool,
-    controls: Option<&'a std::collections::HashMap<u32, String>>,
+    controls: Option<&'a crate::publisher::Controls>,
     out: String,
     n: usize,
     run: Vec<u32>,
@@ -893,11 +893,7 @@ struct TextOut<'a> {
 }
 
 impl<'a> TextOut<'a> {
-    fn new(
-        enc: &'a crate::emit::Encoder,
-        safe: bool,
-        controls: Option<&'a std::collections::HashMap<u32, String>>,
-    ) -> Self {
+    fn new(enc: &'a crate::emit::Encoder, safe: bool, controls: Option<&'a crate::publisher::Controls>) -> Self {
         TextOut {
             enc,
             safe,
@@ -914,11 +910,8 @@ impl<'a> TextOut<'a> {
             // Without safe text, text that holds a control token's text is that token.
             if !self.safe {
                 let at = self.n;
-                self.found.extend(
-                    crate::publisher::controls_in_text(self.enc, names, t)
-                        .into_iter()
-                        .map(|(o, s)| (at + o, s)),
-                );
+                self.found
+                    .extend(names.in_text(t).into_iter().map(|(o, s)| (at + o, s)));
             }
             self.n += t.chars().count();
         }

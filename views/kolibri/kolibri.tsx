@@ -47,7 +47,7 @@ export default function Kolibri({ messages, tools, add_generation_prompt, reason
       }
       if (m.role === "tool") return <ToolResponse messages={messages} i={i} content={m.content}/>;
     })}
-    {add_generation_prompt && p`${tok.im_start}assistant\n${disabled && (tok.think + "\n\n" + tok.think_end + "\n\n")}`}
+    {add_generation_prompt && <span label="generation">{p`${tok.im_start}assistant\n${disabled && (tok.think + "\n\n" + tok.think_end + "\n\n")}`}</span>}
   </>;
 }
 

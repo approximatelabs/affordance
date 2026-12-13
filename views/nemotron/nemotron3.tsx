@@ -102,6 +102,6 @@ export function Nemotron3({ messages, tools = [], add_generation_prompt, enable_
       </>;
       return p`${tok.im_start}${m.role}\n${asContent(m.content)}${tok.im_end}\n`;
     }}/>
-    {add_generation_prompt && p`${tok.im_start}assistant\n${enable_thinking ? tok.think + "\n" : tok.think + tok.think_end}`}
+    {add_generation_prompt && <span label="generation">{p`${tok.im_start}assistant\n${enable_thinking ? tok.think + "\n" : tok.think + tok.think_end}`}</span>}
   </>;
 }

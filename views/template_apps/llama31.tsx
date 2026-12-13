@@ -1,6 +1,6 @@
 "use strict_tokens";
 import { Llama31 } from "../llama/llama.tsx";
-import { textTurns, publisherState, laidOut } from "./input.tsx";
+import { textTurns, publisherState, laidOut, thinkingOf } from "./input.tsx";
 // A log's text-only `model` record carries its calls as `{name, arguments}`; the Llama 3.1
 // template reads the chat-API shape (`tool_calls[i].function`) and raises without it.
 const flatCalls = m => !m.generated && Array.isArray(m.tool_calls) && m.tool_calls.some(tc => tc.function === undefined);
@@ -15,5 +15,5 @@ export function Llama31App({ children, system = "Use the available tools to inte
     laidOut(format), {stops: [tok.eot_id.id, tok.eom_id.id, tok.end_of_text.id], refuse: []});
   const turns = state.given;
   return [format(turns, true),
-          <span label="protocol" publisher={state.publisher} syntax="llama31" stop={[tok.eot_id.id, tok.eom_id.id, tok.end_of_text.id]} in_think={false}/>];
+          <span label="protocol" publisher={state.publisher} {...thinkingOf(state)} syntax="llama31" stop={[tok.eot_id.id, tok.eom_id.id, tok.end_of_text.id]} in_think={false}/>];
 }

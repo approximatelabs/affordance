@@ -281,7 +281,7 @@ function elementPrompt(Format, turns, tools, options, keep_replies, stop) {
   const state = publisherState(turns, keep_replies, laidOut((messages, generate) => <>{format(messages, generate)}</>),
     {stops: stop.map(idOf).filter(id => id !== undefined), refuse: mediaIds(media)});
   // Kept replies are written by the format itself, as their ids (its `generated` turns).
-  return {prompt: format(state.given, true), publisher: state.publisher, declared: state.rendered?.think};
+  return {prompt: format(state.given, true), publisher: state.publisher, declared: state.rendered?.think, generation: state.rendered?.generation};
 }
 
 // What a format laid out as elements writes for a picture, sound or video part: the media
@@ -333,34 +333,18 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
     : emit(state.rendered);
   // The publisher refused the conversation as said (a kept reply it would not write): where the
   // reply starts is the registry's.
-  if (!state.rendered) return {prompt, publisher: null, declared: undefined};
-  const declared = state.rendered.think;
-  // Else the generation prompt: as the format wraps it (a `generation` span), or what it adds
-  // when asked for one (none when it adds nothing, or writes something else; asked only when the
-  // format can think and did not say).
-  let tail = state.rendered.generation ?? "", empty = state.rendered.generation === "";
-  if (thinks && declared === undefined && state.rendered.generation === undefined) {
+  if (!state.rendered) return {prompt, publisher: null};
+  // Where the reply starts: as the format declares it, else its generation prompt, as the format
+  // marks it (a `generation` span), else what it adds when asked for one (nothing added: an empty
+  // generation prompt; something else written: none found). Asked only when the format can think.
+  const {think: declared, generation: marked} = state.rendered;
+  let generation = marked;
+  if (thinks && declared === undefined && marked === undefined) {
     const R = state.rendered.text;
     const without = written(Format, state.written, tools, options, false).text;
-    tail = R.length > without.length && R.startsWith(without) ? R.slice(without.length) : "";
-    // Asked for a generation prompt, the format writes nothing more (DeepSeek V3.1 after a tool's
-    // output): the reply goes on where the prompt is, outside thinking.
-    empty = R === without;
+    if (R.startsWith(without)) generation = R.slice(without.length);
   }
-  return {prompt: withRegion(prompt, tail) ?? prompt, publisher: state.publisher, declared, empty};
-}
-
-// The prompt with its generation prompt, the text `tail` at its end, in a `generation` span (no
-// token changes), where the runtime reads whether the reply starts inside thinking; null if the
-// prompt does not end with it as text.
-function withRegion(p, tail) {
-  if (!tail) return null;
-  if (typeof p === "string") return p.endsWith(tail) ? [p.slice(0, p.length - tail.length), <span label="generation">{tail}</span>] : null;
-  if (Array.isArray(p) && p.length) {
-    const last = withRegion(p[p.length - 1], tail);
-    return last === null ? null : [...p.slice(0, -1), last];
-  }
-  return null;
+  return {prompt, publisher: state.publisher, declared, generation};
 }
 
 // A token's id, or undefined for one the tokenizer does not have.
@@ -460,18 +444,18 @@ export function ChatApp({ children, system = "Use the available tools to interac
   // elements does not promise (Mistral's moves its tool list to the last user message): it is then
   // laid out as its text, its replies kept in place (the same function while the format is).
   const flat = text || !keep_replies ? null
-    : memoScan([Format], null, (s, F) => [null, props => textContent(<>{F(props)}</>)], null).outs[0];
+    : memoScan([Format], null, (s, F) => [null, props => { const el = <>{F(props)}</>; return {...laidText(el), content: el}; }], null).outs[0];
   // A format whose generation prompt two renders do not isolate names where its reply turn
   // opens (`think_after`), and is not rendered twice.
   const thinks = !think_after && thinkingMarks(syntax ?? "text") !== null;
-  const {prompt, publisher, declared, empty} = text || flat ? chatPrompt(flat ?? Format, turns, tools ? input.tools : NO_TOOLS, all, stop, keep_replies, thinks)
+  const {prompt, publisher, declared, generation} = text || flat ? chatPrompt(flat ?? Format, turns, tools ? input.tools : NO_TOOLS, all, stop, keep_replies, thinks)
     : elementPrompt(Format, turns, tools ? input.tools : NO_TOOLS, all, keep_replies, stop);
   // Whether a reply starts inside its thinking is decided when the model is called, from this
   // prompt (`runtime::instance::starts_in_think`): as the format declares it (`think_declared`),
   // else by the reply syntax's thinking markers after the text that opens the reply's turn
-  // (`think_after`), else in its generation prompt (none when it is empty: `generation_empty`),
-  // else as the registry says (`in_think`).
-  const thinking = {in_think, think_declared: declared, think_after, generation_empty: empty === true};
+  // (`think_after`), else in its generation prompt's text (`generation`), else as the registry
+  // says (`in_think`).
+  const thinking = {in_think, think_declared: declared, think_after, generation};
   const stops = stop.map(s => tok[s]?.id).filter(id => id !== undefined);
   // A format with no way to write a tool call: its reply is text. `publisher`: the publisher
   // prompt's length and digest, which the reply carries back to the log.

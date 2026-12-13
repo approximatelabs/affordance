@@ -1,5 +1,5 @@
 "use strict_tokens";
-import { publisherState, laidOut } from "./input.tsx";
+import { publisherState, laidOut, thinkingOf } from "./input.tsx";
 import { Qwen36 } from "../qwen/qwen35.tsx";
 // `preserve_thinking`: the template's own switch, off unless set (a past reply's thinking is
 // dropped once a new user turn arrives). `keep_replies`: every reply stays as its own tokens.
@@ -10,5 +10,5 @@ export function Qwen36App({ children, system = "Use the available tools to inter
   const state = publisherState(input.turns, keep_replies, laidOut(format), {stops: [tok.im_end.id, tok.endoftext.id], refuse: [tok.image_pad.id, tok.video_pad.id]});
   const turns = state.given;
   return [format(turns, true),
-          <span label="protocol" publisher={state.publisher} syntax="xml" stop={[tok.im_end.id, tok.endoftext.id]} in_think={enable_thinking !== false}/>];
+          <span label="protocol" publisher={state.publisher} {...thinkingOf(state)} syntax="xml" stop={[tok.im_end.id, tok.endoftext.id]} in_think={enable_thinking !== false}/>];
 }

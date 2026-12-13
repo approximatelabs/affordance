@@ -1,6 +1,6 @@
 "use strict_tokens";
 import { GLM53 } from "../glm/glm.tsx";
-import { prepareTemplateInput, publisherState, laidOut } from "./input.tsx";
+import { prepareTemplateInput, publisherState, laidOut, thinkingOf } from "./input.tsx";
 // The protocol span (zero tokens) tells a runtime how to read this model's replies: the reply
 // syntax, the stop tokens, and whether the prompt ends inside an open <think> block. GLM-5.3
 // always thinks (its template has no switch); `reasoning_effort` is low, high or max (default).
@@ -12,5 +12,5 @@ export function GLM53App({ children, system = "Use the available tools to intera
   const state = publisherState(input.turns, keep_replies, laidOut(format), {stops: [tok.user.id, tok.observation.id, tok.endoftext.id], refuse: []});
   const turns = state.given;
   return [format(turns, true),
-          <span label="protocol" publisher={state.publisher} syntax="glm" stop={[tok.user.id, tok.observation.id, tok.endoftext.id]} in_think={true}/>];
+          <span label="protocol" publisher={state.publisher} {...thinkingOf(state)} syntax="glm" stop={[tok.user.id, tok.observation.id, tok.endoftext.id]} in_think={true}/>];
 }

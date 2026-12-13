@@ -787,11 +787,12 @@ compares the kind and the message of explicit raises. Extra props on `<span>`
 travel as the span's meta: a template adapter's zero-token `<span label="protocol" syntax="glm"
 stop={[...]} in_think={true}/>` tells a runtime how to read the model's replies
 (`docs/RUNTIME.md`). Whether a reply starts inside its thinking is decided when the model is
-called (`runtime::instance::starts_in_think`): as the format declares it (`think_declared`, or a
+called (`runtime::instance::starts_in_think`): as the format declares it (`think_declared`, from a
 `<span label="generation" think>`), else by the reply syntax's thinking markers after the text that
-opens the reply's turn (`think_after`), else by those in the format's generation prompt (a
-`<span label="generation">` that holds it; an empty one, or `generation_empty`, means outside
-thinking), else `in_think`. The decision is journaled with the reply.
+opens the reply's turn (`think_after`), else by those in the format's generation prompt (its text,
+`generation`: what a `<span label="generation">` in the format holds, or what the format adds when
+asked for one; empty means outside thinking), else `in_think`. The decision is journaled with the
+reply.
 
 A render error keeps its message on the first line and appends the view stack, one
 `    at Name (file:line)` frame per function or component (innermost first), then

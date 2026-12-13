@@ -53,7 +53,7 @@ export default function Qwen3({ messages, tools, add_generation_prompt, enable_t
         case "tool": return <ToolResponse messages={messages} i={i} content={content}/>;
       }
     }}/>
-    {add_generation_prompt && p`${tok.im_start}assistant\n${thinking_2507 ? (tok.think + "\n") : enable_thinking === false ? (tok.think + "\n\n" + tok.think_end + "\n\n") : ""}`}
+    {add_generation_prompt && <span label="generation">{p`${tok.im_start}assistant\n${thinking_2507 ? (tok.think + "\n") : enable_thinking === false ? (tok.think + "\n\n" + tok.think_end + "\n\n") : ""}`}</span>}
   </>;
 }
 

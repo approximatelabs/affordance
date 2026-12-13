@@ -2852,7 +2852,7 @@ impl<'p> Interp<'p> {
                 let names = crate::publisher::controls_of(enc);
                 let window = self.window.map(crate::emit::Window::tokens);
                 let run = |cache: &mut crate::emit::RunCache| {
-                    crate::turns::laid_text(&content, enc, self.safe_text(), window, &mut None, cache, Some(&names))
+                    crate::turns::laid_text(&content, enc, self.safe_text(), window, &mut None, cache, Some(&*names))
                 };
                 let laid = match self.projection_cache {
                     Some((cache, enabled)) => {

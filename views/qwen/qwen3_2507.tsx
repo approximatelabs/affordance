@@ -22,7 +22,7 @@ export default function Qwen3Instruct2507({ messages, tools, add_generation_prom
   };
   return <>
     <Turns messages={messages} header={header} message={message}/>
-    {add_generation_prompt && p`${tok.im_start}assistant\n`}
+    {add_generation_prompt && <span label="generation">{p`${tok.im_start}assistant\n`}</span>}
   </>;
 }
 

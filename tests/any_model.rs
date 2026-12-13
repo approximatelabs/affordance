@@ -1177,11 +1177,7 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
             let reply_at = items.len() - 2;
             let before = render(&J::Array(items[..reply_at].to_vec()))?;
             let reply: Vec<u32> = serde_json::from_value(items[reply_at]["ids"].clone()).unwrap();
-            if last.ids.starts_with(&[before.ids, reply].concat()) {
-                extended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(());
-            }
-            // Else the publisher's prompt: the replies as text.
+            // The publisher's prompt: the replies logged as text.
             let mut said = log.clone();
             for r in said.as_array_mut().unwrap() {
                 let r = r.as_object_mut().unwrap();
@@ -1189,10 +1185,24 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
                 r.remove("ids");
             }
             let publisher = render(&said)?;
-            if last.ids != publisher.ids {
+            // A reply is eligible when the publisher writes, as text, the prompt it answered and
+            // then the reply: it must be kept (the last prompt extends that prompt and its ids).
+            // Otherwise the last prompt is the publisher's.
+            let head = [before.ids, reply].concat();
+            let read = |ids: &[u32]| enc.tok.decode(ids, false).unwrap_or_default();
+            // (A tokenizer whose ids do not keep the text's spaces, DeepSeek LLM's, cannot say: the
+            // check compares text, and the publisher's writing is then the same ids or the
+            // tokenizer's own split.)
+            let keeps_text = read(&enc.encode_run("a b", false, true)) == "a b";
+            if keeps_text && read(&publisher.ids).starts_with(&read(&head)) {
+                if !last.ids.starts_with(&head) {
+                    return Err("an eligible reply was not kept".into());
+                }
+                extended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if last.ids != publisher.ids && (keeps_text || !last.ids.starts_with(&head)) {
                 let at = last.ids.iter().zip(&publisher.ids).take_while(|(a, b)| a == b).count();
                 return Err(format!(
-                    "neither an extension nor the publisher's prompt: {} ids against {}, parting at {at}",
+                    "not eligible, yet not the publisher's prompt: {} ids against {}, parting at {at}",
                     last.ids.len(),
                     publisher.ids.len()
                 ));
@@ -1761,14 +1771,26 @@ fn a_reply_after_a_screen_starts_where_the_format_left_it() {
 fn split_first_word(enc: &Encoder, ids: Vec<u32>) -> Vec<u32> {
     for (at, id) in ids.iter().enumerate() {
         let text = enc.decode(&[*id]).unwrap_or_default();
-        if text.chars().count() < 2 || enc.added.contains_key(&text) {
+        if text.chars().count() < 2 || enc.tok.get_added_tokens_decoder().contains_key(id) {
             continue;
         }
         let pieces: Vec<u32> = text
             .chars()
             .flat_map(|c| enc.encode_run(&c.to_string(), false, true))
             .collect();
-        if pieces.len() > 1 && enc.decode(&pieces).unwrap_or_default() == text {
+        // Only where the pieces read in place as the token does (after other text, and before
+        // what follows it).
+        let context: Vec<u32> = ["a", "x", "."]
+            .iter()
+            .find_map(|s| enc.token_id(s))
+            .into_iter()
+            .collect();
+        let reads = |mid: &[u32]| {
+            enc.tok
+                .decode(&[&context[..], mid, &ids[at + 1..]].concat(), false)
+                .unwrap_or_default()
+        };
+        if pieces.len() > 1 && reads(&pieces) == reads(&[*id]) {
             return [&ids[..at], &pieces[..], &ids[at + 1..]].concat();
         }
     }
@@ -1844,4 +1866,121 @@ fn the_system_text_joins_the_first_message_without_hiding_it() {
         json!([{"kind": "input", "content": [{"type": "text", "text": "Bye."}]}]),
     );
     assert_ne!(a.ids, b.ids);
+}
+
+/// "In a program with safe text, a reply starts in thinking where its format leaves it open." The
+/// formats that name the text opening the reply's turn (Sarvam-M, ERNIE 4.5 Thinking, Motif-3),
+/// DeepSeek V3.2, which marks its own generation prompt, and models whose tokenizer merges a word
+/// with the marker before it (an input and a screen with the same ids) read alike under safe text.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn under_safe_text_a_reply_starts_where_its_format_left_it() {
+    for (model, options, thinks) in [
+        ("sarvamai__sarvam-m", json!({}), true),
+        ("baidu__ERNIE-4.5-21B-A3B-Thinking", json!({}), true),
+        ("Motif-Technologies__Motif-3", json!({"enable_thinking": false}), false),
+        ("deepseek-ai__DeepSeek-V3.2", json!({"thinking": true}), true),
+    ] {
+        let (prompt, enc) = render_log(
+            model,
+            "log_chat_safe.tsx",
+            &options,
+            json!([{"kind": "input", "content": "Hi"}]),
+        );
+        assert_eq!(
+            affordance::runtime::instance::starts_in_think(&prompt.spans, &prompt.ids, &enc),
+            thinks,
+            "{model}"
+        );
+    }
+    for model in [
+        "deepseek-ai__DeepSeek-R1-Distill-Llama-8B",
+        "Skywork__Skywork-R1V-38B",
+        "stepfun-ai__Step-3.7-Flash",
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        let mut seen = vec![];
+        for first in [
+            json!({"kind": "input", "content": "Hi"}),
+            json!({"kind": "screen", "ids": enc.encode_run("Hi", false, true)}),
+        ] {
+            let (prompt, enc) = render_log(model, "log_chat_safe.tsx", &json!({}), json!([first]));
+            seen.push(affordance::runtime::instance::starts_in_think(
+                &prompt.spans,
+                &prompt.ids,
+                &enc,
+            ));
+        }
+        assert_eq!(seen, [true, true], "{model}");
+    }
+}
+
+/// "A screen that starts with a space and one that does not are different prompts." On Mistral 7B
+/// (SentencePiece), held ids reading "Hi" and " Hi" after text digest apart.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_screens_leading_space_is_part_of_its_digest() {
+    let model = "mistralai__Mistral-7B-Instruct-v0.1";
+    let digest = |ids: J| {
+        let (p, _) = render_log(
+            model,
+            "log_chat.tsx",
+            &json!({}),
+            json!([{"kind": "screen", "ids": ids}, {"kind": "model", "content": "ok", "calls": []}, {"kind": "input", "content": "Next."}]),
+        );
+        p.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"].clone()
+    };
+    assert_ne!(digest(json!([23809])), digest(json!([15359])));
+}
+
+/// "A reply's control tokens are kept only as control tokens." On KORMo (whose `</think>` the
+/// tokenizer matches after normalizing), a reply with its own split of a word is kept, and the same
+/// reply with `</think>` spelled in ordinary tokens is written as its publisher writes it.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_normalized_control_token_is_kept_only_as_itself() {
+    let model = "KORMo-VL__KORMo-Web-11B";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+    let view = View::load_model(
+        &root().join("tests/fixtures/log_chat.tsx"),
+        "default",
+        &enc,
+        &model.replacen("__", "/", 1),
+        &json!({}),
+    )
+    .unwrap();
+    let before = render_with(&view, &enc, &json!([{"kind": "input", "content": "Hi"}])).unwrap();
+    let protocol = &before.spans.iter().find(|s| s.label == "protocol").unwrap().meta;
+    let stops: Vec<u32> = serde_json::from_value(protocol["stop"].clone()).unwrap();
+    let said = |ids: Option<&[u32]>| {
+        let mut reply = json!({"kind": "model", "content": "ok", "reasoning": "a", "calls": [{"type": "function", "function": {"name": "shell", "arguments": {"command": "make"}}}]});
+        if let Some(ids) = ids {
+            reply["ids"] = json!(ids);
+            reply["prompt"] = protocol["publisher"].clone();
+        }
+        json!([{"kind": "input", "content": "Hi"}, reply, {"kind": "action", "name": "shell", "result": "Done"}])
+    };
+    // The publisher's writing of the reply, up to its stop token, with its first word split.
+    let written = render_with(&view, &enc, &said(None)).unwrap();
+    let rest = &written.ids[before.ids.len()..];
+    let end = rest.iter().position(|t| stops.contains(t)).unwrap();
+    let own = split_first_word(&enc, rest[..=end].to_vec());
+    let close = enc.token_id("</think>").unwrap();
+    assert!(own.contains(&close));
+    let spelled: Vec<u32> = own
+        .iter()
+        .flat_map(|id| {
+            if *id == close {
+                enc.encode_run("</think>", false, true)
+            } else {
+                vec![*id]
+            }
+        })
+        .collect();
+    let holds = |ids: &[u32]| {
+        let p = render_with(&view, &enc, &said(Some(ids))).unwrap();
+        p.ids.windows(ids.len()).any(|w| w == ids)
+    };
+    assert!(holds(&own), "the reply as generated is kept");
+    assert!(!holds(&spelled), "a spelled </think> is not kept");
 }

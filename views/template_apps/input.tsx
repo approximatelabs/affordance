@@ -83,3 +83,8 @@ export const laidOut = format => (messages, generate) => {
   const content = format(messages, generate);
   return {...laidText(content), content};
 };
+
+// Where a format laid out as content says its reply starts, for the protocol span: its
+// declaration (`think_declared`) and its generation prompt's text (`generation`), as `laidText`
+// reads them (`runtime::instance::starts_in_think`).
+export const thinkingOf = state => ({think_declared: state.rendered?.think, generation: state.rendered?.generation});

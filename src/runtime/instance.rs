@@ -2493,27 +2493,19 @@ fn protocol_stop(spans: &[crate::emit::Span]) -> Vec<u32> {
 }
 
 /// Whether a reply to this prompt starts inside its thinking, by the first of these that speaks:
-/// a format's declaration (`think_declared` on the protocol span, or a `generation` span's
-/// `think`); for a format whose generation prompt two renders do not isolate, the thinking
-/// markers after the last text that opens the reply's turn (`think_after`, unless a turn ends
-/// after it); the markers in the format's generation prompt (the `generation` span the app wraps
-/// it in; asked for one, a format that writes nothing more leaves the reply outside thinking:
-/// `generation_empty`); else the protocol's `in_think`, the registry's flag. The markers are the
-/// reply syntax's (`reply::Syntax::thinking`).
+/// a format's declaration (`think_declared` on the protocol span); for a format whose generation
+/// prompt two renders do not isolate, the thinking markers after the last text that opens the
+/// reply's turn (`think_after`, unless a turn ends after it); the markers in the format's
+/// generation prompt (its text, `generation`; an empty one leaves the reply outside thinking);
+/// else the protocol's `in_think`, the registry's flag. The markers are the reply syntax's
+/// (`reply::Syntax::thinking`).
 pub fn starts_in_think(spans: &[crate::emit::Span], ids: &[u32], enc: &crate::emit::Encoder) -> bool {
     let Some(protocol) = spans.iter().find(|s| s.label == "protocol" && s.kind == "label") else {
         return false;
     };
     let meta = &protocol.meta;
     let registry = meta["in_think"].as_bool().unwrap_or(false);
-    let regions: Vec<&crate::emit::Span> = spans
-        .iter()
-        .filter(|s| s.label == "generation" && s.kind == "label")
-        .collect();
-    if let Some(declared) = meta["think_declared"]
-        .as_bool()
-        .or_else(|| regions.iter().rev().find_map(|s| s.meta["think"].as_bool()))
-    {
+    if let Some(declared) = meta["think_declared"].as_bool() {
         return declared;
     }
     let Some((open, ends)) = meta["syntax"]
@@ -2523,43 +2515,44 @@ pub fn starts_in_think(spans: &[crate::emit::Span], ids: &[u32], enc: &crate::em
     else {
         return registry;
     };
-    // Whether the last marker in `tail` opens the thinking (none: no say).
-    let last_opens = |tail: &[u32]| -> Option<bool> {
-        let text = enc.decode(tail).unwrap_or_default();
+    // Whether the last marker in `text` opens the thinking (none: no say).
+    let last_opens = |text: &str| -> Option<bool> {
         let closed = ends.iter().filter_map(|m| text.rfind(m)).max();
         let opened = text.rfind(open);
         (opened.is_some() || closed.is_some()).then_some(opened > closed)
     };
-    let stops: Vec<u32> = meta["stop"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect())
-        .unwrap_or_default();
     if let Some(after) = meta["think_after"].as_str() {
-        // The opener as the format's tokens, or as text (safe text spells them).
-        let found = [enc.encode_run(after, false, false), enc.encode_run(after, false, true)]
-            .into_iter()
-            .filter(|o| !o.is_empty())
-            .filter_map(|o| ids.windows(o.len()).rposition(|w| w == o).map(|at| at + o.len()))
-            .max();
-        if let Some(at) = found {
-            let tail = &ids[at..];
-            let stop_texts: Vec<String> = stops
-                .iter()
-                .filter_map(|id| enc.decode(&[*id]).ok())
-                .filter(|t| !t.is_empty())
-                .collect();
-            let text = enc.decode(tail).unwrap_or_default();
-            let ended =
-                tail.iter().any(|id| stops.contains(id)) || stop_texts.iter().any(|t| text.contains(t.as_str()));
-            if !ended {
-                return last_opens(tail).unwrap_or(false);
+        // The text after the last place the opener is, as the format's tokens or in the prompt's
+        // text (safe text spells them, and merges tokens across their edges): the later of the two.
+        let opener = enc.encode_run(after, false, false);
+        let by_ids = (!opener.is_empty())
+            .then(|| ids.windows(opener.len()).rposition(|w| w == opener))
+            .flatten()
+            .map(|at| enc.decode(&ids[at + opener.len()..]).unwrap_or_default());
+        let text = enc.decode(ids).unwrap_or_default();
+        let by_text = text.rfind(after).map(|at| text[at + after.len()..].to_string());
+        let tail = match (by_ids, by_text) {
+            (Some(a), Some(b)) => Some(if a.len() <= b.len() { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        // A turn ended after it (a reply that ended) says nothing.
+        let stops: Vec<String> = meta["stop"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_u64().and_then(|x| enc.decode(&[x as u32]).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return match tail {
+            Some(t) if !stops.iter().any(|s| !s.is_empty() && t.contains(s.as_str())) => {
+                last_opens(&t).unwrap_or(false)
             }
-        }
-        return registry;
+            _ => registry,
+        };
     }
-    match regions.last() {
-        Some(region) => last_opens(&ids[region.start.min(ids.len())..region.end.min(ids.len())]).unwrap_or(false),
-        None if meta["generation_empty"] == true => false,
+    match meta["generation"].as_str() {
+        Some(text) => last_opens(text).unwrap_or(false),
         None => registry,
     }
 }

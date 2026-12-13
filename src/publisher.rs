@@ -3,17 +3,16 @@
 //!
 //! A registered model's chat app writes a past reply the way the model's publisher writes one,
 //! unless the publisher writes it exactly as the model generated it: then the reply's own tokens
-//! are kept, and the prompt extends the last one. When the app renders a prompt it records the
-//! publisher prompt's length and digest (`digest`); a later render checks every reply at once
-//! (`replies`): the publisher's writing of the conversation now must start, at each reply, with the
-//! very prompt that reply answered, and continue with the reply's text, its control tokens where
-//! the publisher writes them, and its stop token.
+//! are kept, and the prompt extends the last one. One walk over the publisher's prompt (`check`)
+//! gives its length and digest, which a reply records, and checks every past reply: the prompt
+//! now must start, at each reply, with the very prompt that reply answered, and continue with the
+//! reply's text, its control tokens where the publisher writes them, and its stop token.
 //!
 //! A prompt is a list of parts: text, and held content (an app's screen, a picture), which counts
-//! as one unit and is hashed by everything it holds, so how the app marked it in the format's text
-//! does not matter. Lengths count code points, as the language's strings do.
+//! as one unit and is hashed by what the model reads of it (`write_value`), so how the app marked it
+//! in the format's text does not matter. Lengths count code points, as the language's strings do.
 
-use crate::emit::{Encoder, Item};
+use crate::emit::{Encoder, Item, SpanKind};
 use crate::value::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -23,62 +22,37 @@ use std::rc::Rc;
 /// program has `"use safe_text"` (without it, text holding a control token's text is that token).
 pub(crate) struct Cx<'a> {
     enc: &'a Encoder,
-    names: HashMap<u32, String>,
+    names: std::sync::Arc<Controls>,
     safe: bool,
     /// The layout window, which a held box's layout depends on.
     window: Option<usize>,
-    /// The program's rules for pictures, sounds and videos (their sizes), and the kinds a rule
-    /// sizes the newest of apart (`img[last]`).
-    media_rules: String,
+    /// The kinds of media a rule sizes the newest of apart (`img[last]`).
     last_kinds: Vec<&'static str>,
-    /// The last held picture's (sound's, video's) part, by kind, in the prompt being walked.
-    last_media: std::cell::RefCell<HashMap<&'static str, usize>>,
 }
 
 impl<'a> Cx<'a> {
     pub(crate) fn new(enc: &'a Encoder, safe: bool, window: Option<usize>, rules: &[crate::style::Rule]) -> Self {
-        let media: Vec<&crate::style::Rule> = rules
-            .iter()
-            .filter(|r| matches!(r.sel.name.as_deref(), Some("img" | "audio" | "video") | None))
-            .collect();
         Cx {
             enc,
             names: controls_of(enc),
             safe,
             window,
-            media_rules: format!("{media:?}"),
-            last_kinds: media
+            last_kinds: rules
                 .iter()
                 .filter(|r| r.sel.attrs.iter().any(|(a, _)| a == "last"))
                 .flat_map(|r| match r.sel.name.as_deref() {
                     Some("img") => vec!["image"],
                     Some("audio") => vec!["audio"],
                     Some("video") => vec!["video"],
-                    _ => vec!["image", "audio", "video"],
+                    None => vec!["image", "audio", "video"],
+                    Some(_) => vec![],
                 })
                 .collect(),
-            last_media: Default::default(),
         }
     }
     /// Whether a rule sizes the newest of `kind` apart.
     fn last_matters(&self, kind: Option<&str>) -> bool {
         kind.is_some_and(|k| self.last_kinds.contains(&k))
-    }
-    /// Before a walk over `parts`: find their last picture of each kind.
-    fn begin(&self, parts: &[Value]) {
-        let mut last = HashMap::new();
-        for (at, p) in parts.iter().enumerate() {
-            if let Some(kind) = media_kind(p) {
-                last.insert(kind, at);
-            }
-        }
-        *self.last_media.borrow_mut() = last;
-    }
-    /// A digest's start: what sizes the prompt's pictures.
-    fn hasher(&self) -> Sha256 {
-        let mut h = Sha256::new();
-        h.update(self.media_rules.as_bytes());
-        h
     }
 }
 
@@ -94,7 +68,7 @@ fn write_text(s: &str, cx: &Cx, out: &mut Vec<u8>) {
         return tag(out, b't', s.as_bytes());
     }
     let mut byte = 0;
-    for (at, len, id) in control_matches(cx.enc, &cx.names, s) {
+    for (at, len, id) in cx.names.matches(s) {
         tag(out, b't', &s.as_bytes()[byte..at]);
         tag(out, b'k', &id.to_le_bytes());
         byte = at + len;
@@ -102,27 +76,23 @@ fn write_text(s: &str, cx: &Cx, out: &mut Vec<u8>) {
     tag(out, b't', &s.as_bytes()[byte..]);
 }
 
-/// The control tokens text holds where `"use safe_text"` is off (dynamic text that spells one is
-/// that token): byte offset, byte length and id of each.
-fn control_matches(enc: &Encoder, names: &HashMap<u32, String>, text: &str) -> Vec<(usize, usize, u32)> {
-    let Some(ac) = &enc.special_ac else { return vec![] };
-    ac.find_iter(text)
-        .map(|m| (m.start(), m.len(), enc.special_strings[m.pattern().as_usize()].1))
-        .filter(|(_, _, id)| names.contains_key(id))
-        .collect()
-}
-
 /// Exact ids as the model reads them: control tokens as themselves, the rest as text.
 fn write_ids(ids: &[u32], cx: &Cx, out: &mut Vec<u8>) {
+    // Each run decoded as it reads in place: after the control token before it, or (the first)
+    // after ordinary text, so a SentencePiece word's leading space is kept.
+    let piece = |after: Option<u32>, run: &[u32]| match after {
+        Some(_) => decode_after(cx.enc, after, run),
+        None => reply_piece(cx.enc, run).unwrap_or_default(),
+    };
     let (mut from, mut after) = (0, None);
     for (at, id) in ids.iter().enumerate() {
-        if cx.names.contains_key(id) {
-            tag(out, b't', decode_after(cx.enc, after, &ids[from..at]).as_bytes());
+        if cx.names.contains(id) {
+            tag(out, b't', piece(after, &ids[from..at]).as_bytes());
             tag(out, b'k', &id.to_le_bytes());
             (from, after) = (at + 1, Some(*id));
         }
     }
-    tag(out, b't', decode_after(cx.enc, after, &ids[from..]).as_bytes());
+    tag(out, b't', piece(after, &ids[from..]).as_bytes());
 }
 
 /// `ids` decoded as they read after `before` (a control token; none at the start of text): a
@@ -183,22 +153,28 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
     };
     match v {
         Value::Str(s) => write_text(s, cx, out),
-        // Laid out differently from its text (a box with a limit, something hidden, a
-        // picture): its items with each box's rules (resolved in its spec), and what else its
-        // layout depends on (the window, safe text), which fix how it is laid out.
-        Value::Frag(items)
-            if items.iter().any(|i| {
-                matches!(i, Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance) || s.meta.get("img").is_some())
-            }) =>
-        {
-            tag(out, b'w', format!("{:?} {}", cx.window, cx.safe).as_bytes());
+        // A fragment: its text, ids and pictures, and each box (something laid out other than as
+        // its text: a limit, something hidden, a picture) with what its layout depends on: its
+        // kind as resolved for it, the window and safe text.
+        Value::Frag(items) => {
+            let mut head = vec![cx.safe as u8];
+            opt_u64(&mut head, cx.window.map(|w| w as u64));
+            tag(out, b'w', &head);
+            let mut boxes = vec![];
             for item in items.iter() {
                 match item {
                     Item::Text(s) => write_text(s, cx, out),
                     Item::Tok(id) => write_ids(&[*id], cx, out),
                     Item::Tokens(ids, spans) => write_laid(ids, spans, cx, out),
                     Item::Open(spec) => {
-                        tag(out, b'b', format!("{:?} {}", spec.kind, spec.label).as_bytes());
+                        let laid_apart = !matches!(spec.kind, SpanKind::Label | SpanKind::Affordance)
+                            || spec.meta.get("img").is_some();
+                        boxes.push(laid_apart);
+                        if laid_apart {
+                            let mut b = spec.label.as_bytes().to_vec();
+                            kind_bytes(&spec.kind, &mut b);
+                            tag(out, b'b', &b);
+                        }
                         src(out, &spec.meta);
                         let kind = match spec.meta.get("media").and_then(serde_json::Value::as_str) {
                             Some("audio") => "audio",
@@ -209,20 +185,13 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                             tag(out, b'l', spec.meta["last"].to_string().as_bytes());
                         }
                     }
-                    Item::Close => tag(out, b'c', &[]),
+                    Item::Close => {
+                        if boxes.pop() == Some(true) {
+                            tag(out, b'c', &[]);
+                        }
+                    }
                     Item::Segment => tag(out, b's', &[]),
-                    _ => {}
-                }
-            }
-        }
-        Value::Frag(items) => {
-            for item in items.iter() {
-                match item {
-                    Item::Text(s) => write_text(s, cx, out),
-                    Item::Tok(id) => write_ids(&[*id], cx, out),
-                    Item::Tokens(ids, spans) => write_laid(ids, spans, cx, out),
-                    Item::Open(spec) => src(out, &spec.meta),
-                    _ => {}
+                    Item::Turns(_) => {}
                 }
             }
         }
@@ -275,15 +244,88 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
     }
 }
 
+fn opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        None => out.push(0),
+        Some(n) => {
+            out.push(1);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+}
+
+/// A span's kind, as the bytes a digest takes: what its layout depends on, written field by
+/// field (each variant a fixed byte), so the digest a reply records does not change with how the
+/// type prints. `tests: kind_bytes_are_fixed` pins each branch.
+fn kind_bytes(kind: &SpanKind, out: &mut Vec<u8>) {
+    use crate::emit::{Size, Step};
+    use crate::fit::{Clip, Drop};
+    match kind {
+        SpanKind::Hidden => out.push(1),
+        SpanKind::Label => out.push(2),
+        SpanKind::Affordance => out.push(3),
+        SpanKind::Box {
+            max_tokens,
+            tok_size,
+            clip,
+            pad,
+            more,
+            drop,
+            drop_step,
+            scroll,
+            graded,
+        } => {
+            out.push(4);
+            match max_tokens {
+                None => out.push(0),
+                Some(Size::Tokens(n)) => out.extend([1].into_iter().chain((*n as u64).to_le_bytes())),
+                Some(Size::Window(w)) => out.extend([2].into_iter().chain((*w as u64).to_le_bytes())),
+            }
+            opt_u64(out, tok_size.map(|n| n as u64));
+            out.push(match clip {
+                Clip::End => 0,
+                Clip::Start => 1,
+                Clip::Middle => 2,
+                Clip::Elide => 3,
+            });
+            opt_u64(out, pad.map(u64::from));
+            match more {
+                None => out.push(0),
+                Some(m) => tag(out, 1, m.as_bytes()),
+            }
+            out.push(match drop {
+                Drop::None => 0,
+                Drop::Start => 1,
+                Drop::End => 2,
+                Drop::Children => 3,
+            });
+            match drop_step {
+                None => out.push(0),
+                Some(Step::Tokens(n)) => out.extend([1].into_iter().chain((*n as u64).to_le_bytes())),
+                Some(Step::Percent(p)) => out.extend([2].into_iter().chain((*p as u64).to_le_bytes())),
+            }
+            opt_u64(out, scroll.as_ref().map(|s| s.offset as u64));
+            match graded {
+                None => out.push(0),
+                Some(g) => {
+                    out.push(1);
+                    out.extend_from_slice(&(g.k as u64).to_le_bytes());
+                    out.extend_from_slice(&(g.s as u64).to_le_bytes());
+                    kind_bytes(&g.kind, out);
+                }
+            }
+        }
+    }
+}
+
 /// What a held part contributes to the digest: a byte no UTF-8 text holds, then the digest of
 /// what it reads as.
-fn held_bytes(v: &Value, cx: &Cx, part: usize) -> Vec<u8> {
+fn held_bytes(v: &Value, cx: &Cx, newest: bool) -> Vec<u8> {
     let mut body = vec![];
     write_value(v, cx, &mut body);
-    // The newest picture, where a rule sizes it apart.
+    // The newest picture of its kind, where a rule sizes it apart.
     if cx.last_matters(media_kind(v)) {
-        let last = media_kind(v).and_then(|k| cx.last_media.borrow().get(k).copied());
-        tag(&mut body, b'l', &[(last == Some(part)) as u8]);
+        tag(&mut body, b'l', &[newest as u8]);
     }
     let mut out = vec![0xFF, 0x00];
     out.extend_from_slice(&Sha256::digest(&body));
@@ -294,21 +336,70 @@ fn hex(hasher: &Sha256) -> String {
     hasher.clone().finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A tokenizer's control tokens, by id, with their text: its added tokens that are `special`, or
-/// whose text is delimited (`<...>`, `[...]`, `<｜...｜>`, or holding `|` or `｜`). Other added
-/// tokens (a run of newlines, a normalized word) are text.
-pub(crate) fn controls_of(enc: &Encoder) -> HashMap<u32, String> {
-    let delimited = |s: &str| {
-        (s.starts_with('<') || s.starts_with('[')) && (s.ends_with('>') || s.ends_with(']'))
-            || s.contains('|')
-            || s.contains('｜')
-    };
-    enc.tok
-        .get_added_tokens_decoder()
-        .into_iter()
-        .filter(|(_, t)| t.special || delimited(&t.content))
-        .map(|(id, t)| (id, t.content))
-        .collect()
+/// A tokenizer's control tokens: its added tokens that are `special`, or delimited (`<...>`,
+/// `[...]`, `｜...｜`). Other added tokens (a run of newlines, a normalized word) are text. The
+/// same set is found in ids and in text.
+pub(crate) struct Controls {
+    names: HashMap<u32, String>,
+    /// Their texts (leftmost-longest), and the id of each.
+    ac: Option<aho_corasick::AhoCorasick>,
+    ids: Vec<u32>,
+}
+
+impl Controls {
+    /// The text of control token `id`, if it is one.
+    pub(crate) fn get(&self, id: &u32) -> Option<&String> {
+        self.names.get(id)
+    }
+    pub(crate) fn contains(&self, id: &u32) -> bool {
+        self.names.contains_key(id)
+    }
+    /// The control tokens `text` spells (where text that spells one is that token, without
+    /// `"use safe_text"`, as the tokenizer matches its added tokens): byte offset, byte length
+    /// and id of each.
+    fn matches(&self, text: &str) -> Vec<(usize, usize, u32)> {
+        let Some(ac) = &self.ac else { return vec![] };
+        ac.find_iter(text)
+            .map(|m| (m.start(), m.len(), self.ids[m.pattern().as_usize()]))
+            .collect()
+    }
+    /// The control tokens `text` spells, at their offsets in code points, with their text.
+    pub(crate) fn in_text(&self, text: &str) -> Vec<(usize, String)> {
+        let (mut byte, mut at, mut out) = (0usize, 0usize, vec![]);
+        for (start, len, id) in self.matches(text) {
+            at += text[byte..start].chars().count();
+            out.push((at, self.names[&id].clone()));
+            at += text[start..start + len].chars().count();
+            byte = start + len;
+        }
+        out
+    }
+}
+
+/// The control tokens of `enc`'s tokenizer, found once.
+pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
+    enc.controls
+        .get_or_init(|| {
+            let delimited = |s: &str| {
+                let wrapped = |a: &str, b: &str| s.len() > a.len() + b.len() && s.starts_with(a) && s.ends_with(b);
+                wrapped("<", ">") || wrapped("[", "]") || wrapped("｜", "｜")
+            };
+            let names: HashMap<u32, String> = enc
+                .tok
+                .get_added_tokens_decoder()
+                .into_iter()
+                .filter(|(_, t)| t.special || delimited(&t.content))
+                .map(|(id, t)| (id, t.content))
+                .collect();
+            let (ids, texts): (Vec<u32>, Vec<&String>) = names.iter().map(|(id, t)| (*id, t)).unzip();
+            let ac = aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                .build(&texts)
+                .ok()
+                .filter(|_| !texts.is_empty());
+            std::sync::Arc::new(Controls { names, ac, ids })
+        })
+        .clone()
 }
 
 /// A reply's `ids` decoded as text that follows other text (after its prompt): decoded after an
@@ -324,7 +415,7 @@ fn reply_piece(enc: &Encoder, ids: &[u32]) -> Result<String, String> {
 /// text), its stop token last; none when its last id is not one of `stops`.
 fn reply_text(
     enc: &Encoder,
-    controls: &HashMap<u32, String>,
+    controls: &Controls,
     ids: &[u32],
     stops: &[u32],
 ) -> Result<Option<(String, Vec<(usize, String)>)>, String> {
@@ -361,19 +452,6 @@ fn reply_text(
         None => text.push_str(&enc.decode(&[*stop])?),
     }
     Ok(Some((text, found)))
-}
-
-/// The control tokens text holds where `"use safe_text"` is off, at their offsets in code points,
-/// with their text.
-pub(crate) fn controls_in_text(enc: &Encoder, names: &HashMap<u32, String>, text: &str) -> Vec<(usize, String)> {
-    let (mut byte, mut at, mut out) = (0usize, 0usize, vec![]);
-    for (start, len, id) in control_matches(enc, names, text) {
-        at += text[byte..start].chars().count();
-        out.push((at, names[&id].clone()));
-        at += text[start..start + len].chars().count();
-        byte = start + len;
-    }
-    out
 }
 
 /// Offsets in the format's text (where a held part is its marker, `raw` code points, one when it
@@ -415,7 +493,7 @@ fn to_units(parts: &[Value], raw: Vec<(usize, String)>) -> Vec<(usize, String)> 
     out
 }
 
-/// A reply to check: where its prompt ended (`len`, `digest`, from `digest`; none for a reply
+/// A reply to check: where its prompt ended (`len`, `digest`, as `check` gave them; none for a reply
 /// that recorded none), its ids, and the stop tokens that may end it.
 struct Reply {
     at: Option<(usize, String)>,
@@ -475,6 +553,8 @@ struct Walk<'a> {
     mark: usize,
     /// Code points left in the current text part, once counted.
     left_in_part: Option<usize>,
+    /// The last held picture's (sound's, video's) part, of each kind.
+    newest: HashMap<&'static str, usize>,
     part: usize,
     byte: usize,
     pos: usize,
@@ -484,17 +564,23 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     /// A walk from the start of `parts`, with their control tokens (`marks`, in order).
     fn new(cx: &'a Cx<'a>, parts: &'a [Value], marks: &'a [(usize, String)]) -> Self {
-        cx.begin(parts);
+        let mut newest = HashMap::new();
+        for (at, p) in parts.iter().enumerate() {
+            if let Some(kind) = media_kind(p) {
+                newest.insert(kind, at);
+            }
+        }
         Walk {
             cx,
             parts,
             marks,
             mark: 0,
             left_in_part: None,
+            newest,
             part: 0,
             byte: 0,
             pos: 0,
-            hasher: cx.hasher(),
+            hasher: Sha256::new(),
         }
     }
     /// Pass `n` units, hashing them; false when the parts end first.
@@ -541,7 +627,8 @@ impl<'a> Walk<'a> {
                     }
                 }
                 held => {
-                    self.hasher.update(held_bytes(held, self.cx, self.part));
+                    let newest = media_kind(held).is_some_and(|k| self.newest.get(k) == Some(&self.part));
+                    self.hasher.update(held_bytes(held, self.cx, newest));
                     self.pos += 1;
                     left -= 1;
                     self.part += 1;
@@ -554,7 +641,7 @@ impl<'a> Walk<'a> {
 }
 
 /// The publisher's control tokens in `parts` (offsets in units): `controls`, the format's own
-/// tokens in its text (`controlMap`, offsets in its text), or, when it gives none, those its text
+/// tokens in its text (`laidText`'s `controls`, offsets in its text), or, when it gives none, those its text
 /// reads as.
 fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> {
     match controls {
@@ -582,7 +669,7 @@ fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> 
                     _ => "\u{FFFC}".to_string(),
                 })
                 .collect();
-            controls_in_text(cx.enc, &cx.names, &text)
+            cx.names.in_text(&text)
         }
     }
 }
@@ -661,7 +748,7 @@ pub(crate) fn check(
                 return Ok(None);
             }
             // Under `unsure`, no control token but the last (its stop).
-            if unsure && r.ids[..r.ids.len() - 1].iter().any(|id| cx.names.contains_key(id)) {
+            if unsure && r.ids[..r.ids.len() - 1].iter().any(|id| cx.names.contains(id)) {
                 return Ok(None);
             }
             let n = text.chars().count();
@@ -723,4 +810,87 @@ pub(crate) fn check(
         m.insert(Rc::from("parts"), Value::list(out));
     }
     Ok(Value::map(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::{Graded, Size, Step};
+    use crate::fit::{Clip, Drop};
+
+    /// "A digest a reply recorded stays the digest of the same prompt": the bytes a span's kind
+    /// contributes are fixed, field by field, so a change to them is deliberate.
+    #[test]
+    fn kind_bytes_are_fixed() {
+        let bytes = |k: &SpanKind| {
+            let mut out = vec![];
+            kind_bytes(k, &mut out);
+            out
+        };
+        assert_eq!(bytes(&SpanKind::Hidden), [1]);
+        assert_eq!(bytes(&SpanKind::Label), [2]);
+        assert_eq!(bytes(&SpanKind::Affordance), [3]);
+        let plain = SpanKind::Box {
+            max_tokens: None,
+            tok_size: None,
+            clip: Clip::End,
+            pad: None,
+            more: None,
+            drop: Drop::None,
+            drop_step: None,
+            scroll: None,
+            graded: None,
+        };
+        assert_eq!(bytes(&plain), [4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let n = |x: u64| x.to_le_bytes().to_vec();
+        let full = SpanKind::Box {
+            max_tokens: Some(Size::Tokens(64)),
+            tok_size: Some(5),
+            clip: Clip::Middle,
+            pad: Some(7),
+            more: Some(Rc::from("…")),
+            drop: Drop::Children,
+            drop_step: Some(Step::Percent(2500)),
+            scroll: None,
+            graded: Some(Rc::new(Graded {
+                k: 3,
+                s: 1,
+                kind: SpanKind::Hidden,
+            })),
+        };
+        let mut want = vec![4, 1];
+        want.extend(n(64));
+        want.push(1);
+        want.extend(n(5));
+        want.push(2);
+        want.push(1);
+        want.extend(n(7));
+        want.push(1);
+        want.extend(n("…".len() as u64));
+        want.extend("…".as_bytes());
+        want.push(3);
+        want.push(2);
+        want.extend(n(2500));
+        want.push(0);
+        want.push(1);
+        want.extend(n(3));
+        want.extend(n(1));
+        want.push(1);
+        assert_eq!(bytes(&full), want);
+        let window = SpanKind::Box {
+            max_tokens: Some(Size::Window(5000)),
+            tok_size: None,
+            clip: Clip::End,
+            pad: None,
+            more: None,
+            drop: Drop::None,
+            drop_step: None,
+            scroll: None,
+            graded: None,
+        };
+        let mut want = vec![4, 2];
+        want.extend(n(5000));
+        want.extend([0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bytes(&window), want);
+    }
 }

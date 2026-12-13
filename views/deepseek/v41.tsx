@@ -190,7 +190,7 @@ function after(m, idx, next, c, add_generation_prompt) {
   const task = getOr(m, "task", null);
   if (task !== null) {
     if (!(task in TASK_TOKENS)) throw new Error("Invalid task: '" + pyText(task) + "'");
-    return [task === "action" && opening(next, p`${tok.Assistant}${c.think ? tok.think : tok.think_end}`), TASK_TOKENS[task]];
+    return [opening(next, [task === "action" && p`${tok.Assistant}${c.think ? tok.think : tok.think_end}`, TASK_TOKENS[task]])];
   }
   if ((m.role === "user" || (m.role === "system" && idx > 0)) && (next !== null || templateTruthy(add_generation_prompt))) {
     return [opening(next, p`${tok.Assistant}${c.think && (!c.effectiveDrop || idx >= c.lastUser) ? tok.think : tok.think_end}`)];

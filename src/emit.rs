@@ -228,6 +228,8 @@ pub struct Encoder {
     /// Each id's bytes, for a tokenizer whose decoder is byte-level alone (`decode`): built on
     /// the first decode. `None` inside: another decoder, which `tok` runs.
     decode_table: std::sync::OnceLock<Option<DecodeTable>>,
+    /// Its control tokens, found when first asked (`publisher::controls_of`).
+    pub(crate) controls: std::sync::OnceLock<std::sync::Arc<crate::publisher::Controls>>,
 }
 
 /// Every id's bytes as the byte-level decoder writes them, back to back (`ends[id]` is where an
@@ -403,6 +405,7 @@ impl Encoder {
             special_ac,
             direct,
             decode_table: std::sync::OnceLock::new(),
+            controls: std::sync::OnceLock::new(),
         };
         // Detect whether a run's position (first in prompt or not) changes its encoding.
         if let Some((p, pid)) = prefix_cand {

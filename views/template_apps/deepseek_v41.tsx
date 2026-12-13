@@ -1,6 +1,6 @@
 "use strict_tokens";
 import { DeepSeekV41, isImageBlock, imageSrc } from "../deepseek/v41.tsx";
-import { prepareTemplateInput, publisherState, laidOut } from "./input.tsx";
+import { prepareTemplateInput, publisherState, laidOut, thinkingOf } from "./input.tsx";
 // DeepSeek V4.1 (Flash): DSML tool calls, ending at the end-of-sentence token. In thinking mode
 // (the default) the prompt ends inside <think>. `reasoning_effort`: 1..100 or low/medium/high/max.
 // `drop_thinking`: the template's own switch, on unless set (a past reply's thinking is dropped).
@@ -22,5 +22,5 @@ export function DeepSeekV41App({ children, system = "Use the available tools to 
   const state = publisherState(input.turns, keep_replies, laidOut(format), {stops: [tok.end_of_sentence.id], refuse: [tok.deepseek_image.id]});
   const turns = state.given;
   return [format(turns, true),
-          <span label="protocol" publisher={state.publisher} syntax="dsml" stop={[tok.end_of_sentence.id]} in_think={enable_thinking !== false}/>];
+          <span label="protocol" publisher={state.publisher} {...thinkingOf(state)} syntax="dsml" stop={[tok.end_of_sentence.id]} in_think={enable_thinking !== false}/>];
 }
