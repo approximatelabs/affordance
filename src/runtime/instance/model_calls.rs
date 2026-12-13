@@ -91,9 +91,10 @@ impl Instance {
                     .filter(|s| s.meta.get("img").is_some() && s.start >= range.start && s.end <= range.end)
                     .map(|s| {
                         // Where it is, its file, and how it was laid out (a sound or video's kind,
-                        // its size, how it was cut), so the logged screen reads as the live one.
+                        // its size, how it was cut, the placeholder a server finds it by), so the
+                        // logged screen reads, and is sent, as the live one.
                         let mut img = json!({"at": s.start - range.start, "n": s.end - s.start, "src": s.meta["src"]});
-                        for key in ["media", "size", "clip"] {
+                        for key in ["media", "size", "clip", "placeholder"] {
                             if let Some(v) = s.meta.get(key).filter(|v| !v.is_null()) {
                                 img[key] = v.clone();
                             }

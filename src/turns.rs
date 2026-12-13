@@ -75,7 +75,7 @@ fn image_spans(e: &Map, len: usize, i: usize, kind: &str) -> Result<Vec<Span>, S
     let images = images.to_wire();
     let bad = || {
         format!(
-            "{}: `images` must be a list of {{at, n, src}} (with media, size, clip) within the ids",
+            "{}: `images` must be a list of {{at, n, src}} (with media, size, clip, placeholder) within the ids",
             at(i, kind)
         )
     };
@@ -100,7 +100,7 @@ fn image_spans(e: &Map, len: usize, i: usize, kind: &str) -> Result<Vec<Span>, S
                 straddle: false,
                 meta: {
                     let mut meta = serde_json::json!({"img": true, "tok_size": n, "src": src});
-                    for key in ["media", "size", "clip"] {
+                    for key in ["media", "size", "clip", "placeholder"] {
                         if let Some(v) = img.get(key).filter(|v| !v.is_null()) {
                             meta[key] = v.clone();
                         }

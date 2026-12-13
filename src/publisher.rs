@@ -119,9 +119,10 @@ pub(crate) fn decode_after(enc: &Encoder, before: Option<u32>, ids: &[u32]) -> S
     both.strip_prefix(alone.as_str()).map(str::to_string).unwrap_or(both)
 }
 
-/// Laid-out ids, each picture's (sound's, video's) file where it starts.
+/// Laid-out ids, each picture's (sound's, video's) file where it starts (a span that lays out
+/// media, not any span with a `src`).
 fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u8>) {
-    let mut media: Vec<&crate::emit::Span> = spans.iter().filter(|s| s.meta.get("src").is_some()).collect();
+    let mut media: Vec<&crate::emit::Span> = spans.iter().filter(|s| s.meta.get("img").is_some()).collect();
     media.sort_by_key(|s| s.start);
     let mut at = 0;
     for sp in media {
@@ -136,14 +137,36 @@ fn write_laid(ids: &[u32], spans: &[crate::emit::Span], cx: &Cx, out: &mut Vec<u
 /// A picture's (sound's, video's) file, and how it was laid out: its kind, its size, how it was
 /// cut (its tokens are in the ids around it).
 fn write_media(meta: &serde_json::Value, out: &mut Vec<u8>) {
-    let Some(src) = meta.get("src").and_then(serde_json::Value::as_str) else {
+    let Some(src) = meta
+        .get("src")
+        .and_then(serde_json::Value::as_str)
+        .filter(|_| meta.get("img").is_some())
+    else {
         return;
     };
     tag(out, b'm', src.as_bytes());
     for key in ["media", "size", "clip"] {
         if let Some(v) = meta.get(key).filter(|v| !v.is_null()) {
-            tag(out, b'm', v.to_string().as_bytes());
+            tag(out, b'm', canonical(v).as_bytes());
         }
+    }
+}
+
+/// A JSON value written with each object's keys in order, so the same value digests alike however
+/// it was built.
+fn canonical(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let body: Vec<String> = keys
+                .iter()
+                .map(|k| format!("{}:{}", serde_json::Value::from(k.as_str()), canonical(&m[*k])))
+                .collect();
+            format!("{{{}}}", body.join(","))
+        }
+        serde_json::Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        other => other.to_string(),
     }
 }
 
@@ -216,7 +239,7 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
             // A content part: its text, or its picture's (sound's, video's) source, and how it was
             // laid out (`laid`, from `laidText`).
             if let Some(laid) = m.get("laid") {
-                tag(out, b'l', laid.to_wire().to_string().as_bytes());
+                tag(out, b'l', canonical(&laid.to_wire()).as_bytes());
             }
             for key in ["text", "held", "content"] {
                 if let Some(x) = m.get(key) {
@@ -811,6 +834,15 @@ mod tests {
     use super::*;
     use crate::emit::{Graded, Size, Step};
     use crate::fit::{Clip, Drop};
+
+    /// "The same clip digests alike however its fields were written."
+    #[test]
+    fn a_media_value_is_written_with_its_keys_in_order() {
+        let a = serde_json::json!({"ms": 320, "from_end": false});
+        let b: serde_json::Value = serde_json::from_str(r#"{"from_end": false, "ms": 320}"#).unwrap();
+        assert_eq!(canonical(&a), canonical(&b));
+        assert_eq!(canonical(&a), r#"{"from_end":false,"ms":320}"#);
+    }
 
     /// "A digest a reply recorded stays the digest of the same prompt": the bytes a span's kind
     /// contributes are fixed, field by field, so a change to them is deliberate.
