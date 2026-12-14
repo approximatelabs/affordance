@@ -27471,5 +27471,34 @@
     "pad_token": "</s>"
    }
   }
+ },
+ "deepseek-ai__DeepSeek-V4.1-Flash-1214": {
+  "view": "third_party/deepseek-ai/DeepSeek-V4.1-Flash-1214.tsx",
+  "entry": "Main",
+  "converted": true,
+  "agent": {
+   "stop": [
+    "<\uff5cend\u2581of\u2581sentence\uff5c>"
+   ],
+   "in_think": true,
+   "syntax": "dsml",
+   "media": {
+    "image": "<\uff5cdeepseek_image\uff5c>"
+   },
+   "special": {
+    "bos_token": "<\uff5cbegin\u2581of\u2581sentence\uff5c>",
+    "eos_token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+    "pad_token": "<\uff5cend\u2581of\u2581sentence\uff5c>"
+   },
+   "media_metrics": {
+    "image": {
+     "kind": "lines",
+     "patch": 14,
+     "downsample": 3,
+     "max_tokens": 1024,
+     "min_pixels": 295936
+    }
+   }
+  }
  }
 }

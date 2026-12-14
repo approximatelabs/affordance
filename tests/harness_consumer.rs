@@ -431,8 +431,7 @@ fn one_encoder_serves_sixteen_render_threads() {
 #[test]
 #[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
 fn harness_api_effects_with_a_slow_external_call() {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, Mutex, mpsc};
     let enc = encoder("zai-org__GLM-5.3");
     let v = view("glm53.tsx", &enc);
     // Two pending tool calls from two agents' replies (as parsed from the model output).
@@ -442,8 +441,11 @@ fn harness_api_effects_with_a_slow_external_call() {
     ];
     let mut logs: Vec<Vec<J>> = vec![vec![json!({"kind": "input", "content": "Task."})]; 2];
     let (tx, rx) = mpsc::channel::<(usize, usize, Outcome)>();
+    // Gate the slow external command explicitly so the test proves the fast effect finishes while
+    // the slow command is still blocked in flight, without depending on CI runner wall-clock speed.
+    let (release_slow_tx, release_slow_rx) = mpsc::channel::<()>();
+    let release_slow_rx = Arc::new(Mutex::new(release_slow_rx));
     let mut transcripts = vec![];
-    let start = Instant::now();
     for (agent, (handle, tool, args)) in calls.iter().enumerate() {
         let s = json!({"log": logs[agent], "handle": handle});
         // Run the handler named by the model's tool name until its first pending effect.
@@ -456,11 +458,12 @@ fn harness_api_effects_with_a_slow_external_call() {
                 panic!()
             };
             let tx = tx.clone();
+            let slow_rx = release_slow_rx.clone();
             // The host's effect executors, registered by effect name.
             std::thread::spawn(move || {
                 let outcome = match effect.as_str() {
                     "machine:" => {
-                        std::thread::sleep(Duration::from_millis(300)); // a slow command
+                        let _ = slow_rx.lock().unwrap().recv();
                         Outcome::Ok(json!({"output": format!("ran {:?}", args["cmd"].as_str().unwrap()), "exit": 0}))
                     }
                     "send" => Outcome::Ok(json!({"seq": 7})),
@@ -471,9 +474,9 @@ fn harness_api_effects_with_a_slow_external_call() {
         }
         transcripts.push(step.effects);
     }
-    // Complete effects in arrival order: the fast message lands while the shell call still runs.
+    // Complete effects in arrival order: the fast message lands while the shell call is still blocked.
     let mut order = vec![];
-    for _ in 0..2 {
+    for step_idx in 0..2 {
         let (agent, i, outcome) = rx.recv().unwrap();
         transcripts[agent][i].outcome = Some(outcome);
         let (handle, tool, args) = &calls[agent];
@@ -494,14 +497,17 @@ fn harness_api_effects_with_a_slow_external_call() {
         logs[agent].push(
             json!({"kind": "action", "name": tool, "result": done.writes["result"], "effects": transcripts[agent]}),
         );
-        order.push((agent, start.elapsed()));
+        order.push(agent);
+        if step_idx == 0 {
+            // Release the slow external command only after the fast agent has finished its turn.
+            let _ = release_slow_tx.send(());
+        }
     }
     assert_eq!(
-        order.iter().map(|o| o.0).collect::<Vec<_>>(),
+        order,
         vec![1, 0],
-        "the fast effect completes first"
+        "the fast effect completes while the slow call is blocked"
     );
-    assert!(order[0].1 < Duration::from_millis(250));
     assert_eq!(logs[0][1]["result"], "ran \"sleep 0.3; echo built\"\n[exit 0]");
     assert_eq!(logs[1][1]["result"], "delivered to agent-0001 (#7)");
     // The next render shows the result as a tool turn.

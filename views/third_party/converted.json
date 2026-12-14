@@ -1794,6 +1794,11 @@
   "license_link": null,
   "revision": "08c8657f0229"
  },
+ "deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "8108c1f477ea"
+ },
  "deepseek-ai/deepseek-coder-1.3b-instruct": {
   "license": "deepseek",
   "license_link": "LICENSE",

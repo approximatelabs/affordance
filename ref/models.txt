@@ -984,3 +984,4 @@ kimi | nota-ai/Kimi-K3.1-Pro-Global-Pruned-37
 kimi | Grawnch/Kimi-K3.1-Pro-Coder
 converted | ai-sage/GigaChat4-37B-A4B-bf16
 converted | ai-sage/GigaChat3.5-Omni-432B-A28B
+converted | deepseek-ai/DeepSeek-V4.1-Flash-1214
