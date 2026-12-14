@@ -298,8 +298,12 @@ pub struct Interp<'p> {
     temps: Vec<Value>,
     /// Reusable contiguous register file for `regvm`.
     pub(crate) reg_stack: Vec<Value>,
+    /// Reusable `Vec<VmFrame>` pool for re-entrant `regvm` calls.
+    pub(crate) vm_frame_pool: crate::regvm::VmFramePool,
     /// Per-run frozen module lookup cache `(module_ptr, sym_ptr) -> Value` for `regvm`.
-    pub(crate) mod_cache: HashMap<(usize, usize), Value>,
+    pub(crate) mod_cache: ahash::AHashMap<(usize, usize), Value>,
+    /// Per-run frozen module property cache `(module_ptr, mod_sym_ptr, prop_sym_ptr) -> (recv, prop)`.
+    pub(crate) mod_prop_cache: ahash::AHashMap<(usize, usize, usize), (Value, Value)>,
     pub(crate) realm: Option<crate::microtasks::Realm>,
     pub(crate) task: u64,
     pub(crate) services: Option<(i64, u64)>,
@@ -547,7 +551,9 @@ impl<'p> Interp<'p> {
             prog,
             temps: vec![],
             reg_stack: Vec::with_capacity(256),
-            mod_cache: HashMap::new(),
+            vm_frame_pool: crate::regvm::VmFramePool::default(),
+            mod_cache: ahash::AHashMap::default(),
+            mod_prop_cache: ahash::AHashMap::default(),
             realm: crate::microtasks::current(),
             task: if crate::microtasks::current().is_some() {
                 crate::microtasks::DOCUMENT

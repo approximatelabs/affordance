@@ -26,7 +26,7 @@ pub(crate) enum LocalSlot {
 }
 
 /// Compact register instruction executed by `Interp::run_regvm`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum RegOp {
     // ---- Loads & moves ----
     LoadConst(u16, u16),
@@ -44,6 +44,7 @@ pub(crate) enum RegOp {
     InitCellTdz(u16),
     ForkCell(u16),
     LoadGlobal(u16, u16),
+    LoadModProp(u16, u16, u16, u16),
     StoreGlobal(u16, u16),
     TypeOfGlobal(u16, u16),
 
@@ -59,6 +60,8 @@ pub(crate) enum RegOp {
     Le(u16, u16, u16),
     Gt(u16, u16, u16),
     Ge(u16, u16, u16),
+    InstanceOf(u16, u16, u16),
+    In(u16, u16, u16),
     Bin(u16, BinOp, u16, u16),
     Not(u16, u16),
     Neg(u16, u16),
@@ -86,6 +89,7 @@ pub(crate) enum RegOp {
     Call(u16, u16, u16, u16),
     CallGlobal(u16, u16, u16, u16),
     CallGlobalSpread(u16, u16, u16),
+    CallModMethod(u16, u16, u16, u16, u16),
     CallMethod(u16, u16, u16, u16, u16),
     CallWithRecv(u16, u16, u16, u16, u16),
     CallSpread(u16, u16, u16),
@@ -1141,6 +1145,8 @@ impl Compiler {
             BinOp::Le => RegOp::Le(dst, a, b),
             BinOp::Gt => RegOp::Gt(dst, a, b),
             BinOp::Ge => RegOp::Ge(dst, a, b),
+            BinOp::InstanceOf => RegOp::InstanceOf(dst, a, b),
+            BinOp::In => RegOp::In(dst, a, b),
             other => RegOp::Bin(dst, other, a, b),
         });
     }
@@ -1489,10 +1495,41 @@ impl Compiler {
             }
             Expr::Method(base, method, args) => {
                 let saved = self.next_reg;
+                let sym = self.sym(method);
+                let pure = args.iter().all(is_pure_arg);
+                // Non-local `M.prop(args...)` (such as `J.attr(...)`, `Array.isArray(...)`,
+                // `Object.keys(...)`): resolve `(M, M.prop)` via `mod_prop_cache`.
+                if let Expr::Var(mod_name) = base.as_ref()
+                    && self.lookup_local(mod_name).is_none()
+                {
+                    let mod_sym = self.sym(mod_name);
+                    if pure {
+                        let (arg_base, len, spread) = self.emit_args(args);
+                        if let Some(plan) = spread {
+                            let obj = self.alloc_reg();
+                            let callee = self.alloc_reg();
+                            self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym));
+                            self.ops.push(RegOp::CallWithRecvSpread(dst, callee, obj, plan));
+                        } else {
+                            self.ops.push(RegOp::CallModMethod(dst, mod_sym, sym, arg_base, len));
+                        }
+                    } else {
+                        let obj = self.alloc_reg();
+                        let callee = self.alloc_reg();
+                        self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym));
+                        let (arg_base, len, spread) = self.emit_args(args);
+                        if let Some(plan) = spread {
+                            self.ops.push(RegOp::CallWithRecvSpread(dst, callee, obj, plan));
+                        } else {
+                            self.ops.push(RegOp::CallWithRecv(dst, callee, obj, arg_base, len));
+                        }
+                    }
+                    self.next_reg = saved;
+                    return;
+                }
                 let obj = self.alloc_reg();
                 self.emit_expr(base, obj);
-                let sym = self.sym(method);
-                if args.iter().all(is_pure_arg) {
+                if pure {
                     let (arg_base, len, spread) = self.emit_args(args);
                     if let Some(plan) = spread {
                         self.ops.push(RegOp::CallMethodSpread(dst, obj, sym, plan));
@@ -1951,6 +1988,30 @@ struct VmFrame {
     profile_start: Option<std::time::Instant>,
 }
 
+/// Reusable pool of `Vec<VmFrame>` stacks so nested `run_regvm` calls avoid heap allocations.
+#[derive(Default)]
+pub(crate) struct VmFramePool(Vec<Vec<VmFrame>>);
+
+impl Clone for VmFramePool {
+    fn clone(&self) -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl VmFramePool {
+    #[inline]
+    fn take(&mut self) -> Vec<VmFrame> {
+        self.0.pop().unwrap_or_else(|| Vec::with_capacity(8))
+    }
+    #[inline]
+    fn put(&mut self, mut frames: Vec<VmFrame>) {
+        frames.clear();
+        if self.0.len() < 8 {
+            self.0.push(frames);
+        }
+    }
+}
+
 impl Interp<'_> {
     /// Look up a non-local name in the current module/env/globals with a per-run frozen cache.
     #[inline]
@@ -1984,6 +2045,52 @@ impl Interp<'_> {
             self.mod_cache.insert(key, v.clone());
         }
         Ok(v)
+    }
+
+    /// Look up `(M, M.prop)` for a non-local `M.prop` access, caching frozen plain objects and
+    /// intrinsic namespaces in `self.mod_prop_cache`.
+    #[inline]
+    fn regvm_load_mod_prop(&mut self, mod_sym: &Sym, prop_sym: &Sym, env: Option<&Rc<Env>>) -> RResult<(Value, Value)> {
+        if let Some(env) = env {
+            for (n, c) in env.locals.iter().rev() {
+                if n == mod_sym {
+                    let obj = c.value.borrow().clone();
+                    if crate::interp::is_uninitialized(&obj) {
+                        return Err(format!(
+                            "ReferenceError: Cannot access '{mod_sym}' before initialization"
+                        ));
+                    }
+                    if matches!(obj, Value::Map(_)) {
+                        crate::observe::escape(&obj);
+                    }
+                    let prop = self.get_prop(&obj, prop_sym)?;
+                    return Ok((obj, prop));
+                }
+            }
+        }
+        let key = (
+            Rc::as_ptr(&self.scope) as usize,
+            Rc::as_ptr(mod_sym) as *const u8 as usize,
+            Rc::as_ptr(prop_sym) as *const u8 as usize,
+        );
+        if self.initializing == 0
+            && let Some((recv, prop)) = self.mod_prop_cache.get(&key)
+        {
+            if matches!(recv, Value::Map(_)) {
+                crate::observe::escape(recv);
+                crate::observe::field(recv, prop_sym);
+            }
+            return Ok((recv.clone(), prop.clone()));
+        }
+        let recv = self.regvm_load_global(mod_sym, None)?;
+        let prop = self.get_prop(&recv, prop_sym)?;
+        let cacheable = self.initializing == 0
+            && (matches!(&recv, Value::Native(_))
+                || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
+        if cacheable {
+            self.mod_prop_cache.insert(key, (recv.clone(), prop.clone()));
+        }
+        Ok((recv, prop))
     }
 
     #[inline]
@@ -2066,13 +2173,32 @@ impl Interp<'_> {
                     self.reg_stack[new_base + i] = it.next().unwrap_or(Value::Undef);
                 }
             }
+        } else if let Some((src, argc)) = arg_src {
+            let np = chunk.param_slots.len();
+            for (i, slot) in chunk.param_slots.iter().enumerate() {
+                let v = if i < argc {
+                    self.reg_stack[src + i].clone()
+                } else {
+                    Value::Undef
+                };
+                match *slot {
+                    LocalSlot::Reg(r) => self.reg_stack[new_base + r as usize] = v,
+                    LocalSlot::Cell(c) => *cells[c as usize].value.borrow_mut() = v,
+                }
+            }
+            if let Some(rest_slot) = chunk.rest_param {
+                let rest = if argc > np {
+                    Value::list(self.reg_stack[src + np..src + argc].to_vec())
+                } else {
+                    Value::list(Vec::new())
+                };
+                match rest_slot {
+                    LocalSlot::Reg(r) => self.reg_stack[new_base + r as usize] = rest,
+                    LocalSlot::Cell(c) => *cells[c as usize].value.borrow_mut() = rest,
+                }
+            }
         } else {
-            let args: Vec<Value> = if let Some((src, argc)) = arg_src {
-                self.reg_stack[src..src + argc].to_vec()
-            } else {
-                arg_vec.unwrap_or_default()
-            };
-            let mut it = args.into_iter();
+            let mut it = arg_vec.unwrap_or_default().into_iter();
             for slot in &chunk.param_slots {
                 let v = it.next().unwrap_or(Value::Undef);
                 match *slot {
@@ -2128,9 +2254,10 @@ impl Interp<'_> {
         let saved_scope = self.scope.clone();
         let saved_line = self.line;
         let saved_depth = self.depth;
-        let mut frames: Vec<VmFrame> = Vec::with_capacity(8);
+        let mut frames = self.vm_frame_pool.take();
 
         if let Err(e) = self.push_vm_frame(&mut frames, chunk, module, env, 0, entry_base, None, Some(args)) {
+            self.vm_frame_pool.put(frames);
             self.reg_stack.truncate(entry_base);
             self.scope = saved_scope;
             return Err(e);
@@ -2155,6 +2282,8 @@ impl Interp<'_> {
                 Err(e)
             }
         };
+
+        self.vm_frame_pool.put(frames);
 
         self.reg_stack.truncate(entry_base);
         self.scope = saved_scope;
@@ -2196,7 +2325,7 @@ impl Interp<'_> {
             let fi = frames.len() - 1;
             let base = frames[fi].base;
             let pc = frames[fi].pc;
-            let op = frames[fi].chunk.ops[pc].clone();
+            let op = frames[fi].chunk.ops[pc];
             frames[fi].pc = pc + 1;
 
             match op {
@@ -2272,6 +2401,14 @@ impl Interp<'_> {
                     let env = frames[fi].env.clone();
                     let v = self.regvm_load_global(&sym, env.as_ref())?;
                     self.reg_stack[base + dst as usize] = v;
+                }
+                RegOp::LoadModProp(callee_dst, recv_dst, mod_sym, prop_sym) => {
+                    let m_sym = frames[fi].chunk.syms[mod_sym as usize].clone();
+                    let p_sym = frames[fi].chunk.syms[prop_sym as usize].clone();
+                    let env = frames[fi].env.clone();
+                    let (recv, callee) = self.regvm_load_mod_prop(&m_sym, &p_sym, env.as_ref())?;
+                    self.reg_stack[base + recv_dst as usize] = recv;
+                    self.reg_stack[base + callee_dst as usize] = callee;
                 }
                 RegOp::StoreGlobal(sym, src) => {
                     let sym = frames[fi].chunk.syms[sym as usize].clone();
@@ -2454,6 +2591,42 @@ impl Interp<'_> {
                         }
                     };
                     self.reg_stack[base + dst as usize] = res;
+                }
+                RegOp::InstanceOf(dst, a, b) => {
+                    let fast = match (&self.reg_stack[base + a as usize], &self.reg_stack[base + b as usize]) {
+                        (Value::Map(m), Value::Class(c)) => Some(m.class().is_some_and(|k| k.is_a(c))),
+                        (_, Value::Class(_)) => Some(false),
+                        (Value::Coll(c), Value::Native(n)) if &**n == "Map" => Some(!c.read().set),
+                        (Value::Coll(c), Value::Native(n)) if &**n == "Set" => Some(c.read().set),
+                        (_, Value::Native(n)) if matches!(&**n, "Map" | "Set") => Some(false),
+                        _ => None,
+                    };
+                    if let Some(res) = fast {
+                        self.reg_stack[base + dst as usize] = Value::Bool(res);
+                    } else {
+                        let va = self.reg_stack[base + a as usize].clone();
+                        let vb = self.reg_stack[base + b as usize].clone();
+                        self.reg_stack[base + dst as usize] = self.bin(BinOp::InstanceOf, &va, &vb)?;
+                    }
+                }
+                RegOp::In(dst, key, obj) => {
+                    let fast = match (
+                        &self.reg_stack[base + key as usize],
+                        &self.reg_stack[base + obj as usize],
+                    ) {
+                        (Value::Str(k), Value::Map(m)) if m.ext().is_none() => {
+                            let o_ref = &self.reg_stack[base + obj as usize];
+                            Some(m.read().contains_key(&**k) || crate::jsvalue::inherits(o_ref, k))
+                        }
+                        _ => None,
+                    };
+                    if let Some(res) = fast {
+                        self.reg_stack[base + dst as usize] = Value::Bool(res);
+                    } else {
+                        let vk = self.reg_stack[base + key as usize].clone();
+                        let vo = self.reg_stack[base + obj as usize].clone();
+                        self.reg_stack[base + dst as usize] = self.bin(BinOp::In, &vk, &vo)?;
+                    }
                 }
                 RegOp::Bin(dst, bop, a, b) => {
                     let va = self.reg_stack[base + a as usize].clone();
@@ -2820,6 +2993,24 @@ impl Interp<'_> {
                     let callee = self.reg_stack[base + callee_reg as usize].clone();
                     self.regvm_dispatch_call(frames, fi, dst, callee, None, base + arg_base as usize, argc as usize)?;
                 }
+                RegOp::CallModMethod(dst, mod_sym, prop_sym, arg_base, argc) => {
+                    let m_sym = frames[fi].chunk.syms[mod_sym as usize].clone();
+                    let p_sym = frames[fi].chunk.syms[prop_sym as usize].clone();
+                    let env = frames[fi].env.clone();
+                    let (recv, callee) = self.regvm_load_mod_prop(&m_sym, &p_sym, env.as_ref())?;
+                    if !callee.is_callable() {
+                        return Err(crate::interp::not_a_function_msg(&recv, &p_sym));
+                    }
+                    self.regvm_dispatch_call(
+                        frames,
+                        fi,
+                        dst,
+                        callee,
+                        Some(recv),
+                        base + arg_base as usize,
+                        argc as usize,
+                    )?;
+                }
                 RegOp::CallMethod(dst, obj_reg, sym, arg_base, argc) => {
                     let sym_ref = &frames[fi].chunk.syms[sym as usize];
                     let a_start = base + arg_base as usize;
@@ -2830,6 +3021,72 @@ impl Interp<'_> {
                             let is_arr = ac > 0 && matches!(self.reg_stack[a_start], Value::List(_));
                             self.reg_stack[base + dst as usize] = Value::Bool(is_arr);
                             continue;
+                        }
+                        Value::Str(s) if ac == 1 => match (&**sym_ref, &self.reg_stack[a_start]) {
+                            ("includes", Value::Str(sub)) => {
+                                let b = s.contains(&**sub);
+                                self.reg_stack[base + dst as usize] = Value::Bool(b);
+                                continue;
+                            }
+                            ("startsWith", Value::Str(sub)) => {
+                                let b = s.starts_with(&**sub);
+                                self.reg_stack[base + dst as usize] = Value::Bool(b);
+                                continue;
+                            }
+                            ("endsWith", Value::Str(sub)) => {
+                                let b = s.ends_with(&**sub);
+                                self.reg_stack[base + dst as usize] = Value::Bool(b);
+                                continue;
+                            }
+                            ("indexOf", Value::Str(sub)) => {
+                                let idx = s.find(&**sub).map_or(-1, |b| {
+                                    if s.is_ascii() {
+                                        b as i64
+                                    } else {
+                                        s[..b].chars().count() as i64
+                                    }
+                                });
+                                self.reg_stack[base + dst as usize] = Value::Int(idx);
+                                continue;
+                            }
+                            _ => None,
+                        },
+                        Value::List(l) if &**sym_ref == "join" && ac <= 1 => {
+                            let sep_opt: Option<Option<&str>> = if ac == 0 {
+                                Some(Some(","))
+                            } else {
+                                match &self.reg_stack[a_start] {
+                                    Value::Undef => Some(Some(",")),
+                                    Value::Str(sep) => Some(Some(&**sep)),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(Some(sep)) = sep_opt {
+                                let r = l.read();
+                                if r.iter().all(|v| matches!(v, Value::Str(_))) {
+                                    let mut total = r.len().saturating_sub(1) * sep.len();
+                                    for v in r.iter() {
+                                        if let Value::Str(st) = v {
+                                            total += st.len();
+                                        }
+                                    }
+                                    if total <= crate::jsvalue::MAX_STRING_LENGTH {
+                                        let mut out = String::with_capacity(total);
+                                        for (i, v) in r.iter().enumerate() {
+                                            if i > 0 {
+                                                out.push_str(sep);
+                                            }
+                                            if let Value::Str(st) = v {
+                                                out.push_str(st);
+                                            }
+                                        }
+                                        drop(r);
+                                        self.reg_stack[base + dst as usize] = Value::string(out);
+                                        continue;
+                                    }
+                                }
+                            }
+                            None
                         }
                         Value::Map(m) if &**sym_ref == "call" && m.read().contains_key("__machine") => {
                             let role = m.read()["__machine"].clone();
@@ -2862,16 +3119,12 @@ impl Interp<'_> {
                 }
                 RegOp::CallWithRecv(dst, callee_reg, recv_reg, arg_base, argc) => {
                     let callee = self.reg_stack[base + callee_reg as usize].clone();
-                    let recv = self.reg_stack[base + recv_reg as usize].clone();
-                    self.regvm_dispatch_call(
-                        frames,
-                        fi,
-                        dst,
-                        callee,
-                        Some(recv),
-                        base + arg_base as usize,
-                        argc as usize,
-                    )?;
+                    let recv = match &callee {
+                        Value::Func(f) if !f.uses_this => None,
+                        Value::Lambda(l, _) if !l.uses_this && !l.uses_super => None,
+                        _ => Some(self.reg_stack[base + recv_reg as usize].clone()),
+                    };
+                    self.regvm_dispatch_call(frames, fi, dst, callee, recv, base + arg_base as usize, argc as usize)?;
                 }
                 RegOp::CallSpread(dst, callee_reg, plan_idx) => {
                     let callee = self.reg_stack[base + callee_reg as usize].clone();
@@ -3227,11 +3480,34 @@ impl Interp<'_> {
         // Ultra-hot inline native fast paths (zero Vec allocation!).
         if let Value::Native(ref n) = callee
             && n.owner.is_none()
-            && &**n == "isPlainObject"
         {
-            let b = argc > 0 && matches!(self.reg_stack[arg_start], Value::Map(_));
-            self.reg_stack[frames[fi].base + dst as usize] = Value::Bool(b);
-            return Ok(());
+            match &**n {
+                "isPlainObject" => {
+                    let b = argc > 0 && matches!(self.reg_stack[arg_start], Value::Map(_));
+                    self.reg_stack[frames[fi].base + dst as usize] = Value::Bool(b);
+                    return Ok(());
+                }
+                "Array.isArray" => {
+                    let b = argc > 0 && matches!(self.reg_stack[arg_start], Value::List(_));
+                    self.reg_stack[frames[fi].base + dst as usize] = Value::Bool(b);
+                    return Ok(());
+                }
+                "Object.keys" if argc > 0 => {
+                    if let Value::Map(m) = &self.reg_stack[arg_start] {
+                        let keys: Vec<Value> = m.read().keys().map(|k| Value::Str(k.clone().into())).collect();
+                        self.reg_stack[frames[fi].base + dst as usize] = Value::list(keys);
+                        return Ok(());
+                    }
+                }
+                "Object.values" if argc > 0 => {
+                    if let Value::Map(m) = &self.reg_stack[arg_start] {
+                        let vals: Vec<Value> = m.read().values().cloned().collect();
+                        self.reg_stack[frames[fi].base + dst as usize] = Value::list(vals);
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
         }
         // Direct VM-to-VM call for compiled Func / Lambda (zero Rust recursion, zero Vec!).
         let new_base = frames[fi].base + frames[fi].chunk.num_regs as usize;
