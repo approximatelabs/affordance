@@ -2183,11 +2183,15 @@ impl Interp<'_> {
             if let Some((src, argc)) = arg_src {
                 let copy = argc.min(np);
                 for i in 0..copy {
-                    let v = self.reg_stack[src + i].clone();
+                    let v = std::mem::replace(&mut self.reg_stack[src + i], Value::Undef);
                     self.reg_stack[new_base + i] = v;
                 }
                 for i in copy..np {
                     self.reg_stack[new_base + i] = Value::Undef;
+                }
+                // Drop any excess caller temporary args promptly.
+                for i in copy..argc {
+                    self.reg_stack[src + i] = Value::Undef;
                 }
             } else if let Some(args) = arg_vec {
                 let mut it = args.into_iter();
@@ -2199,7 +2203,7 @@ impl Interp<'_> {
             let np = chunk.param_slots.len();
             for (i, slot) in chunk.param_slots.iter().enumerate() {
                 let v = if i < argc {
-                    self.reg_stack[src + i].clone()
+                    std::mem::replace(&mut self.reg_stack[src + i], Value::Undef)
                 } else {
                     Value::Undef
                 };
@@ -2210,13 +2214,21 @@ impl Interp<'_> {
             }
             if let Some(rest_slot) = chunk.rest_param {
                 let rest = if argc > np {
-                    Value::list(self.reg_stack[src + np..src + argc].to_vec())
+                    let mut v = Vec::with_capacity(argc - np);
+                    for i in np..argc {
+                        v.push(std::mem::replace(&mut self.reg_stack[src + i], Value::Undef));
+                    }
+                    Value::list(v)
                 } else {
                     Value::list(Vec::new())
                 };
                 match rest_slot {
                     LocalSlot::Reg(r) => self.reg_stack[new_base + r as usize] = rest,
                     LocalSlot::Cell(c) => *cells[c as usize].value.borrow_mut() = rest,
+                }
+            } else if argc > np {
+                for i in np..argc {
+                    self.reg_stack[src + i] = Value::Undef;
                 }
             }
         } else {
@@ -2334,9 +2346,7 @@ impl Interp<'_> {
         self.reg_stack.truncate(entry_base);
         self.scope = saved_scope;
         self.depth = saved_depth;
-        if final_res.is_ok() {
-            self.line = saved_line;
-        }
+        self.line = saved_line;
         final_res
     }
 
@@ -2451,6 +2461,24 @@ impl Interp<'_> {
                 RegOp::LoadModProp(callee_dst, recv_dst, mod_sym, prop_sym) => {
                     let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
                     let p_ref = &frames[fi].chunk.syms[prop_sym as usize];
+                    if self.initializing == 0 && frames[fi].env.is_none() {
+                        let key = (
+                            Rc::as_ptr(&self.scope) as usize,
+                            Rc::as_ptr(m_ref) as *const u8 as usize,
+                            Rc::as_ptr(p_ref) as *const u8 as usize,
+                        );
+                        if let Some((recv, prop)) = self.mod_prop_cache.get(&key) {
+                            if matches!(recv, Value::Map(_)) {
+                                crate::observe::escape(recv);
+                                crate::observe::field(recv, p_ref);
+                            }
+                            let need_recv = !matches!(prop, Value::Func(f) if !f.uses_this);
+                            self.reg_stack[base + recv_dst as usize] =
+                                if need_recv { recv.clone() } else { Value::Undef };
+                            self.reg_stack[base + callee_dst as usize] = prop.clone();
+                            continue;
+                        }
+                    }
                     let env_ref = frames[fi].env.as_ref();
                     let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref)?;
                     self.reg_stack[base + recv_dst as usize] = recv;
@@ -2890,8 +2918,12 @@ impl Interp<'_> {
                 }
                 RegOp::MakeList(dst, start, len) => {
                     let s = base + start as usize;
-                    let list = Value::list(self.reg_stack[s..s + len as usize].to_vec());
-                    self.reg_stack[base + dst as usize] = list;
+                    let n = len as usize;
+                    let mut v = Vec::with_capacity(n);
+                    for i in 0..n {
+                        v.push(std::mem::replace(&mut self.reg_stack[s + i], Value::Undef));
+                    }
+                    self.reg_stack[base + dst as usize] = Value::list(v);
                 }
                 RegOp::MakeListSpread(dst, plan_idx) => {
                     let plan = &frames[fi].chunk.spreads[plan_idx as usize];
@@ -2922,12 +2954,12 @@ impl Interp<'_> {
                     let s = base + start as usize;
                     let mut m = Map::default();
                     for i in 0..pairs as usize {
-                        let k = self.reg_stack[s + i * 2].clone();
+                        let k = std::mem::replace(&mut self.reg_stack[s + i * 2], Value::Undef);
                         let k: Rc<str> = match k {
                             Value::Str(st) => st.to_rc(),
                             other => Rc::from(crate::jsvalue::to_string(&self.primitive(&other, true)?)),
                         };
-                        let v = self.reg_stack[s + i * 2 + 1].clone();
+                        let v = std::mem::replace(&mut self.reg_stack[s + i * 2 + 1], Value::Undef);
                         crate::jsvalue::obj_insert(&mut m, k, v);
                     }
                     self.reg_stack[base + dst as usize] = Value::map(m);
@@ -3033,7 +3065,7 @@ impl Interp<'_> {
                                 crate::jsvalue::bulk_array(w.len() + count)?;
                             }
                             for i in 0..count {
-                                let v = self.reg_stack[a_start + i].clone();
+                                let v = std::mem::replace(&mut self.reg_stack[a_start + i], Value::Undef);
                                 crate::value::note_write(&self.reg_stack[l_idx], &v);
                                 w.push(v);
                             }
@@ -3269,11 +3301,14 @@ impl Interp<'_> {
                     self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling)?;
                 }
                 RegOp::CallWithRecv(dst, callee_reg, recv_reg, arg_base, argc) => {
-                    let callee = self.reg_stack[base + callee_reg as usize].clone();
+                    let callee = std::mem::replace(&mut self.reg_stack[base + callee_reg as usize], Value::Undef);
                     let recv = match &callee {
                         Value::Func(f) if !f.uses_this => None,
                         Value::Lambda(l, _) if !l.uses_this && !l.uses_super => None,
-                        _ => Some(self.reg_stack[base + recv_reg as usize].clone()),
+                        _ => Some(std::mem::replace(
+                            &mut self.reg_stack[base + recv_reg as usize],
+                            Value::Undef,
+                        )),
                     };
                     self.regvm_dispatch_call(
                         frames,
@@ -3544,7 +3579,7 @@ impl Interp<'_> {
                     return Err(self.throw_value(val));
                 }
                 RegOp::Return(r) => {
-                    let mut val = self.reg_stack[base + r as usize].clone();
+                    let mut val = std::mem::replace(&mut self.reg_stack[base + r as usize], Value::Undef);
                     let popped = frames.pop().unwrap();
                     if let Some(obj) = popped.ctor_this
                         && !matches!(val, Value::Map(_) | Value::List(_) | Value::Coll(_))
