@@ -61,6 +61,7 @@ mod observe;
 mod parser;
 pub mod profile;
 mod publisher;
+mod regvm;
 // The library's own tests allocate with mimalloc (a test-only dependency: Cargo.toml says why).
 // The library sets no allocator.
 #[cfg(test)]

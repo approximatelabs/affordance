@@ -131,6 +131,7 @@ impl<'a> Parser<'a> {
                     name.clone(),
                     Rc::new(Func {
                         code: Default::default(),
+                        reg: Default::default(),
                         name,
                         params,
                         props,
@@ -187,6 +188,7 @@ impl<'a> Parser<'a> {
                             name.clone(),
                             Rc::new(Func {
                                 code: Default::default(),
+                                reg: Default::default(),
                                 name,
                                 params,
                                 props: l.props,
@@ -1194,6 +1196,7 @@ impl<'a> Parser<'a> {
         }
         Lambda {
             code: Default::default(),
+            reg: Default::default(),
             module: self.file_sym.clone(),
             params,
             props,
