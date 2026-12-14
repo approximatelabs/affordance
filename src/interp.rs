@@ -304,6 +304,8 @@ pub struct Interp<'p> {
     pub(crate) mod_cache: ahash::AHashMap<(usize, usize), Value>,
     /// Per-run frozen module property cache `(module_ptr, mod_sym_ptr, prop_sym_ptr) -> (recv, prop)`.
     pub(crate) mod_prop_cache: ahash::AHashMap<(usize, usize, usize), (Value, Value)>,
+    /// Per-run dense per-chunk inline caches for `regvm`.
+    pub(crate) ic_store: crate::regvm::IcStore,
     pub(crate) realm: Option<crate::microtasks::Realm>,
     pub(crate) task: u64,
     pub(crate) services: Option<(i64, u64)>,
@@ -554,6 +556,7 @@ impl<'p> Interp<'p> {
             vm_frame_pool: crate::regvm::VmFramePool::default(),
             mod_cache: ahash::AHashMap::default(),
             mod_prop_cache: ahash::AHashMap::default(),
+            ic_store: crate::regvm::IcStore::default(),
             realm: crate::microtasks::current(),
             task: if crate::microtasks::current().is_some() {
                 crate::microtasks::DOCUMENT

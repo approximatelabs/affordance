@@ -14,6 +14,124 @@ use crate::ast::*;
 use crate::value::Value;
 use std::rc::Rc;
 
+/// JavaScript `typeof` tag for fused type checks (`typeof x === "string"`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsType {
+    Undefined,
+    Boolean,
+    Number,
+    String,
+    Function,
+    Object,
+}
+
+impl JsType {
+    pub(crate) fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "undefined" => Some(Self::Undefined),
+            "boolean" => Some(Self::Boolean),
+            "number" => Some(Self::Number),
+            "string" => Some(Self::String),
+            "function" => Some(Self::Function),
+            "object" => Some(Self::Object),
+            _ => None,
+        }
+    }
+}
+
+/// Exact equivalent of `crate::jsvalue::type_of(v) == ty` without allocating or comparing strings.
+#[inline]
+pub(crate) fn value_is_type(v: &Value, ty: JsType) -> bool {
+    match ty {
+        JsType::Undefined => matches!(v, Value::Undef),
+        JsType::Boolean => matches!(v, Value::Bool(_)),
+        JsType::Number => matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Float(_)),
+        JsType::String => matches!(v, Value::Str(_)),
+        JsType::Function => match v {
+            Value::Native(n) => !n.is_namespace(),
+            Value::Method(_)
+            | Value::Lambda(..)
+            | Value::Func(_)
+            | Value::Setter(_)
+            | Value::Bound(_)
+            | Value::Class(_) => true,
+            _ => false,
+        },
+        JsType::Object => match v {
+            Value::Native(n) => n.is_namespace(),
+            Value::None
+            | Value::List(_)
+            | Value::Map(_)
+            | Value::Coll(_)
+            | Value::Regex(_)
+            | Value::Frag(_)
+            | Value::Token(..)
+            | Value::Promise(_) => true,
+            _ => false,
+        },
+    }
+}
+
+/// Ultra-hot native builtins dispatched inline from an IC slot with zero `Vec` allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastNative {
+    IsPlainObject,
+    IsArray,
+    ObjectKeys,
+    ObjectValues,
+}
+
+/// One per-site inline cache entry for a `(Chunk, Module)` pair within a run.
+#[derive(Clone, Default)]
+pub(crate) enum IcEntry {
+    #[default]
+    Empty,
+    /// Frozen non-local value (`LoadGlobal`).
+    Val(Value),
+    /// Pre-resolved compiled non-`this` function for direct `CallGlobal` / `CallModMethod`.
+    CompiledFunc {
+        chunk: Rc<Chunk>,
+        module: Rc<crate::modules::Instance>,
+        recv: Option<Value>,
+    },
+    /// Pre-resolved `Value::Func` (non-`this`) for `LoadModProp` (skips `recv` clone).
+    ModFunc { func: Value, recv: Option<Value> },
+    /// Pre-resolved ultra-hot native builtin (`Array.isArray`, `isPlainObject`, `Object.keys`, `Object.values`).
+    FastNative(FastNative),
+    /// Frozen `(recv, prop)` fallback pair.
+    ModPair(Value, Value),
+}
+
+/// Per-run dense inline-cache arena shared by all `regvm` frames in one `Interp`.
+#[derive(Default)]
+pub(crate) struct IcStore {
+    pub(crate) arena: Vec<Vec<IcEntry>>,
+    pub(crate) map: ahash::AHashMap<(usize, usize), usize>,
+}
+
+impl Clone for IcStore {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl IcStore {
+    #[inline]
+    pub(crate) fn get_or_alloc(&mut self, chunk_ptr: usize, scope_ptr: usize, num_ic: u16) -> usize {
+        if num_ic == 0 {
+            return usize::MAX;
+        }
+        let key = (chunk_ptr, scope_ptr);
+        if let Some(&id) = self.map.get(&key) {
+            return id;
+        }
+        let id = self.arena.len();
+        self.arena.push(vec![IcEntry::Empty; num_ic as usize]);
+        self.map.insert(key, id);
+        id
+    }
+}
+
 /// Where a lexical local variable lives inside a VM frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalSlot {
@@ -41,8 +159,8 @@ pub(crate) enum RegOp {
     InitCell(u16, u16),
     InitCellTdz(u16),
     ForkCell(u16),
-    LoadGlobal(u16, u16),
-    LoadModProp(u16, u16, u16, u16),
+    LoadGlobal(u16, u16, u16),
+    LoadModProp(u16, u16, u16, u16, u16),
     StoreGlobal(u16, u16),
     TypeOfGlobal(u16, u16),
 
@@ -65,6 +183,7 @@ pub(crate) enum RegOp {
     Neg(u16, u16),
     Truthy(u16, u16),
     TypeOf(u16, u16),
+    IsType(u16, u16, JsType),
     ToString(u16, u16),
     Unary(u16, UnaryOp, u16),
     IncReg(u16, u16, i8, bool),
@@ -85,9 +204,9 @@ pub(crate) enum RegOp {
 
     // ---- Calls & mutations ----
     Call(u16, u16, u16, u16),
-    CallGlobal(u16, u16, u16, u16),
+    CallGlobal(u16, u16, u16, u16, u16),
     CallGlobalSpread(u16, u16, u16),
-    CallModMethod(u16, u16, u16, u16, u16),
+    CallModMethod(u16, u16, u16, u16, u16, u16),
     CallMethod(u16, u16, u16, u16, u16),
     CallWithRecv(u16, u16, u16, u16, u16),
     CallSpread(u16, u16, u16),
@@ -119,7 +238,18 @@ pub(crate) enum RegOp {
     JumpIfFalsy(u16, u32),
     JumpIfTruthy(u16, u32),
     JumpIfPresent(u16, u32),
+    JumpIfUndef(u16, u32),
     JumpIfNotUndef(u16, u32),
+    JumpIfNull(u16, u32),
+    JumpIfNotNull(u16, u32),
+    JumpIfType(u16, JsType, u32),
+    JumpIfNotType(u16, JsType, u32),
+    JumpIfStrictEq(u16, u16, u32),
+    JumpIfStrictNe(u16, u16, u32),
+    JumpIfLt(u16, u16, u32),
+    JumpIfNotLt(u16, u16, u32),
+    JumpIfInstanceOf(u16, u16, u32),
+    JumpIfNotInstanceOf(u16, u16, u32),
     Return(u16),
     Throw(u16),
     Line(u32),
@@ -160,6 +290,7 @@ pub(crate) struct Chunk {
     pub num_regs: u16,
     pub num_cells: u16,
     pub num_iters: u16,
+    pub num_ic: u16,
     /// True when every parameter is a plain non-captured register with no defaults and no `...rest`.
     pub simple_params: bool,
     pub name: Option<Sym>,

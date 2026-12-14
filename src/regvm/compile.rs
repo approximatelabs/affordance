@@ -239,6 +239,7 @@ struct Compiler {
     max_reg: u16,
     next_cell: u16,
     next_iter: u16,
+    next_ic: u16,
     loops: Vec<LoopCtx>,
     opt_chains: Vec<Vec<usize>>,
     failed: bool,
@@ -261,6 +262,7 @@ impl Compiler {
             max_reg: 0,
             next_cell: 0,
             next_iter: 0,
+            next_ic: 0,
             loops: Vec::new(),
             opt_chains: Vec::new(),
             failed: false,
@@ -364,6 +366,199 @@ impl Compiler {
         None
     }
 
+    fn alloc_ic(&mut self) -> u16 {
+        let id = self.next_ic;
+        if id == u16::MAX - 1 {
+            self.failed = true;
+            return 0;
+        }
+        self.next_ic += 1;
+        id
+    }
+
+    /// If `expr` is a plain non-TDZ local register variable, return its register directly so
+    /// callers can read it without emitting a `Move` into a scratch register.
+    fn plain_local_reg(&self, expr: &Expr) -> Option<u16> {
+        if let Expr::Var(name) = expr
+            && let Some((LocalSlot::Reg(r), false)) = self.lookup_local(name)
+        {
+            return Some(r);
+        }
+        None
+    }
+
+    /// Evaluate `expr` into a register, reusing a plain local register when `allow_borrow` is true.
+    fn eval_in_reg(&mut self, expr: &Expr, allow_borrow: bool) -> u16 {
+        if allow_borrow && let Some(r) = self.plain_local_reg(expr) {
+            return r;
+        }
+        let r = self.alloc_reg();
+        self.emit_expr(expr, r);
+        r
+    }
+
+    /// Match `typeof x === "string"` (or `!==`, in either operand order) when `x` is safe to
+    /// evaluate directly (i.e. not a potentially undeclared non-local `Expr::Var`).
+    fn match_typeof_cmp<'a>(&self, op: BinOp, a: &'a Expr, b: &'a Expr) -> Option<(&'a Expr, JsType, bool)> {
+        let eq = match op {
+            BinOp::StrictEq | BinOp::Eq => true,
+            BinOp::StrictNe | BinOp::Ne => false,
+            _ => return None,
+        };
+        let (target, lit) = match (a, b) {
+            (Expr::Typeof(x), Expr::Lit(Value::Str(s))) | (Expr::Lit(Value::Str(s)), Expr::Typeof(x)) => (&**x, &**s),
+            _ => return None,
+        };
+        // Non-local `typeof undeclared` must not throw ReferenceError.
+        if let Expr::Var(n) = target
+            && self.lookup_local(n).is_none()
+        {
+            return None;
+        }
+        let ty = JsType::from_str(lit)?;
+        Some((target, ty, eq))
+    }
+
+    /// Dragon-Book conditional jump codegen: emit control-flow jumps for `expr` that branch to
+    /// the returned jump-patch list when `expr` evaluates to `jump_on_true`, falling through
+    /// otherwise.
+    fn emit_cond_jump(&mut self, expr: &Expr, jump_on_true: bool) -> Vec<usize> {
+        match expr {
+            Expr::Not(inner) => self.emit_cond_jump(inner, !jump_on_true),
+            Expr::And(a, b) => {
+                if !jump_on_true {
+                    // Jump to false target if `a` is falsy OR `b` is falsy.
+                    let mut jumps = self.emit_cond_jump(a, false);
+                    jumps.extend(self.emit_cond_jump(b, false));
+                    jumps
+                } else {
+                    // Fall through (skip) if `a` is falsy; jump to true target if `b` is truthy.
+                    let skip = self.emit_cond_jump(a, false);
+                    let jumps = self.emit_cond_jump(b, true);
+                    let end = self.ops.len();
+                    for j in skip {
+                        self.patch_jump(j, end);
+                    }
+                    jumps
+                }
+            }
+            Expr::Or(a, b) => {
+                if jump_on_true {
+                    // Jump to true target if `a` is truthy OR `b` is truthy.
+                    let mut jumps = self.emit_cond_jump(a, true);
+                    jumps.extend(self.emit_cond_jump(b, true));
+                    jumps
+                } else {
+                    // Fall through (skip) if `a` is truthy; jump to false target if `b` is falsy.
+                    let skip = self.emit_cond_jump(a, true);
+                    let jumps = self.emit_cond_jump(b, false);
+                    let end = self.ops.len();
+                    for j in skip {
+                        self.patch_jump(j, end);
+                    }
+                    jumps
+                }
+            }
+            Expr::Bin(op, a, b) => {
+                let saved = self.next_reg;
+                if let Some((x, ty, eq)) = self.match_typeof_cmp(*op, a, b) {
+                    let rx = self.eval_in_reg(x, true);
+                    let at = self.ops.len();
+                    let want_match = if eq { jump_on_true } else { !jump_on_true };
+                    self.ops.push(if want_match {
+                        RegOp::JumpIfType(rx, ty, 0)
+                    } else {
+                        RegOp::JumpIfNotType(rx, ty, 0)
+                    });
+                    self.next_reg = saved;
+                    return vec![at];
+                }
+                match op {
+                    BinOp::StrictEq | BinOp::StrictNe => {
+                        let want_eq = if *op == BinOp::StrictEq {
+                            jump_on_true
+                        } else {
+                            !jump_on_true
+                        };
+                        if let Some((other, is_undef)) = match (a.as_ref(), b.as_ref()) {
+                            (Expr::Lit(Value::Undef), o) | (o, Expr::Lit(Value::Undef)) => Some((o, true)),
+                            (Expr::Lit(Value::None), o) | (o, Expr::Lit(Value::None)) => Some((o, false)),
+                            _ => None,
+                        } {
+                            let ro = self.eval_in_reg(other, true);
+                            let at = self.ops.len();
+                            self.ops.push(match (is_undef, want_eq) {
+                                (true, true) => RegOp::JumpIfUndef(ro, 0),
+                                (true, false) => RegOp::JumpIfNotUndef(ro, 0),
+                                (false, true) => RegOp::JumpIfNull(ro, 0),
+                                (false, false) => RegOp::JumpIfNotNull(ro, 0),
+                            });
+                            self.next_reg = saved;
+                            return vec![at];
+                        }
+                        let ra = self.eval_in_reg(a, is_pure_arg(b));
+                        let rb = self.eval_in_reg(b, true);
+                        let at = self.ops.len();
+                        self.ops.push(if want_eq {
+                            RegOp::JumpIfStrictEq(ra, rb, 0)
+                        } else {
+                            RegOp::JumpIfStrictNe(ra, rb, 0)
+                        });
+                        self.next_reg = saved;
+                        return vec![at];
+                    }
+                    BinOp::Lt => {
+                        let ra = self.eval_in_reg(a, is_pure_arg(b));
+                        let rb = self.eval_in_reg(b, true);
+                        let at = self.ops.len();
+                        self.ops.push(if jump_on_true {
+                            RegOp::JumpIfLt(ra, rb, 0)
+                        } else {
+                            RegOp::JumpIfNotLt(ra, rb, 0)
+                        });
+                        self.next_reg = saved;
+                        return vec![at];
+                    }
+                    BinOp::InstanceOf => {
+                        let ra = self.eval_in_reg(a, is_pure_arg(b));
+                        let rb = self.eval_in_reg(b, true);
+                        let at = self.ops.len();
+                        self.ops.push(if jump_on_true {
+                            RegOp::JumpIfInstanceOf(ra, rb, 0)
+                        } else {
+                            RegOp::JumpIfNotInstanceOf(ra, rb, 0)
+                        });
+                        self.next_reg = saved;
+                        return vec![at];
+                    }
+                    _ => {}
+                }
+                let c = self.alloc_reg();
+                self.emit_expr(expr, c);
+                let at = self.ops.len();
+                self.ops.push(if jump_on_true {
+                    RegOp::JumpIfTruthy(c, 0)
+                } else {
+                    RegOp::JumpIfFalsy(c, 0)
+                });
+                self.next_reg = saved;
+                vec![at]
+            }
+            _ => {
+                let saved = self.next_reg;
+                let c = self.eval_in_reg(expr, true);
+                let at = self.ops.len();
+                self.ops.push(if jump_on_true {
+                    RegOp::JumpIfTruthy(c, 0)
+                } else {
+                    RegOp::JumpIfFalsy(c, 0)
+                });
+                self.next_reg = saved;
+                vec![at]
+            }
+        }
+    }
+
     fn patch_jump(&mut self, at: usize, target: usize) {
         let t = target as u32;
         match &mut self.ops[at] {
@@ -372,7 +567,18 @@ impl Compiler {
             | RegOp::JumpIfFalsy(_, p)
             | RegOp::JumpIfTruthy(_, p)
             | RegOp::JumpIfPresent(_, p)
+            | RegOp::JumpIfUndef(_, p)
             | RegOp::JumpIfNotUndef(_, p)
+            | RegOp::JumpIfNull(_, p)
+            | RegOp::JumpIfNotNull(_, p)
+            | RegOp::JumpIfType(_, _, p)
+            | RegOp::JumpIfNotType(_, _, p)
+            | RegOp::JumpIfStrictEq(_, _, p)
+            | RegOp::JumpIfStrictNe(_, _, p)
+            | RegOp::JumpIfLt(_, _, p)
+            | RegOp::JumpIfNotLt(_, _, p)
+            | RegOp::JumpIfInstanceOf(_, _, p)
+            | RegOp::JumpIfNotInstanceOf(_, _, p)
             | RegOp::OptCheck(_, p)
             | RegOp::OptCall(_, _, _, _, p)
             | RegOp::OptCallMethod(_, _, _, _, _, p)
@@ -476,17 +682,14 @@ impl Compiler {
             Stmt::If(arms, els) => {
                 let mut ends = Vec::with_capacity(arms.len());
                 for (cond, body) in arms {
-                    let saved = self.next_reg;
-                    let c = self.alloc_reg();
-                    self.emit_expr(cond, c);
-                    let skip = self.ops.len();
-                    self.ops.push(RegOp::JumpIfFalsy(c, 0));
-                    self.next_reg = saved;
+                    let skips = self.emit_cond_jump(cond, false);
                     self.emit_block(body);
                     ends.push(self.ops.len());
                     self.ops.push(RegOp::Jump(0));
                     let next_pc = self.ops.len();
-                    self.patch_jump(skip, next_pc);
+                    for skip in skips {
+                        self.patch_jump(skip, next_pc);
+                    }
                 }
                 if let Some(body) = els {
                     self.emit_block(body);
@@ -498,12 +701,7 @@ impl Compiler {
             }
             Stmt::While(cond, body) => {
                 let start_pc = self.ops.len();
-                let saved = self.next_reg;
-                let c = self.alloc_reg();
-                self.emit_expr(cond, c);
-                let exit_j = self.ops.len();
-                self.ops.push(RegOp::JumpIfFalsy(c, 0));
-                self.next_reg = saved;
+                let exits = self.emit_cond_jump(cond, false);
                 self.loops.push(LoopCtx {
                     breaks: Vec::new(),
                     continues: Vec::new(),
@@ -515,7 +713,9 @@ impl Compiler {
                 }
                 self.ops.push(RegOp::JumpBack(start_pc as u32));
                 let end_pc = self.ops.len();
-                self.patch_jump(exit_j, end_pc);
+                for exit_j in exits {
+                    self.patch_jump(exit_j, end_pc);
+                }
                 for brk in ctx.breaks {
                     self.patch_jump(brk, end_pc);
                 }
@@ -532,15 +732,12 @@ impl Compiler {
                 for cont in ctx.continues {
                     self.patch_jump(cont, cond_pc);
                 }
-                let saved = self.next_reg;
-                let c = self.alloc_reg();
-                self.emit_expr(cond, c);
-                let exit_j = self.ops.len();
-                self.ops.push(RegOp::JumpIfFalsy(c, 0));
-                self.next_reg = saved;
+                let exits = self.emit_cond_jump(cond, false);
                 self.ops.push(RegOp::JumpBack(start_pc as u32));
                 let end_pc = self.ops.len();
-                self.patch_jump(exit_j, end_pc);
+                for exit_j in exits {
+                    self.patch_jump(exit_j, end_pc);
+                }
                 for brk in ctx.breaks {
                     self.patch_jump(brk, end_pc);
                 }
@@ -558,12 +755,7 @@ impl Compiler {
                     }
                 }
                 let cond_pc = self.ops.len();
-                let saved_c = self.next_reg;
-                let c = self.alloc_reg();
-                self.emit_expr(cond, c);
-                let exit_j = self.ops.len();
-                self.ops.push(RegOp::JumpIfFalsy(c, 0));
-                self.next_reg = saved_c;
+                let exits = self.emit_cond_jump(cond, false);
                 self.loops.push(LoopCtx {
                     breaks: Vec::new(),
                     continues: Vec::new(),
@@ -582,7 +774,9 @@ impl Compiler {
                 }
                 self.ops.push(RegOp::JumpBack(cond_pc as u32));
                 let end_pc = self.ops.len();
-                self.patch_jump(exit_j, end_pc);
+                for exit_j in exits {
+                    self.patch_jump(exit_j, end_pc);
+                }
                 for brk in ctx.breaks {
                     self.patch_jump(brk, end_pc);
                 }
@@ -823,7 +1017,8 @@ impl Compiler {
                         }
                         AssignOp::Bin(bop) => {
                             let cur = self.alloc_reg();
-                            self.ops.push(RegOp::LoadGlobal(cur, sym));
+                            let ic = self.alloc_ic();
+                            self.ops.push(RegOp::LoadGlobal(cur, sym, ic));
                             let rhs = self.alloc_reg();
                             self.emit_expr(expr, rhs);
                             let res = out.unwrap_or(cur);
@@ -832,7 +1027,8 @@ impl Compiler {
                         }
                         AssignOp::And | AssignOp::Or | AssignOp::Nullish => {
                             let cur = out.unwrap_or_else(|| self.alloc_reg());
-                            self.ops.push(RegOp::LoadGlobal(cur, sym));
+                            let ic = self.alloc_ic();
+                            self.ops.push(RegOp::LoadGlobal(cur, sym, ic));
                             let skip = self.ops.len();
                             self.ops.push(match op {
                                 AssignOp::And => RegOp::JumpIfFalsy(cur, 0),
@@ -962,7 +1158,8 @@ impl Compiler {
             }
         } else {
             let sym = self.sym(name);
-            self.ops.push(RegOp::LoadGlobal(dst, sym));
+            let ic = self.alloc_ic();
+            self.ops.push(RegOp::LoadGlobal(dst, sym, ic));
         }
     }
 
@@ -1189,10 +1386,17 @@ impl Compiler {
             }
             Expr::Bin(op, a, b) => {
                 let saved = self.next_reg;
-                let ra = self.alloc_reg();
-                self.emit_expr(a, ra);
-                let rb = self.alloc_reg();
-                self.emit_expr(b, rb);
+                if let Some((x, ty, eq)) = self.match_typeof_cmp(*op, a, b) {
+                    let rx = self.eval_in_reg(x, true);
+                    self.ops.push(RegOp::IsType(dst, rx, ty));
+                    if !eq {
+                        self.ops.push(RegOp::Not(dst, dst));
+                    }
+                    self.next_reg = saved;
+                    return;
+                }
+                let ra = self.eval_in_reg(a, is_pure_arg(b));
+                let rb = self.eval_in_reg(b, true);
                 self.emit_bin(dst, *op, ra, rb);
                 self.next_reg = saved;
             }
@@ -1221,17 +1425,14 @@ impl Compiler {
                 self.patch_jump(skip, end);
             }
             Expr::Cond(c, a, b) => {
-                let saved = self.next_reg;
-                let rc = self.alloc_reg();
-                self.emit_expr(c, rc);
-                let els = self.ops.len();
-                self.ops.push(RegOp::JumpIfFalsy(rc, 0));
-                self.next_reg = saved;
+                let els_jumps = self.emit_cond_jump(c, false);
                 self.emit_expr(a, dst);
                 let end_j = self.ops.len();
                 self.ops.push(RegOp::Jump(0));
                 let els_pc = self.ops.len();
-                self.patch_jump(els, els_pc);
+                for els in els_jumps {
+                    self.patch_jump(els, els_pc);
+                }
                 self.emit_expr(b, dst);
                 let end_pc = self.ops.len();
                 self.patch_jump(end_j, end_pc);
@@ -1272,7 +1473,8 @@ impl Compiler {
                     if let Some(plan) = spread {
                         self.ops.push(RegOp::CallGlobalSpread(dst, sym, plan));
                     } else {
-                        self.ops.push(RegOp::CallGlobal(dst, sym, base, len));
+                        let ic = self.alloc_ic();
+                        self.ops.push(RegOp::CallGlobal(dst, sym, base, len, ic));
                     }
                 }
                 self.next_reg = saved;
@@ -1342,15 +1544,19 @@ impl Compiler {
                         if let Some(plan) = spread {
                             let obj = self.alloc_reg();
                             let callee = self.alloc_reg();
-                            self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym));
+                            let ic = self.alloc_ic();
+                            self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym, ic));
                             self.ops.push(RegOp::CallWithRecvSpread(dst, callee, obj, plan));
                         } else {
-                            self.ops.push(RegOp::CallModMethod(dst, mod_sym, sym, arg_base, len));
+                            let ic = self.alloc_ic();
+                            self.ops
+                                .push(RegOp::CallModMethod(dst, mod_sym, sym, arg_base, len, ic));
                         }
                     } else {
                         let obj = self.alloc_reg();
                         let callee = self.alloc_reg();
-                        self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym));
+                        let ic = self.alloc_ic();
+                        self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym, ic));
                         let (arg_base, len, spread) = self.emit_args(args);
                         if let Some(plan) = spread {
                             self.ops.push(RegOp::CallWithRecvSpread(dst, callee, obj, plan));
@@ -1694,6 +1900,7 @@ impl Compiler {
             num_regs: self.max_reg.max(1),
             num_cells: self.next_cell,
             num_iters: self.next_iter,
+            num_ic: self.next_ic,
             simple_params,
             name,
             file,
