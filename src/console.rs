@@ -35,3 +35,36 @@ pub(crate) fn push(level: &'static str, mut text: String) {
 pub fn take() -> Vec<(&'static str, String)> {
     LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
+
+/// Run `f` with an isolated console buffer on this thread: any lines left untaken when `f`
+/// returns or unwinds are discarded, and any outer buffer is restored.
+pub fn scoped<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(Vec<(&'static str, String)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LINES.with(|lines| *lines.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let outer = LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()));
+    let _guard = Guard(outer);
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_drops_unconsumed_lines_when_closure_panics() {
+        take();
+        push("log", "outer".into());
+        let panicked = std::panic::catch_unwind(|| {
+            scoped(|| {
+                push("warn", "leaked".into());
+                panic!("boom");
+            })
+        });
+        assert!(panicked.is_err());
+        assert_eq!(take(), vec![("log", "outer".into())]);
+    }
+}

@@ -153,7 +153,19 @@ impl<M: PartialEq> Worker<M> {
                 values.push(conversation.kept[i].1.clone());
                 continue;
             }
-            let value = Value::from_json(&(self.convert)(&message).map_err(RenderError::Failed)?);
+            let converted = match (self.convert)(&message) {
+                Ok(v) => v,
+                Err(error) => {
+                    // A conversation whose first render fails during conversion must not remain in
+                    // the cache: distinct failing keys would otherwise grow `conversations`
+                    // without bound and bypass eviction.
+                    if conversation.tokens == 0 {
+                        self.conversations.remove(at);
+                    }
+                    return Err(RenderError::Failed(error));
+                }
+            };
+            let value = Value::from_json(&converted);
             conversation.kept.truncate(i);
             conversation.kept.push((message, value.clone()));
             values.push(value);
@@ -317,5 +329,48 @@ impl<M: PartialEq + Clone + std::fmt::Debug + Send + 'static> ChatRenderer<M> {
             .send(job)
             .map_err(|_| died())?;
         answer.recv().map_err(|_| died())?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_conversion_evicts_new_conversation_entry() {
+        let enc = Arc::new(Encoder::from_file(crate::test_support::path().to_str().unwrap()).unwrap());
+        let dir = std::env::temp_dir().join(format!("aff-chat-render-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let view_path = dir.join("app.tsx");
+        std::fs::write(
+            &view_path,
+            "export default function Main({ messages }) { return String(messages.length); }",
+        )
+        .unwrap();
+        let view = View::load(&view_path, "Main", &enc).unwrap();
+        let mut worker: Worker<String> = Worker {
+            enc,
+            view,
+            special: json!({}),
+            convert: |_| Err("bad message".into()),
+            same: |a, b| a == b,
+            conversations: Vec::new(),
+            clock: 0,
+            kept_conversations: 4,
+            kept_tokens: 1024,
+        };
+        let rest = json!({"messages": [], "tools": null, "kwargs": {}});
+        for key in 0..20u64 {
+            assert!(matches!(
+                worker.render(key, vec![format!("m{key}")], &rest),
+                Err(RenderError::Failed(_))
+            ));
+        }
+        assert!(
+            worker.conversations.is_empty(),
+            "failed conversions must not retain cache entries, got {}",
+            worker.conversations.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
