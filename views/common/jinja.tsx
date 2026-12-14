@@ -50,20 +50,24 @@ function pieces(list) {
     return out.join("");
   }
   const out = [];
-  let curParts = null, curD = false;
+  let curStr = null, curParts = null, curD = false;
   for (let i = 0; i < list.length; i++) {
     const p = list[i], text = p[0];
     if (text === "") continue;
     const d = p[1];
-    if (curParts !== null && curD === d) {
-      curParts.push(text);
+    if (curStr !== null && curD === d) {
+      if (curParts === null) curParts = [curStr, text];
+      else curParts.push(text);
     } else {
-      if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
-      curParts = [text];
+      if (curStr !== null) {
+        out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+        curParts = null;
+      }
+      curStr = text;
       curD = d;
     }
   }
-  if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
+  if (curStr !== null) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
   return new Data(out);
 }
 const piecesOf = v => v instanceof Data ? v.pieces : [[v, false]];
@@ -128,10 +132,10 @@ export function data(v, ownKeys = false) {
   }
   return v;
 }
-// Append one text/Data item into coalesced `(text, isData)` runs.
+// Append text/Data items into coalesced `(text, isData)` runs without single-item array churn.
 function mergePieceRuns(items) {
   const out = [];
-  let curParts = null, curD = false;
+  let curStr = null, curParts = null, curD = false;
   for (let i = 0; i < items.length; i++) {
     const x = items[i];
     if (x instanceof Data) {
@@ -140,25 +144,33 @@ function mergePieceRuns(items) {
         const p = ps[j], txt = p[0];
         if (txt === "") continue;
         const d = p[1];
-        if (curParts !== null && curD === d) {
-          curParts.push(txt);
+        if (curStr !== null && curD === d) {
+          if (curParts === null) curParts = [curStr, txt];
+          else curParts.push(txt);
         } else {
-          if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
-          curParts = [txt];
+          if (curStr !== null) {
+            out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+            curParts = null;
+          }
+          curStr = txt;
           curD = d;
         }
       }
     } else if (x !== "" && x !== undefined) {
-      if (curParts !== null && !curD) {
-        curParts.push(x);
+      if (curStr !== null && !curD) {
+        if (curParts === null) curParts = [curStr, x];
+        else curParts.push(x);
       } else {
-        if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
-        curParts = [x];
+        if (curStr !== null) {
+          out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+          curParts = null;
+        }
+        curStr = x;
         curD = false;
       }
     }
   }
-  if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
+  if (curStr !== null) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
   return new Data(out);
 }
 // The format's text: a string, or a `Data` when any of it is data.
@@ -191,8 +203,9 @@ const split = args => args.length && isKw(args[args.length - 1])
 
 // Python truthiness.
 export function t(v) {
-  if (v === undefined || v === null || v === false || v === 0 || v === "") return false;
-  if (typeof v === "string" || v === true) return true;
+  if (typeof v === "boolean") return v;
+  if (v === undefined || v === null || v === "" || v === 0) return false;
+  if (typeof v === "string") return true;
   if (v instanceof Data) return (v._text !== undefined ? v._text : textOf(v)) !== "";
   if (Array.isArray(v)) return v.length > 0;
   if (isPlainObject(v)) return Object.keys(v).length > 0;
@@ -212,11 +225,16 @@ const def = v => v === undefined ? fail("UndefinedError: value is undefined") : 
 
 // Python equality.
 export function eq(a, b) {
-  if (a instanceof Data) a = a._text !== undefined ? a._text : textOf(a);
-  if (b instanceof Data) b = b._text !== undefined ? b._text : textOf(b);
   if (a === b) return true;
-  if (a === undefined || b === undefined || a === null || b === null) return false;
-  if (typeof a === "string" && typeof b === "string") return false;
+  if (a instanceof Data) {
+    a = a._text !== undefined ? a._text : textOf(a);
+    if (a === b) return true;
+  }
+  if (b instanceof Data) {
+    b = b._text !== undefined ? b._text : textOf(b);
+    if (a === b) return true;
+  }
+  if (typeof a === "string" || typeof b === "string" || a === undefined || b === undefined || a === null || b === null) return false;
   if (typeof a === "boolean") a = a ? 1 : 0;
   if (typeof b === "boolean") b = b ? 1 : 0;
   if (typeof a === "number" && typeof b === "number") return a === b;
@@ -276,6 +294,8 @@ export function add(a, b) {
   if (Array.isArray(a) && Array.isArray(b)) return [...a, ...b];
   if (typeof a === "number" && typeof b === "number") return a + b;
   if ((typeof a === "string" || a instanceof Data) && (typeof b === "string" || b instanceof Data)) {
+    if (a === "") return b;
+    if (b === "") return a;
     return mergePieceRuns([a, b]);
   }
   if ((typeof a === "number" || typeof a === "boolean") && (typeof b === "number" || typeof b === "boolean")) return Number(a) + Number(b);
@@ -304,22 +324,19 @@ export const neg = a => -num(def(a));
 // `a ~ b` joins the text of each part; Undefined is empty text there.
 export function concat(...parts) {
   let anyData = false;
-  const texts = [];
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
-    if (typeof p === "string") {
-      texts.push(p);
-    } else if (p instanceof Data) {
+    if (typeof p === "string") continue;
+    if (p instanceof Data) {
       anyData = true;
-      texts.push(p);
-    } else {
-      const s = p === undefined ? "" : str(p);
-      if (s instanceof Data) anyData = true;
-      texts.push(s);
+      continue;
     }
+    const s = p === undefined ? "" : str(p);
+    if (s instanceof Data) anyData = true;
+    parts[i] = s;
   }
-  if (!anyData) return texts.join("");
-  return mergePieceRuns(texts);
+  if (!anyData) return parts.join("");
+  return mergePieceRuns(parts);
 }
 
 // Python's %-formatting: %s %r %d %i %f %x %%, with the flags `0`, `-`, `+`, a width and a precision.
@@ -481,7 +498,47 @@ function replaceText(v, a, b, n) {
   return pieces(out.flatMap(piecesOf));
 }
 // `sep.join(xs)` with each part's origin.
-const joinText = (sep, xs) => pieces(xs.flatMap((x, i) => [...(i ? piecesOf(sep) : []), ...piecesOf(x)]));
+function joinText(sep, xs) {
+  const n = xs.length;
+  if (n === 0) return "";
+  if (n === 1) {
+    const x = xs[0];
+    return x instanceof Data ? (x.pieces.length > 0 ? x : "") : x;
+  }
+  const items = [];
+  for (let i = 0; i < n; i++) {
+    if (i > 0 && sep !== "") items.push(sep);
+    items.push(xs[i]);
+  }
+  return mergePieceRuns(items);
+}
+function joinValues(sep, xs) {
+  const n = xs.length;
+  if (n === 0) return "";
+  if (n === 1) {
+    const x = xs[0];
+    if (typeof x === "string") return x;
+    if (x instanceof Data) return x.pieces.length > 0 ? x : "";
+    return str(x);
+  }
+  let anyData = sep instanceof Data;
+  const items = [];
+  for (let i = 0; i < n; i++) {
+    const x = xs[i];
+    if (typeof x === "string") {
+      items.push(x);
+    } else if (x instanceof Data) {
+      anyData = true;
+      items.push(x);
+    } else {
+      const s = str(x);
+      if (s instanceof Data) anyData = true;
+      items.push(s);
+    }
+  }
+  if (!anyData) return items.join(sep);
+  return joinText(sep, items);
+}
 // Upper or lower case, piece by piece.
 const caseText = (v, f) => isData(v) ? pieces(v.pieces.map(([text, d]) => [f(text), d])) : f(v);
 const title = s => s.replace(/[A-Za-z]+/g, w => w[0].toUpperCase() + w.slice(1).toLowerCase());
@@ -513,9 +570,20 @@ const STR = {
   partition: s => sep => { const j = s.indexOf(sep); return j < 0 ? [s, "", ""] : [s.slice(0, j), sep, s.slice(j + sep.length)]; },
   zfill: s => n => s.padStart(n, "0"), encode: s => () => s,
 };
+function dictGetMethod(k, v) {
+  if (k instanceof Data) k = k._text !== undefined ? k._text : textOf(k);
+  return typeof k === "string" && k in this ? this[k] : (v === undefined ? null : v);
+}
+function dictItemsMethod() {
+  const ks = keysOf(this);
+  const vs = Object.values(this);
+  const out = [];
+  for (let i = 0; i < ks.length; i++) out.push([ks[i], vs[i]]);
+  return out;
+}
 const DICT = {
-  get: d => (k, v) => (k = plain(k), isStr(k) && k in d ? d[k] : v === undefined ? null : v),
-  items: d => () => { const ks = keysOf(d); return Object.values(d).map((v, i) => [ks[i], v]); }, keys: d => () => keysOf(d),
+  get: d => dictGetMethod.bind(d),
+  items: d => dictItemsMethod.bind(d), keys: d => () => keysOf(d),
   values: d => () => Object.values(d),
   copy: d => () => sameKind(d, {...d}),
   update: () => mutation("update"), pop: () => mutation("pop"), popitem: () => mutation("popitem"), setdefault: () => mutation("setdefault"), clear: () => mutation("clear"),
@@ -565,17 +633,15 @@ const textMethod = (o, name) => (...args) => {
   if (!isData(o) && !args.some(hasData)) return r;
   return isList(r) ? r.map(x => marked(x, o, ...args)) : marked(r, o, ...args);
 };
-const dictGet = o => (k, v) => {
-  if (k instanceof Data) k = k._text !== undefined ? k._text : textOf(k);
-  return typeof k === "string" && k in o ? o[k] : (v === undefined ? null : v);
-};
 export function attr(o, name) {
   if (name instanceof Data) name = name._text !== undefined ? name._text : textOf(name);
   if (isPlainObject(o)) {
     if (o instanceof Data) return name in STR ? textMethod(o, name) : undefined;
     if (!(name in DICT)) return o[name];
     if (o instanceof Namespace || o instanceof Loop || o instanceof Cycler || o instanceof Joiner) return o[name];
-    return name === "get" ? dictGet(o) : DICT[name](o);
+    if (name === "get") return dictGetMethod.bind(o);
+    if (name === "items") return dictItemsMethod.bind(o);
+    return DICT[name](o);
   }
   if (o === undefined) return fail("UndefinedError: value is undefined and has no attribute '" + name + "'");
   if (o === null) return undefined;
@@ -725,9 +791,18 @@ const TESTS = {
   truthy: v => t(v), falsy: v => !t(v),
 };
 export function test(name, v, ...args) {
-  if (!(name in TESTS)) fail("TemplateAssertionError: No test named '" + name + "'");
   const val = v instanceof Data ? (v._text !== undefined ? v._text : textOf(v)) : v;
-  if (args.length === 0) return TESTS[name](val);
+  if (args.length === 0) {
+    if (name === "string") return typeof val === "string";
+    if (name === "mapping") return isPlainObject(val);
+    if (name === "iterable") return typeof val === "string" || Array.isArray(val) || isPlainObject(val) || val === undefined;
+    if (name === "defined") return val !== undefined;
+    if (name === "undefined") return val === undefined;
+    if (name === "none") return val === null;
+    if (name in TESTS) return TESTS[name](val);
+    fail("TemplateAssertionError: No test named '" + name + "'");
+  }
+  if (!(name in TESTS)) fail("TemplateAssertionError: No test named '" + name + "'");
   if (args.length === 1) return TESTS[name](val, args[0] instanceof Data ? (args[0]._text !== undefined ? args[0]._text : textOf(args[0])) : args[0]);
   return TESTS[name](val, ...args.map(plain));
 }
@@ -789,6 +864,11 @@ const DATA_FILTERS = {
 // Whether a filter's value or argument holds data (a container is looked through).
 const holdsData = x => x instanceof Data || ((Array.isArray(x) || isPlainObject(x) || x instanceof Map) && hasData(x));
 export function filter(name, v, ...args) {
+  if (name === "length" || name === "count") return len(v);
+  if (name === "join" && args.length <= 1) {
+    const sep = args.length === 0 ? "" : args[0];
+    if (typeof sep === "string" || sep instanceof Data) return joinValues(sep, iter(v));
+  }
   if (!(name in FILTERS)) fail("TemplateAssertionError: No filter named '" + name + "'");
   if (name in PASS) {
     if (args.length === 0) return FILTERS[name](v);
