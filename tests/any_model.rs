@@ -2646,3 +2646,151 @@ fn under_safe_text_the_reviews_cases_give_the_publishers_prompt() {
         "ERNIE-4.5-VL-PT must not splice unlisted <think> id from a recorded reply"
     );
 }
+
+/// Message-bound media placement (dropped turns, shared placeholders, reordered turns) and
+/// `keep_replies` on formats that embed tool results inside the calling reply turn.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn media_placement_binds_files_to_messages_and_keep_replies_preserves_inline_results() {
+    let small_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let wide_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgAAAABACAIAAADj3VjoAAABJUlEQVR4nO3OQQ3AMAADsUAZlEIr9MG4Ry0ZgHfPB8CDlg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABI/nwIGkVe8Cq4AAAAASUVORK5CYII=";
+    let small = json!({"type": "image_url", "image_url": {"url": small_url}});
+    let wide = json!({"type": "image_url", "image_url": {"url": wide_url}});
+    let video = json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAIGZ0eXA="}});
+
+    let img_srcs = |model: &str, fixture: &str, log: J| {
+        let (r, enc) = render_log(model, fixture, &json!({}), log);
+        let srcs: Vec<String> = r
+            .spans
+            .iter()
+            .filter(|s| s.meta.get("img").is_some())
+            .filter_map(|s| s.meta.get("src").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        let text = enc.tok.decode(&r.ids, false).unwrap();
+        (srcs, text)
+    };
+    let tool_then = |file: &J, last: J| {
+        json!([
+            {"kind": "input", "content": "hi"},
+            {"kind": "model", "content": "", "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "shell", "arguments": {"x": 1}}}]},
+            {"kind": "action", "name": "shell", "tool_call_id": "c1ab3de5f", "result": [file, {"type": "text", "text": "ok"}]},
+            {"kind": "input", "content": last},
+        ])
+    };
+
+    // 1. Dropped tool/assistant media never steal a later user's slot (GLM-4.5V, Dolphin-Mistral,
+    // K-EXAONE shared `</vision>`, MiniCPM-V `</think>`).
+    for model in ["zai-org__GLM-4.5V", "dphn__Dolphin-Mistral-24B-Venice-Edition"] {
+        for fixture in ["log_chat.tsx", "log_chat_safe.tsx"] {
+            let (got, _) = img_srcs(
+                model,
+                fixture,
+                tool_then(&wide, json!([small, {"type": "text", "text": "next"}])),
+            );
+            assert_eq!(
+                got,
+                vec![small_url],
+                "{model} ({fixture}): user's own small image must be placed"
+            );
+        }
+    }
+    let (k_srcs, text) = img_srcs(
+        "LGAI-EXAONE__K-EXAONE-236B-A23B",
+        "log_chat_safe.tsx",
+        tool_then(&video, json!([small, {"type": "text", "text": "next"}])),
+    );
+    assert!(
+        k_srcs.is_empty(),
+        "K-EXAONE has no media rules; dropped video must not displace user slot"
+    );
+    assert!(text.contains("<image_pad>[picture not shown]next"), "K-EXAONE: {text}");
+
+    let (got_mc, text_mc) = img_srcs(
+        "openbmb__MiniCPM-V-4.6",
+        "log_chat_safe.tsx",
+        json!([
+            {"kind": "input", "content": "hi"},
+            {"kind": "model", "content": [wide, {"type": "text", "text": "thought</think>answer"}]},
+            {"kind": "input", "content": [small, {"type": "text", "text": "describe"}]},
+        ]),
+    );
+    assert_eq!(got_mc, vec![small_url], "MiniCPM-V must place user's small image");
+    assert!(
+        text_mc.contains("<image_id>0</image_id>") && !text_mc.contains("<image_id>1</image_id>"),
+        "MiniCPM-V numbering: {text_mc}"
+    );
+
+    // 2. Gemma 4 reorders a tool result's image before its calling assistant turn's image: each
+    // slot receives its own file, not the swapped one.
+    let (g_reordered, _) = img_srcs(
+        "google__gemma-4-31B-it",
+        "log_chat_safe.tsx",
+        json!([
+            {"kind": "input", "content": "hi"},
+            {"kind": "model", "content": [small, {"type": "text", "text": "asst"}], "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "shell", "arguments": {"x": 1}}}]},
+            {"kind": "action", "name": "shell", "tool_call_id": "c1ab3de5f", "result": [wide, {"type": "text", "text": "tool"}]},
+        ]),
+    );
+    assert_eq!(
+        g_reordered,
+        vec![wide_url, small_url],
+        "Gemma 4 must place wide tool image before small assistant image"
+    );
+
+    // 3. `keep_replies` on formats that embed tool results inside the calling reply turn
+    // (Gemma 4, Nemotron-3.5-Bolt-E4B, functiongemma-270m-it): tool result appears once, no
+    // duplicate empty call is emitted, and earlier non-calling replies stay as generated.
+    for (model, stop_tok, call_text, empty_call_marker) in [
+        (
+            "google__gemma-4-31B-it",
+            "<turn|>",
+            "<|tool_call>call:change__shell{command:<|\"|>ls<|\"|>}<tool_call|>",
+            "call:change__shell{}",
+        ),
+        (
+            "nvidia__NVIDIA-Nemotron-3.5-Bolt-E4B-BF16",
+            "<turn|>",
+            "<|tool_call>call:change__shell{command:<|\"|>ls<|\"|>}<tool_call|>",
+            "call:change__shell{}",
+        ),
+        (
+            "google__functiongemma-270m-it",
+            "<end_of_turn>",
+            "<start_function_call>call:change__shell{command:<escape>ls<escape>}<end_function_call>",
+            "call:change__shell{}",
+        ),
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        let stop_id = enc.token_id(stop_tok).unwrap();
+        let split_ok = [enc.token_id("O").unwrap(), enc.token_id("K").unwrap(), stop_id];
+        let call_ids: Vec<u32> = enc
+            .encode_run(call_text, false, false)
+            .into_iter()
+            .chain([stop_id])
+            .collect();
+        let log = json!([
+            {"kind": "input", "content": "Hi"},
+            {"kind": "model", "content": "OK", "ids": split_ok},
+            {"kind": "input", "content": "Again"},
+            {"kind": "model", "content": "", "ids": call_ids, "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "change__shell", "arguments": {"command": "ls"}}}]},
+            {"kind": "action", "name": "change__shell", "tool_call_id": "c1ab3de5f", "result": "RESULT_UNIQUE_99"},
+        ]);
+        for fixture in ["log_tools.tsx", "log_tools_safe.tsx"] {
+            let (kept, _) = render_log(model, fixture, &json!({"keep_replies": true}), log.clone());
+            let decoded = enc.decode(&kept.ids).unwrap();
+            assert_eq!(
+                decoded.matches("RESULT_UNIQUE_99").count(),
+                1,
+                "{model} ({fixture}): tool result must appear exactly once: {decoded}"
+            );
+            assert!(
+                !decoded.contains(empty_call_marker),
+                "{model} ({fixture}): must not repeat call with empty arguments: {decoded}"
+            );
+            assert!(
+                kept.ids.windows(3).any(|w| w == split_ok),
+                "{model} ({fixture}): earlier reply's split tokens must stay kept"
+            );
+        }
+    }
+}
