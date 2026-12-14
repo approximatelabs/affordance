@@ -10,10 +10,10 @@
   reply (an optional thought, then one mouse-and-keys action) calls the app's one action with
   `{dx, dy, wheel, keys}`. Its past replies stay the tokens it generated, and its prompt has no
   tool list, as in its training.
-- 243 more models, 985 in all, each matching its official output on every case set
-  (`ref/models.txt` lists them). Among them: Qwen4-35B-A3B, Kimi K3 and K3.1-Pro, ERNIE 5.5
-  Flash, Inkling-2-Mini, MiniCPM5, GigaChat 4 and 3.5 Omni, Hy4, Molmo3, Ling-3.2-air,
-  granite-vision-5.0, LongCat-2.5 and Amazon's Ergo.
+- 244 more models, 986 in all, each matching its official output on every case set
+  (`ref/models.txt` lists them). Among them: DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B, Kimi K3 and
+  K3.1-Pro, ERNIE 5.5 Flash, Inkling-2-Mini, MiniCPM5, GigaChat 4 and 3.5 Omni, Hy4, Molmo3,
+  Ling-3.2-air, granite-vision-5.0, LongCat-2.5 and Amazon's Ergo.
 - Qwen4, Kimi K3 and ERNIE 5.5 render their prompts with a Python encoder, not a Jinja template.
   Their views are ports of those encoders, checked against the publisher's own code run in the
   sandbox: a user who types a control token such as `<think>` gets text, as with the encoder.
