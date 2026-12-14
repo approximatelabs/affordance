@@ -23,7 +23,7 @@ impl Pending {
     /// Run `rename` unless the writer was finished: a write still syncing when the run ends never
     /// replaces what the shutdown wrote after it.
     pub(super) fn commit(&self, rename: impl FnOnce()) {
-        if *self.open.lock().unwrap() {
+        if *super::lock(&self.open) {
             rename()
         }
     }
@@ -64,9 +64,9 @@ impl StatusWriter {
                 .spawn(move || {
                     loop {
                         let next = {
-                            let mut g = slot.next.lock().unwrap();
+                            let mut g = super::lock(&slot.next);
                             while g.0.is_none() && !g.1 {
-                                g = slot.wake.wait(g).unwrap();
+                                g = super::wait(&slot.wake, g);
                             }
                             if g.1 {
                                 return;
@@ -81,14 +81,14 @@ impl StatusWriter {
         StatusWriter { slot, thread }
     }
     pub(super) fn put(&self, clock: J) {
-        self.slot.next.lock().unwrap().0 = Some(clock);
+        super::lock(&self.slot.next).0 = Some(clock);
         self.slot.wake.notify_one();
     }
     /// Stop: no rename lands after this returns. A write in progress is not waited for (its
     /// disk may be slow); its thread ends when the write does.
     pub(super) fn finish(mut self) {
-        *self.slot.open.lock().unwrap() = false;
-        self.slot.next.lock().unwrap().1 = true;
+        *super::lock(&self.slot.open) = false;
+        super::lock(&self.slot.next).1 = true;
         self.slot.wake.notify_one();
         drop(self.thread.take());
     }

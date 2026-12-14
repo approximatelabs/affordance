@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 mod alloc;
 mod batching;
@@ -144,7 +144,7 @@ struct Gather {
 fn inspect_here(shared: &Shared, slots: &BTreeMap<String, Slot>, g: &Gather, ids: &[String]) {
     // Only the instances asked for, copied out: not the whole map, on every worker, per request.
     let status: HashMap<String, Status> = {
-        let all = shared.status.lock().unwrap();
+        let all = lock(&shared.status);
         ids.iter()
             .filter_map(|id| all.get(id).map(|s| (id.clone(), *s)))
             .collect()
@@ -175,14 +175,14 @@ fn inspect_here(shared: &Shared, slots: &BTreeMap<String, Slot>, g: &Gather, ids
         };
         parts.push((id.clone(), entry));
     }
-    g.parts.lock().unwrap().extend(parts);
+    lock(&g.parts).extend(parts);
     if g.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
         answer_inspect(shared, g)
     }
 }
 
 fn answer_inspect(shared: &Shared, g: &Gather) {
-    let parts = std::mem::take(&mut *g.parts.lock().unwrap());
+    let parts = std::mem::take(&mut *lock(&g.parts));
     let since: serde_json::Map<String, J> = parts
         .iter()
         .filter_map(|(id, (_, c))| c.clone().map(|c| (id.clone(), c)))
@@ -288,7 +288,7 @@ impl Pool {
                 .spawn(move || {
                     loop {
                         let job = {
-                            let r = rx.lock().unwrap();
+                            let r = lock(&rx);
                             r.recv()
                         };
                         // A job that panics loses its own work only: the thread serves the next one.
@@ -317,7 +317,7 @@ impl Pool {
         }
     }
     fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        let _ = self.tx.lock().unwrap().send(job);
+        let _ = lock(&self.tx).send(job);
     }
 }
 
@@ -421,9 +421,9 @@ impl Permits {
         }
     }
     fn take(&self) -> Permit<'_> {
-        let mut free = self.free.lock().unwrap();
+        let mut free = lock(&self.free);
         while *free == 0 {
-            free = self.wake.wait(free).unwrap();
+            free = wait(&self.wake, free);
         }
         *free -= 1;
         Permit(self)
@@ -431,7 +431,7 @@ impl Permits {
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap() += 1;
+        *lock(&self.0.free) += 1;
         self.0.wake.notify_one();
     }
 }
@@ -455,19 +455,19 @@ impl Clock {
         }))
     }
     fn now(&self) -> i64 {
-        let c = self.0.lock().unwrap();
+        let c = lock(&self.0);
         c.at + c.since.map_or(0, |t| t.elapsed().as_millis() as i64)
     }
     /// Let time pass (once the agents are running), unless the run is already closing.
     fn start(&self) {
-        let mut c = self.0.lock().unwrap();
+        let mut c = lock(&self.0);
         if !c.stopped && c.since.is_none() {
             c.since = Some(Instant::now());
         }
     }
     /// Stop it for good at this moment.
     fn stop(&self) {
-        let mut c = self.0.lock().unwrap();
+        let mut c = lock(&self.0);
         if let Some(t) = c.since.take() {
             c.at += t.elapsed().as_millis() as i64;
         }
@@ -515,7 +515,7 @@ impl Shared {
     /// List a machine call as live; cancelling its token stops it.
     fn token(&self, agent: &str, incarnation: u64, task: u64) -> CancelToken {
         let token = CancelToken::new();
-        self.cancels.lock().unwrap().insert(
+        lock(&self.cancels).insert(
             (agent.to_string(), incarnation, task),
             Live {
                 token: token.clone(),
@@ -527,7 +527,7 @@ impl Shared {
     /// List a model call as live: its token, and the flag the app's abort signal sets.
     fn model_token(&self, agent: &str, incarnation: u64, task: u64) -> (CancelToken, Arc<AtomicBool>) {
         let (token, abort) = (CancelToken::new(), Arc::new(AtomicBool::new(false)));
-        self.cancels.lock().unwrap().insert(
+        lock(&self.cancels).insert(
             (agent.to_string(), incarnation, task),
             Live {
                 token: token.clone(),
@@ -673,7 +673,7 @@ impl Control {
     /// agent's state, the model bindings' windows and the model queue. Refreshed about every
     /// 100 ms while the run runs.
     pub fn status(&self) -> J {
-        self.status.lock().unwrap().clone()
+        lock(&self.status).clone()
     }
 }
 
@@ -1083,7 +1083,7 @@ impl Runtime {
                 .map(|s| s.id.clone())
                 .collect();
             {
-                let mut status = shared.status.lock().unwrap();
+                let mut status = lock(&shared.status);
                 for s in &specs {
                     status.insert(
                         s.id.clone(),
@@ -1181,7 +1181,7 @@ impl Runtime {
                 let value = status_value(&shared, state, &windows);
                 status_writer.put(json!({"clock_ms": value["clock_ms"]}));
                 if let Some(control) = &control {
-                    *control.status.lock().unwrap() = value;
+                    *lock(&control.status) = value;
                 }
             }
             if let Some((deadline, why)) = closing {
@@ -1201,7 +1201,7 @@ impl Runtime {
                 }
                 // A lost worker's messages are never consumed: the drain cannot finish, and need not.
                 // A run closing while it boots ends once the boot has: its work is then held.
-                if (booted && shared.inflight.load(Ordering::SeqCst) == 0 && shared.cancels.lock().unwrap().is_empty())
+                if (booted && shared.inflight.load(Ordering::SeqCst) == 0 && lock(&shared.cancels).is_empty())
                     || handles.iter().any(|h| h.is_finished())
                 {
                     break if handles.iter().any(|h| h.is_finished()) {
@@ -1212,7 +1212,7 @@ impl Runtime {
                 }
                 continue;
             }
-            let status = shared.status.lock().unwrap();
+            let status = lock(&shared.status);
             // Stopped only once every worker has started its agents (a stopped parent's children
             // may not be in the status yet).
             let all_stopped = booted && status.values().all(|s| s.stopped);
@@ -1241,7 +1241,7 @@ impl Runtime {
         status_writer.finish();
         shared.begin_closing();
         // Taken out first, as above: callbacks do not run under the lock every call takes.
-        let live: Vec<Live> = shared.cancels.lock().unwrap().drain().map(|(_, l)| l).collect();
+        let live: Vec<Live> = lock(&shared.cancels).drain().map(|(_, l)| l).collect();
         for live in live {
             live.token.cancel_by_host("the run is closing");
         }
@@ -1268,16 +1268,13 @@ impl Runtime {
                         .filter(|(_, at)| **at == w)
                         .map(|(id, _)| id.clone())
                         .collect();
-                    for id in held
-                        .into_iter()
-                        .filter(|id| !shared.retired.lock().unwrap().contains_key(id))
-                    {
+                    for id in held.into_iter().filter(|id| !lock(&shared.retired).contains_key(id)) {
                         lost(&shared, w, &id, error.clone());
                     }
                 }
             }
         }
-        agents.extend(std::mem::take(&mut *shared.retired.lock().unwrap()).into_values());
+        agents.extend(std::mem::take(&mut *lock(&shared.retired)).into_values());
         // Every worker has stopped: no line is written after this commit, which closes the log.
         committing.1 = true;
         drop(committing);
@@ -1290,7 +1287,7 @@ impl Runtime {
         if let Some(control) = &control {
             let mut status = status_value(&shared, "closed", &windows);
             status["ended"] = json!(ended);
-            *control.status.lock().unwrap() = status;
+            *lock(&control.status) = status;
         }
         agents.sort_by(|a, b| a.id.cmp(&b.id));
         print_tsx_profile(&shared);
@@ -1332,7 +1329,7 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
         .map(|(w, g)| {
             let since = g.busy_since_ms.load(Ordering::Relaxed);
             let busy = if since == 0 { 0 } else { (now - since).max(0) };
-            json!({"worker": w, "busy_ms": busy, "current": if busy > 0 { J::String(g.current.lock().unwrap().clone()) } else { J::Null },
+            json!({"worker": w, "busy_ms": busy, "current": if busy > 0 { J::String(lock(&g.current).clone()) } else { J::Null },
                 "queued": g.queued.load(Ordering::Relaxed).max(0), "last_wait_ms": g.last_wait_ms.load(Ordering::Relaxed),
                 "long_turns": g.long_turns.load(Ordering::Relaxed)})
         })
@@ -1350,7 +1347,7 @@ pub(super) fn atomic_value(path: &std::path::Path, value: &J) -> Result<(), Stri
 /// component had the same props as its last render at the same place (what `React.memo` would
 /// skip), the most own time first.
 fn print_tsx_profile(shared: &Shared) {
-    let merged = std::mem::take(&mut *shared.tsx_profile.lock().unwrap());
+    let merged = std::mem::take(&mut *lock(&shared.tsx_profile));
     if merged.is_empty() {
         return;
     }
@@ -1541,12 +1538,32 @@ pub(crate) fn restore_timing() -> String {
         .join(" ")
 }
 
+/// Lock a host mutex, recovering the inner value if a contained panic poisoned it so one failing
+/// instance cannot cascade-panic healthy instances on the host.
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn wait<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn wait_timeout<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+) -> (MutexGuard<'a, T>, std::sync::WaitTimeoutResult) {
+    cv.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner())
+}
+
 /// Run an instance's own code (loading its app, starting it, replaying its journal, handling an
 /// input) with a panic in it as its error. Like a crashed tab, the instance fails and nothing
 /// else does: an error stops it for good, so the state a panic left half-updated is never run
 /// again or saved as an image, and its worker goes on serving the other instances.
 fn contained<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| Err(panicked(panic)))
+    crate::console::scoped(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| Err(panicked(panic)))
+    })
 }
 
 fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
@@ -1561,7 +1578,7 @@ fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
 /// its report the error.
 fn lost(shared: &Shared, w: usize, id: &str, error: String) {
     eprintln!("{id}: {error}");
-    shared.status.lock().unwrap().insert(
+    lock(&shared.status).insert(
         id.to_string(),
         Status {
             stopped: true,
@@ -1570,7 +1587,7 @@ fn lost(shared: &Shared, w: usize, id: &str, error: String) {
             ..Status::default()
         },
     );
-    shared.retired.lock().unwrap().insert(
+    lock(&shared.retired).insert(
         id.to_string(),
         InstanceReport {
             id: id.to_string(),
@@ -2422,7 +2439,7 @@ fn worker(
         }
     }
     if profiling {
-        let mut merged = shared.tsx_profile.lock().unwrap();
+        let mut merged = lock(&shared.tsx_profile);
         for (name, p) in crate::profile::tsx_take() {
             let e = merged.entry(name).or_default();
             e.calls += p.calls;
@@ -2558,7 +2575,7 @@ fn feed(
                 lost(shared, w, id, why.clone());
                 return;
             }
-            shared.retired.lock().unwrap().remove(id);
+            lock(&shared.retired).remove(id);
             // The child's bindings come from its parent: machines a subset, the model one that exists.
             let base = PathBuf::from(&app);
             let mut spec = InstanceSpec::new(id, props);
@@ -2666,7 +2683,7 @@ fn feed(
                     .lock()
                     .unwrap()
                     .insert(k.clone(), report_of(shared, &slot));
-                shared.status.lock().unwrap().remove(&k);
+                lock(&shared.status).remove(&k);
                 shared.route.write().unwrap().remove(&k);
             }
             // Its store (and its children's) is read from its file if it is mounted again; the
@@ -2920,7 +2937,7 @@ fn take_turn(
     let gauge = &shared.gauges[w];
     let started = Instant::now();
     let count = inputs.len();
-    *gauge.current.lock().unwrap() = id.to_string();
+    *lock(&gauge.current) = id.to_string();
     gauge.busy_since_ms.store(now_ms(), Ordering::Relaxed);
     let before = slots
         .get(id)
@@ -3030,7 +3047,7 @@ fn flush(shared: &Shared, slot: &mut Slot, timers: &mut Timers) {
     timers.keep(&slot.spec.id, &live);
     let (outstanding, phase, retrying) = (summary.count, summary.phase, summary.retrying);
     let stopped = slot.agent.stopped().is_some() || slot.error.is_some();
-    shared.status.lock().unwrap().insert(
+    lock(&shared.status).insert(
         slot.spec.id.clone(),
         Status {
             stopped,
@@ -3182,7 +3199,7 @@ fn dispatch_now(
             }
         }
         Command::Cancel { task } => {
-            let live = shared.cancels.lock().unwrap().remove(&(id.clone(), incarnation, task));
+            let live = lock(&shared.cancels).remove(&(id.clone(), incarnation, task));
             if let Some(live) = live {
                 live.token.cancel("the agent no longer needs it");
             }
