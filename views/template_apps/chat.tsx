@@ -17,7 +17,7 @@
 //   prompt the model saw, its reply, and what the format writes after a reply), for a
 //   deployment that prefers reuse to the publisher's rewriting.
 import { contentText } from "../lib/log.tsx";
-import { prepareTemplateInput, publisherState, laidOut } from "./input.tsx";
+import { prepareTemplateInput, publisherState, laidOut, said } from "./input.tsx";
 import { J } from "../common/jinja.tsx";
 
 // `tokens(ids)`, under a name `emit`'s `tokens` (the format's placeholders) does not hide.
@@ -83,7 +83,7 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   const tokens = options.media ?? {};
   const heldAt = new Set();
   // The files each placeholder stands for, in the order the messages hold them (two kinds may
-  // share one), each with its kind and file source.
+  // share one), each with its kind, file source, message index, and sender role.
   const files = {};
   const messages = turns.map((m, i) => {
     if (m.content === null || m.content === undefined || typeof m.content === "string") return m;
@@ -95,7 +95,7 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
         if (!kind) return p;
         if (!tokens[kind]) return {type: "text", text: "[" + kind + "]"};
         const token = tokens[kind];
-        (files[token] ??= []).push({kind, src: sourceOf(p, kind)});
+        (files[token] ??= []).push({kind, src: sourceOf(p, kind), msg: i, role: m.role});
         return {type: kind};
       });
       // (A message whose only media were given as text is text, as one without them was.)
@@ -150,13 +150,24 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   // text).
   const own = !safeText() ? text : pieces ? pieces.map(([t, d]) => d ? "\u0000".repeat(t.length) : t).join("")
     : controls ? ownPlaceholders(text, controls, Object.values(tokens)) : text;
+  if (options.media_ablate === false) {
+    const placesOf = {};
+    for (const token of new Set(Object.values(tokens))) {
+      const places = [];
+      for (let j = own.indexOf(token); j >= 0; j = own.indexOf(token, j + token.length)) places.push(j);
+      placesOf[token] = places;
+    }
+    return {clean: true, own, placesOf};
+  }
   for (const token of new Set(Object.values(tokens))) {
     const them = files[token] ?? [];
     const places = [];
     for (let j = own.indexOf(token); j >= 0; j = own.indexOf(token, j + token.length)) places.push(j);
+    const matched = matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, own, places, them);
+    const fallbackKind = MEDIA.find(m => tokens[m] === token);
     places.forEach((j, k) => {
-      const f = them[k] ?? {kind: MEDIA.find(m => tokens[m] === token), src: null};
-      cuts.push({at: j, len: token.length, part: {media: f.kind, src: f.src, raw: token.length}});
+      const f = matched[k];
+      cuts.push({at: j, len: token.length, part: {media: f ? f.kind : fallbackKind, src: f ? f.src : null, raw: token.length}});
     });
   }
   cuts.sort((a, b) => a.at - b.at);
@@ -264,12 +275,184 @@ function otherwiseAccepted(turns, write, first) {
   throw refused;
 }
 
+// Match each placeholder offset in `places` to the message file that produced it.
+// Fast path (0 extra renders): a single media message or all-user media with matching counts.
+// Otherwise, ablate by role first (1 render per non-user role that drops all its media), then by
+// individual message, locating vanished slots inside the changed text window so dropped or
+// reordered turns (GLM-4.5V, Qwen3-VL, MiniCPM-V, Dolphin, K-EXAONE, Muse-Glimmer, Gemma 4) get
+// their own files.
+function matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, own, places, them) {
+  if (!places.length || !them.length) return places.map(() => null);
+  const byMsg = new Map();
+  for (const f of them) {
+    if (!byMsg.has(f.msg)) byMsg.set(f.msg, []);
+    byMsg.get(f.msg).push(f);
+  }
+  if (places.length === them.length && (byMsg.size === 1 || them.every(f => f.role === "user"))) {
+    return them;
+  }
+  const ablate = (dropSet, fill = "") => {
+    const next = turns.map((m, i) => {
+      if (!dropSet.has(i) || !isParts(m.content)) return m;
+      return {
+        ...m,
+        content: m.content.map(p => {
+          const kind = kindOf(p);
+          return kind && tokens[kind] === token ? {type: "text", text: fill} : p;
+        }),
+      };
+    });
+    const inner = {...options, media_ablate: false};
+    try {
+      return firstAccepted(next, given => renderedWith(Format, given, tools, inner, generate, marks));
+    } catch (e) {
+      return null;
+    }
+  };
+  const diffWindow = (altOwn, altPlaces, suffixFirst) => {
+    const minLen = Math.min(own.length, altOwn.length);
+    let pre = 0, suf = 0;
+    if (suffixFirst) {
+      while (suf < minLen && own[own.length - 1 - suf] === altOwn[altOwn.length - 1 - suf]) suf++;
+      while (pre < minLen - suf && own[pre] === altOwn[pre]) pre++;
+    } else {
+      while (pre < minLen && own[pre] === altOwn[pre]) pre++;
+      while (suf < minLen - pre && own[own.length - 1 - suf] === altOwn[altOwn.length - 1 - suf]) suf++;
+    }
+    const baseEnd = own.length - suf, altEnd = altOwn.length - suf;
+    const inBase = [];
+    for (let k = 0; k < places.length; k++) {
+      if (places[k] + token.length > pre && places[k] < baseEnd) inBase.push(k);
+    }
+    const altIn = [];
+    for (const p of altPlaces) if (p + token.length > pre && p < altEnd) altIn.push(p);
+    return {inBase, altIn};
+  };
+  const vanishedSlots = (altOwn, altPlaces) => {
+    const delta = places.length - altPlaces.length;
+    if (delta <= 0) return {pinned: []};
+    const L = diffWindow(altOwn, altPlaces, false);
+    const R = diffWindow(altOwn, altPlaces, true);
+    const same = L.inBase.length === R.inBase.length && L.inBase.every((v, i) => v === R.inBase[i]);
+    if (same && L.inBase.length === delta) return {pinned: L.inBase};
+    // Adjacent identical placeholders make left-aligned and right-aligned diffs land on opposite
+    // ends of the contiguous run; record the full run so a marker retry or elimination pins it.
+    if (L.inBase.length === delta && R.inBase.length === delta) {
+      const lo = Math.min(L.inBase[0], R.inBase[0]);
+      const hi = Math.max(L.inBase[L.inBase.length - 1], R.inBase[R.inBase.length - 1]);
+      const run = [];
+      for (let k = lo; k <= hi; k++) run.push(k);
+      return {run, delta};
+    }
+    if (L.inBase.length - L.altIn.length !== delta) return null;
+    // Narrow out surviving slots whose surrounding text still matches `altOwn`.
+    let lo = 0, hi = L.inBase.length, alo = 0, ahi = L.altIn.length;
+    const near = (a, b) => {
+      const aL = own.slice(Math.max(0, a - 8), a), bL = altOwn.slice(Math.max(0, b - 8), b);
+      const aR = own.slice(a + token.length, a + token.length + 8), bR = altOwn.slice(b + token.length, b + token.length + 8);
+      return aL.length > 0 && aL === bL && aR.length > 0 && aR === bR;
+    };
+    while (hi - lo > delta && alo < ahi && near(places[L.inBase[lo]], L.altIn[alo])) { lo++; alo++; }
+    while (hi - lo > delta && alo < ahi && near(places[L.inBase[hi - 1]], L.altIn[ahi - 1])) { hi--; ahi--; }
+    return hi - lo === delta ? {pinned: L.inBase.slice(lo, hi)} : null;
+  };
+  // Group media messages by role so a role whose format drops all its media costs 1 render total.
+  const byRole = new Map();
+  for (const msgIdx of byMsg.keys()) {
+    const role = turns[msgIdx].role;
+    if (!byRole.has(role)) byRole.set(role, []);
+    byRole.get(role).push(msgIdx);
+  }
+  const assigned = places.map(() => null);
+  const used = new Set();
+  const deferred = [];
+  let ambiguous = false;
+  const probeMark = !own.includes("\uE0FF") ? "\uE0FF" : "x";
+  const claim = (slots, msgFiles) => {
+    const count = Math.min(slots.length, msgFiles.length);
+    for (let k = 0; k < count; k++) {
+      if (assigned[slots[k]] !== null) return false;
+      assigned[slots[k]] = msgFiles[k];
+      used.add(msgFiles[k]);
+    }
+    return true;
+  };
+  for (const [, msgList] of byRole) {
+    let singleRoleResult = null;
+    if (msgList.length > 1) {
+      const r = ablate(new Set(msgList));
+      if (!r) { ambiguous = true; break; }
+      if (places.length - r.placesOf[token].length <= 0) continue;
+    } else {
+      singleRoleResult = ablate(new Set(msgList));
+      if (!singleRoleResult) { ambiguous = true; break; }
+    }
+    for (const msgIdx of msgList) {
+      const r = msgList.length === 1 ? singleRoleResult : ablate(new Set([msgIdx]));
+      if (!r) { ambiguous = true; break; }
+      let res = vanishedSlots(r.own, r.placesOf[token]);
+      if (res === null) { ambiguous = true; break; }
+      // If adjacent placeholders left a contiguous run, retry with a marker in place of the media
+      // so a message whose text lands at its placeholder breaks the symmetry.
+      if (res.run) {
+        const rm = ablate(new Set([msgIdx]), probeMark);
+        const resM = rm && vanishedSlots(rm.own, rm.placesOf[token]);
+        if (resM?.pinned) res = resM;
+      }
+      const msgFiles = byMsg.get(msgIdx);
+      if (res.pinned) {
+        if (!claim(res.pinned, msgFiles)) { ambiguous = true; break; }
+      } else {
+        deferred.push({msgFiles, run: res.run, delta: res.delta});
+      }
+    }
+    if (ambiguous) break;
+  }
+  // Resolve contiguous-run candidates by eliminating slots already pinned to other messages.
+  let pending = deferred;
+  while (!ambiguous && pending.length) {
+    const nextPending = [];
+    let progress = false;
+    for (const item of pending) {
+      const free = item.run.filter(k => assigned[k] === null);
+      if (free.length === item.delta) {
+        if (!claim(free, item.msgFiles)) { ambiguous = true; break; }
+        progress = true;
+      } else {
+        nextPending.push(item);
+      }
+    }
+    if (!progress) { ambiguous = true; break; }
+    pending = nextPending;
+  }
+  if (ambiguous) return places.map(() => null);
+  // In non-safe mode, if counts match and a turn manually spelled its own placeholder (Qwen3-VL
+  // ordinary rendering), pin ablated slots and fill remaining slots only with unused files whose
+  // own message spelled `token`.
+  if (!safeText() && places.length === them.length) {
+    const rest = them.filter(f => !used.has(f) && contentText(turns[f.msg].content).includes(token));
+    let ri = 0;
+    for (let k = 0; k < assigned.length; k++) {
+      if (assigned[k] === null && ri < rest.length) assigned[k] = rest[ri++];
+    }
+  }
+  return assigned;
+}
+
 // The prompt with every reply's own tokens: the prompt the model saw, its reply, and what the
 // format writes after a reply. `read` gets what the last render says of where the reply starts
 // (its `think` and `generation`), and the turns it rendered (`turns`).
 function keeping(Format, turns, tools, options, stop, read = {}) {
   let last = -1;
   turns.forEach((m, i) => { if (m.generated) last = i; });
+  // A format that writes a call's result inside the calling reply's turn (before its content, as
+  // Gemma 4 does, or after its content with the call repeated and no turn stop in between, as
+  // Nemotron Bolt and FunctionGemma do) cannot splice that reply without dropping the result or
+  // duplicating the call: write that calling turn as the publisher writes it while keeping earlier
+  // replies as generated.
+  if (last >= 0 && turns[last + 1]?.role === "tool" && options.inline_results) {
+    return keeping(Format, turns.map((m, i) => i === last ? said(m) : m), tools, options, stop, read);
+  }
   let held = turns.map(m => heldReply(m, options.args_json));
   let all;
   try {
@@ -311,9 +494,37 @@ function heldReply(m, args_json) {
   return rest;
 }
 
+// Whether a format embeds a call's tool result inside the calling assistant turn (Gemma 4 writes
+// results before assistant content; Nemotron Bolt and FunctionGemma write calls after content
+// with no stop token separating call from result): probed once per format.
+function inlineResults(Format, options, stop) {
+  const {args_json, content_parts} = options;
+  return memoScan([Format], null, (s, F) => {
+    const name = "f";
+    const id = "c1ab3de5f";
+    const call = {type: "function", id, function: {name, arguments: args_json ? "{\"k\":\"\\uE103\"}" : {k: "\uE103"}}};
+    const tool = {type: "function", function: {name, description: "", parameters: {type: "object", properties: {k: {type: "string"}}}}};
+    const messages = [
+      {role: "user", content: "x"},
+      {role: "assistant", content: "\uE101", tool_calls: [call]},
+      {role: "tool", tool_call_id: id, name, content: "\uE102"},
+    ];
+    try {
+      const {text} = firstAccepted(messages, given => rendered(F, given, [tool], {...formatOptions(options), args_json, content_parts}, false));
+      const iContent = text.indexOf("\uE101"), iResult = text.indexOf("\uE102"), iArg = text.indexOf("\uE103");
+      if (iResult < 0) return [null, false];
+      if (iContent < 0 || iResult < iContent) return [null, true];
+      if (iArg > iContent && iArg < iResult && !stop.some(st => text.slice(iArg, iResult).includes(st))) return [null, true];
+      return [null, false];
+    } catch (e) {
+      return [null, false];
+    }
+  }, [args_json, content_parts, stop.join("\0")]).outs[0];
+}
+
 // The options a format is given: the caller's, without the app's own.
 function formatOptions(options) {
-  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, ...kwargs} = options;
+  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, media_ablate, inline_results, ...kwargs} = options;
   return kwargs;
 }
 
@@ -395,7 +606,8 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   // `keep_replies` keeps every reply in the prompt it extends (`keeping`, a render per reply);
   // otherwise the publisher's prompt, with each reply it writes as generated in its own tokens.
   const read = {};
-  const prompt = keep_replies && turns.some(m => m.generated) ? keeping(Format, turns, tools, options, stop, read)
+  const prompt = keep_replies && turns.some(m => m.generated)
+    ? keeping(Format, turns, tools, {...options, inline_results: inlineResults(Format, options, stop)}, stop, read)
     : state.kept ? emit({...state.rendered, parts: state.kept, replies: turns.filter(m => m.generated).map(m => m.ids)})
     : emit(state.rendered);
   // Where the reply starts: as the format declares it, else its generation prompt, as the format

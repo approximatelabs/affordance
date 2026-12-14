@@ -63,6 +63,17 @@
   replies too.
 - A message with a picture and a sound, on a model that takes pictures only, lays out the picture
   and writes the sound as `[audio]`; before, the whole message was text and the sound its data.
+- Media placeholders in `ChatApp` are matched back to the message that emitted them, so dropped
+  assistant or tool media never steal a later user's image slot and reordered turns (Gemma 4)
+  bind each image to its own slot.
+- `keep_replies` on formats that place tool results inside the calling assistant turn (Gemma 4,
+  Nemotron Bolt, FunctionGemma) preserves the tool result without duplicating empty calls while
+  keeping earlier replies as generated.
+- Runtime durability and interpreter error handling fixes: a panicking commit thread wakes
+  waiting callers with a failure instead of hanging, a panicking worker isolates thread-local
+  console lines and recovers poisoned host locks, failed `chat_render` entries are evicted,
+  `throw new Error("out of fuel")` is catchable while true fuel exhaustion stays uncatchable,
+  and thrown error messages with stack-shaped lines stay intact.
 - A registered model's reply starts inside its thinking exactly when its prompt leaves it open,
   read when the model is called from the format's generation prompt: the span a hand-written
   format wraps it in (`<span label="generation">`, with `think` where its markers cannot say), or
