@@ -245,7 +245,8 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
     }
     parts.push(text.slice(at));
   }
-  return {clean: true, parts, tokens, text, controls, think, generation, metrics: options.media_metrics ?? {}};
+  const tail = pieces && pieces.length && !pieces[pieces.length - 1][1] ? pieces[pieces.length - 1][0] : null;
+  return {clean: true, parts, tokens, text, controls, think, generation, tail, metrics: options.media_metrics ?? {}};
 }
 
 // A media element: the format's placeholder token, carrying the image or the clip to the
@@ -771,6 +772,30 @@ function mediaWriter(messages, tokens, metrics) {
   };
 }
 
+// The generation prompt a format appends after a user or tool turn, probed once on a minimal
+// conversation so multi-turn prompts do not render the full history twice just to confirm it.
+function generationProbe(Format, options, hasTools, lastRole) {
+  if (lastRole !== "user" && lastRole !== "tool") return null;
+  const {args_json, content_parts} = options;
+  const baseOpts = formatOptions(options);
+  return memoScan([Format], null, (s, F) => {
+    const tool = {type: "function", function: {name: "f", description: "", parameters: {type: "object", properties: {k: {type: "string"}}}}};
+    const tools = hasTools ? [tool] : [];
+    const call = {type: "function", id: "c1ab3de5f", function: {name: "f", arguments: args_json ? "{\"k\":\"v\"}" : {k: "v"}}};
+    const msgs = lastRole === "tool"
+      ? [{role: "user", content: "x"}, {role: "assistant", content: "", tool_calls: [call]}, {role: "tool", tool_call_id: "c1ab3de5f", name: "f", content: "y"}]
+      : [{role: "user", content: "x"}];
+    const probeOpts = {...baseOpts, args_json, content_parts, text_only: true};
+    try {
+      const a = firstAccepted(msgs, given => rendered(F, given, tools, probeOpts, true)).text;
+      const b = firstAccepted(msgs, given => rendered(F, given, tools, probeOpts, false)).text;
+      return [null, a.startsWith(b) && a.length > b.length ? a.slice(b.length) : null];
+    } catch (e) {
+      return [null, null];
+    }
+  }, [JSON.stringify(baseOpts), args_json, content_parts, hasTools, lastRole]).outs[0];
+}
+
 // The prompt for `turns`, ending where the model writes next.
 export function chatPrompt(Format, turns, tools, given_options, stop, keep_replies = false, thinks = false) {
   // Held-content markers are chosen once, for the whole conversation, not for each prefix a
@@ -812,8 +837,15 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   if (thinks && declared === undefined && marked === undefined) {
     try {
       const R = state.rendered ? state.rendered.text : spoken.write(Format, spoken.turns, tools, {...options, text_only: true}, true).text;
-      const without = spoken.write(Format, spoken.turns, tools, {...options, text_only: true}, false).text;
-      if (R.startsWith(without)) generation = R.slice(without.length);
+      const lastRole = spoken.turns.length ? spoken.turns[spoken.turns.length - 1].role : null;
+      const probed = spoken.turns.length >= 2 ? generationProbe(Format, options, tools.length > 0, lastRole) : null;
+      const tail = state.rendered?.tail ?? null;
+      if (probed && R.endsWith(probed) && (tail === null || tail.endsWith(probed))) {
+        generation = probed;
+      } else {
+        const without = spoken.write(Format, spoken.turns, tools, {...options, text_only: true}, false).text;
+        if (R.startsWith(without)) generation = R.slice(without.length);
+      }
     } catch (e) {}
   }
   return {prompt, publisher: state.publisher, declared, generation};
