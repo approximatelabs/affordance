@@ -2720,6 +2720,88 @@ fn media_placement_binds_files_to_messages_and_keep_replies_preserves_inline_res
         "MiniCPM-V numbering: {text_mc}"
     );
 
+    // 1b. MiniCPM-V partial drop inside one message: the surviving image receives its own file,
+    // not the dropped earlier image from inside `</think>`.
+    for fixture in ["log_chat.tsx", "log_chat_safe.tsx"] {
+        let (got_partial, _) = img_srcs(
+            "openbmb__MiniCPM-V-4.6",
+            fixture,
+            json!([
+                {"kind": "input", "content": "hi"},
+                {"kind": "model", "content": [wide, {"type": "text", "text": "thought</think>"}, small, {"type": "text", "text": "answer"}]},
+                {"kind": "input", "content": [wide, {"type": "text", "text": "next"}]},
+            ]),
+        );
+        assert_eq!(
+            got_partial,
+            vec![small_url, wide_url],
+            "MiniCPM-V ({fixture}): partial drop must bind surviving small image, not dropped wide image"
+        );
+    }
+
+    // 1c. Qwen3-VL with `add_vision_id: true`: mixed-role images all bind (fast path and ablation),
+    // and 30 tool-result images under `keep_replies: true` stay well within interpreter fuel.
+    for fixture in ["log_chat.tsx", "log_chat_safe.tsx"] {
+        let (r, _) = render_log(
+            "Qwen__Qwen3-VL-8B-Instruct",
+            fixture,
+            &json!({"add_vision_id": true}),
+            json!([
+                {"kind": "input", "content": [small, {"type": "text", "text": "first"}]},
+                {"kind": "model", "content": "", "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "shell", "arguments": {"x": 1}}}]},
+                {"kind": "action", "name": "shell", "tool_call_id": "c1ab3de5f", "result": [wide, {"type": "text", "text": "tool"}]},
+                {"kind": "input", "content": [small, {"type": "text", "text": "last"}]},
+            ]),
+        );
+        let srcs: Vec<String> = r
+            .spans
+            .iter()
+            .filter(|s| s.meta.get("img").is_some())
+            .filter_map(|s| s.meta.get("src").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        assert_eq!(
+            srcs,
+            vec![small_url, wide_url, small_url],
+            "Qwen3-VL add_vision_id ({fixture}) must bind all 3 images"
+        );
+    }
+    let qwen_enc = Encoder::from_file(
+        root()
+            .join("ref/tokenizers/Qwen__Qwen3-VL-8B-Instruct.json")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let qwen_stop = qwen_enc.token_id("<|im_end|>").unwrap();
+    let mut many = vec![json!({"kind": "input", "content": "start"})];
+    for i in 0..25 {
+        let call_ids: Vec<u32> = qwen_enc
+            .encode_run(&format!("step {i}"), false, false)
+            .into_iter()
+            .chain([qwen_stop])
+            .collect();
+        many.push(json!({
+            "kind": "model",
+            "content": format!("step {i}"),
+            "ids": call_ids,
+            "calls": [{"type": "function", "id": format!("c{i}"), "function": {"name": "shell", "arguments": {"x": i}}}]
+        }));
+        many.push(json!({
+            "kind": "action",
+            "name": "shell",
+            "tool_call_id": format!("c{i}"),
+            "result": [small, {"type": "text", "text": "x".repeat(400)}]
+        }));
+    }
+    let (r_many, _) = render_log(
+        "Qwen__Qwen3-VL-8B-Instruct",
+        "log_chat_safe.tsx",
+        &json!({"keep_replies": true}),
+        json!(many),
+    );
+    let many_count = r_many.spans.iter().filter(|s| s.meta.get("img").is_some()).count();
+    assert_eq!(many_count, 25, "Qwen3-VL must bind 25 tool images under keep_replies");
+
     // 2. Gemma 4 reorders a tool result's image before its calling assistant turn's image: each
     // slot receives its own file, not the swapped one.
     let (g_reordered, _) = img_srcs(
@@ -2739,7 +2821,7 @@ fn media_placement_binds_files_to_messages_and_keep_replies_preserves_inline_res
 
     // 3. `keep_replies` on formats that embed tool results inside the calling reply turn
     // (Gemma 4, Nemotron-3.5-Bolt-E4B, functiongemma-270m-it): tool result appears once, no
-    // duplicate empty call is emitted, and earlier non-calling replies stay as generated.
+    // duplicate empty call is emitted, and non-calling replies before and after stay as generated.
     for (model, stop_tok, call_text, empty_call_marker) in [
         (
             "google__gemma-4-31B-it",
@@ -2763,6 +2845,7 @@ fn media_placement_binds_files_to_messages_and_keep_replies_preserves_inline_res
         let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
         let stop_id = enc.token_id(stop_tok).unwrap();
         let split_ok = [enc.token_id("O").unwrap(), enc.token_id("K").unwrap(), stop_id];
+        let split_after = [enc.token_id("Y").unwrap(), enc.token_id("E").unwrap(), stop_id];
         let call_ids: Vec<u32> = enc
             .encode_run(call_text, false, false)
             .into_iter()
@@ -2774,6 +2857,8 @@ fn media_placement_binds_files_to_messages_and_keep_replies_preserves_inline_res
             {"kind": "input", "content": "Again"},
             {"kind": "model", "content": "", "ids": call_ids, "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "change__shell", "arguments": {"command": "ls"}}}]},
             {"kind": "action", "name": "change__shell", "tool_call_id": "c1ab3de5f", "result": "RESULT_UNIQUE_99"},
+            {"kind": "model", "content": "YE", "ids": split_after},
+            {"kind": "input", "content": "Followup"},
         ]);
         for fixture in ["log_tools.tsx", "log_tools_safe.tsx"] {
             let (kept, _) = render_log(model, fixture, &json!({"keep_replies": true}), log.clone());
@@ -2791,6 +2876,51 @@ fn media_placement_binds_files_to_messages_and_keep_replies_preserves_inline_res
                 kept.ids.windows(3).any(|w| w == split_ok),
                 "{model} ({fixture}): earlier reply's split tokens must stay kept"
             );
+            assert!(
+                kept.ids.windows(3).any(|w| w == split_after),
+                "{model} ({fixture}): reply after inline tool result must stay kept"
+            );
         }
+    }
+
+    // 4. `keep_replies` on Llama-3.1-8B-Instruct (which omits assistant content for tool calls
+    // but separates the call and ipython result with `<|eot_id|>`): keeps compact generated call
+    // tokens verbatim without re-serializing with spaces.
+    let llama_enc = Encoder::from_file(
+        root()
+            .join("ref/tokenizers/meta-llama__Llama-3.1-8B-Instruct.json")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let llama_eot = llama_enc.token_id("<|eot_id|>").unwrap();
+    let compact_call = r#"{"name":"change__shell","parameters":{"command":"ls"}}"#;
+    let llama_call_ids: Vec<u32> = llama_enc
+        .encode_run(compact_call, false, false)
+        .into_iter()
+        .chain([llama_eot])
+        .collect();
+    let llama_log = json!([
+        {"kind": "input", "content": "Run ls"},
+        {"kind": "model", "content": "", "ids": llama_call_ids, "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "change__shell", "arguments": {"command": "ls"}}}]},
+        {"kind": "action", "name": "change__shell", "tool_call_id": "c1ab3de5f", "result": "RESULT_LLAMA_42"},
+    ]);
+    for fixture in ["log_tools.tsx", "log_tools_safe.tsx"] {
+        let (kept, _) = render_log(
+            "meta-llama__Llama-3.1-8B-Instruct",
+            fixture,
+            &json!({"keep_replies": true}),
+            llama_log.clone(),
+        );
+        let decoded = llama_enc.decode(&kept.ids).unwrap();
+        assert!(
+            kept.ids.windows(llama_call_ids.len()).any(|w| w == llama_call_ids),
+            "Llama-3.1 ({fixture}): compact generated call tokens must stay verbatim: {decoded}"
+        );
+        assert_eq!(
+            decoded.matches("RESULT_LLAMA_42").count(),
+            1,
+            "Llama-3.1 ({fixture}): tool result must appear once: {decoded}"
+        );
     }
 }
