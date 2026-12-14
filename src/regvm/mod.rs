@@ -303,6 +303,8 @@ pub(crate) struct Chunk {
     pub simple_params: bool,
     /// True when `...rest` stays as a virtual `(rest_start, rest_len)` window on `reg_stack`.
     pub virtual_rest: bool,
+    /// True when `simple_params && !virtual_rest && num_cells == 0 && num_iters == 0 && this_slot.is_none()`.
+    pub fast_frame: bool,
     pub name: Option<Sym>,
     pub file: Option<Sym>,
     pub start_line: u32,

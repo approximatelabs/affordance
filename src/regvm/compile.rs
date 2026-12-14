@@ -950,8 +950,7 @@ impl Compiler {
             }
             Stmt::Return(expr) => {
                 let saved = self.next_reg;
-                let dst = self.alloc_reg();
-                self.emit_expr(expr, dst);
+                let dst = self.eval_in_reg(expr, true);
                 self.ops.push(RegOp::Return(dst));
                 self.next_reg = saved;
             }
@@ -1905,6 +1904,7 @@ impl Compiler {
                 // `Object.keys(...)`): resolve `(M, M.prop)` via `mod_prop_cache`.
                 if let Expr::Var(mod_name) = base.as_ref()
                     && self.lookup_local(mod_name).is_none()
+                    && !self.is_virtual_rest_var(mod_name)
                 {
                     let mod_sym = self.sym(mod_name);
                     if pure {
@@ -2257,6 +2257,9 @@ impl Compiler {
         if self.failed {
             return None;
         }
+        let virtual_rest = self.virtual_rest_name.is_some();
+        let fast_frame =
+            simple_params && !virtual_rest && self.next_cell == 0 && self.next_iter == 0 && this_slot.is_none();
         Some(Rc::new(Chunk {
             ops: self.ops,
             consts: self.consts,
@@ -2273,7 +2276,8 @@ impl Compiler {
             num_iters: self.next_iter,
             num_ic: self.next_ic,
             simple_params,
-            virtual_rest: self.virtual_rest_name.is_some(),
+            virtual_rest,
+            fast_frame,
             name,
             file,
             start_line,
