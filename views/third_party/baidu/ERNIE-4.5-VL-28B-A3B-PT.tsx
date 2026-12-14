@@ -78,7 +78,7 @@ export default function Main(ctx) {
           } else {
             out.push(J.str(""));
           }
-          return out.join("");
+          return J.join(out);
         };
         reasoning_content_3 = J.call(extract_text_content_2, J.attr(message_1, "reasoning_content"));
         content_4 = J.call(extract_text_content_2, J.attr(message_1, "content"));
@@ -104,5 +104,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

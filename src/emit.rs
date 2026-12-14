@@ -202,8 +202,9 @@ pub struct Encoder {
     /// The model's size rules for pictures, sound and video (`crate::media::Rules`): read from
     /// the processor files beside the tokenizer, or set from the model's registry row.
     pub media: crate::media::Rules,
-    /// Same tokenizer with added-token matching disabled, special or not: text that happens to
-    /// contain `"<|im_end|>"` or `"<think>"` stays text (views with `"use safe_text"`).
+    /// Same tokenizer with control-token matching disabled, special or not: text that happens to
+    /// contain `"<|im_end|>"` or `"<think>"` stays text (views with `"use safe_text"`); other added
+    /// tokens are read as the tokenizer reads them (`text_only`).
     pub tok_safe: FastTokenizer,
     /// `tok_safe` for runs that do not start the prompt, on a position-dependent tokenizer
     /// (set with `nonfirst_prefix`): the prefix trick needs the prefix read as a token, so the
@@ -230,6 +231,9 @@ pub struct Encoder {
     decode_table: std::sync::OnceLock<Option<DecodeTable>>,
     /// Its control tokens, found when first asked (`publisher::controls_of`).
     pub(crate) controls: std::sync::OnceLock<std::sync::Arc<crate::publisher::Controls>>,
+    /// Its added tokens that are not control tokens (text that safe text still writes as the
+    /// tokenizer does), for the pipeline-free path to leave to the tokenizer.
+    text_ac: Option<aho_corasick::AhoCorasick>,
 }
 
 /// Every id's bytes as the byte-level decoder writes them, back to back (`ends[id]` is where an
@@ -372,6 +376,15 @@ impl Encoder {
             }
         }
         special_strings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let words: Vec<String> = tok
+            .get_added_tokens_decoder()
+            .into_values()
+            .filter(|t| !crate::publisher::is_control(t))
+            .map(|t| t.content)
+            .collect();
+        let text_ac = (!words.is_empty())
+            .then(|| aho_corasick::AhoCorasick::new(&words).ok())
+            .flatten();
         let (tok_safe, own_model) = text_only(&tok).map_err(|e| format!("{path}: {e}"))?;
         let special_ac = if special_strings.is_empty() {
             None
@@ -406,6 +419,7 @@ impl Encoder {
             direct,
             decode_table: std::sync::OnceLock::new(),
             controls: std::sync::OnceLock::new(),
+            text_ac,
         };
         // Detect whether a run's position (first in prompt or not) changes its encoding.
         if let Some((p, pid)) = prefix_cand {
@@ -452,8 +466,8 @@ impl Encoder {
             .unwrap_or_default()
     }
 
-    /// Encode one run of text. `first`: the run starts the prompt. `safe`: never match an
-    /// added token (special or not) inside the text.
+    /// Encode one run of text. `first`: the run starts the prompt. `safe`: never match a control
+    /// token (special or not) inside the text.
     pub fn encode_run(&self, s: &str, first: bool, safe: bool) -> Vec<u32> {
         let t = match (&self.nonfirst_prefix, first, safe) {
             (Some((p, _)), false, false) => {
@@ -487,11 +501,12 @@ impl Encoder {
         self.encode_direct_text(s)
     }
 
-    /// `encode_direct` for a safe run: added-token strings are text, which is exactly what the
-    /// pipeline-free path encodes (it has no added vocabulary).
+    /// `encode_direct` for a safe run: control-token strings are text, which is exactly what the
+    /// pipeline-free path encodes (it has no added vocabulary); text that holds another added
+    /// token takes the tokenizer's path.
     fn encode_direct_text(&self, s: &str) -> Option<Vec<u32>> {
         let d = self.direct.as_ref()?;
-        if self.nonfirst_prefix.is_some() {
+        if self.nonfirst_prefix.is_some() || self.text_ac.as_ref().is_some_and(|ac| ac.is_match(s)) {
             return None;
         }
         let model = self.tok.get_model();
@@ -508,17 +523,18 @@ impl Encoder {
     /// models count on the pipeline-free path without materializing ids, so counting a tool
     /// output of many megabytes costs one pre-token of memory, not the tokenizer's encoding.
     pub fn count_run(&self, s: &str) -> usize {
-        let direct = self
-            .direct
-            .as_ref()
-            .filter(|d| self.nonfirst_prefix.is_none() && (d.identity() || s.is_ascii()));
+        let direct = self.direct.as_ref().filter(|d| {
+            self.nonfirst_prefix.is_none()
+                && (d.identity() || s.is_ascii())
+                && !self.text_ac.as_ref().is_some_and(|ac| ac.is_match(s))
+        });
         match direct.and_then(|d| d.count(self.tok.get_model(), s).ok()) {
             Some(n) => n,
             None => self.encode_run(s, true, true).len(),
         }
     }
 
-    /// The ids of one run of prompt text with each id's byte range in it; `first`: the run starts the prompt; `safe`: added tokens in it stay text.
+    /// The ids of one run of prompt text with each id's byte range in it; `first`: the run starts the prompt; `safe`: control tokens in it stay text.
     pub fn encode_run_offsets_safe(&self, s: &str, first: bool, safe: bool) -> (Vec<u32>, Vec<(usize, usize)>) {
         let (text, shift, drop) = match (&self.nonfirst_prefix, first, safe) {
             (Some((p, _)), false, false) => (format!("{}{}", p, s), p.len(), 1),
@@ -544,20 +560,66 @@ impl Encoder {
     }
 }
 
-/// `tok` reading every added token as text: each is marked special and special matching is
-/// turned off (the `tokenizers` flag skips special added tokens only). Ids are unchanged.
+/// Candidate control IDs emitted by `safe` more often when spelled in text than in the same
+/// surrounding contexts without the spellings (4 batched contexts instead of 8 calls per token).
+fn leaked_control_ids(
+    safe: &FastTokenizer,
+    buildable: &[(u32, String)],
+) -> Result<std::collections::HashSet<u32>, String> {
+    let ids: std::collections::HashSet<u32> = buildable.iter().map(|(id, _)| *id).collect();
+    let mut leaked = std::collections::HashSet::new();
+    let count_map = |text: &str| -> Result<HashMap<u32, usize>, String> {
+        let enc = safe.encode_fast(text, false).map_err(|e| e.to_string())?;
+        let mut counts = HashMap::new();
+        for &id in enc.get_ids() {
+            if ids.contains(&id) {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    };
+    for (a, b) in [("", ""), ("a", "b"), ("1", "1"), (" ", " ")] {
+        let mut with_k = String::new();
+        let mut without_k = String::new();
+        for (i, (_, k)) in buildable.iter().enumerate() {
+            if i > 0 {
+                with_k.push('\n');
+                without_k.push('\n');
+            }
+            with_k.push_str(a);
+            with_k.push_str(k);
+            with_k.push_str(b);
+            without_k.push_str(a);
+            without_k.push_str(b);
+        }
+        let c_with = count_map(&with_k)?;
+        let c_without = count_map(&without_k)?;
+        for (id, n) in c_with {
+            if n > c_without.get(&id).copied().unwrap_or(0) {
+                leaked.insert(id);
+            }
+        }
+    }
+    Ok(leaked)
+}
+
+/// `tok` reading every control token (`publisher::is_control`) as text: each is marked special and
+/// special matching is turned off (the `tokenizers` flag skips special added tokens only). Ids
+/// are unchanged; an added token that is not a control token is found as the tokenizer finds it.
 ///
-/// Some vocabularies can also build a special token out of ordinary pieces: a SentencePiece
-/// vocabulary exported to this format lists its control pieces among its merges, so the text
-/// ` <PRE>` merges into CodeLlama's infill token with no added vocabulary at all. The text-only
-/// tokenizer's model has those merges removed, so text is never a special token. The second
-/// value says whether it has a model of its own for that reason.
+/// Some vocabularies can also build a control token out of ordinary pieces: a SentencePiece
+/// vocabulary exported to this format lists its control pieces among its merges (` <PRE>`), a BPE
+/// vocabulary with `ignore_merges` looks up whole pre-tokens directly (ERNIE 4.5 VL, Xing 4.0),
+/// and a Unigram vocabulary holds its control pieces among its own (EKA-1). When a batched probe
+/// shows `safe` would still emit a control token, the text-only tokenizer gets a model of its own
+/// (`own_model`) with those entries removed or down-scored so text never produces them. Models
+/// that do not leak keep `own_model = false` and stay on the `Direct` fast path.
 fn text_only(tok: &FastTokenizer) -> Result<(FastTokenizer, bool), String> {
     let mut safe = tok.clone();
-    let added = tok.get_added_tokens_decoder();
+    let added = crate::publisher::added_with_named(tok);
     let tokens: Vec<_> = added
         .values()
-        .filter(|t| !t.special)
+        .filter(|t| !t.special && crate::publisher::is_control(t))
         .cloned()
         .map(|t| tokenizers::AddedToken { special: true, ..t })
         .collect();
@@ -565,34 +627,126 @@ fn text_only(tok: &FastTokenizer) -> Result<(FastTokenizer, bool), String> {
         safe.add_special_tokens(tokens).map_err(|e| e.to_string())?;
     }
     safe.set_encode_special_tokens(true);
-    let buildable: std::collections::HashSet<&str> = added
+    // When BPE has `byte_fallback: false`, `unk_token` must remain in `vocab` so unknown characters
+    // still encode. When `byte_fallback: true` (and `<0x00>`..`<0xFF>` are present), BPE never
+    // needs `unk_token` for valid UTF-8, so `unk_token` can be cleared if it would otherwise leak.
+    let keep_unk = match tok.get_model() {
+        tokenizers::ModelWrapper::BPE(bpe) if !bpe.byte_fallback => bpe.unk_token.as_deref(),
+        _ => None,
+    };
+    let mut buildable: Vec<(u32, String)> = added
         .values()
         .filter(|t| {
-            t.special
-                && t.content.chars().count() > 1
-                && tokenizers::Model::token_to_id(tok.get_model(), &t.content).is_some()
+            crate::publisher::is_control(t)
+                && keep_unk != Some(t.content.as_str())
+                // Leave single printable ASCII characters intact (MiniCPM-Llama3's `!` pad token).
+                && !(t.content.len() == 1 && t.content.as_bytes()[0].is_ascii_graphic())
         })
-        .map(|t| t.content.as_str())
+        .filter_map(|t| tokenizers::Model::token_to_id(tok.get_model(), &t.content).map(|id| (id, t.content.clone())))
         .collect();
+    // On a non-splitting `ignore_merges` BPE tokenizer (ERNIE 4.5 VL PT, Xing 4.0, or a custom
+    // `ByteLevel { use_regex: false }` / null pre-tokenizer), control-shaped pieces in
+    // `model.vocab` can be emitted directly even when unlisted in `added_tokens`.
+    let always_strip_ignore_merges = matches!(tok.get_model(), tokenizers::ModelWrapper::BPE(bpe) if bpe.ignore_merges)
+        && !tok
+            .get_pre_tokenizer()
+            .is_some_and(|pt| crate::publisher::splits_ascii_before_bpe(pt.inner()));
+    buildable.extend(crate::publisher::unlisted_ignore_merges_controls(tok));
+    buildable.sort_by_key(|(id, _)| *id);
+    buildable.dedup_by_key(|(id, _)| *id);
+    if buildable.is_empty() {
+        return Ok((safe, false));
+    }
+    let mut leaked = leaked_control_ids(&safe, &buildable)?;
+    // On small buildable sets (e.g. custom tokenizers whose pre-tokenizer only isolates a full
+    // input such as `\A<think>\z|.`), also check each candidate bare.
+    if buildable.len() <= 64 {
+        for (id, k) in &buildable {
+            if !leaked.contains(id)
+                && safe
+                    .encode_fast(k.as_str(), false)
+                    .map_err(|e| e.to_string())?
+                    .get_ids()
+                    .contains(id)
+            {
+                leaked.insert(*id);
+            }
+        }
+    }
+    let is_bpe = matches!(tok.get_model(), tokenizers::ModelWrapper::BPE(_));
+    let ignore_merges_model = matches!(tok.get_model(), tokenizers::ModelWrapper::BPE(bpe) if bpe.ignore_merges);
+    // Keep the fast path (no JSON model rewrite) only when `ignore_merges` is paired with an
+    // ASCII-splitting pre-tokenizer and no probe leaked; otherwise structurally strip producing
+    // merges / vocab entries.
+    if leaked.is_empty() && !always_strip_ignore_merges && (!is_bpe || ignore_merges_model) {
+        return Ok((safe, false));
+    }
+    let buildable_set: std::collections::HashSet<&str> = buildable.iter().map(|(_, k)| k.as_str()).collect();
+    let mut model = serde_json::to_value(tok.get_model()).map_err(|e| e.to_string())?;
     let mut own_model = false;
-    if !buildable.is_empty() && matches!(tok.get_model(), tokenizers::ModelWrapper::BPE(_)) {
-        let mut model = serde_json::to_value(tok.get_model()).map_err(|e| e.to_string())?;
+    if model["merges"].is_array() {
+        let ignore_merges = model["ignore_merges"] == true;
+        // Under `ignore_merges` (when leaked or non-splitting), remove all buildable control
+        // entries directly from `vocab` (no renamed alias that user text could reach). Even
+        // without `ignore_merges`, remove any leaked single-character special token from `vocab`.
+        let remove_vocab: std::collections::HashSet<&str> = buildable
+            .iter()
+            .filter(|(id, k)| {
+                (ignore_merges && (always_strip_ignore_merges || !leaked.is_empty()))
+                    || (leaked.contains(id) && k.chars().count() == 1)
+            })
+            .map(|(_, k)| k.as_str())
+            .collect();
+        if !remove_vocab.is_empty() {
+            if model["unk_token"].as_str().is_some_and(|u| remove_vocab.contains(u)) {
+                model["unk_token"] = serde_json::Value::Null;
+            }
+            if let Some(vocab) = model["vocab"].as_object_mut() {
+                for k in &remove_vocab {
+                    if vocab.remove(*k).is_some() {
+                        own_model = true;
+                    }
+                }
+            }
+        }
         if let Some(merges) = model["merges"].as_array_mut() {
             let before = merges.len();
             merges.retain(|merge| {
-                let joined = match merge {
-                    serde_json::Value::Array(pair) => pair.iter().filter_map(|x| x.as_str()).collect::<String>(),
-                    serde_json::Value::String(pair) => pair.replacen(' ', "", 1),
-                    _ => String::new(),
+                let (a, b) = match merge {
+                    serde_json::Value::Array(pair) => (
+                        pair.first().and_then(|x| x.as_str()).unwrap_or(""),
+                        pair.get(1).and_then(|x| x.as_str()).unwrap_or(""),
+                    ),
+                    serde_json::Value::String(pair) => pair.split_once(' ').unwrap_or(("", "")),
+                    _ => ("", ""),
                 };
-                !buildable.contains(joined.as_str())
+                if remove_vocab.contains(a) || remove_vocab.contains(b) {
+                    return false;
+                }
+                let joined = format!("{a}{b}");
+                !buildable_set.contains(joined.as_str())
             });
             if merges.len() != before {
-                let model: tokenizers::ModelWrapper = serde_json::from_value(model).map_err(|e| e.to_string())?;
-                safe.with_model(model);
                 own_model = true;
             }
         }
+    } else if model["type"] == "Unigram"
+        && let Some(vocab) = model["vocab"].as_array_mut()
+    {
+        for piece in vocab {
+            if piece[0].as_str().is_some_and(|p| buildable_set.contains(p)) {
+                piece[1] = serde_json::json!(-1.0e6);
+                own_model = true;
+            }
+        }
+    }
+    if own_model {
+        let model: tokenizers::ModelWrapper = serde_json::from_value(model).map_err(|e| e.to_string())?;
+        safe.with_model(model);
+    }
+    let still = leaked_control_ids(&safe, &buildable)?;
+    if let Some((_, k)) = buildable.iter().find(|(id, _)| still.contains(id)) {
+        return Err(format!("safe text would still write the control token {k:?}"));
     }
     Ok((safe, own_model))
 }

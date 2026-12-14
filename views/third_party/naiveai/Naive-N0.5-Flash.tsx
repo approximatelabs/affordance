@@ -46,7 +46,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -67,7 +67,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t((J.eq(J.item(J.item(messages_0, 0), "role"), "system")))) {
     system_message_0 = J.item(J.item(messages_0, 0), "content");
@@ -219,5 +219,5 @@ export default function Main(ctx) {
       out.push(J.str(""));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

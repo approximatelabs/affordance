@@ -22,5 +22,5 @@ export default function Main(ctx) {
   if (J.t((!J.eq(J.item(J.item(messages_0, J.neg(1)), "role"), "assistant")))) {
     out.push(J.str("<|im_start|>assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

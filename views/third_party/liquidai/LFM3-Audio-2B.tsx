@@ -47,7 +47,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(v_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   parse_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -85,7 +85,7 @@ export default function Main(ctx) {
       }
       out.push(J.str(J.attr(_ns_5, "result")));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -121,7 +121,7 @@ export default function Main(ctx) {
         out.push(J.str("</function>\n</tool_call>"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   tool_to_json_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -148,7 +148,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("}"));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -200,7 +200,7 @@ export default function Main(ctx) {
       }
       out.push(J.str("\n</tool_response>"));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"system_prompt": "", "last_user_index": J.neg(1)}));
   if (J.t(((v) => J.t(v) ? (J.eq(J.item(J.item(messages_0, 0), "role"), "system")) : v)(messages_0))) {
@@ -329,5 +329,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -31,7 +31,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t((J.eq(J.item(J.item(messages_0, 0), "role"), "system")))) {
     system_message_0 = J.item(J.item(messages_0, 0), "content");
@@ -154,5 +154,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

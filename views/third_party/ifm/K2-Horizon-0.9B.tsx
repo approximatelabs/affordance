@@ -129,7 +129,7 @@ export default function Main(ctx) {
     } else {
       out.push("false");
     }
-    return out.join("");
+    return J.join(out);
   };
   REFS_0 = J.call(J.namespace, J.kw({"defs": ({}), "seen": "|"}));
   render_compact_type_name_0 = (...args) => {
@@ -151,7 +151,7 @@ export default function Main(ctx) {
     } else {
       out.push("any");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_compact_type_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -213,7 +213,7 @@ export default function Main(ctx) {
     } else {
       out.push("any");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_type_name_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -233,7 +233,7 @@ export default function Main(ctx) {
     } else {
       out.push("any");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_type_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -299,7 +299,7 @@ export default function Main(ctx) {
     } else {
       out.push("any");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_text_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -307,7 +307,7 @@ export default function Main(ctx) {
     const caller_22 = k.caller;
     let value_21 = p.length > 0 ? p[0] : "value" in k ? k["value"] : undefined;
     out.push(J.str(J.filter("join", J.call(J.attr(value_21, "split")), " ")));
-    return out.join("");
+    return J.join(out);
   };
   render_python_string_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -315,7 +315,7 @@ export default function Main(ctx) {
     const caller_24 = k.caller;
     let value_23 = p.length > 0 ? p[0] : "value" in k ? k["value"] : undefined;
     out.push("'", J.str(J.filter("replace", J.filter("replace", J.filter("join", J.call(J.attr(value_23, "split")), " "), "\\", "\\\\"), "'", "\\'")), "'");
-    return out.join("");
+    return J.join(out);
   };
   render_python_repr_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -361,7 +361,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(value_25));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_value_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -373,7 +373,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(render_python_repr_0, value_30)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_enum_value_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -385,7 +385,7 @@ export default function Main(ctx) {
     } else {
       out.push("\"", J.str(J.filter("replace", J.filter("replace", J.call(render_python_repr_0, value_32), "\\", "\\\\"), "\"", "\\\"")), "\"");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_enum_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -403,7 +403,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_default_attr_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -416,7 +416,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(render_xml_value_0, value_37)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_attr_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -430,7 +430,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(render_xml_value_0, value_40)));
     }
-    return out.join("");
+    return J.join(out);
   };
   validate_schema_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -576,7 +576,7 @@ export default function Main(ctx) {
         out.push(J.str(J.call(validate_schema_0, J.attr(spec_42, "returns"), J.add(path_43, ".returns"), lenient_44, classify_45)));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   validate_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -647,7 +647,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tools_json_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -664,7 +664,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n</ifm|tools>"));
-    return out.join("");
+    return J.join(out);
   };
   render_xml_schema_attrs_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -698,7 +698,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   xml_schema_has_children_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -714,7 +714,7 @@ export default function Main(ctx) {
     } else {
       out.push("false");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_schema_node_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -753,7 +753,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.add(J.add("<", tag_83), ">")), J.str(J.call(render_xml_value_0, spec_84)), J.str(J.add(J.add("</", tag_83), ">")));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_pattern_property_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -791,7 +791,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("<patternProperty"), J.str(J.call(render_xml_attr_0, "pattern", pattern_91)), J.str(">"), J.str(J.call(render_xml_value_0, spec_92)), J.str("</patternProperty>"));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_schema_children_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -862,7 +862,7 @@ export default function Main(ctx) {
     } else if (J.t((J.attr(spec_98, "returns") !== undefined))) {
       out.push("<returns>", J.str(J.call(render_xml_value_0, J.attr(spec_98, "returns"))), "</returns>");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_xml_param_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -911,7 +911,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("/>"));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tools_xml_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -969,7 +969,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n</ifm|tools>"));
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_literal_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -983,7 +983,7 @@ export default function Main(ctx) {
     } else {
       out.push("`", J.str(J.call(render_python_repr_0, value_126)), "`");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_allowed_values_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1001,7 +1001,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_value_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1015,7 +1015,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(render_python_repr_0, value_131)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_detail_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1025,7 +1025,7 @@ export default function Main(ctx) {
     let label_134 = p.length > 1 ? p[1] : "label" in k ? k["label"] : undefined;
     let value_135 = p.length > 2 ? p[2] : "value" in k ? k["value"] : undefined;
     out.push(J.str(J.add(J.add(J.add(J.add("\n", indent_133), "  - "), label_134), ": ")), J.str(J.call(render_markdown_value_0, value_135)));
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_metadata_detail_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1034,7 +1034,7 @@ export default function Main(ctx) {
     let label_137 = p.length > 0 ? p[0] : "label" in k ? k["label"] : undefined;
     let value_138 = p.length > 1 ? p[1] : "value" in k ? k["value"] : undefined;
     out.push(J.str(J.add(J.add("\n- ", label_137), ": ")), J.str(J.call(render_markdown_value_0, value_138)));
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_schema_annotations_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1059,7 +1059,7 @@ export default function Main(ctx) {
         out.push(J.str(J.call(render_markdown_detail_0, indent_141, "Additional properties", J.attr(spec_140, "additionalProperties"))));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_metadata_annotations_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1082,7 +1082,7 @@ export default function Main(ctx) {
         out.push(J.str(J.call(render_markdown_metadata_detail_0, "Additional properties", J.attr(spec_144, "additionalProperties"))));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_schema_extras_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1102,7 +1102,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_metadata_extras_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1121,7 +1121,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   markdown_schema_has_extra_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1143,7 +1143,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.attr(found_160, "value")));
-    return out.join("");
+    return J.join(out);
   };
   markdown_parameter_schema_has_details_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1155,7 +1155,7 @@ export default function Main(ctx) {
     } else {
       out.push("false");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_schema_structure_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1223,7 +1223,7 @@ export default function Main(ctx) {
     } else if (J.t((J.attr(spec_165, "returns") !== undefined))) {
       out.push(J.str(J.call(render_markdown_detail_0, indent_166, "Returns", J.attr(spec_165, "returns"))));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_schema_details_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1257,7 +1257,7 @@ export default function Main(ctx) {
     } else if (J.t(((v) => J.t(v) ? !J.t(J.test("sameas", spec_175, false)) : v)(!J.t(J.test("sameas", spec_175, true))))) {
       out.push(J.str(J.add(J.add("\n", indent_176), "  - Value: ")), J.str(J.call(render_markdown_literal_0, spec_175)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_parameter_schema_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1337,7 +1337,7 @@ export default function Main(ctx) {
       }
       out.push(J.str(J.call(render_markdown_metadata_extras_0, spec_183)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_markdown_param_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1382,7 +1382,7 @@ export default function Main(ctx) {
       out.push(J.str(J.add(J.add("\n", indent_196), "  - Default: ")), J.str(J.call(render_markdown_literal_0, J.attr(spec_194, "default"))));
     }
     out.push(J.str(J.call(render_markdown_schema_details_0, spec_194, indent_196, false)));
-    return out.join("");
+    return J.join(out);
   };
   render_tools_markdown_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1443,7 +1443,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n</ifm|tools>"));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_presentation_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1462,7 +1462,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, J.add(J.add("Unsupported tool_presentation_format: '", fmt_213), "'. Supported formats: json, xml, markdown."))));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_call_instructions_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1478,7 +1478,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, J.add(J.add("Unsupported tool_call_format: '", fmt_215), "'. Supported formats: json, xml, xml_typed."))));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_system_with_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1493,7 +1493,7 @@ export default function Main(ctx) {
       out.push(J.str(J.add("\n\n", system_content_218)));
     }
     out.push(J.str("<|ifm|im_end|>"));
-    return out.join("");
+    return J.join(out);
   };
   render_argument_value_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1505,7 +1505,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.filter("tojson", value_222)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_value_type_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1529,7 +1529,7 @@ export default function Main(ctx) {
     } else {
       out.push("any");
     }
-    return out.join("");
+    return J.join(out);
   };
   schema_has_combinator_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1559,7 +1559,7 @@ export default function Main(ctx) {
     } else {
       out.push("false");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_arg_type_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1599,7 +1599,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.attr(found_236, "type")));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_calls_block_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1642,7 +1642,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n</ifm|tool_calls>"));
-    return out.join("");
+    return J.join(out);
   };
   render_text_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1670,7 +1670,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, J.concat("Unsupported ", role_252, " message content. Expected a string or a list of text parts."))));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_response_messages_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -1705,7 +1705,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("<|ifm|im_start|>tool\n"), J.str(J.filter("tojson", raw_content_255)), J.str("<|ifm|im_end|>"));
     }
-    return out.join("");
+    return J.join(out);
   };
   available_tools_0 = (J.t(tools_0) ? tools_0 : []);
   if (J.t(((v) => J.t(v) ? J.call(J.attr(J.item(messages_0, 0), "get"), "tools") : v)(((v) => J.t(v) ? (J.eq(J.attr(J.item(messages_0, 0), "role"), "system")) : v)(!J.t(available_tools_0))))) {
@@ -1808,5 +1808,5 @@ export default function Main(ctx) {
       out.push(J.str(J.call(J.raise_exception, J.add(J.add("Unsupported reasoning_effort: '", effort_0), "'. Supported values: high, medium, low."))));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

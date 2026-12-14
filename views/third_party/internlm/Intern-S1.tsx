@@ -19,7 +19,7 @@ export default function Main(ctx) {
     const captured = (() => {
     const out = [];
     out.push("You are an expert reasoner with extensive experience in all areas. You approach problems through systematic thinking and rigorous reasoning. Your response should reflect deep understanding and precise logical thinking, making your solution path and reasoning clear to others. Please put your thinking process within <think>...</think> tags.");
-    return out.join("");
+    return J.join(out);
     })();
     default_thinking_sys_0 = captured;
   }
@@ -32,7 +32,7 @@ export default function Main(ctx) {
     } else {
       out.push("[]");
     }
-    return out.join("");
+    return J.join(out);
     })();
     tool_instruction_0 = captured;
   }
@@ -154,5 +154,5 @@ export default function Main(ctx) {
       out.push("<think>");
     }
   }
-  return out.join("");
+  return J.join(out);
 }

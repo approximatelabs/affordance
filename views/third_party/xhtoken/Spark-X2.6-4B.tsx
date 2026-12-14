@@ -58,7 +58,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, J.concat(context_name_2, " content must be a string or a list of text blocks"))));
     }
-    return out.join("");
+    return J.join(out);
   };
   default_system_0 = J.add("you are a helpful assistant.", reasoning_instructions_0);
   ns_0 = J.call(J.namespace, J.kw({"initial_system": ""}));
@@ -158,5 +158,5 @@ export default function Main(ctx) {
       out.push(J.str("</think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -16,5 +16,5 @@ export default function Main(ctx) {
   if (J.t(((v) => J.t(v) ? (!J.eq(J.item(J.item(messages_0, J.neg(1)), "role"), "assistant")) : v)(add_generation_prompt_0))) {
     out.push(J.str("<|assistant|>\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

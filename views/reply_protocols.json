@@ -1,5 +1,5 @@
 {
-  "_doc": "How to read each chat view's model replies (the inverse of the view): `syntax` names a parser in src/reply.rs (null: the format has no tool calls, or is not yet known; `reason` says which), `stop` the tokens that end a reply, `in_think` whether the generation prompt (default kwargs) ends inside an open thinking block. Every entry component in views/index.json has a row (tests/reply_coverage.rs checks this and round-trips every parser through its view).",
+  "_doc": "How to read each chat view's model replies (the inverse of the view): `syntax` names a parser in src/reply.rs (null: the format has no tool calls, or is not yet known; `reason` says which), `stop` the tokens that end a reply, `in_think` whether the generation prompt (default kwargs) ends inside an open thinking block, `args_json` that the view's encoder reads a call's arguments as a JSON string. Every entry component in views/index.json has a row (tests/reply_coverage.rs checks this and round-trips every parser through its view).",
   "deepseek/deepseek.tsx::DeepSeekLLM": {"syntax": null, "reason": "no tool support", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false},
   "deepseek/deepseek.tsx::DeepSeekR1": {"syntax": "deepseek_v3", "stop": ["<｜end▁of▁sentence｜>"], "in_think": true},
   "deepseek/deepseek.tsx::DeepSeekR1_0528": {"syntax": "deepseek_v3", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false},
@@ -7,8 +7,8 @@
   "deepseek/deepseek.tsx::DeepSeekV3": {"syntax": "deepseek_v3", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false},
   "deepseek/deepseek.tsx::DeepSeekV3_0324": {"syntax": "deepseek_v3", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false},
   "deepseek/v31.tsx::DeepSeekV31": {"syntax": "deepseek_v31", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false},
-  "deepseek/v32.tsx::DeepSeekV32": {"syntax": "dsml", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false},
-  "deepseek/v4.tsx::DeepSeekV4": {"syntax": "dsml", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false},
+  "deepseek/v32.tsx::DeepSeekV32": {"syntax": "dsml", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false, "args_json": true},
+  "deepseek/v4.tsx::DeepSeekV4": {"syntax": "dsml", "stop": ["<｜end▁of▁sentence｜>"], "in_think": false, "args_json": true},
   "deepseek/v41.tsx::DeepSeekV41": {"syntax": "dsml", "stop": ["<｜end▁of▁sentence｜>"], "in_think": true},
   "ernie/ernie55.tsx::Ernie55": {"syntax": "ernie", "stop": ["<|ernie:im_end|>"], "in_think": true},
   "glm/glm.tsx::GLM45": {"syntax": "glm", "stop": ["<|endoftext|>", "<|user|>", "<|observation|>"], "in_think": false},

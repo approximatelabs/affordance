@@ -27,14 +27,16 @@ export type ActionRecord = RecordFields & {kind: "action"; name: string; tool_ca
 export type LogRecord = InputRecord | ScreenRecord | ModelRecord | ActionRecord | (RecordFields & {kind: "metric" | "event"});
 export type ReleasedRecord = {kind: string; id: string; released: true};
 
-// Content (a string, a list of text and image parts, or nothing) as plain text, with `[image]`
-// where an image is. The one such function: frontends, template apps and searches use it.
+// Content (a string, a list of text, image, audio and video parts, or nothing) as plain text, with
+// `[image]`, `[audio]` or `[video]` where one is. The one such function: frontends, template apps
+// and searches use it.
+const MEDIA_TEXT = {image: "[image]", image_url: "[image]", audio: "[audio]", input_audio: "[audio]", audio_url: "[audio]", video: "[video]", video_url: "[video]"};
 export function contentText(content) {
   if (content == null) return "";
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return JSON.stringify(content);
   return content.map(p => typeof p === "string" ? p : p.type === "text" ? p.text || ""
-    : p.type === "image" || p.type === "image_url" ? "[image]" : JSON.stringify(p)).join("\n");
+    : MEDIA_TEXT[p.type] ?? JSON.stringify(p)).join("\n");
 }
 
 // Whether the model owes an answer: the last record is an input, or a tool result it has not

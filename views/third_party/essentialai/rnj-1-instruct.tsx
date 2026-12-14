@@ -44,7 +44,7 @@ export default function Main(ctx) {
         }
       }
       out.push("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
-      return out.join("");
+      return J.join(out);
       })();
       sys_preamble_0 = captured;
     }
@@ -160,5 +160,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|start_header_id|>assistant<|end_header_id|>\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

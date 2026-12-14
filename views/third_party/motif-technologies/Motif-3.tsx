@@ -42,7 +42,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   out.push(J.str("<|beginoftext|>"));
   ns_0 = J.call(J.namespace, J.kw({"has_system": false, "last_user_index": J.neg(1), "last_assistant_index": J.neg(1)}));
@@ -192,5 +192,5 @@ export default function Main(ctx) {
   } else {
     out.push(J.str("<|endoftext|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

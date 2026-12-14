@@ -75,5 +75,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

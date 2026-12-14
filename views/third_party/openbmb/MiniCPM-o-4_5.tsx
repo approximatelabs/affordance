@@ -118,5 +118,5 @@ export default function Main(ctx) {
       out.push(J.str("<|tts_bos|>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

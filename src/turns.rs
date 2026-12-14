@@ -945,7 +945,7 @@ impl<'a> TextOut<'a> {
             if !self.safe {
                 let at = self.n;
                 self.found
-                    .extend(names.in_text(t).into_iter().map(|(o, s)| (at + o, s)));
+                    .extend(names.in_text(t, None).into_iter().map(|(o, s)| (at + o, s)));
             }
             self.n += t.chars().count();
         }

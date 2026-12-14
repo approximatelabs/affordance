@@ -63,7 +63,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("any"));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_default_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -80,7 +80,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.filter("tojson", J.attr(schema_3, "default"), J.kw({"separators": [",", ":"]}))));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_nullable_type_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -94,7 +94,7 @@ export default function Main(ctx) {
     if (J.t(((v) => J.t(v) ? (!J.has("null", rendered_10)) : v)(((v) => J.t(v) ? J.call(J.attr(schema_7, "get"), "nullable") : v)(J.test("mapping", schema_7))))) {
       out.push(J.str(" | null"));
     }
-    return out.join("");
+    return J.join(out);
   };
   json_schema_to_typescript_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -261,7 +261,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("any"));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_declaration_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -284,7 +284,7 @@ export default function Main(ctx) {
       }
       out.push(J.str(J.add(J.add(J.add(J.add("type ", J.attr(tool_29, "name")), " = (_: "), J.call(json_schema_to_typescript_0, J.attr(tool_29, "parameters"))), ") => any;")));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tools_section_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -303,7 +303,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_json_value_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -341,7 +341,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.filter("tojson", value_35)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_parameter_value_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -353,7 +353,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(render_json_value_0, value_40)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_call_body_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -384,7 +384,7 @@ export default function Main(ctx) {
     } else if (J.t(((v) => J.t(v) ? !J.t((args_45 === null)) : v)((args_45 !== undefined)))) {
       out.push(J.str(J.call(J.raise_exception, "function.arguments must be a dict; parse JSON strings before apply_chat_template")));
     }
-    return out.join("");
+    return J.join(out);
   };
   build_system_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -422,7 +422,7 @@ export default function Main(ctx) {
       out.push(J.str("\n\n"), J.str(J.call(render_tools_section_0, builtin_tool_definitions_48)));
     }
     out.push(J.str("\n\n# Valid channels: analysis, final. Channel must be included for every message."));
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(!J.t(messages_0))) {
     out.push(J.str(J.call(J.raise_exception, "messages cannot be empty")));
@@ -599,5 +599,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|start|>assistant");
   }
-  return out.join("");
+  return J.join(out);
 }

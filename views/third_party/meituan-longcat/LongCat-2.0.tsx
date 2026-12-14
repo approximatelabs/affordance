@@ -220,5 +220,5 @@ export default function Main(ctx) {
       out.push(J.str(" /think_off <longcat_assistant><longcat_think>\n\n</longcat_think>\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

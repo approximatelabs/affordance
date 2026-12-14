@@ -198,7 +198,8 @@ export function kimiInputs(given) {
     add_generation_prompt: "add_generation_prompt" in given ? given.add_generation_prompt : true};
   if (J.t(tools)) {
     try {
-      ctx.tools_ts_str = encode(tools);
+      // Built from the tools' text; data where the tools are (a safe program's).
+      ctx.tools_ts_str = J.marked(encode(J.plainDeep(tools)), tools);
     } catch (e) {}
   }
   return ctx;

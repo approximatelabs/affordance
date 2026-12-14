@@ -252,5 +252,5 @@ export default function Main(ctx) {
     }
     out.push(J.str("assistant<|end_of_role|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

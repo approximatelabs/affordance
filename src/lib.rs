@@ -121,6 +121,12 @@ pub fn is_harness_callback(label: &str) -> bool {
     matches!(label, "timeout" | "interval" | "callback" | "choose") || label.starts_with("mount:")
 }
 
+/// The control tokens of a tokenizer (its added tokens that are special or delimited), by id: the
+/// tokens a template app writes as the format's own and keeps out of a safe program's data.
+pub fn publisher_controls(enc: &crate::emit::Encoder) -> Vec<u32> {
+    publisher::controls_of(enc).ids()
+}
+
 /// Lowercase hex sha256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;

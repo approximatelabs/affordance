@@ -71,7 +71,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(val_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_namespace_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -87,7 +87,7 @@ export default function Main(ctx) {
         out.push("<tool>", J.str(J.filter("tojson", J.attr(tool_10, "function"), J.kw({"ensure_ascii": false}))), "</tool>\n");
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   visible_text_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -118,7 +118,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_11));
     }
-    return out.join("");
+    return J.join(out);
   };
   build_system_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -143,7 +143,7 @@ export default function Main(ctx) {
       out.push(J.str("Current thinking mode: adaptive. You are encouraged to think for complex decision-making, multi-step reasoning, or when analyzing function/tool results.\n"));
     }
     out.push(J.str("</thinking_instructions>"));
-    return out.join("");
+    return J.join(out);
   };
   build_developer_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -159,7 +159,7 @@ export default function Main(ctx) {
       }
       out.push(J.str(model_identity_18));
     }
-    return out.join("");
+    return J.join(out);
   };
   system_message_0 = null;
   developer_message_0 = null;
@@ -287,5 +287,5 @@ export default function Main(ctx) {
       out.push(J.str(think_begin_token_0));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -63,7 +63,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_instruction_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -84,7 +84,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("<|tools:end|>\n"), J.str("\n### Tool Call Format\n"), J.str("For each tool call, return a JSON object with the following structure, enclosed within <|tool_call:begin|> and <|tool_call:end|> tags: \n<|tool_call:begin|><tool-call-id><|tool_call:name|><tool-name><|tool_call:args|><args-json-object><|tool_call:end|>\n"), J.str("- The <tool-call-id> must be a randomly generated string consisting of 10 lowercase letters (a-z) and/or digits (0-9) (e.g., a1b2c3d4e5)\n"), J.str("\n### Tool Response Format\n"), J.str("Each tool is responded by `tool` with the following structure:\n<|tool_response:id|><tool-call-id><|tool_response:name|><tool-name><|tool_response:result|><results><|tool_response:end|>\n"), J.str("- Ensure the <tool-call-id> matches the corresponding tool call"));
-    return out.join("");
+    return J.join(out);
   };
   render_json_response_format_instruction_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -96,7 +96,7 @@ export default function Main(ctx) {
     }
     J.setattr(sys_ns_0, "is_first_block", false);
     out.push(J.str("## Output Format Constraint"), J.str("\n\nYour final response should follow the JSON schema: \n[Start of schema]"), J.str(response_format_8), J.str("\n[End of schema]\nPlease ensure your answers adhere to this format and do not contain any unnecessary text."));
-    return out.join("");
+    return J.join(out);
   };
   get_tool_name_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -123,7 +123,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_arguments_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -135,7 +135,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(tool_arguments_15));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"system_messages": []}));
   {
@@ -210,5 +210,5 @@ export default function Main(ctx) {
     }
     out.push(J.str("<|begin|>assistant"));
   }
-  return out.join("");
+  return J.join(out);
 }

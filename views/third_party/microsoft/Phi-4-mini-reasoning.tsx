@@ -36,5 +36,5 @@ export default function Main(ctx) {
   } else {
     out.push(J.str(eos_token_0));
   }
-  return out.join("");
+  return J.join(out);
 }

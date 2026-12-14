@@ -48,7 +48,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(tools_0)) {
     out.push(J.str("<|im_start|>system\n"));
@@ -160,5 +160,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -43,7 +43,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n# Tool Call Format\n"), J.str("<tool_call>\n"), J.str("<function=example_tool_name>\n"), J.str("<parameter=arg1>\n"), J.str("value1\n"), J.str("</parameter>\n"), J.str("<parameter=arg2>\n"), J.str("2\n"), J.str("</parameter>\n"), J.str("</function>\n"), J.str("</tool_call>"));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_call_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -67,7 +67,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("</function>\n"), J.str("</tool_call>"));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -83,7 +83,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("</tool_result>"));
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_query_index": J.sub(J.filter("length", messages_0), 1), "last_query_index_not_yet_determined": true}));
   {
@@ -221,5 +221,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n\n</think>\n\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -37,7 +37,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   enable_thinking_0 = (J.t((enable_thinking_0 !== undefined)) ? enable_thinking_0 : true);
   truncate_history_thinking_0 = (J.t((truncate_history_thinking_0 !== undefined)) ? truncate_history_thinking_0 : true);
@@ -250,5 +250,5 @@ export default function Main(ctx) {
       out.push(J.str("<|im_start|>assistant\n<think></think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

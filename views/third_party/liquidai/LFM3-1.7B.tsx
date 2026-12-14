@@ -57,7 +57,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(v_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   parse_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -99,7 +99,7 @@ export default function Main(ctx) {
     } else if (J.t(!J.t((content_3 === null)))) {
       out.push(J.str(J.filter("tojson", content_3)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -135,7 +135,7 @@ export default function Main(ctx) {
         out.push(J.str("</function>\n</tool_call>"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   tool_to_json_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -162,7 +162,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("}"));
-    return out.join("");
+    return J.join(out);
   };
   is_tool_reference_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -170,7 +170,7 @@ export default function Main(ctx) {
     const caller_21 = k.caller;
     let item_20 = p.length > 0 ? p[0] : "item" in k ? k["item"] : undefined;
     out.push(J.str((J.t(((v) => J.t(v) ? (J.eq(J.call(J.attr(item_20, "get"), "type"), "tool_reference")) : v)(J.test("mapping", item_20))) ? "1" : "")));
-    return out.join("");
+    return J.join(out);
   };
   referenced_tool_to_json_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -195,7 +195,7 @@ export default function Main(ctx) {
       out.push(J.str(J.call(J.raise_exception, J.add(J.add("Tool reference '", J.filter("string", name_22)), "' not found in available tools. Every tool referenced by a tool_reference must be in `tools` on every request."))));
     }
     out.push(J.str(J.call(tool_to_json_0, J.attr(_ns_24, "found"))));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -259,7 +259,7 @@ export default function Main(ctx) {
       }
       out.push(J.str("\n</tool_response>"));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"system_prompt": "", "last_user_index": J.neg(1)}));
   if (J.t(((v) => J.t(v) ? (J.eq(J.item(J.item(messages_0, 0), "role"), "system")) : v)(messages_0))) {
@@ -424,5 +424,5 @@ export default function Main(ctx) {
       out.push(J.str("<think></think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

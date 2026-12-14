@@ -103,7 +103,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.item(message_1, "content")));
     }
-    return out.join("");
+    return J.join(out);
   };
   eos_token_0 = J.call(J.attr("<\uff5chy_eos{}\uff5c>", "format"), HYTK_0);
   bos_token_0 = J.call(J.attr("<\uff5chy_begin_of_sentence{}\uff5c>", "format"), HYTK_0);
@@ -194,7 +194,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_5));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_user_index": J.neg(1)}));
   sp_ns_0 = J.call(J.namespace, J.kw({"system_prompt": "", "is_first_sp": true}));
@@ -338,5 +338,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -34,7 +34,7 @@ function Template(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(tools_0)) {
     out.push("<|im_system|>tool_declare<|im_middle|>", J.str(J.filter("tojson", tools_0, J.kw({"separators": [",", ":"]}))), "<|im_end|>");
@@ -88,7 +88,7 @@ function Template(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|im_assistant|>assistant<|im_middle|>");
   }
-  return out.join("");
+  return J.join(out);
 }
 
 // What the model's own code does to the inputs before its template runs.

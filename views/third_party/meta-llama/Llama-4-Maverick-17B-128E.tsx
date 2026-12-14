@@ -144,5 +144,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|header_start|>assistant<|header_end|>\n\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -39,5 +39,5 @@ export default function Main(ctx) {
   } else {
     out.push(J.str("<|end_text|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -68,7 +68,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(J.raise_exception, "Unexpected content type.")));
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(!J.t(messages_0))) {
     out.push(J.str(J.call(J.raise_exception, "No messages provided.")));
@@ -208,5 +208,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n\n</think>\n\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

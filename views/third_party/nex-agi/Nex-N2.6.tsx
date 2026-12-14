@@ -66,7 +66,7 @@ export default function Main(ctx) {
         }
       }
       out.push(J.str("}"));
-      return out.join("");
+      return J.join(out);
     };
     tool_references_to_response_0 = (...args) => {
       const [p, k] = J.args(args);
@@ -95,7 +95,7 @@ export default function Main(ctx) {
         }
       }
       out.push(J.str("</tools></tool_response>"));
-      return out.join("");
+      return J.join(out);
     };
     out.push("<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
     {
@@ -118,21 +118,21 @@ export default function Main(ctx) {
     const out = [];
     const caller_11 = k.caller;
     out.push("<|begin_of_image|><|image|><|end_of_image|>");
-    return out.join("");
+    return J.join(out);
   };
   emit_video_0 = (...args) => {
     const [p, k] = J.args(args);
     const out = [];
     const caller_12 = k.caller;
     out.push("<|begin_of_video|><|video|><|end_of_video|>");
-    return out.join("");
+    return J.join(out);
   };
   emit_audio_0 = (...args) => {
     const [p, k] = J.args(args);
     const out = [];
     const caller_13 = k.caller;
     out.push("<|begin_of_audio|><|end_of_audio|>");
-    return out.join("");
+    return J.join(out);
   };
   visible_text_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -163,7 +163,7 @@ export default function Main(ctx) {
     } else if (J.t(!J.t((content_14 === null)))) {
       out.push(J.str(content_14));
     }
-    return out.join("");
+    return J.join(out);
   };
   tool_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -171,7 +171,7 @@ export default function Main(ctx) {
     const caller_18 = k.caller;
     let text_17 = p.length > 0 ? p[0] : "text" in k ? k["text"] : undefined;
     out.push(J.str(J.add(J.add("<tool_response>", text_17), "</tool_response>")));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -198,7 +198,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.call(tool_response_0, J.call(visible_text_0, J.attr(m_19, "content")))));
     }
-    return out.join("");
+    return J.join(out);
   };
   id_of_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -210,7 +210,7 @@ export default function Main(ctx) {
     } else if (J.t(J.attr(obj_22, "id"))) {
       out.push(J.str(J.attr(obj_22, "id")));
     }
-    return out.join("");
+    return J.join(out);
   };
   is_list_of_outputs_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -220,7 +220,7 @@ export default function Main(ctx) {
     if (J.t(((v) => J.t(v) ? (J.attr(J.item(J.attr(m_24, "content"), 0), "output") !== undefined) : v)(J.attr(m_24, "content")))) {
       out.push("1");
     }
-    return out.join("");
+    return J.join(out);
   };
   has_dup_tool_result_id_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -260,7 +260,7 @@ export default function Main(ctx) {
     if (J.t((J.gt(J.attr(ns_cnt_30, "n"), 1)))) {
       out.push("1");
     }
-    return out.join("");
+    return J.join(out);
   };
   tc_id_exists_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -284,7 +284,7 @@ export default function Main(ctx) {
     if (J.t(J.attr(ns_f_37, "found"))) {
       out.push("1");
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_user_index": J.neg(1)}));
   {
@@ -508,5 +508,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push("<|assistant|>", J.str("<think>"));
   }
-  return out.join("");
+  return J.join(out);
 }

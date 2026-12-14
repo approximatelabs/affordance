@@ -141,7 +141,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("}"));
-    return out.join("");
+    return J.join(out);
   };
   render_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -194,7 +194,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.filter("string", content_6)));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tools_prompt_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -220,7 +220,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n</tools>\n\n"), J.str(J.concat("For function call returns, you should first print ", toolcalls_begin_token_0)), J.str("\nFor each function call, you should return object like:\n"), J.str(J.concat(toolcall_begin_token_0, "{function-name}")), J.str(J.concat(argkey_begin_token_0, "{arg-key-1}", argkey_end_token_0)), J.str(J.concat(argvalue_begin_token_0, "{arg-value-1}", argvalue_end_token_0)), J.str(J.concat(argkey_begin_token_0, "{arg-key-2}", argkey_end_token_0)), J.str(J.concat(argvalue_begin_token_0, "{arg-value-2}", argvalue_end_token_0)), J.str("..."), J.str(toolcall_end_token_0), J.str(J.concat("\nAt the end of function call returns, you should print ", toolcalls_end_token_0)));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -276,7 +276,7 @@ export default function Main(ctx) {
       out.push(J.str(J.call(render_content_0, content_17)));
     }
     out.push(J.str(toolresponse_end_token_0));
-    return out.join("");
+    return J.join(out);
   };
   merged_ns_0 = J.call(J.namespace, J.kw({"messages": []}));
   merge_tool_responses_0 = (...args) => {
@@ -306,7 +306,7 @@ export default function Main(ctx) {
       J.setattr(merge_ns_25, "result", J.add(J.attr(merge_ns_25, "result"), [({"role": "tool", "content": J.attr(merge_ns_25, "cluster")})]));
     }
     J.setattr(merged_ns_0, "messages", J.attr(merge_ns_25, "result"));
-    return out.join("");
+    return J.join(out);
   };
   render_tool_responses_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -355,7 +355,7 @@ export default function Main(ctx) {
         out.push(J.str(J.call(render_tool_response_0, tool_message_35)));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   __0 = J.call(merge_tool_responses_0, messages_0);
   normed_messages_0 = J.attr(merged_ns_0, "messages");
@@ -498,5 +498,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

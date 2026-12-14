@@ -67,9 +67,13 @@ export function publisherState(turns, keep_replies, write, how = null, splice = 
   // A reply cut off or aborted is unfinished: its publisher writes it as a complete turn.
   const replies = !keeping ? [] : turns.filter(m => m.generated).map(({ids, reply: r}) => r?.prompt && !r.cut_off && !r.aborted
     ? {len: r.prompt.len, digest: r.prompt.digest, ids, stops: how?.stops ?? [], refuse: how?.refuse ?? []} : {});
-  const check = publisherCheck(partsOf(rendered), isPlainObject(rendered) ? rendered.controls ?? null : null, replies, keeping && splice);
+  // In a safe program the parts come back with the format's control tokens as tokens, kept
+  // replies or not (`kept`: the parts to write).
+  const controls = isPlainObject(rendered) ? rendered.controls ?? null : null;
+  const asTokens = splice && controls !== null && safeText();
+  const check = publisherCheck(partsOf(rendered), controls, replies, (keeping && splice) || asTokens);
   const publisher = {len: check.len, digest: check.digest};
-  if (!keeping) return {rendered, publisher, kept: null, written, given: turns};
+  if (!keeping) return {rendered, publisher, kept: asTokens ? check.parts : null, written, given: turns};
   const keep = replies.map(() => false);
   for (const i of check.kept) keep[i] = true;
   let n = 0;

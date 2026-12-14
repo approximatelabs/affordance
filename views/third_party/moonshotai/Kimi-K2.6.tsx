@@ -46,7 +46,7 @@ function Template(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   set_roles_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -62,7 +62,7 @@ function Template(ctx) {
     } else {
       out.push("<|im_system|>", J.str(role_name_7), "<|im_middle|>");
     }
-    return out.join("");
+    return J.join(out);
   };
   render_toolcalls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -87,7 +87,7 @@ function Template(ctx) {
       }
     }
     out.push("<|tool_calls_section_end|>");
-    return out.join("");
+    return J.join(out);
   };
   preserve_thinking_0 = J.filter("default", preserve_thinking_0, false);
   ns_0 = J.call(J.namespace, J.kw({"last_non_tool_call_assistant_msg": J.neg(1)}));
@@ -169,7 +169,7 @@ function Template(ctx) {
       out.push("<think>");
     }
   }
-  return out.join("");
+  return J.join(out);
 }
 
 // What the model's own code does to the inputs before its template runs.

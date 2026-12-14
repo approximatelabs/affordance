@@ -70,6 +70,11 @@ impl FastPreTok {
         FastPreTok { inner, plan }
     }
 
+    /// The wrapped `tokenizers` pre-tokenizer.
+    pub fn inner(&self) -> &PreTokenizerWrapper {
+        &self.inner
+    }
+
     /// True when the fast regex pre-tokenizer is active for this tokenizer.
     pub fn fast(&self) -> bool {
         matches!(self.plan, Plan::Stages(_))

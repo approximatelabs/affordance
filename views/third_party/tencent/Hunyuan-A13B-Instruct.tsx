@@ -40,5 +40,5 @@ export default function Main(ctx) {
       out.push(J.str(content_2));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

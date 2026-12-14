@@ -34,7 +34,7 @@ export default function Main(ctx) {
     let z_3 = z_0;
     z_3 = "\u200b";
     out.push(J.str(J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", J.filter("replace", text_1, "<|endoftext|>", J.concat("<", z_3, "|endoftext|>")), "<|pad|>", J.concat("<", z_3, "|pad|>")), "[SYSTEM]", J.concat("[", z_3, "SYSTEM]")), "[/SYSTEM]", J.concat("[", z_3, "/SYSTEM]")), "[USER]", J.concat("[", z_3, "USER]")), "[/USER]", J.concat("[", z_3, "/USER]")), "[MONOLOGUE]", J.concat("[", z_3, "MONOLOGUE]")), "[/MONOLOGUE]", J.concat("[", z_3, "/MONOLOGUE]")), "[ASSISTANT]", J.concat("[", z_3, "ASSISTANT]")), "[/ASSISTANT]", J.concat("[", z_3, "/ASSISTANT]")), "[TOOL_CALL]", J.concat("[", z_3, "TOOL_CALL]")), "[/TOOL_CALL]", J.concat("[", z_3, "/TOOL_CALL]")), "[TOOL_RESULT]", J.concat("[", z_3, "TOOL_RESULT]")), "[/TOOL_RESULT]", J.concat("[", z_3, "/TOOL_RESULT]"))));
-    return out.join("");
+    return J.join(out);
   };
   tool_json_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -59,7 +59,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("}}"));
-    return out.join("");
+    return J.join(out);
   };
   tools_section_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -91,7 +91,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("}}\n[/TOOL_CALL]\n\nThe result comes back in a [TOOL_RESULT] block. Then call another tool, or answer in [ASSISTANT]. You may think in [MONOLOGUE] before or after a call.\nOnly call the tools listed above, with exactly their arguments. Never write a [TOOL_RESULT] yourself. If no tool is needed, answer directly.\n[/TOOLS]"));
-    return out.join("");
+    return J.join(out);
   };
   turn_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -100,7 +100,7 @@ export default function Main(ctx) {
     let tag_18 = p.length > 0 ? p[0] : "tag" in k ? k["tag"] : undefined;
     let body_19 = p.length > 1 ? p[1] : "body" in k ? k["body"] : undefined;
     out.push(J.str(J.concat("[", tag_18, "]\n", body_19, "\n[/", tag_18, "]\n")));
-    return out.join("");
+    return J.join(out);
   };
   out.push(J.str(bos_token_0));
   has_tools_0 = ((v) => J.t(v) ? tools_0 : v)((tools_0 !== undefined));
@@ -154,5 +154,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str((J.t(((v) => J.t(v) ? enable_thinking_0 : v)((enable_thinking_0 !== undefined))) ? "[MONOLOGUE]\n" : "[ASSISTANT]\n")));
   }
-  return out.join("");
+  return J.join(out);
 }

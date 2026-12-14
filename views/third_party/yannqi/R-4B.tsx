@@ -63,5 +63,5 @@ export default function Main(ctx) {
       out.push(J.str("\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

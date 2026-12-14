@@ -152,5 +152,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|start_of_role|>assistant<|end_of_role|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -49,7 +49,7 @@ export default function Main(ctx) {
       out.push(J.str(num_4));
     }
     out.push(J.str("<|end_message|>"));
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(tools_0)) {
     tool_state_0 = J.call(J.namespace, J.kw({"specs": []}));
@@ -175,5 +175,5 @@ export default function Main(ctx) {
   if (J.t(!J.t(J.attr(state_0, "effort_emitted")))) {
     out.push(J.str(J.call(emit_thinking_effort_0)));
   }
-  return out.join("");
+  return J.join(out);
 }

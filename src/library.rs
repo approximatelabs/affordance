@@ -164,6 +164,10 @@ pub fn model_module(library: &std::path::Path, templates: &[String]) -> Result<S
         let pieces =
             !converted && std::fs::read_to_string(library.join(view)).is_ok_and(|s| s.contains("\"use safe_text\""));
         row["text"] = serde_json::json!(!pieces);
+        // A converted format keeps where its text came from in a safe program (`J.data`).
+        if converted {
+            row["converted"] = serde_json::json!(true);
+        }
         source += &if converted {
             format!("import F{i} from {};\n", at(view))
         } else if pieces {

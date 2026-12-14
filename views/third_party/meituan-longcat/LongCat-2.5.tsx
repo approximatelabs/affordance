@@ -52,7 +52,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   {
     let _items2 = J.iter(messages_0);
@@ -259,5 +259,5 @@ export default function Main(ctx) {
       out.push(J.str(" /think_off <longcat_assistant><longcat_think>\n\n</longcat_think>\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

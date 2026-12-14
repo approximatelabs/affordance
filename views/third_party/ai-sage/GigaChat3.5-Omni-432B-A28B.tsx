@@ -475,7 +475,7 @@ export default function Main(ctx) {
         out.push(J.str("any"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_namespace_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -531,7 +531,7 @@ export default function Main(ctx) {
     }
     J.setattr(ns_52, "sections", J.add(J.attr(ns_52, "sections"), [J.concat("} // namespace ", namespace_name_49)]));
     out.push(J.str(J.filter("join", J.attr(ns_52, "sections"), "\n")));
-    return out.join("");
+    return J.join(out);
   };
   align_json_order_to_schema_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -618,7 +618,7 @@ export default function Main(ctx) {
         out.push(J.str(json_obj_61));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_examples_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -658,7 +658,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.attr(ns_prompt_79, "prompt")));
-    return out.join("");
+    return J.join(out);
   };
   prepare_devsystem_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -670,7 +670,7 @@ export default function Main(ctx) {
       devsystem_85 = J.filter("replace", J.filter("replace", devsystem_85, "<|role_sep|>", "<|role_sep|>\n"), "<|message_sep|>", "<|message_sep|>\n\n");
     }
     out.push(J.str(devsystem_85));
-    return out.join("");
+    return J.join(out);
   };
   is_content_parts_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -680,7 +680,7 @@ export default function Main(ctx) {
     if (J.t(((v) => J.t(v) ? (J.has("type", J.item(content_88, 0))) : v)(((v) => J.t(v) ? J.test("mapping", J.item(content_88, 0)) : v)(((v) => J.t(v) ? (J.gt(J.filter("length", content_88), 0)) : v)(((v) => J.t(v) ? !J.t(J.test("mapping", content_88)) : v)(((v) => J.t(v) ? !J.t(J.test("string", content_88)) : v)(J.test("sequence", content_88)))))))) {
       out.push(J.str("true"));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_content_parts_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -720,7 +720,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str((J.t(files_only_92) ? J.filter("tojson", J.attr(ns_mm_94, "files")) : J.attr(ns_mm_94, "text"))));
-    return out.join("");
+    return J.join(out);
   };
   render_role_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -764,7 +764,7 @@ export default function Main(ctx) {
       message_final_content_103 = message_content_101;
     }
     out.push(J.str(J.add(J.add(J.add(role_98, (J.t(role_98) ? J.attr(add_tokens_0, "role_sep") : "")), message_final_content_103), (J.t(add_message_sep_token_99) ? J.attr(add_tokens_0, "message_sep") : ""))));
-    return out.join("");
+    return J.join(out);
   };
   render_function_descriptions_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -789,7 +789,7 @@ export default function Main(ctx) {
     }
     content_111 = J.add(J.call(render_tool_namespace_0, "functions", J.attr(ns_current_tools_110, "tools")), J.call(render_examples_0, J.attr(ns_current_tools_110, "tools")));
     out.push(J.str(J.call(render_role_message_0, ({"role": "function descriptions", "content": content_111}))));
-    return out.join("");
+    return J.join(out);
   };
   render_gcml_parameter_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -802,7 +802,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.concat("<\uff5cGCML\uff5cparameter name=\"", name_113, "\" string=\"false\">", J.filter("tojson", value_114, J.kw({"ensure_ascii": false})), "</\uff5cGCML\uff5cparameter>")));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_gcml_invoke_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -834,7 +834,7 @@ export default function Main(ctx) {
       out.push(J.str(J.filter("join", J.attr(ns_params_120, "lines"), "\n")), J.str("\n"));
     }
     out.push(J.str("</\uff5cGCML\uff5cinvoke>"));
-    return out.join("");
+    return J.join(out);
   };
   render_gcml_tool_calls_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -852,7 +852,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("<\uff5cGCML\uff5ctool_calls>\n"), J.str(J.filter("join", J.attr(ns_inv_125, "blocks"), "\n")), J.str("\n</\uff5cGCML\uff5ctool_calls>"));
-    return out.join("");
+    return J.join(out);
   };
   render_function_response_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -881,7 +881,7 @@ export default function Main(ctx) {
       body_131 = J.filter("tojson", item_128, J.kw({"ensure_ascii": false}));
     }
     out.push(J.str(J.concat("<function_response name=\"", name_127, "\">", body_131, "</function_response>")));
-    return out.join("");
+    return J.join(out);
   };
   render_function_responses_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -911,7 +911,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.filter("join", J.attr(ns_resp_138, "blocks"), "\n")));
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(((v) => J.t(v) ? !J.t((current_date_0 === null)) : v)((current_date_0 !== undefined)))) {
     devsystem_date_0 = current_date_0;
@@ -1240,5 +1240,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

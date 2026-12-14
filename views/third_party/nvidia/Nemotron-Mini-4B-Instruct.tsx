@@ -62,5 +62,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<extra_id_1>Assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

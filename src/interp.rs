@@ -2881,6 +2881,21 @@ impl<'p> Interp<'p> {
                 );
                 Value::map(m)
             }
+            // safeText(): whether the program has `"use safe_text"`.
+            "safeText" => Value::Bool(self.safe_text()),
+            // pieceControls(pieces): the added tokens a format's own pieces hold (`J.join`'s
+            // `[text, data]` pairs), as [offset, text] pairs over their text
+            // (`publisher::piece_controls`).
+            "pieceControls" => {
+                let enc = self.encoder.ok_or("pieceControls requires a bound encoder")?;
+                let pieces = iterate(&a0)?;
+                Value::list(
+                    crate::publisher::piece_controls(&pieces, enc)
+                        .into_iter()
+                        .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
+                        .collect(),
+                )
+            }
             // thinkingMarks(syntax): the text that opens a reply's thinking and those that end it,
             // as the reply syntax reads them, or null (`reply::Syntax::thinking`).
             "thinkingMarks" => {

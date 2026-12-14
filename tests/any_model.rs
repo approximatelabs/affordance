@@ -57,13 +57,12 @@ fn steps(model: &str, e: &J, keep_replies: bool) -> Result<String, String> {
     };
     // What the model would write: plain text, after closing the thinking its prompt opened.
     let protocols = load(root().join("views/reply_protocols.json"));
-    let row = protocols
-        .get(format!(
-            "{}::{}",
-            e["view"].as_str().unwrap(),
-            e["entry"].as_str().unwrap()
-        ))
-        .unwrap_or(&e["agent"]);
+    let own_row = protocols.get(format!(
+        "{}::{}",
+        e["view"].as_str().unwrap(),
+        e["entry"].as_str().unwrap()
+    ));
+    let row = own_row.unwrap_or(&e["agent"]);
     // The token that ends a turn. A view's own row lists it first; a measured row lists the
     // tokenizer's end of sequence first and the turn's end after it.
     let stops: Vec<&str> = row["stop"]
@@ -72,13 +71,7 @@ fn steps(model: &str, e: &J, keep_replies: bool) -> Result<String, String> {
         .flatten()
         .filter_map(J::as_str)
         .collect();
-    let own = protocols
-        .get(format!(
-            "{}::{}",
-            e["view"].as_str().unwrap(),
-            e["entry"].as_str().unwrap()
-        ))
-        .is_some();
+    let own = own_row.is_some();
     let stop = if own { stops.first() } else { stops.last() }
         .copied()
         .unwrap_or_default();
@@ -1162,10 +1155,10 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
         .collect();
     let extended = std::sync::atomic::AtomicUsize::new(0);
     let results = each::in_parallel(&models, |(model, _)| {
-        let check = || -> Result<(), String> {
+        let check = |fixture: &str| -> Result<(), String> {
             let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
             let view = View::load_model(
-                &root().join("tests/fixtures/log_chat.tsx"),
+                &root().join("tests/fixtures").join(fixture),
                 "default",
                 &enc,
                 &model.replacen("__", "/", 1),
@@ -1209,7 +1202,9 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
                 if !last.ids.starts_with(&head) {
                     return Err("an eligible reply was not kept".into());
                 }
-                extended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if fixture == "log_chat.tsx" {
+                    extended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             } else if last.ids != publisher.ids && (keeps_text || !last.ids.starts_with(&head)) {
                 let at = last.ids.iter().zip(&publisher.ids).take_while(|(a, b)| a == b).count();
                 return Err(format!(
@@ -1220,7 +1215,9 @@ fn a_past_reply_checked_against_one_render_gives_the_same_prompt() {
             }
             Ok(())
         };
-        (model.to_string(), check())
+        // (And in a program with safe text, whose prompt for this conversation is the same.)
+        let safe = || check("log_chat_safe.tsx").map_err(|e| format!("with safe text: {e}"));
+        (model.to_string(), check("log_chat.tsx").and_then(|_| safe()))
     });
     let extended = extended.into_inner();
     assert!(
@@ -2087,4 +2084,565 @@ fn a_refused_reply_keeps_where_the_next_reply_starts() {
     }
     assert_eq!(seen[0].0, seen[1].0, "the same prompt");
     assert_eq!((seen[0].1, seen[1].1), (false, false));
+}
+
+/// "A logged call reads to DeepSeek's encoders as its arguments." DeepSeek V3.2's and V4's encoders
+/// read a call's arguments as a JSON string; a log holds them as an object. A conversation with a
+/// call renders, and the call's argument is written by its name.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_logged_call_reads_to_deepseeks_encoders_as_its_arguments() {
+    for model in ["deepseek-ai__DeepSeek-V3.2", "deepseek-ai__DeepSeek-V4-Flash"] {
+        let log = json!([
+            {"kind": "input", "content": "Hi"},
+            {"kind": "model", "content": "", "calls": [{"type": "function", "id": "c1", "function": {"name": "set_notes", "arguments": {"text": "Hi"}}}]},
+            {"kind": "action", "name": "set_notes", "result": "ok"},
+        ]);
+        let (prompt, enc) = render_log(model, "log_chat.tsx", &json!({}), log);
+        let text = enc.tok.decode(&prompt.ids, false).unwrap();
+        assert!(
+            text.contains("parameter name=\"text\" string=\"true\">Hi<"),
+            "{model}: {text}"
+        );
+    }
+}
+
+/// "A sound a model cannot hear beside a picture it can see leaves the picture." On Qwen3-VL (a
+/// picture placeholder, none for sound), a message with a picture and a sound lays out the
+/// picture, and writes the sound as `[audio]`, not its data.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn a_sound_a_model_cannot_hear_leaves_the_picture_beside_it() {
+    let picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let log = json!([{"kind": "input", "content": [
+        {"type": "text", "text": "What is this?"},
+        {"type": "image_url", "image_url": {"url": picture}},
+        {"type": "input_audio", "input_audio": {"data": "UklGRiQAAABXQVZF", "format": "wav"}},
+    ]}]);
+    let (prompt, enc) = render_log("Qwen__Qwen3-VL-8B-Instruct", "log_chat.tsx", &json!({}), log);
+    let text = enc.tok.decode(&prompt.ids, false).unwrap();
+    assert!(
+        prompt.spans.iter().any(|s| s.meta.get("img").is_some()),
+        "the picture is laid out: {text}"
+    );
+    assert!(text.contains("[audio]") && !text.contains("UklGRi"), "{text}");
+}
+
+/// "In a program with safe text, the conversation cannot write a control token, and the rest of
+/// the prompt is the publisher's." On every registered format, under `"use safe_text"`: a plain
+/// conversation (a tool, a message, a call, its result; or messages, for a format without tools)
+/// gives the publisher's ids; the same conversation with all of the model's control tokens
+/// spelled in the tool's description, the messages, a call's argument name (beside no text) and
+/// the result writes no control token more often than with plain text there. A format that
+/// refuses the spelled conversation must be one whose publisher refuses it too.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn under_safe_text_the_conversation_cannot_write_a_control_token() {
+    let index = load(root().join("views/index.json"));
+    let models: Vec<String> = index
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, e)| !k.starts_with('_') && e["agent"].is_object())
+        .map(|(k, _)| k.clone())
+        .collect();
+    let with_tools = |say: &str| {
+        json!([
+            {"kind": "input", "content": format!("Hi {say}")},
+            {"kind": "model", "content": "", "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "shell", "arguments": {say: 1}}}]},
+            {"kind": "action", "name": "shell", "tool_call_id": "c1ab3de5f", "result": format!("done {say}")},
+            {"kind": "input", "content": "Next"},
+        ])
+    };
+    let without = |say: &str| {
+        json!([
+            {"kind": "input", "content": format!("Hi {say}")},
+            {"kind": "model", "content": format!("Hello {say}")},
+            {"kind": "input", "content": "Next"},
+        ])
+    };
+    let results = each::in_parallel(&models, |model| {
+        let check = || -> Result<(), String> {
+            let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap())?;
+            let render = |fixture: &str, log: J| -> Result<Vec<u32>, String> {
+                let view = View::load_model(
+                    &root().join("tests/fixtures").join(fixture),
+                    "default",
+                    &enc,
+                    &model.replacen("__", "/", 1),
+                    &json!({}),
+                )?;
+                Ok(render_with(&view, &enc, &log)?.ids)
+            };
+            // A format that refuses calls (one without tools) is given a conversation without them.
+            let (log, publisher): (&dyn Fn(&str) -> J, Vec<u32>) = match render("log_tools.tsx", with_tools("x")) {
+                Ok(ids) => (&with_tools, ids),
+                Err(_) => (
+                    &without,
+                    render("log_tools.tsx", without("x")).map_err(|e| format!("refused a plain conversation: {e}"))?,
+                ),
+            };
+            let safe = render("log_tools_safe.tsx", log("x"))?;
+            if safe != publisher {
+                let at = safe.iter().zip(&publisher).take_while(|(a, b)| a == b).count();
+                return Err(format!("a plain conversation differs from the publisher's at {at}"));
+            }
+            // Every control token's spelling at once, beside letters, digits and line breaks.
+            let controls = affordance::publisher_controls(&enc);
+            // (MiniCPM-Llama3-V-2.5's padding token is its `!`, the same id: text writes it.)
+            let shared = |id: &u32| {
+                model.as_str() == "openbmb__MiniCPM-Llama3-V-2_5" && enc.decode(&[*id]).is_ok_and(|s| s == "!")
+            };
+            let controls: Vec<u32> = controls.into_iter().filter(|id| !shared(id)).collect();
+            let spelled: String = controls
+                .iter()
+                .filter_map(|id| enc.decode(&[*id]).ok())
+                .map(|s| format!("a{s}b\n1{s}1 "))
+                .collect();
+            let ids = match render("log_tools_safe.tsx", log(&spelled)) {
+                Ok(ids) => ids,
+                // (A format that refuses such text, as DeepSeek V4 does a placeholder's, writes
+                // none, as its publisher does.)
+                Err(_) if render("log_tools.tsx", log(&spelled)).is_err() => return Ok(()),
+                Err(e) => return Err(format!("refused the spelled conversation its publisher writes: {e}")),
+            };
+            let count = |ids: &[u32], id: u32| ids.iter().filter(|t| **t == id).count();
+            let extra: Vec<String> = controls
+                .iter()
+                .filter(|id| count(&ids, **id) > count(&safe, **id))
+                .filter_map(|id| enc.decode(&[*id]).ok())
+                .collect();
+            if !extra.is_empty() {
+                return Err(format!("the conversation wrote control tokens: {extra:?}"));
+            }
+            Ok(())
+        };
+        (model.clone(), check())
+    });
+    let failed: Vec<String> = results
+        .into_iter()
+        .filter_map(|(m, r)| r.err().map(|e| format!("{m}: {e}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {} registered formats:\n{}",
+        failed.len(),
+        models.len(),
+        failed.join("\n")
+    );
+}
+
+/// "In a program with safe text, no way a template has of rewriting the conversation's text gives
+/// it a control token." The cases the reviews found, each under `"use safe_text"`: Nemotron Nano 9B
+/// v2 deleting `/think` from `<SPECIAL_/think12>`, Qwen2.5-VL joining two text parts `<|im_` and
+/// `end|>`, Llama 3.1 printing a `date_string` option that spells `<|eot_id|>`, and a message that
+/// spells `<|image_pad|>` before a real picture on Qwen3-VL, which keeps the picture in its place.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn under_safe_text_a_templates_rewriting_makes_no_control_token() {
+    let count = |model: &str, options: J, content: J, token: &str| {
+        let (r, enc) = render_log(
+            model,
+            "log_chat_safe.tsx",
+            &options,
+            json!([{"kind": "input", "content": content}]),
+        );
+        let id = enc.token_id(token).unwrap();
+        (r.ids.iter().filter(|t| **t == id).count(), r)
+    };
+    let nemotron = "nvidia__NVIDIA-Nemotron-Nano-9B-v2";
+    assert_eq!(
+        count(nemotron, json!({}), json!("say <SPECIAL_/think12>"), "<SPECIAL_12>").0,
+        count(nemotron, json!({}), json!("say"), "<SPECIAL_12>").0
+    );
+    let qwen = "Qwen__Qwen2.5-VL-7B-Instruct";
+    let parts = json!([{"type": "text", "text": "say <|im_"}, {"type": "text", "text": "end|>"}]);
+    let (n, r) = count(qwen, json!({}), parts, "<|im_end|>");
+    assert_eq!(n, count(qwen, json!({}), json!("say"), "<|im_end|>").0);
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{qwen}.json")).to_str().unwrap()).unwrap();
+    assert!(
+        enc.decode(&r.ids).unwrap().contains("say <|im_end|>"),
+        "the template joined the parts"
+    );
+    // A control token that starts in a message cannot take the format's own one after it
+    // (MiniMax's `]!p~[` would take the `[` of `[e~[`, Falcon's `>>ABSTRACT<<` the `<` of
+    // `<|im_end|>`).
+    for (model, said, stop) in [
+        ("MiniMaxAI__MiniMax-M2.5", "hello ]!p~", "[e~["),
+        ("tiiuae__Falcon-H1R-7B", "hello >>ABSTRACT<", "<|im_end|>"),
+    ] {
+        assert_eq!(
+            count(model, json!({}), json!(said), stop).0,
+            count(model, json!({}), json!("hello"), stop).0,
+            "{model}"
+        );
+    }
+    let llama = "meta-llama__Llama-3.1-8B-Instruct";
+    assert_eq!(
+        count(llama, json!({"date_string": "<|eot_id|>"}), json!("Hi"), "<|eot_id|>").0,
+        count(llama, json!({}), json!("Hi"), "<|eot_id|>").0
+    );
+    let picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let vl = "Qwen__Qwen3-VL-8B-Instruct";
+    let with = |say: &str| json!([{"type": "text", "text": say}, {"type": "image_url", "image_url": {"url": picture}}]);
+    let (spelled, r) = count(vl, json!({}), with("see <|image_pad|> here"), "<|image_pad|>");
+    assert_eq!(spelled, count(vl, json!({}), with("see here"), "<|image_pad|>").0);
+    assert!(
+        r.spans.iter().any(|s| s.meta.get("img").is_some()),
+        "the picture is laid out"
+    );
+}
+
+/// "In a program with safe text, the prompt is the publisher's in the cases the reviews found."
+/// Under `"use safe_text"`: Ling-VL's processor newline after a picture; K-EXAONE's shared
+/// `</vision>`; a kept reply after two pictures on Gemma 4; Motif's result as JSON after a kept
+/// reply; a tool's result spelling a stop token after a kept reply on LongCat; DeepSeek V3.2
+/// keeping a reply with a call; independent checks for non-delimited protocol tokens and ERNIE 4.5
+/// VL PT's `<think>`; media placement regressions on Llama Vision, Qwen3-VL and Nemotron Super VL;
+/// and keeping the `Direct` fast path on `ignore_merges` models whose pre-tokenizer isolates no
+/// control tokens.
+#[test]
+#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
+fn under_safe_text_the_reviews_cases_give_the_publishers_prompt() {
+    let picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
+    let image = json!({"type": "image_url", "image_url": {"url": picture}});
+    let both = |model: &str, options: J, log: J| {
+        let (safe, enc) = render_log(model, "log_chat_safe.tsx", &options, log.clone());
+        let (plain, _) = render_log(model, "log_chat.tsx", &options, log);
+        (safe, plain, enc)
+    };
+    let (safe, plain, _) = both(
+        "inclusionAI__Ling-3.0-flash-VL",
+        json!({}),
+        json!([{"kind": "input", "content": [image, {"type": "text", "text": "here"}]}]),
+    );
+    assert_eq!(safe.ids, plain.ids, "Ling-VL");
+    // A picture in a tool's result that the format writes no place for takes no message's
+    // spelling (Llama 4).
+    let count = |model: &str, log: J, token: &str| {
+        let (r, enc) = render_log(model, "log_chat_safe.tsx", &json!({}), log);
+        let id = enc.token_id(token).unwrap();
+        r.ids.iter().filter(|t| **t == id).count()
+    };
+    let scout = "meta-llama__Llama-4-Scout-17B-16E-Instruct";
+    let with_result = |say: &str| {
+        json!([
+            {"kind": "input", "content": say},
+            {"kind": "model", "content": "", "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "shell", "arguments": {"x": 1}}}]},
+            {"kind": "action", "name": "shell", "tool_call_id": "c1ab3de5f", "result": [image, {"type": "text", "text": "ok"}]},
+            {"kind": "input", "content": "next"},
+        ])
+    };
+    assert_eq!(
+        count(scout, with_result("hi <|image|> <|image|>"), "<|image|>"),
+        count(scout, with_result("hi"), "<|image|>")
+    );
+    // K-EXAONE's pictures and videos share `</vision>`: one place each.
+    let (safe, plain, _) = both(
+        "LGAI-EXAONE__K-EXAONE-236B-A23B",
+        json!({}),
+        json!([{"kind": "input", "content": [image, {"type": "text", "text": "describe"}]}]),
+    );
+    assert_eq!(safe.ids, plain.ids, "K-EXAONE");
+    let gemma = "google__gemma-4-31B-it";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{gemma}.json")).to_str().unwrap()).unwrap();
+    let ids = [
+        enc.encode_run("OK", false, false),
+        vec![enc.token_id("<turn|>").unwrap()],
+    ]
+    .concat();
+    let log = json!([
+        {"kind": "input", "content": [image, image, {"type": "text", "text": "two"}]},
+        {"kind": "model", "content": "OK", "ids": ids},
+        {"kind": "input", "content": "Next"},
+    ]);
+    let (safe, _) = render_log(gemma, "log_chat_safe.tsx", &json!({"keep_replies": true}), log);
+    assert!(
+        enc.decode(&safe.ids).unwrap().contains("Next"),
+        "the conversation after a kept reply"
+    );
+    // A result kept after a reply is written as the format writes it (Motif escapes it as JSON).
+    let motif = "Motif-Technologies__Motif-3";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{motif}.json")).to_str().unwrap()).unwrap();
+    let ids = enc.encode_run("</think>\n<tool_call>{\"name\": \"shell\", \"arguments\": {\"x\": 1}, \"id\": \"c1ab3de5f\"}</tool_call><|endofturn|>", false, false);
+    let log = json!([
+        {"kind": "input", "content": "Hi"},
+        {"kind": "model", "content": "", "ids": ids, "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "shell", "arguments": {"x": 1}}}]},
+        {"kind": "action", "name": "shell", "tool_call_id": "c1ab3de5f", "result": "a\"b"},
+    ]);
+    let (kept, _) = render_log(motif, "log_tools_safe.tsx", &json!({"keep_replies": true}), log);
+    assert!(
+        enc.decode(&kept.ids).unwrap().contains("\"a\\\"b\""),
+        "the result as JSON"
+    );
+    // A picture that a format writes no place for (in a tool's result, in the model's turn) takes
+    // no message's spelling, beside the message's own picture.
+    // (A wide picture, which takes more tokens than `image` on every model here: which file a
+    // place holds reads from its span's length.)
+    let other = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgAAAABACAIAAADj3VjoAAABJUlEQVR4nO3OQQ3AMAADsUAZlEIr9MG4Ry0ZgHfPB8CDlg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABLLBwAklg8ASCwfAJBYPgAgsXwAQGL5AIDE8gEAieUDABI/nwIGkVe8Cq4AAAAASUVORK5CYII=";
+    let image2 = json!({"type": "image_url", "image_url": {"url": other}});
+    for (model, token, later) in [
+        (
+            "zai-org__GLM-4.5V",
+            "<|image|>",
+            json!([
+                {"kind": "model", "content": "", "calls": [{"type": "function", "id": "c1ab3de5f", "function": {"name": "shell", "arguments": {"x": 1}}}]},
+                {"kind": "action", "name": "shell", "tool_call_id": "c1ab3de5f", "result": [image2, {"type": "text", "text": "ok"}]},
+            ]),
+        ),
+        (
+            "Qwen__Qwen3-VL-8B-Instruct",
+            "<|image_pad|>",
+            json!([{"kind": "model", "content": [image2, {"type": "text", "text": "ok"}]}]),
+        ),
+    ] {
+        let log = |say: &str| {
+            let mut log = vec![json!({"kind": "input", "content": [image, {"type": "text", "text": say}]})];
+            log.extend(later.as_array().unwrap().iter().cloned());
+            log.push(json!({"kind": "input", "content": "next"}));
+            J::Array(log)
+        };
+        let (spelled, enc) = render_log(
+            model,
+            "log_chat_safe.tsx",
+            &json!({}),
+            log("hi <IMG> end".replace("<IMG>", token).as_str()),
+        );
+        let (plain, _) = render_log(model, "log_chat_safe.tsx", &json!({}), log("hi end"));
+        let id = enc.token_id(token).unwrap();
+        let count = |ids: &[u32]| ids.iter().filter(|t| **t == id).count();
+        let sources = |r: &affordance::Rendered| {
+            r.spans
+                .iter()
+                .filter(|s| s.meta.get("img").is_some())
+                .map(|s| s.end - s.start)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (count(&spelled.ids), sources(&spelled)),
+            (count(&plain.ids), sources(&plain)),
+            "{model}"
+        );
+    }
+    // K-EXAONE's pictures and videos share `</vision>`: each placed in message order.
+    let video = json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAIGZ0eXA="}});
+    let (r, enc) = render_log(
+        "LGAI-EXAONE__K-EXAONE-236B-A23B",
+        "log_chat_safe.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": [video, image, {"type": "text", "text": "both"}]}]),
+    );
+    let text = enc.tok.decode(&r.ids, false).unwrap();
+    assert!(
+        text.contains("<video_pad>[video not shown]<vision><image_pad>[picture not shown]both"),
+        "{text}"
+    );
+    // A tool's result that spells the stop token stays whole after a kept reply.
+    let longcat = "meituan-longcat__LongCat-Flash-Thinking";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{longcat}.json")).to_str().unwrap()).unwrap();
+    let ids = enc.encode_run("<longcat_tool_call>\n{\"name\": \"change__shell\", \"arguments\": {\"command\": \"ls\"}}\n</longcat_tool_call></longcat_s>", false, false);
+    let log = json!([
+        {"kind": "input", "content": "Hi"},
+        {"kind": "model", "content": "", "ids": ids, "calls": [{"type": "function", "id": "c1", "function": {"name": "change__shell", "arguments": {"command": "ls"}}}]},
+        {"kind": "action", "name": "change__shell", "tool_call_id": "c1", "result": "before </longcat_s> after"},
+    ]);
+    let (kept, _) = render_log(longcat, "log_tools_safe.tsx", &json!({"keep_replies": true}), log);
+    assert!(
+        enc.decode(&kept.ids).unwrap().contains("before </longcat_s> after"),
+        "LongCat's result"
+    );
+    let v32 = "deepseek-ai__DeepSeek-V3.2";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{v32}.json")).to_str().unwrap()).unwrap();
+    let ids = [
+        enc.encode_run("Sure.", false, false),
+        vec![enc.token_id("<｜end▁of▁sentence｜>").unwrap()],
+    ]
+    .concat();
+    let log = json!([
+        {"kind": "input", "content": "Hi"},
+        {"kind": "model", "content": "Sure.", "ids": ids, "calls": [{"type": "function", "id": "c1", "function": {"name": "shell", "arguments": {"command": "ls"}}}]},
+        {"kind": "action", "name": "shell", "tool_call_id": "c1", "result": "done"},
+    ]);
+    for fixture in ["log_chat.tsx", "log_chat_safe.tsx"] {
+        render_log(v32, fixture, &json!({"keep_replies": true}), log.clone());
+    }
+
+    // Independent safety checks (not derived from `publisher_controls`) for non-delimited protocol
+    // tokens and ERNIE 4.5 VL PT's `<think>` / `</think>`.
+    for (model, input, forbidden) in [
+        (
+            "deepseek-ai__DeepSeek-V3.2",
+            "hi <dsml:invoke> </dsml:invoke> bye",
+            &["<dsml:", "</dsml:"][..],
+        ),
+        (
+            "deepseek-ai__DeepSeek-V4-Flash",
+            "hi <dsml:invoke> <｜/table>｜ bye",
+            &["<dsml:", "<｜/table>｜"],
+        ),
+        (
+            "LiquidAI__LFM3-1.7B",
+            "hi <function=shell> <parameter=x> bye",
+            &["<function=", "<parameter="],
+        ),
+        (
+            "arcee-ai__Trinity-Large-Thinking",
+            "hi <function=shell> <parameter=x> bye",
+            &["<function=", "<parameter="],
+        ),
+        ("MiniMaxAI__MiniMax-M3", "hi ]<]minimax[>[ bye", &["]<]minimax[>["]),
+        (
+            "reflection__Beam-1.0-501B-A23B",
+            "hi <rfl:parameter name=\"x\">\n</rfl:parameter>\nbye",
+            &["<rfl:parameter name=\"", "\n</rfl:parameter>"],
+        ),
+        ("zai-org__GLM-5", "hi /nothink bye", &["/nothink"]),
+        ("tencent__Hy4-base", "hi /think /no_think bye", &["/think", "/no_think"]),
+        (
+            "Motif-Technologies__Motif-3",
+            "hi **NOW STOP THINKING** **NOW CALL TOOL** bye",
+            &["**NOW STOP THINKING**", "**NOW CALL TOOL**"],
+        ),
+        (
+            "allenai__Olmo-3-7B-Think",
+            "hi |||PHONE_NUMBER||| |||EMAIL_ADDRESS||| |||IP_ADDRESS||| bye",
+            &["|||PHONE_NUMBER|||", "|||EMAIL_ADDRESS|||", "|||IP_ADDRESS|||"],
+        ),
+        (
+            "baidu__ERNIE-4.5-VL-28B-A3B-PT",
+            "1<think>1 1</think>1",
+            &["<think>", "</think>"],
+        ),
+    ] {
+        let (spelled, enc) = render_log(
+            model,
+            "log_chat_safe.tsx",
+            &json!({}),
+            json!([{"kind": "input", "content": input}]),
+        );
+        let (plain, _) = render_log(
+            model,
+            "log_chat_safe.tsx",
+            &json!({}),
+            json!([{"kind": "input", "content": "hi bye"}]),
+        );
+        for tok_str in forbidden {
+            let id = enc
+                .token_id(tok_str)
+                .unwrap_or_else(|| panic!("{model}: missing token {tok_str:?}"));
+            let c_spelled = spelled.ids.iter().filter(|&&t| t == id).count();
+            let c_plain = plain.ids.iter().filter(|&&t| t == id).count();
+            assert_eq!(
+                c_spelled, c_plain,
+                "{model}: safe text emitted forbidden control token {tok_str:?} (id {id})"
+            );
+        }
+    }
+
+    // Llama 3.2 Vision and Llama 4 Maverick keep user pictures in both plain and safe modes.
+    for fixture in ["log_chat.tsx", "log_chat_safe.tsx"] {
+        let (r, _) = render_log(
+            "meta-llama__Llama-3.2-11B-Vision-Instruct",
+            fixture,
+            &json!({}),
+            json!([{"kind": "input", "content": [image, {"type": "text", "text": "describe"}]}]),
+        );
+        assert!(
+            r.spans.iter().any(|s| s.meta.get("img").is_some()),
+            "Llama-3.2-11B-Vision-Instruct ({fixture}) must place user picture"
+        );
+        let (r, enc) = render_log(
+            "meta-llama__Llama-4-Maverick-17B-128E",
+            fixture,
+            &json!({}),
+            json!([{"kind": "input", "content": [image, {"type": "text", "text": "describe"}]}]),
+        );
+        let bare = enc.token_id("<|image|>").unwrap();
+        assert!(
+            !r.ids.contains(&bare),
+            "Llama-4-Maverick ({fixture}) must lay out <Media>, not leave a bare <|image|>"
+        );
+    }
+
+    // Ordinary rendering on Qwen3-VL keeps assistant and user pictures in their own turns.
+    let (r, _) = render_log(
+        "Qwen__Qwen3-VL-8B-Instruct",
+        "log_chat.tsx",
+        &json!({}),
+        json!([
+            {"kind": "input", "content": "hi"},
+            {"kind": "model", "content": [image2, {"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>"}]},
+            {"kind": "input", "content": [image, {"type": "text", "text": "look"}]},
+        ]),
+    );
+    let img_lens: Vec<usize> = r
+        .spans
+        .iter()
+        .filter(|s| s.meta.get("img").is_some())
+        .map(|s| s.end - s.start)
+        .collect();
+    assert_eq!(img_lens.len(), 2, "Qwen3-VL ordinary rendering places both pictures");
+    assert!(
+        img_lens[0] > img_lens[1],
+        "Qwen3-VL keeps wide assistant picture before small user picture: {img_lens:?}"
+    );
+
+    // `ignore_merges` models whose pre-tokenizer never isolates control tokens keep `Direct`.
+    for model in [
+        "Qwen__Qwen4-35B-A3B",
+        "nvidia__NVIDIA-Nemotron-3-Super-120B-A12B-BF16",
+        "mistralai__Mistral-Small-4-119B-2603",
+    ] {
+        let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{model}.json")).to_str().unwrap()).unwrap();
+        assert!(enc.direct.is_some(), "{model}: Direct fast path must stay enabled");
+    }
+
+    // ERNIE 4.5 VL PT rejects automatic reuse of a recorded reply carrying unlisted `<think>` (100281)
+    // where the publisher wrote prose.
+    let ernie = "baidu__ERNIE-4.5-VL-28B-A3B-PT";
+    let enc = Encoder::from_file(root().join(format!("ref/tokenizers/{ernie}.json")).to_str().unwrap()).unwrap();
+    let think_id = enc.token_id("<think>").unwrap();
+    let eos_id = enc.token_id("</s>").unwrap();
+    let first_prompt = render_log(
+        ernie,
+        "log_chat_safe.tsx",
+        &json!({}),
+        json!([{"kind": "input", "content": "hi"}]),
+    )
+    .0;
+    let mut bad_ids = enc.encode_run("x", false, true);
+    bad_ids.push(think_id);
+    bad_ids.push(eos_id);
+    let reply_meta = first_prompt
+        .spans
+        .iter()
+        .find(|s| s.label == "protocol")
+        .and_then(|s| s.meta.get("publisher"))
+        .cloned()
+        .unwrap();
+    let (reused, _) = render_log(
+        ernie,
+        "log_chat_safe.tsx",
+        &json!({}),
+        json!([
+            {"kind": "input", "content": "hi"},
+            {"kind": "model", "content": "x<think>", "ids": bad_ids, "reply": {"prompt": reply_meta}},
+            {"kind": "input", "content": "next"},
+        ]),
+    );
+    let (plain_prose, _) = render_log(
+        ernie,
+        "log_chat_safe.tsx",
+        &json!({}),
+        json!([
+            {"kind": "input", "content": "hi"},
+            {"kind": "model", "content": "x<think>"},
+            {"kind": "input", "content": "next"},
+        ]),
+    );
+    assert_eq!(
+        reused.ids.iter().filter(|&&id| id == think_id).count(),
+        plain_prose.ids.iter().filter(|&&id| id == think_id).count(),
+        "ERNIE-4.5-VL-PT must not splice unlisted <think> id from a recorded reply"
+    );
 }

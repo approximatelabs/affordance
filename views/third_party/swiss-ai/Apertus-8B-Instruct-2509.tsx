@@ -147,7 +147,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str("any"));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tools_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -200,7 +200,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   out.push(J.str(bos_token_0));
   system_token_0 = "<|system_start|>";
@@ -429,5 +429,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str(assistant_token_0));
   }
-  return out.join("");
+  return J.join(out);
 }

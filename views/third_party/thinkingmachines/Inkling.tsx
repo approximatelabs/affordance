@@ -50,7 +50,7 @@ export default function Main(ctx) {
       out.push(J.str(num_4));
     }
     out.push(J.str("<|end_message|>"));
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(tools_0)) {
     tool_state_0 = J.call(J.namespace, J.kw({"specs": []}));
@@ -181,5 +181,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|message_model|>"));
   }
-  return out.join("");
+  return J.join(out);
 }

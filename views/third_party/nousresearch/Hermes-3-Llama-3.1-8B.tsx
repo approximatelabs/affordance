@@ -21,7 +21,7 @@ function DefaultTemplate(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }
 
 function ToolUseTemplate(ctx) {
@@ -66,7 +66,7 @@ function ToolUseTemplate(ctx) {
     } else {
       out.push(J.str("Any"));
     }
-    return out.join("");
+    return J.join(out);
   };
   out.push(J.str(bos_token_0), J.str("<|im_start|>system\n"), J.str("You are a function calling AI model. You are provided with function signatures within <tools></tools> XML tags. You may call one or more functions to assist with the user query. Don't make assumptions about what values to plug into functions. Here are the available tools: <tools> "));
   {
@@ -173,7 +173,7 @@ function ToolUseTemplate(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n"));
   }
-  return out.join("");
+  return J.join(out);
 }
 
 export default function Main(ctx) {

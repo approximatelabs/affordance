@@ -93,7 +93,7 @@ export default function MuseGlimmer({ messages, tools, bos_token, add_generation
   const lower = s => s.replaceAll("Reasoning effort", "Reasoning strength").replaceAll("Reasoning Effort", "Reasoning Strength")
                       .replaceAll("reasoning effort", "reasoning strength").replaceAll("REASONING EFFORT", "REASONING STRENGTH");
   const toolDefs = () => "\n\n" + render_tool_defs(tools, tool_namespace_descriptions);
-  return [bos_token === undefined ? "" : formatPythonValue(bos_token),
+  return [bos_token === undefined ? "" : typeof bos_token === "string" || bos_token === null ? formatPythonValue(bos_token) : bos_token,
     !messages.some(m => m.role === "system") && [
       p`${tok.start}system${tok.message}You are a helpful AI assistant.`,
       "\nKnowledge cutoff: " + (templateTruthy(knowledge_cutoff) ? knowledge_cutoff : "2026-01-04") + ".",

@@ -37,7 +37,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(tools_0)) {
     out.push(J.str("<|im_start|>system\n"));
@@ -138,5 +138,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n<think>\n"));
   }
-  return out.join("");
+  return J.join(out);
 }

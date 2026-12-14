@@ -81,7 +81,7 @@ fn write_text(s: &str, cx: &Cx, out: &mut Vec<u8>) {
         return tag(out, b't', s.as_bytes());
     }
     let mut byte = 0;
-    for (at, len, id) in cx.names.matches(s) {
+    for (at, len, id) in cx.names.matches(s, None) {
         tag(out, b't', &s.as_bytes()[byte..at]);
         tag(out, b'k', &id.to_le_bytes());
         byte = at + len;
@@ -365,9 +365,51 @@ fn hex(hasher: &Sha256) -> String {
 /// same set is found in ids and in text.
 pub(crate) struct Controls {
     names: HashMap<u32, String>,
-    /// Their texts (leftmost-longest), and the id of each.
-    ac: Option<aho_corasick::AhoCorasick>,
-    ids: Vec<u32>,
+    /// Their ids, by text.
+    by_text: HashMap<String, u32>,
+    /// The tokenizer's added tokens as it finds them in text: those read before normalizing, then
+    /// in what is left those read after (each leftmost-longest). An added token that is not a
+    /// control can take a control's text (Surya's `.<` takes the `<` of `<|im_end|>` after a full
+    /// stop).
+    passes: Vec<Pass>,
+}
+
+/// One of the tokenizer's passes over text for its added tokens: all of them, and those that are
+/// not control tokens (what safe text still reads in data), each with its tokens' ids and whether
+/// each is `single_word` (found only between non-word characters).
+struct Pass {
+    all: Patterns,
+    words: Option<Patterns>,
+}
+
+struct Patterns {
+    ac: aho_corasick::AhoCorasick,
+    tokens: Vec<(u32, bool)>,
+}
+
+impl Patterns {
+    fn new(tokens: Vec<(u32, &tokenizers::AddedToken)>) -> Option<Patterns> {
+        let ac = aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .start_kind(aho_corasick::StartKind::Both)
+            .build(tokens.iter().map(|(_, t)| t.content.as_str()))
+            .ok()?;
+        let tokens = tokens
+            .into_iter()
+            .map(|(id, t)| (id, t.single_word))
+            .collect::<Vec<_>>();
+        (!tokens.is_empty()).then_some(Patterns { ac, tokens })
+    }
+    fn find(&self, text: &str, span: std::ops::Range<usize>, anchored: bool) -> Option<(usize, usize, u32, bool)> {
+        let input = aho_corasick::Input::new(text).span(span).anchored(if anchored {
+            aho_corasick::Anchored::Yes
+        } else {
+            aho_corasick::Anchored::No
+        });
+        let m = self.ac.find(input)?;
+        let (id, single) = self.tokens[m.pattern().as_usize()];
+        Some((m.start(), m.end(), id, single))
+    }
 }
 
 impl Controls {
@@ -378,19 +420,72 @@ impl Controls {
     pub(crate) fn contains(&self, id: &u32) -> bool {
         self.names.contains_key(id)
     }
-    /// The control tokens `text` spells (where text that spells one is that token, without
-    /// `"use safe_text"`, as the tokenizer matches its added tokens): byte offset, byte length
-    /// and id of each.
-    fn matches(&self, text: &str) -> Vec<(usize, usize, u32)> {
-        let Some(ac) = &self.ac else { return vec![] };
-        ac.find_iter(text)
-            .map(|m| (m.start(), m.len(), self.ids[m.pattern().as_usize()]))
-            .collect()
+    /// Their ids, in order.
+    pub(crate) fn ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.names.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
-    /// The control tokens `text` spells, at their offsets in code points, with their text.
-    pub(crate) fn in_text(&self, text: &str) -> Vec<(usize, String)> {
+
+    /// The control tokens the tokenizer reads in `text`: byte offset, byte length and id of each.
+    /// With `own` (byte ranges, in order), the text outside them is data, which safe text reads
+    /// with no control token: one there is not read, and the tokenizer reads the longest other
+    /// added token at its place instead (a shorter control token that ends in the format's text, or
+    /// a token that is not one).
+    fn matches(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<(usize, usize, u32)> {
+        // (A word character as the tokenizer's `\w` reads one.)
+        static WORD: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^\w$").unwrap());
+        let word = |c: Option<char>| c.is_some_and(|c| WORD.is_match(c.encode_utf8(&mut [0; 4])));
+        let allowed = |(start, end, id, single): (usize, usize, u32, bool)| {
+            (!single || (!word(text[..start].chars().next_back()) && !word(text[end..].chars().next())))
+                && (!self.names.contains_key(&id)
+                    || own.is_none_or(|own| {
+                        let k = own.partition_point(|r| r.start <= start);
+                        k > 0 && end <= own[k - 1].end
+                    }))
+        };
+        // Each pass finds tokens in the stretches the passes before it left.
+        let mut found: Vec<(usize, usize, u32)> = vec![];
+        for pass in &self.passes {
+            let (mut more, mut from) = (vec![], 0usize);
+            for &(at, len, _) in found.iter().chain([&(text.len(), 0, 0)]) {
+                let mut pos = from;
+                while let Some(m) = pass.all.find(text, pos..at, false) {
+                    // (A rejected match falls back to the longest allowed one at its place.)
+                    let fallback = || {
+                        let own_end = own.and_then(|own| {
+                            let k = own.partition_point(|r| r.start <= m.0);
+                            (k > 0 && m.0 < own[k - 1].end).then(|| own[k - 1].end.min(at))
+                        });
+                        let shorter = own_end.and_then(|end| pass.all.find(text, m.0..end, true));
+                        [shorter, pass.words.as_ref().and_then(|w| w.find(text, m.0..at, true))]
+                            .into_iter()
+                            .flatten()
+                            .filter(|n| allowed(*n))
+                            .max_by_key(|n| n.1)
+                    };
+                    match Some(m).filter(|m| allowed(*m)).or_else(fallback) {
+                        Some((start, end, id, _)) => {
+                            more.push((start, end - start, id));
+                            pos = end;
+                        }
+                        None => pos = m.0 + text[m.0..].chars().next().map_or(1, char::len_utf8),
+                    }
+                }
+                from = at + len;
+            }
+            found.extend(more);
+            found.sort_unstable();
+        }
+        found.retain(|(_, _, id)| self.names.contains_key(id));
+        found
+    }
+    /// The control tokens the tokenizer reads in `text` (`own`: as `matches`), at their offsets in
+    /// code points, with their text.
+    pub(crate) fn in_text(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<(usize, String)> {
         let (mut byte, mut at, mut out) = (0usize, 0usize, vec![]);
-        for (start, len, id) in self.matches(text) {
+        for (start, len, id) in self.matches(text, own) {
             at += text[byte..start].chars().count();
             out.push((at, self.names[&id].clone()));
             at += text[start..start + len].chars().count();
@@ -400,30 +495,229 @@ impl Controls {
     }
 }
 
+/// Whether a string has the shape of a control or protocol token (excluding bare punctuation like
+/// `[]` or `<>`, which appear in ordinary BPE vocabularies such as internlm3).
+pub(crate) fn is_control_str(content: &str) -> bool {
+    let s = content.trim();
+    if s.len() < 2 || !s.chars().any(|c| c.is_alphanumeric()) {
+        return false;
+    }
+    let wrapped = |a: &str, b: &str| s.len() > a.len() + b.len() && s.starts_with(a) && s.ends_with(b);
+    if wrapped("<", ">") || wrapped("[", "]") || wrapped("｜", "｜") || wrapped("|", "|") || wrapped("**", "**") {
+        return true;
+    }
+    // Partial/asymmetric protocol tag (`<dsml:`, `</dsml:`, `<function=`, `<parameter=`,
+    // `<rfl:parameter name="`, `<｜/table>｜`, `</rfl:parameter>`).
+    if let Some(rest) = s.strip_prefix('<')
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '｜' | '|'))
+    {
+        return true;
+    }
+    // Inverted bracket/angle delimiter (`]<]minimax[>[`).
+    if (s.starts_with(']') || s.starts_with('>')) && (s.ends_with('[') || s.ends_with('<')) {
+        return true;
+    }
+    // Slash mode switch (`/think`, `/no_think`, `/nothink`).
+    if let Some(rest) = s.strip_prefix('/')
+        && rest.len() >= 2
+        && rest.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether an added token is a control token: special, or shaped like a control/protocol token
+/// (`is_control_str`). Safe text never writes one; an added token that is neither (a word, a digit,
+/// punctuation or `\n\n` a tokenizer added) stays text, and data writes it as the publisher's
+/// tokenizer does.
+pub(crate) fn is_control(t: &tokenizers::AddedToken) -> bool {
+    t.special || is_control_str(&t.content)
+}
+
+/// Whether `s` is a SentencePiece byte-fallback token (`<0x00>`..`<0xFF>`).
+fn is_byte_fallback_token(s: &str) -> bool {
+    s.len() == 6 && s.starts_with("<0x") && s.ends_with('>') && s.as_bytes()[3..5].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `s` is a wrapped control token (`<...>`, `[...]`, `｜...｜`) containing an ASCII letter
+/// or digit, and not a byte-fallback token (`<0xNN>`). Used by `text_only` to find un-listed
+/// control pieces inside non-ByteLevel `ignore_merges` BPE vocabularies (such as ERNIE 4.5 VL PT's
+/// `<think>`).
+pub(crate) fn is_wrapped_vocab_control(s: &str) -> bool {
+    if s.len() < 3 || is_byte_fallback_token(s) || !s.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    (s.starts_with('<') && s.ends_with('>'))
+        || (s.starts_with('[') && s.ends_with(']'))
+        || (s.starts_with('｜') && s.ends_with('｜'))
+}
+
+/// Split a regex on unescaped `|` and return any alternative that is a plain literal (unescaping
+/// backslash-escaped characters like `\<` or `\|`, and skipping alternatives with unescaped regex
+/// metacharacters).
+fn regex_literal_alternatives(pattern: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut valid = true;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                // Character classes and anchors are not literals.
+                Some('d' | 'D' | 'w' | 'W' | 's' | 'S' | 'b' | 'B' | 'p' | 'P' | 'A' | 'Z' | 'z') => {
+                    valid = false;
+                }
+                Some('n') => cur.push('\n'),
+                Some('r') => cur.push('\r'),
+                Some('t') => cur.push('\t'),
+                Some(e) => cur.push(e),
+                None => valid = false,
+            }
+        } else if c == '|' {
+            if valid && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            valid = true;
+        } else if ".^$*+?()[]{}".contains(c) {
+            valid = false;
+        } else if valid {
+            cur.push(c);
+        }
+    }
+    if valid && !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Collect literal split patterns from a typed `PreTokenizerWrapper`.
+fn collect_split_literals(pt: &tokenizers::pre_tokenizers::PreTokenizerWrapper, out: &mut Vec<String>) {
+    use tokenizers::pre_tokenizers::{PreTokenizerWrapper, split::SplitPattern};
+    match pt {
+        PreTokenizerWrapper::Sequence(seq) => {
+            for child in seq.as_ref() {
+                collect_split_literals(child, out);
+            }
+        }
+        PreTokenizerWrapper::Split(split) => match &split.pattern {
+            SplitPattern::String(s) => out.push(s.clone()),
+            SplitPattern::Regex(r) => out.extend(regex_literal_alternatives(r)),
+        },
+        _ => {}
+    }
+}
+
+/// Whether `pt` splits ASCII punctuation before BPE (`ByteLevel { use_regex: true }`, or a
+/// `Sequence` with both a `Split` and a `ByteLevel` stage). A `ByteLevel { use_regex: false }`
+/// alone leaves ASCII delimiters intact, so an `ignore_merges` vocabulary could still match raw
+/// `<...>` control tokens.
+pub(crate) fn splits_ascii_before_bpe(pt: &tokenizers::pre_tokenizers::PreTokenizerWrapper) -> bool {
+    use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+    fn has_split(p: &PreTokenizerWrapper) -> bool {
+        match p {
+            PreTokenizerWrapper::Split(_) => true,
+            PreTokenizerWrapper::Sequence(seq) => seq.as_ref().iter().any(has_split),
+            _ => false,
+        }
+    }
+    fn has_bl(p: &PreTokenizerWrapper) -> bool {
+        match p {
+            PreTokenizerWrapper::ByteLevel(_) => true,
+            PreTokenizerWrapper::Sequence(seq) => seq.as_ref().iter().any(has_bl),
+            _ => false,
+        }
+    }
+    match pt {
+        PreTokenizerWrapper::ByteLevel(bl) => bl.use_regex,
+        PreTokenizerWrapper::Sequence(seq) => {
+            seq.as_ref().iter().any(splits_ascii_before_bpe) || (has_split(pt) && has_bl(pt))
+        }
+        _ => false,
+    }
+}
+
+/// Unlisted wrapped control pieces in a non-splitting `ignore_merges` BPE vocabulary (such as
+/// ERNIE 4.5 VL PT's `<think>` and `</think>` or Xing 4.0's `<_observation>` / `<reserve*>`).
+pub(crate) fn unlisted_ignore_merges_controls(tok: &crate::fasttok::FastTokenizer) -> Vec<(u32, String)> {
+    if tok
+        .get_pre_tokenizer()
+        .is_some_and(|pt| splits_ascii_before_bpe(pt.inner()))
+    {
+        return vec![];
+    }
+    let tokenizers::ModelWrapper::BPE(bpe) = tok.get_model() else {
+        return vec![];
+    };
+    if !bpe.ignore_merges {
+        return vec![];
+    }
+    let keep_unk = (!bpe.byte_fallback).then_some(bpe.unk_token.as_deref()).flatten();
+    tokenizers::Model::get_vocab(bpe)
+        .into_iter()
+        .filter(|(piece, _)| keep_unk != Some(piece.as_str()) && is_wrapped_vocab_control(piece))
+        .map(|(piece, id)| (id, piece))
+        .collect()
+}
+
+/// A tokenizer's added tokens, together with control pieces its pre-tokenizer cuts out by name
+/// (ERNIE 4.5 VL Thinking's `<think>` and `<tool_call>`).
+pub(crate) fn added_with_named(tok: &crate::fasttok::FastTokenizer) -> HashMap<u32, tokenizers::AddedToken> {
+    let mut added: HashMap<u32, tokenizers::AddedToken> = tok.get_added_tokens_decoder().into_iter().collect();
+    let mut pieces = Vec::new();
+    if let Some(pt) = tok.get_pre_tokenizer() {
+        collect_split_literals(pt.inner(), &mut pieces);
+    }
+    for piece in pieces {
+        if is_control_str(&piece)
+            && let Some(id) = tokenizers::Model::token_to_id(tok.get_model(), &piece)
+        {
+            added
+                .entry(id)
+                .or_insert_with(|| tokenizers::AddedToken::from(piece, true));
+        }
+    }
+    added
+}
+
 /// The control tokens of `enc`'s tokenizer, found once.
 pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
     enc.controls
         .get_or_init(|| {
-            let delimited = |s: &str| {
-                let wrapped = |a: &str, b: &str| s.len() > a.len() + b.len() && s.starts_with(a) && s.ends_with(b);
-                wrapped("<", ">") || wrapped("[", "]") || wrapped("｜", "｜")
-            };
-            let names: HashMap<u32, String> = enc
-                .tok
-                .get_added_tokens_decoder()
-                .into_iter()
-                .filter(|(_, t)| t.special || delimited(&t.content))
-                .map(|(id, t)| (id, t.content))
+            let added = added_with_named(&enc.tok);
+            let mut names: HashMap<u32, String> = added
+                .iter()
+                .filter(|(_, t)| is_control(t))
+                .map(|(id, t)| (*id, t.content.clone()))
                 .collect();
-            let mut sorted: Vec<(u32, &String)> = names.iter().map(|(id, t)| (*id, t)).collect();
-            sorted.sort();
-            let (ids, texts): (Vec<u32>, Vec<&String>) = sorted.into_iter().unzip();
-            let ac = aho_corasick::AhoCorasick::builder()
-                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-                .build(&texts)
-                .ok()
-                .filter(|_| !texts.is_empty());
-            std::sync::Arc::new(Controls { names, ac, ids })
+            for (id, piece) in unlisted_ignore_merges_controls(&enc.tok) {
+                names.entry(id).or_insert(piece);
+            }
+            let passes = [false, true]
+                .into_iter()
+                .filter_map(|normalized| {
+                    let of = |words: bool| {
+                        let mut tokens: Vec<(u32, &tokenizers::AddedToken)> = added
+                            .iter()
+                            .filter(|(_, t)| t.normalized == normalized && (!words || !is_control(t)))
+                            .map(|(id, t)| (*id, t))
+                            .collect();
+                        tokens.sort_by_key(|(id, _)| *id);
+                        Patterns::new(tokens)
+                    };
+                    Some(Pass {
+                        all: of(false)?,
+                        words: of(true),
+                    })
+                })
+                .collect();
+            let by_text = names.iter().map(|(id, t)| (t.clone(), *id)).collect();
+            std::sync::Arc::new(Controls { names, by_text, passes })
         })
         .clone()
 }
@@ -678,6 +972,8 @@ fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> 
                 })
                 .collect(),
         ),
+        // A format's text in a program with `"use safe_text"` that gives no tokens is all text.
+        _ if cx.safe => vec![],
         _ => {
             let text: String = parts
                 .iter()
@@ -686,16 +982,74 @@ fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> 
                     _ => "\u{FFFC}".to_string(),
                 })
                 .collect();
-            cx.names.in_text(&text)
+            cx.names.in_text(&text, None)
         }
     }
+}
+
+/// Text whose first code point is unit `start` of the prompt, with the control tokens `marks` puts
+/// in it written as tokens: a list of its text and the tokens (each a token value), or the text
+/// when there are none.
+fn with_tokens(s: &str, start: usize, marks: &[(usize, String)], cx: &Cx) -> Value {
+    let from = marks.partition_point(|(at, _)| *at < start);
+    let end = start + s.chars().count();
+    let to = marks.partition_point(|(at, _)| *at < end);
+    if from == to {
+        return Value::str(s);
+    }
+    // One pass over the text: the byte where each mark starts, and where it ends.
+    // (Marks are in order: the same unit may be asked twice, where one token ends at the next.)
+    let mut chars = s.char_indices().map(|(b, _)| b).chain([s.len()]).enumerate();
+    let mut last = (0usize, 0usize);
+    let mut byte_at = |unit: usize| {
+        if unit != last.0 {
+            last = chars.find(|(u, _)| *u == unit).unwrap_or((unit, s.len()));
+        }
+        last.1
+    };
+    let (mut items, mut byte) = (vec![], 0usize);
+    for (unit, name) in &marks[from..to] {
+        let Some(&id) = cx.names.by_text.get(name) else {
+            continue;
+        };
+        let (b0, b1) = (byte_at(unit - start), byte_at(unit - start + name.chars().count()));
+        if b0 > byte {
+            items.push(Value::str(&s[byte..b0]));
+        }
+        items.push(Value::Frag(Rc::new(vec![Item::Tok(id)])));
+        byte = b1;
+    }
+    if byte < s.len() {
+        items.push(Value::str(&s[byte..]));
+    }
+    Value::list(items)
+}
+
+/// A format's pieces (`[text, data]` pairs, `J.join`'s) as the control tokens its own pieces
+/// hold: offsets in code points over their text, as `laidText` gives them; a message's text has
+/// none.
+pub(crate) fn piece_controls(pieces: &[Value], enc: &Encoder) -> Vec<(usize, String)> {
+    // The tokenizer reads the whole text (a token may start in data and take a control's text);
+    // the control tokens it reads are those wholly in the format's own pieces.
+    let (mut text, mut own) = (String::new(), vec![]);
+    for p in pieces {
+        let Value::List(pair) = p else { continue };
+        let pair = pair.read();
+        let Some(Value::Str(s)) = pair.first() else { continue };
+        // (A piece is the format's own only when it says so: data may carry a tag.)
+        if matches!(pair.get(1), Some(Value::Bool(false))) {
+            own.push(text.len()..text.len() + s.len());
+        }
+        text.push_str(s);
+    }
+    controls_of(enc).in_text(&text, Some(&own))
 }
 
 /// The publisher's prompt checked against its past replies, in one walk over its parts:
 /// `{len, digest}`, the prompt's length (code points, a held part one) and digest, with its
 /// control tokens where they are (`controls`, the format's own tokens in its text from
-/// `laidText`, or `null` for those its text reads as), which a reply records; `kept`, the replies
-/// written as generated; and, with `splice`, `parts`: the parts with each kept reply's span as
+/// `laidText` or `pieceControls`, or `null` for those its text reads as: none in a safe program),
+/// which a reply records; `kept`, the replies written as generated; and, with `splice`, `parts`: the parts with each kept reply's span as
 /// `{reply: i}`. A reply is written as generated when its recorded prompt is the start of the
 /// prompt now (by its digest) and the prompt continues there with its text, its control tokens
 /// where the publisher writes them, and its stop token. The replies kept are those after the last
@@ -710,10 +1064,6 @@ pub(crate) fn check(
 ) -> Result<Value, String> {
     let enc = cx.enc;
     let replies: Vec<Reply> = replies.iter().map(reply_of).collect::<Result<_, _>>()?;
-    // A format that gives only its text, in a program with `"use safe_text"`: which control tokens
-    // its text reads as the format's own and which a message's text spelled is not known, so a
-    // kept reply may hold none but its stop token.
-    let unsure = cx.safe && !matches!(controls, Value::List(_));
     let publisher = marks_of(parts, controls, cx);
     // The walk: the digest and where it stands at each length a reply recorded, then at the end.
     let mut lens: Vec<usize> = replies
@@ -764,10 +1114,6 @@ pub(crate) fn check(
             if !here.starts_with(text.as_str()) {
                 return Ok(None);
             }
-            // Under `unsure`, no control token but the last (its stop).
-            if unsure && r.ids[..r.ids.len() - 1].iter().any(|id| cx.names.contains(id)) {
-                return Ok(None);
-            }
             let n = text.chars().count();
             let from = publisher.partition_point(|(at, _)| *at < *len);
             let to = publisher.partition_point(|(at, _)| *at < len + n);
@@ -801,29 +1147,53 @@ pub(crate) fn check(
         Value::list(kept.iter().map(|i| Value::Int(*i as i64)).collect()),
     );
     if splice {
-        // The parts cut around each kept reply's span (its text is in one text part).
+        // The parts cut around each kept reply's span (its text is in one text part). In a safe
+        // program given the format's control tokens, each piece of text is written with them as
+        // token values (`with_tokens`), the rest as text.
+        let tokens = cx.safe && matches!(controls, Value::List(_));
+        let mut starts = vec![0usize; parts.len() + 1];
+        for (k, p) in parts.iter().enumerate() {
+            starts[k + 1] = starts[k]
+                + match p {
+                    Value::Str(s) => s.chars().count(),
+                    _ => 1,
+                };
+        }
+        let text = |k: usize, from: usize, to: usize| -> Option<Value> {
+            let Value::Str(s) = &parts[k] else { return None };
+            (to > from).then(|| {
+                if tokens {
+                    with_tokens(&s[from..to], starts[k] + s[..from].chars().count(), &publisher, cx)
+                } else {
+                    Value::str(&s[from..to])
+                }
+            })
+        };
+        // (A part left whole keeps its place, empty or not: a caller indexes the parts.)
+        let whole = |k: usize, from: usize| match &parts[k] {
+            Value::Str(s) if from == 0 && s.is_empty() => Some(parts[k].clone()),
+            Value::Str(s) => text(k, from, s.len()),
+            p => Some(p.clone()),
+        };
         let (mut out, mut part, mut byte) = (vec![], 0usize, 0usize);
         for i in &kept {
             let (len, _, at_part, end) = spans[*i].unwrap();
             let start = at[&len].2;
-            out.extend(parts[part..at_part].iter().enumerate().filter_map(|(k, p)| match p {
-                Value::Str(s) if k == 0 && byte > 0 => (byte < s.len()).then(|| Value::str(&s[byte..])),
-                p => Some(p.clone()),
-            }));
-            let Value::Str(s) = &parts[at_part] else { unreachable!() };
-            let from = if at_part == part { byte } else { 0 };
-            if start > from {
-                out.push(Value::str(&s[from..start]));
+            if at_part > part {
+                out.extend(whole(part, byte));
+                out.extend((part + 1..at_part).filter_map(|k| whole(k, 0)));
+                byte = 0;
             }
+            out.extend(text(at_part, byte, start));
             let mut r = Map::default();
             r.insert(Rc::from("reply"), Value::Int(*i as i64));
             out.push(Value::map(r));
             (part, byte) = (at_part, end);
         }
-        out.extend(parts[part..].iter().enumerate().filter_map(|(k, p)| match p {
-            Value::Str(s) if k == 0 && byte > 0 => (byte < s.len()).then(|| Value::str(&s[byte..])),
-            p => Some(p.clone()),
-        }));
+        if part < parts.len() {
+            out.extend(whole(part, byte));
+            out.extend((part + 1..parts.len()).filter_map(|k| whole(k, 0)));
+        }
         m.insert(Rc::from("parts"), Value::list(out));
     }
     Ok(Value::map(m))

@@ -54,7 +54,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_2));
     }
-    return out.join("");
+    return J.join(out);
   };
   assistant_reasoning_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -66,7 +66,7 @@ export default function Main(ctx) {
     } else if (J.t((J.has("</think>", J.call(visible_text_0, J.attr(m_5, "content")))))) {
       out.push(J.str(J.call(J.attr(J.item(J.call(J.attr(J.call(J.attr(J.item(J.call(J.attr(J.call(visible_text_0, J.attr(m_5, "content")), "split"), "</think>"), 0), "rstrip"), "\n"), "split"), "<think>"), J.neg(1)), "lstrip"), "\n")));
     }
-    return out.join("");
+    return J.join(out);
   };
   assistant_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -80,7 +80,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(_c_9));
     }
-    return out.join("");
+    return J.join(out);
   };
   next_assistant_has_reasoning_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -104,7 +104,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str((J.t(J.attr(ns_13, "found")) ? "true" : "")));
-    return out.join("");
+    return J.join(out);
   };
   {
     let _items4 = J.iter(messages_0);
@@ -173,5 +173,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|start_of_turn|><|assistant|>\n"), J.str((J.t(((v) => J.t(v) ? !J.t(enable_thinking_0) : v)((enable_thinking_0 !== undefined))) ? "<think></think>\n" : "")));
   }
-  return out.join("");
+  return J.join(out);
 }

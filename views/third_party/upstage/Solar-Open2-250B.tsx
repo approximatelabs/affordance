@@ -66,7 +66,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_instruction_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -88,7 +88,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("\n### Tool Call Instruction\n"), J.str("- If using a tool, any reasoning must strictly precede the call. Do not append any text after the tool call.\n"), J.str("- If no tool is required, answer directly from your knowledge without ever mentioning the availability or absence of tools.\n"), J.str("- Each tool call MUST use this following format: <|tool_call:start|>{example-tool-name}\n<|tool_arg:start|>{example-key-name-1}<|tool_arg:value|>{example-value-1}<|tool_arg:end|>\n<|tool_arg:start|>{example-key-name-2}<|tool_arg:value|>{example-value-2}<|tool_arg:end|>\n<|tool_call:end|>\n"));
-    return out.join("");
+    return J.join(out);
   };
   render_json_response_format_instruction_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -105,7 +105,7 @@ export default function Main(ctx) {
     } else if (J.t((J.eq(J.attr(response_format_9, "type"), "json_object")))) {
       out.push(J.str("\n\n- Your final response must be a valid JSON object."), J.str("\n- Do not include any text outside the JSON object."));
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_arguments_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -122,7 +122,7 @@ export default function Main(ctx) {
         out.push(J.str(args_value_14), J.str("<|tool_arg:end|>\n"));
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"system_messages": []}));
   {
@@ -292,5 +292,5 @@ export default function Main(ctx) {
       out.push(J.str("<|im:start|>assistant<|im:content|><|think:start|><|think:end|>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -117,7 +117,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"last_user_index": J.neg(1)}));
   sp_ns_0 = J.call(J.namespace, J.kw({"system_prompt": "", "is_first_sp": true}));
@@ -280,5 +280,5 @@ export default function Main(ctx) {
       }
     }
   }
-  return out.join("");
+  return J.join(out);
 }

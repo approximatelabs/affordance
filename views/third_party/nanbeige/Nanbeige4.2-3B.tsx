@@ -42,7 +42,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(content_1));
     }
-    return out.join("");
+    return J.join(out);
   };
   tool_call_format_0 = (J.t((tool_call_format_0 !== undefined)) ? tool_call_format_0 : "xml");
   if (J.t(tools_0)) {
@@ -198,5 +198,5 @@ export default function Main(ctx) {
       out.push(J.str("<think>\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

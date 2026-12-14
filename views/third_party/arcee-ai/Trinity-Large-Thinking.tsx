@@ -45,7 +45,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   render_tool_call_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -78,7 +78,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str("</function>\n</tool_call>"));
-    return out.join("");
+    return J.join(out);
   };
   system_message_0 = null;
   if (J.t(((v) => J.t(v) ? (J.eq(J.item(J.item(messages_0, 0), "role"), "system")) : v)(messages_0))) {
@@ -223,5 +223,5 @@ export default function Main(ctx) {
   if (J.t(add_generation_prompt_0)) {
     out.push(J.str("<|im_start|>assistant\n<think>"));
   }
-  return out.join("");
+  return J.join(out);
 }

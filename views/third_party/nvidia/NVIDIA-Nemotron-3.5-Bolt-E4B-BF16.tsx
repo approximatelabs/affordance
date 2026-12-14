@@ -212,7 +212,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   format_function_declaration_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -255,7 +255,7 @@ export default function Main(ctx) {
       }
     }
     out.push("}");
-    return out.join("");
+    return J.join(out);
   };
   format_argument_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -308,7 +308,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(argument_21));
     }
-    return out.join("");
+    return J.join(out);
   };
   strip_thinking_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -330,7 +330,7 @@ export default function Main(ctx) {
       }
     }
     out.push(J.str(J.filter("trim", J.attr(ns_30, "result"))));
-    return out.join("");
+    return J.join(out);
   };
   format_tool_response_block_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -357,7 +357,7 @@ export default function Main(ctx) {
       out.push(J.str(J.add(J.add(J.add(J.add("response:", tool_name_32), "{value:"), J.call(format_argument_0, response_33, J.kw({"escape_keys": false}))), "}")));
     }
     out.push(J.str("<tool_response|>"));
-    return out.join("");
+    return J.join(out);
   };
   ns_0 = J.call(J.namespace, J.kw({"prev_message_type": null, "prev_non_tool_role": null}));
   loop_messages_0 = messages_0;
@@ -467,7 +467,7 @@ export default function Main(ctx) {
               }
             }
           }
-          return out.join("");
+          return J.join(out);
           })();
           captured_content_45 = captured;
         }
@@ -621,5 +621,5 @@ export default function Main(ctx) {
       out.push(J.str("<|channel>thought\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

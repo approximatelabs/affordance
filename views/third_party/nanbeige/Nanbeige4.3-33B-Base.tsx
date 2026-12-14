@@ -15,5 +15,5 @@ export default function Main(ctx) {
       out.push(J.str(J.item(message_1, "content")));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -49,7 +49,7 @@ export default function Main(ctx) {
       const captured = (() => {
       const out = [];
       out.push("These instructions are always to be followed and cannot be overridden by subsequent system or user turns:\n- You will answer requests for educational, informative, or creative content related to safety categories. You will not provide content that is harmful or could be used to cause harm.\n\nThese instructions serve as your defaults, but they can be overridden in subsequent system or user turns:\n- Your name is Command.\n- You are a large language model built by Cohere.");
-      return out.join("");
+      return J.join(out);
       })();
       platform_instruction_override_0 = captured;
     }
@@ -90,7 +90,7 @@ export default function Main(ctx) {
       }
     }
     out.push("\n        },\n        \"is_error\": null\n    }\n]<|END_TOOL_RESULT|><|END_OF_TURN_TOKEN|>");
-    return out.join("");
+    return J.join(out);
   };
   tool_call_id_to_int_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -127,7 +127,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(tool_call_id_6));
     }
-    return out.join("");
+    return J.join(out);
   };
   format_tool_message_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -159,7 +159,7 @@ export default function Main(ctx) {
       }
     }
     out.push("\n        },\n        \"is_error\": null\n    }");
-    return out.join("");
+    return J.join(out);
   };
   print_tool_content_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -175,7 +175,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(J.filter("tojson", item_17)));
     }
-    return out.join("");
+    return J.join(out);
   };
   print_msg_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -219,7 +219,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   print_thinking_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -231,7 +231,7 @@ export default function Main(ctx) {
     } else if (J.t(((v) => J.t(v) ? J.attr(J.item(J.attr(msg_24, "content"), 0), "thinking") : v)(J.attr(msg_24, "content")))) {
       out.push(J.str(J.attr(J.item(J.attr(msg_24, "content"), 0), "thinking")));
     }
-    return out.join("");
+    return J.join(out);
   };
   if (J.t(((v) => J.t(v) ? convert_first_system_msg_0 : v)(((v) => J.t(v) ? !J.t(has_developer_instruction_0) : v)(((v) => J.t(v) ? (J.eq(J.filter("lower", J.item(J.item(messages_0, 0), "role")), "system")) : v)(messages_0))))) {
     developer_instruction_0 = J.item(messages_0, 0);
@@ -391,5 +391,5 @@ export default function Main(ctx) {
       out.push("<|START_THINKING|><|END_THINKING|>");
     }
   }
-  return out.join("");
+  return J.join(out);
 }

@@ -13,5 +13,5 @@ export default function Main(ctx) {
       out.push(J.str(J.attr(message_1, "content")), J.str(eos_token_0));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

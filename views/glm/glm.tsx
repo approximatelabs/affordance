@@ -124,12 +124,16 @@ function generatedGLM4(m, prompt) {
   return [prompt, tokens(ids)];
 }
 
+// A turn's role as the template writes it, `<|` role `|>`: the format's token for its own roles,
+// text for any other (which a safe program keeps as text).
+const glm4Role = role => ["system", "user", "assistant", "observation"].includes(role) ? tok[role] : "<|" + formatPythonValue(role) + "|>";
+
 export function GLM4Chat({ messages, add_generation_prompt }) {
   return [p`${tok.gMASK}${tok.sop}`, messages.map(item => item.role === "assistant" && item.generated ? generatedGLM4(item, p`${tok.assistant}`) : [
     item.tools !== undefined && [p`${tok.system}\n`, GLM4_SYS, item.tools.map(tool =>
       tool.type === "function" ? p`\n## ${formatPythonValue(tool.function.name)}\n\n${formatJSON(tool.function, {indent: 4})}\n${GLM4_FN_TAIL}`
       : tool.type === "python" ? GLM4_PYTHON : tool.type === "simple_browser" ? GLM4_BROWSER : tool.type === "cogview" && GLM4_COGVIEW)],
-    templateTruthy(item.content) && p`<|${formatPythonValue(item.role)}|>${formatPythonValue(item.metadata)}\n${formatPythonValue(item.content)}`]),
+    templateTruthy(item.content) && p`${glm4Role(item.role)}${formatPythonValue(item.metadata)}\n${formatPythonValue(item.content)}`]),
     add_generation_prompt && p`${tok.assistant}`];
 }
 

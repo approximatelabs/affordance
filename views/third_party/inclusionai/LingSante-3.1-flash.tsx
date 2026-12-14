@@ -160,5 +160,5 @@ export default function Main(ctx) {
       out.push(J.str("\n<think></think>"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }

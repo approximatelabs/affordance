@@ -37,8 +37,22 @@ function ToolDef({ tool }) {
 }
 
 // The template edits assistant text around its think tags as strings, as the official one does;
-// the tags it leaves are tokens (`tags`), not text, whatever the encoding of data text.
-const tags = s => s.split(tok.think_end.text).flatMap((part, i) => [...(i ? [tok.think_end] : []), ...part.split(tok.think.text).flatMap((x, j) => j ? [tok.think, x] : [x])]);
+// the tags it leaves are tokens (`tags`), not text, whatever the encoding of data text. In a safe
+// program only the tags it adds are (at `own`, offsets into `s`): a message's spelling is text.
+function tags(s, own) {
+  if (!safeText()) return s.split(tok.think_end.text).flatMap((part, i) => [...(i ? [tok.think_end] : []), ...part.split(tok.think.text).flatMap((x, j) => j ? [tok.think, x] : [x])]);
+  const out = [];
+  let at = 0;
+  for (const j of own) {
+    const t = s.startsWith(tok.think.text, j) ? tok.think : tok.think_end;
+    out.push(s.slice(at, j), t);
+    at = j + t.text.length;
+  }
+  out.push(s.slice(at));
+  return out;
+}
+// Where the tags of the empty thought the template puts first are.
+const EMPTY = [0, tok.think.text.length];
 const OPEN_CLOSED = [tok.think, tok.think_end];
 
 function trimHistory(content) {
@@ -52,14 +66,18 @@ function Assistant({ m, i, lastUser, truncate_history_thinking }) {
   const raw = m.content;
   const empty = !raw || (Array.isArray(raw) && raw.length === 0) || (isPlainObject(raw) && Object.keys(raw).length === 0);
   let content = empty ? "" : raw;
-  if (typeof m.reasoning_content === "string" && m.reasoning_content.trim())
+  let own = [];
+  if (typeof m.reasoning_content === "string" && m.reasoning_content.trim()) {
     content = (tok.think.text + "\n") + m.reasoning_content + ("\n" + tok.think_end.text + "\n") + content;
-  else if (typeof content === "string" && !content.includes(tok.think.text) && !content.includes(tok.think_end.text))
+    own = [0, tok.think.text.length + m.reasoning_content.length + 2];
+  } else if (typeof content === "string" && !content.includes(tok.think.text) && !content.includes(tok.think_end.text)) {
     content = (tok.think.text + tok.think_end.text) + content;
+    own = EMPTY;
+  }
   const cut = truncate_history_thinking && i < lastUser;
   if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) return <>
     {p`${tok.im_start}assistant\n`}
-    {typeof content === "string" && content.trim() ? tags((cut ? trimHistory(content) : content.trim()) + "\n") : OPEN_CLOSED}
+    {typeof content === "string" && content.trim() ? (cut ? tags(trimHistory(content) + "\n", EMPTY) : tags(content.trim() + "\n", own)) : OPEN_CLOSED}
     {m.tool_calls.map(tc => {
       const f = tc.function !== undefined ? tc.function : tc;
       return <>
@@ -71,9 +89,11 @@ function Assistant({ m, i, lastUser, truncate_history_thinking }) {
     })}
     {p`${tok.im_end}\n`}
   </>;
-  if (cut && typeof content === "string" && content.includes(tok.think.text) && content.includes(tok.think_end.text))
+  if (cut && typeof content === "string" && content.includes(tok.think.text) && content.includes(tok.think_end.text)) {
     content = (tok.think.text + tok.think_end.text) + content.split(tok.think_end.text).at(-1);
-  return <>{p`${tok.im_start}assistant\n`}{tags(asContent(content).trim())}{p`${tok.im_end}\n`}</>;
+    own = EMPTY;
+  }
+  return <>{p`${tok.im_start}assistant\n`}{tags(asContent(content).trim(), own)}{p`${tok.im_end}\n`}</>;
 }
 
 export function Nemotron3({ messages, tools = [], add_generation_prompt, enable_thinking = true, truncate_history_thinking = true }) {

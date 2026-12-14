@@ -100,5 +100,5 @@ export default function Main(ctx) {
   if (J.t(((v) => J.t(v) ? !J.t(J.attr(ns_0, "is_tool")) : v)(((v) => J.t(v) ? !J.t(J.attr(ns_0, "is_last_user")) : v)(add_generation_prompt_0)))) {
     out.push(J.str("<\uff5cAssistant\uff5c>"));
   }
-  return out.join("");
+  return J.join(out);
 }

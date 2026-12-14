@@ -120,7 +120,7 @@ export default function Main(ctx) {
         }
       }
     }
-    return out.join("");
+    return J.join(out);
   };
   format_function_declaration_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -152,7 +152,7 @@ export default function Main(ctx) {
       }
     }
     out.push("}");
-    return out.join("");
+    return J.join(out);
   };
   format_argument_0 = (...args) => {
     const [p, k] = J.args(args);
@@ -207,7 +207,7 @@ export default function Main(ctx) {
     } else {
       out.push(J.str(argument_17));
     }
-    return out.join("");
+    return J.join(out);
   };
   out.push(J.str(bos_token_0));
   ns_0 = J.call(J.namespace, J.kw({"prev_message_type": null}));
@@ -426,5 +426,5 @@ export default function Main(ctx) {
       out.push(J.str("<start_of_turn>model\n"));
     }
   }
-  return out.join("");
+  return J.join(out);
 }
