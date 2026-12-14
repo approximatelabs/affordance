@@ -129,18 +129,41 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   // converted one in a safe program gives pieces, each the template's or data: its control tokens
   // are those in its own pieces.
   const pieces = J.piecesOfText(wrote) ?? (provenance && typeof wrote === "string" ? [[wrote, false]] : null);
-  const {text, controls = null, think, generation} = pieces ? {text: pieces.map(p => p[0]).join(""), controls: pieceControls(pieces)}
+  if (options.text_only) {
+    const text = pieces ? J.textOf(wrote) : typeof wrote === "string" ? wrote : wrote.text;
+    if (marks) {
+      const segs = text.split(OPEN);
+      for (let i = 1; i < segs.length; i++) {
+        const seg = segs[i];
+        const close = seg.indexOf(CLOSE);
+        const number = close > 0 ? seg.slice(0, close) : "";
+        const index = Number(number);
+        if (!(index < held.length) || String(index) !== number) return {clean: false, marks: OPEN + CLOSE};
+      }
+    }
+    return {clean: true, text};
+  }
+  const {text, controls = null, think, generation} = pieces
+    ? {text: J.textOf(wrote), controls: pieceControls(pieces)}
     : typeof wrote === "string" ? {text: wrote} : wrote;
   // Where held content and media go, in the format's text (`cuts`). A marker whose number is not
   // one the app wrote is the format's own text, and the format is asked again with other markers.
   const cuts = [];
+  let heldParts = null;
   if (marks) {
-    for (let open = text.indexOf(OPEN); open >= 0; open = text.indexOf(OPEN, open + 1)) {
-      const close = text.indexOf(CLOSE, open);
-      const number = close > open + 1 ? text.slice(open + 1, close) : "";
+    const segs = text.split(OPEN);
+    let pos = segs[0].length;
+    heldParts = [segs[0]];
+    for (let i = 1; i < segs.length; i++) {
+      const seg = segs[i];
+      const close = seg.indexOf(CLOSE);
+      const number = close > 0 ? seg.slice(0, close) : "";
       const index = Number(number);
       if (!(index < held.length) || String(index) !== number) return {clean: false, marks: OPEN + CLOSE};
-      cuts.push({at: open, len: close + 1 - open, part: {held: held[index], raw: number.length + 2}});
+      const part = {held: held[index], raw: number.length + 2};
+      cuts.push({at: pos, len: close + 2, part});
+      heldParts.push(part, seg.slice(close + 1));
+      pos += 1 + seg.length;
     }
   }
   // Each media placeholder the format wrote, as its own part: the picture, sound or video in its
@@ -148,9 +171,41 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   // where each is and which file it is. The places stand for the files in the order the messages
   // hold them. In a safe program only the format's own placeholders count (a message's spelling is
   // text).
-  const own = !safeText() ? text : pieces ? pieces.map(([t, d]) => d ? "\u0000".repeat(t.length) : t).join("")
-    : controls ? ownPlaceholders(text, controls, Object.values(tokens)) : text;
+  let ownCache = null;
+  const getOwn = () => {
+    if (ownCache !== null) return ownCache;
+    if (!safeText()) return (ownCache = text);
+    if (pieces) {
+      const buf = [];
+      for (let i = 0; i < pieces.length; i++) {
+        const [t, d] = pieces[i];
+        buf.push(d ? "\u0000".repeat(t.length) : t);
+      }
+      return (ownCache = buf.join(""));
+    }
+    return (ownCache = controls ? ownPlaceholders(text, controls, Object.values(tokens)) : text);
+  };
+  const findOwnPlaces = token => {
+    const places = [];
+    if (safeText() && pieces) {
+      // `pieces` merges adjacent pieces with the same origin, so a placeholder in the format's own
+      // text lies wholly inside a single non-data piece.
+      let off = 0;
+      for (let i = 0; i < pieces.length; i++) {
+        const p = pieces[i], t = p[0];
+        if (!p[1]) {
+          for (let j = t.indexOf(token); j >= 0; j = t.indexOf(token, j + token.length)) places.push(off + j);
+        }
+        off += t.length;
+      }
+      return places;
+    }
+    const own = getOwn();
+    for (let j = own.indexOf(token); j >= 0; j = own.indexOf(token, j + token.length)) places.push(j);
+    return places;
+  };
   if (options.media_ablate === false) {
+    const own = getOwn();
     const placesOf = {};
     for (const token of new Set(Object.values(tokens))) {
       const places = [];
@@ -159,29 +214,37 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
     }
     return {clean: true, own, placesOf};
   }
-  for (const token of new Set(Object.values(tokens))) {
+  const heldCount = cuts.length;
+  const uniqueTokens = [...new Set(Object.values(tokens))];
+  for (let ti = 0; ti < uniqueTokens.length; ti++) {
+    const token = uniqueTokens[ti];
     const them = files[token] ?? [];
-    const places = [];
-    for (let j = own.indexOf(token); j >= 0; j = own.indexOf(token, j + token.length)) places.push(j);
-    const matched = matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, own, places, them);
+    const places = findOwnPlaces(token);
+    if (!places.length) continue;
+    const matched = matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, getOwn, places, them);
     const fallbackKind = MEDIA.find(m => tokens[m] === token);
     places.forEach((j, k) => {
       const f = matched[k];
       cuts.push({at: j, len: token.length, part: {media: f ? f.kind : fallbackKind, src: f ? f.src : null, raw: token.length}});
     });
   }
-  cuts.sort((a, b) => a.at - b.at);
-  // Each placed file's number among those of its kind placed, and whether it is the last real file.
-  const placed = {};
-  for (const c of cuts) if (c.part.media && c.part.src) c.part.at = placed[c.part.media] = (placed[c.part.media] ?? -1) + 1;
-  for (const c of cuts) if (c.part.media && c.part.src) c.part.last = c.part.at === placed[c.part.media];
-  const parts = [];
-  let at = 0;
-  for (const c of cuts) {
-    parts.push(text.slice(at, c.at), c.part);
-    at = c.at + c.len;
+  let parts;
+  if (cuts.length === heldCount) {
+    parts = heldParts ?? [text];
+  } else {
+    cuts.sort((a, b) => a.at - b.at);
+    // Each placed file's number among those of its kind placed, and whether it is the last real file.
+    const placed = {};
+    for (const c of cuts) if (c.part.media && c.part.src) c.part.at = placed[c.part.media] = (placed[c.part.media] ?? -1) + 1;
+    for (const c of cuts) if (c.part.media && c.part.src) c.part.last = c.part.at === placed[c.part.media];
+    parts = [];
+    let at = 0;
+    for (const c of cuts) {
+      parts.push(text.slice(at, c.at), c.part);
+      at = c.at + c.len;
+    }
+    parts.push(text.slice(at));
   }
-  parts.push(text.slice(at));
   return {clean: true, parts, tokens, text, controls, think, generation, metrics: options.media_metrics ?? {}};
 }
 
@@ -283,7 +346,7 @@ function otherwiseAccepted(turns, write, first) {
 // message (and individual part when a message partially drops its media, as MiniCPM-V does inside
 // `</think>`), locating vanished slots across renumbered wrappers (`add_vision_id`) and adjacent
 // placeholders (Gemma 4).
-function matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, own, places, them) {
+function matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, getOwn, places, them) {
   if (!places.length || !them.length) return places.map(() => null);
   const byMsg = new Map();
   for (const f of them) {
@@ -297,6 +360,7 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
   if (places.length === them.length && ordered && !spelledInText) {
     return them;
   }
+  const own = getOwn();
   const ablate = (dropSet, fill = "", onlyPart = null) => {
     const next = turns.map((m, i) => {
       if (!dropSet.has(i) || !isParts(m.content)) return m;
@@ -647,7 +711,7 @@ function inlineResults(Format, options, stop) {
 
 // The options a format is given: the caller's, without the app's own.
 function formatOptions(options) {
-  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, media_ablate, media_order, inline_results, ...kwargs} = options;
+  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, media_ablate, media_order, inline_results, text_only, ...kwargs} = options;
   return kwargs;
 }
 
@@ -747,8 +811,8 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   let generation = marked;
   if (thinks && declared === undefined && marked === undefined) {
     try {
-      const R = state.rendered ? state.rendered.text : spoken.write(Format, spoken.turns, tools, options, true).text;
-      const without = spoken.write(Format, spoken.turns, tools, options, false).text;
+      const R = state.rendered ? state.rendered.text : spoken.write(Format, spoken.turns, tools, {...options, text_only: true}, true).text;
+      const without = spoken.write(Format, spoken.turns, tools, {...options, text_only: true}, false).text;
       if (R.startsWith(without)) generation = R.slice(without.length);
     } catch (e) {}
   }
