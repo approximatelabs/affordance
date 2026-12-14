@@ -128,6 +128,39 @@ export function data(v, ownKeys = false) {
   }
   return v;
 }
+// Append one text/Data item into coalesced `(text, isData)` runs.
+function mergePieceRuns(items) {
+  const out = [];
+  let curParts = null, curD = false;
+  for (let i = 0; i < items.length; i++) {
+    const x = items[i];
+    if (x instanceof Data) {
+      const ps = x.pieces;
+      for (let j = 0; j < ps.length; j++) {
+        const p = ps[j], txt = p[0];
+        if (txt === "") continue;
+        const d = p[1];
+        if (curParts !== null && curD === d) {
+          curParts.push(txt);
+        } else {
+          if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
+          curParts = [txt];
+          curD = d;
+        }
+      }
+    } else if (x !== "" && x !== undefined) {
+      if (curParts !== null && !curD) {
+        curParts.push(x);
+      } else {
+        if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
+        curParts = [x];
+        curD = false;
+      }
+    }
+  }
+  if (curParts !== null) out.push([curParts.length === 1 ? curParts[0] : curParts.join(""), curD]);
+  return new Data(out);
+}
 // The format's text: a string, or a `Data` when any of it is data.
 export function join(out) {
   let anyData = false;
@@ -135,17 +168,7 @@ export function join(out) {
     if (out[i] instanceof Data) { anyData = true; break; }
   }
   if (!anyData) return out.join("");
-  const flat = [];
-  for (let i = 0; i < out.length; i++) {
-    const x = out[i];
-    if (x instanceof Data) {
-      const ps = x.pieces;
-      for (let j = 0; j < ps.length; j++) flat.push(ps[j]);
-    } else {
-      flat.push([x === undefined ? "" : x, false]);
-    }
-  }
-  return pieces(flat);
+  return mergePieceRuns(out);
 }
 // A format's text as `[text, data]` pairs, or null when none of it is data.
 export const piecesOfText = v => v instanceof Data ? v.pieces : null;
@@ -238,7 +261,10 @@ export function has(a, b) {
     return false;
   }
   if (isPlainObject(b)) return typeof a === "string" ? a in b : false;
-  if (b instanceof Map) return [...b.keys()].some(k => eq(k, a));
+  if (b instanceof Map) {
+    for (const k of b.keys()) if (eq(k, a)) return true;
+    return false;
+  }
   if (b === undefined) return false;
   return fail("TypeError: argument is not iterable");
 }
@@ -250,12 +276,7 @@ export function add(a, b) {
   if (Array.isArray(a) && Array.isArray(b)) return [...a, ...b];
   if (typeof a === "number" && typeof b === "number") return a + b;
   if ((typeof a === "string" || a instanceof Data) && (typeof b === "string" || b instanceof Data)) {
-    const flat = [];
-    if (a instanceof Data) { const ps = a.pieces; for (let i = 0; i < ps.length; i++) flat.push(ps[i]); }
-    else flat.push([a, false]);
-    if (b instanceof Data) { const ps = b.pieces; for (let i = 0; i < ps.length; i++) flat.push(ps[i]); }
-    else flat.push([b, false]);
-    return pieces(flat);
+    return mergePieceRuns([a, b]);
   }
   if ((typeof a === "number" || typeof a === "boolean") && (typeof b === "number" || typeof b === "boolean")) return Number(a) + Number(b);
   return fail("TypeError: unsupported operand type(s) for +");
@@ -285,22 +306,20 @@ export function concat(...parts) {
   let anyData = false;
   const texts = [];
   for (let i = 0; i < parts.length; i++) {
-    const s = str(parts[i]);
-    if (s instanceof Data) anyData = true;
-    texts.push(s);
-  }
-  if (!anyData) return texts.join("");
-  const flat = [];
-  for (let i = 0; i < texts.length; i++) {
-    const x = texts[i];
-    if (x instanceof Data) {
-      const ps = x.pieces;
-      for (let j = 0; j < ps.length; j++) flat.push(ps[j]);
+    const p = parts[i];
+    if (typeof p === "string") {
+      texts.push(p);
+    } else if (p instanceof Data) {
+      anyData = true;
+      texts.push(p);
     } else {
-      flat.push([x, false]);
+      const s = p === undefined ? "" : str(p);
+      if (s instanceof Data) anyData = true;
+      texts.push(s);
     }
   }
-  return pieces(flat);
+  if (!anyData) return texts.join("");
+  return mergePieceRuns(texts);
 }
 
 // Python's %-formatting: %s %r %d %i %f %x %%, with the flags `0`, `-`, `+`, a width and a precision.
@@ -546,18 +565,22 @@ const textMethod = (o, name) => (...args) => {
   if (!isData(o) && !args.some(hasData)) return r;
   return isList(r) ? r.map(x => marked(x, o, ...args)) : marked(r, o, ...args);
 };
+const dictGet = o => (k, v) => {
+  if (k instanceof Data) k = k._text !== undefined ? k._text : textOf(k);
+  return typeof k === "string" && k in o ? o[k] : (v === undefined ? null : v);
+};
 export function attr(o, name) {
   if (name instanceof Data) name = name._text !== undefined ? name._text : textOf(name);
+  if (isPlainObject(o)) {
+    if (o instanceof Data) return name in STR ? textMethod(o, name) : undefined;
+    if (!(name in DICT)) return o[name];
+    if (o instanceof Namespace || o instanceof Loop || o instanceof Cycler || o instanceof Joiner) return o[name];
+    return name === "get" ? dictGet(o) : DICT[name](o);
+  }
   if (o === undefined) return fail("UndefinedError: value is undefined and has no attribute '" + name + "'");
   if (o === null) return undefined;
   if (typeof o === "string") return name in STR ? (name in TEXT ? TEXT[name](o) : textMethod(o, name)) : undefined;
   if (Array.isArray(o)) return name in LIST ? LIST[name](o) : undefined;
-  if (isPlainObject(o)) {
-    if (o instanceof Data) return name in STR ? textMethod(o, name) : undefined;
-    if (o instanceof Namespace || o instanceof Loop || o instanceof Cycler || o instanceof Joiner) return o[name];
-    if (name === "get") return (k, v) => { if (k instanceof Data) k = k._text !== undefined ? k._text : textOf(k); return typeof k === "string" && k in o ? o[k] : (v === undefined ? null : v); };
-    return name in DICT ? DICT[name](o) : o[name];
-  }
   if (o instanceof Map) return name in MAP ? MAP[name](o) : undefined;
   // `dict.x`: the class has no attribute x, so Jinja reads `dict['x']`, which on Python 3.9 and
   // later is a generic alias of dict, and calling it calls dict (GigaChat 3.5 writes
@@ -779,7 +802,10 @@ export function filter(name, v, ...args) {
   }
   if (name in DATA_FILTERS) return DATA_FILTERS[name](v, ...args);
   const r = FILTERS[name](plainDeep(v), ...args.map(plainDeep));
-  return Array.isArray(r) ? r.map(x => marked(x, v, ...args)) : marked(r, v, ...args);
+  if (!Array.isArray(r)) return marked(r, v, ...args);
+  const out = [];
+  for (let i = 0; i < r.length; i++) out.push(marked(r[i], v, ...args));
+  return out;
 }
 
 // A call's positional and keyword arguments.
