@@ -194,7 +194,13 @@ pub(crate) enum RegOp {
     GetAttrTokCheck(u16, u16, u16),
     SetAttr(u16, u16, u16),
     GetIndex(u16, u16, u16),
+    GetIndexConst(u16, u16, u16),
     SetIndex(u16, u16, u16),
+    RestLen(u16),
+    RestGet(u16, u16),
+    RestGetConst(u16, u16),
+    RestToList(u16),
+    CallRest(u16, u16),
     OptCheck(u16, u32),
     MakeList(u16, u16, u16),
     MakeListSpread(u16, u16),
@@ -251,6 +257,8 @@ pub(crate) enum RegOp {
     JumpIfNotLt(u16, u16, u32),
     JumpIfInstanceOf(u16, u16, u32),
     JumpIfNotInstanceOf(u16, u16, u32),
+    JumpIfInstanceOfGlobal(u16, u16, u16, u32),
+    JumpIfNotInstanceOfGlobal(u16, u16, u16, u32),
     Return(u16),
     Throw(u16),
 }
@@ -293,6 +301,8 @@ pub(crate) struct Chunk {
     pub num_ic: u16,
     /// True when every parameter is a plain non-captured register with no defaults and no `...rest`.
     pub simple_params: bool,
+    /// True when `...rest` stays as a virtual `(rest_start, rest_len)` window on `reg_stack`.
+    pub virtual_rest: bool,
     pub name: Option<Sym>,
     pub file: Option<Sym>,
     pub start_line: u32,

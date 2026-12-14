@@ -135,20 +135,21 @@ export function data(v, ownKeys = false) {
 // Append text/Data items into coalesced `(text, isData)` runs without single-item array churn.
 function mergePieceRuns(items) {
   const out = [];
-  let curStr = null, curParts = null, curD = false;
-  for (let i = 0; i < items.length; i++) {
+  let curStr = null, curParts = null, curD = -1;
+  const n = items.length;
+  for (let i = 0; i < n; i++) {
     const x = items[i];
     if (x instanceof Data) {
-      const ps = x.pieces;
-      for (let j = 0; j < ps.length; j++) {
+      const ps = x.pieces, pn = ps.length;
+      for (let j = 0; j < pn; j++) {
         const p = ps[j], txt = p[0];
         if (txt === "") continue;
         const d = p[1];
-        if (curStr !== null && curD === d) {
+        if (curD === d) {
           if (curParts === null) curParts = [curStr, txt];
           else curParts.push(txt);
         } else {
-          if (curStr !== null) {
+          if (curD !== -1) {
             out.push([curParts !== null ? curParts.join("") : curStr, curD]);
             curParts = null;
           }
@@ -157,11 +158,11 @@ function mergePieceRuns(items) {
         }
       }
     } else if (x !== "" && x !== undefined) {
-      if (curStr !== null && !curD) {
+      if (curD === false) {
         if (curParts === null) curParts = [curStr, x];
         else curParts.push(x);
       } else {
-        if (curStr !== null) {
+        if (curD !== -1) {
           out.push([curParts !== null ? curParts.join("") : curStr, curD]);
           curParts = null;
         }
@@ -170,7 +171,7 @@ function mergePieceRuns(items) {
       }
     }
   }
-  if (curStr !== null) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+  if (curD !== -1) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
   return new Data(out);
 }
 // The format's text: a string, or a `Data` when any of it is data.
@@ -634,7 +635,7 @@ const textMethod = (o, name) => (...args) => {
   return isList(r) ? r.map(x => marked(x, o, ...args)) : marked(r, o, ...args);
 };
 export function attr(o, name) {
-  if (name instanceof Data) name = name._text !== undefined ? name._text : textOf(name);
+  if (typeof name !== "string" && name instanceof Data) name = name._text !== undefined ? name._text : textOf(name);
   if (isPlainObject(o)) {
     if (o instanceof Data) return name in STR ? textMethod(o, name) : undefined;
     if (!(name in DICT)) return o[name];
@@ -678,22 +679,21 @@ export function item(o, key) {
 // A call: `f(args, kw({..}))`.
 export function call(f, ...args) {
   if (typeof f !== "function") return fail(f === undefined ? "UndefinedError: value is undefined and cannot be called" : "TypeError: object is not callable");
-  const n = args.length;
-  if (n === 0) return f();
-  if (n === 1) return f(args[0]);
-  if (n === 2) return f(args[0], args[1]);
-  if (n === 3) return f(args[0], args[1], args[2]);
   return f(...args);
 }
 
 // ---- namespace, loop, cycler, joiner ----
 export class Namespace { constructor(o) { const ks = Object.keys(o); for (let i = 0; i < ks.length; i++) { const k = ks[i]; if (k !== "__kw") this[k] = o[k]; } } }
-export function namespace(...a) {
-  if (a.length === 1 && isPlainObject(a[0]) && !(a[0] instanceof Data) && a[0].__kw === true) {
-    return new Namespace(a[0]);
-  }
+function namespaceRest(a) {
   const [p, k] = split(a);
   return new Namespace({...(p[0] || {}), ...k});
+}
+export function namespace(...a) {
+  if (a.length === 1) {
+    const a0 = a[0];
+    if (isPlainObject(a0) && !(a0 instanceof Data) && a0.__kw === true) return new Namespace(a0);
+  }
+  return namespaceRest(a);
 }
 export function setattr(ns, name, value) {
   if (!(ns instanceof Namespace)) fail("TemplateRuntimeError: cannot assign attribute on a non-namespace object");
@@ -730,16 +730,7 @@ export function range(a, b, c) {
 }
 // dict(mapping, **kw) or dict(pairs, **kw): a list of key-value pairs gives a dict of them, with
 // non-string keys kept (as a Map, like a dict literal with such keys).
-export function dict(...a) {
-  if (a.length === 2 && isPlainObject(a[0]) && !(a[0] instanceof Data) && isPlainObject(a[1]) && !(a[1] instanceof Data) && a[1].__kw === true) {
-    const src = a[0], k = a[1];
-    const o = (src instanceof DataDict || k instanceof DataDict) ? new DataDict() : {};
-    const sk = Object.keys(src);
-    for (let i = 0; i < sk.length; i++) { const key = sk[i]; o[key] = src[key]; }
-    const kk = Object.keys(k);
-    for (let i = 0; i < kk.length; i++) { const key = kk[i]; if (key !== "__kw") o[key] = k[key]; }
-    return o;
-  }
+function dictRest(a) {
   // Keys read as text; a dict with a key from the conversation, or made from one, is one too.
   const given = a.map(x => x instanceof Map ? [...x.entries()] : x);
   const fromData = given.some(x => isDataDict(x) || (isList(x) && x.some(e => isList(e) && isData(e[0]))));
@@ -751,6 +742,20 @@ export function dict(...a) {
   // (A Map's keys from a dict of the conversation, given as keywords, are data.)
   const named = given.at(-1);
   return isDataDict(named) && made instanceof Map ? new Map([...made.entries()].map(([k, x]) => [isStr(k) && k in named ? new Data([[k, true]]) : k, x])) : made;
+}
+export function dict(...a) {
+  if (a.length === 2) {
+    const src = a[0], k = a[1];
+    if (isPlainObject(src) && !(src instanceof Data) && isPlainObject(k) && !(k instanceof Data) && k.__kw === true) {
+      const o = (src instanceof DataDict || k instanceof DataDict) ? new DataDict() : {};
+      const sk = Object.keys(src);
+      for (let i = 0; i < sk.length; i++) { const key = sk[i]; o[key] = src[key]; }
+      const kk = Object.keys(k);
+      for (let i = 0; i < kk.length; i++) { const key = kk[i]; if (key !== "__kw") o[key] = k[key]; }
+      return o;
+    }
+  }
+  return dictRest(a);
 }
 function dictOf(...a) {
   const [p, k] = split(a);
@@ -790,6 +795,9 @@ const TESTS = {
   lower: v => str(v) === str(v).toLowerCase(), upper: v => str(v) === str(v).toUpperCase(),
   truthy: v => t(v), falsy: v => !t(v),
 };
+function testRest(name, val, args) {
+  return TESTS[name](val, ...args.map(plain));
+}
 export function test(name, v, ...args) {
   const val = v instanceof Data ? (v._text !== undefined ? v._text : textOf(v)) : v;
   if (args.length === 0) {
@@ -803,8 +811,11 @@ export function test(name, v, ...args) {
     fail("TemplateAssertionError: No test named '" + name + "'");
   }
   if (!(name in TESTS)) fail("TemplateAssertionError: No test named '" + name + "'");
-  if (args.length === 1) return TESTS[name](val, args[0] instanceof Data ? (args[0]._text !== undefined ? args[0]._text : textOf(args[0])) : args[0]);
-  return TESTS[name](val, ...args.map(plain));
+  if (args.length === 1) {
+    const a0 = args[0];
+    return TESTS[name](val, a0 instanceof Data ? (a0._text !== undefined ? a0._text : textOf(a0)) : a0);
+  }
+  return testRest(name, val, args);
 }
 // The test or the truthiness a `select`-like filter applies.
 const pred = args => args.length ? v => test(args[0], v, ...args.slice(1)) : v => t(v);
@@ -863,29 +874,44 @@ const DATA_FILTERS = {
 };
 // Whether a filter's value or argument holds data (a container is looked through).
 const holdsData = x => x instanceof Data || ((Array.isArray(x) || isPlainObject(x) || x instanceof Map) && hasData(x));
-export function filter(name, v, ...args) {
-  if (name === "length" || name === "count") return len(v);
-  if (name === "join" && args.length <= 1) {
-    const sep = args.length === 0 ? "" : args[0];
-    if (typeof sep === "string" || sep instanceof Data) return joinValues(sep, iter(v));
-  }
-  if (!(name in FILTERS)) fail("TemplateAssertionError: No filter named '" + name + "'");
-  if (name in PASS) {
-    if (args.length === 0) return FILTERS[name](v);
-    if (args.length === 1) return FILTERS[name](v, args[0]);
-    return FILTERS[name](v, ...args);
-  }
-  if (!holdsData(v) && !args.some(holdsData)) {
-    if (args.length === 0) return FILTERS[name](v);
-    if (args.length === 1) return FILTERS[name](v, args[0]);
-    return FILTERS[name](v, ...args);
-  }
+function filterRest(name, v, args) {
+  if (name in PASS) return FILTERS[name](v, ...args);
+  if (!holdsData(v) && !args.some(holdsData)) return FILTERS[name](v, ...args);
   if (name in DATA_FILTERS) return DATA_FILTERS[name](v, ...args);
   const r = FILTERS[name](plainDeep(v), ...args.map(plainDeep));
   if (!Array.isArray(r)) return marked(r, v, ...args);
   const out = [];
   for (let i = 0; i < r.length; i++) out.push(marked(r[i], v, ...args));
   return out;
+}
+export function filter(name, v, ...args) {
+  if (name === "length" || name === "count") return len(v);
+  const argc = args.length;
+  if (name === "join" && argc <= 1) {
+    const sep = argc === 0 ? "" : args[0];
+    if (typeof sep === "string" || sep instanceof Data) return joinValues(sep, iter(v));
+  }
+  if (!(name in FILTERS)) fail("TemplateAssertionError: No filter named '" + name + "'");
+  if (argc === 0) {
+    if (name in PASS || !holdsData(v)) return FILTERS[name](v);
+    if (name in DATA_FILTERS) return DATA_FILTERS[name](v);
+    const r = FILTERS[name](plainDeep(v));
+    if (!Array.isArray(r)) return marked(r, v);
+    const out = [];
+    for (let i = 0; i < r.length; i++) out.push(marked(r[i], v));
+    return out;
+  }
+  if (argc === 1) {
+    const a0 = args[0];
+    if (name in PASS || (!holdsData(v) && !holdsData(a0))) return FILTERS[name](v, a0);
+    if (name in DATA_FILTERS) return DATA_FILTERS[name](v, a0);
+    const r = FILTERS[name](plainDeep(v), plainDeep(a0));
+    if (!Array.isArray(r)) return marked(r, v, a0);
+    const out = [];
+    for (let i = 0; i < r.length; i++) out.push(marked(r[i], v, a0));
+    return out;
+  }
+  return filterRest(name, v, args);
 }
 
 // A call's positional and keyword arguments.

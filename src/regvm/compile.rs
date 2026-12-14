@@ -212,6 +212,251 @@ fn inlineable_iife<'a>(callee: &'a Expr, args: &[Expr]) -> Option<(&'a Sym, &'a 
 // Register bytecode compiler
 // ============================================================================
 
+fn pattern_binds_name(p: &Pattern, name: &Sym) -> bool {
+    match p {
+        Pattern::Name(n) => n == name,
+        Pattern::Array(items, rest) => {
+            items.iter().flatten().any(|(sub, _)| pattern_binds_name(sub, name))
+                || rest.as_ref().is_some_and(|sub| pattern_binds_name(sub, name))
+        }
+        Pattern::Object(entries, rest) => {
+            entries.iter().any(|(_, sub, _)| pattern_binds_name(sub, name)) || rest.as_ref().is_some_and(|n| n == name)
+        }
+    }
+}
+
+fn count_var_in_target(name: &Sym, t: &Target) -> usize {
+    match t {
+        Target::Var(n) => usize::from(n == name),
+        Target::Attr(b, _) | Target::Private(b, _) => count_var_in_target(name, b),
+        Target::Index(b, k) => count_var_in_target(name, b) + count_var_in_expr(name, k),
+        Target::Expr(e) => count_var_in_expr(name, e),
+        Target::Temp(_) => 0,
+    }
+}
+
+fn count_var_in_expr(name: &Sym, expr: &Expr) -> usize {
+    match expr {
+        Expr::Lit(_) | Expr::Temp(_) => 0,
+        Expr::Var(n) => usize::from(n == name),
+        Expr::List(xs) => xs.iter().map(|e| count_var_in_expr(name, e)).sum(),
+        Expr::Map(entries) => entries
+            .iter()
+            .map(|(k, v)| count_var_in_expr(name, k) + count_var_in_expr(name, v))
+            .sum(),
+        Expr::Attr(b, _)
+        | Expr::OptAttr(b, _)
+        | Expr::Private(b, _)
+        | Expr::Neg(b)
+        | Expr::Not(b)
+        | Expr::Truthy(b)
+        | Expr::ToString(b)
+        | Expr::Keys(b)
+        | Expr::Unary(_, b)
+        | Expr::Typeof(b)
+        | Expr::Chain(b)
+        | Expr::Spread(b)
+        | Expr::Await(b) => count_var_in_expr(name, b),
+        Expr::Index(a, b)
+        | Expr::OptIndex(a, b)
+        | Expr::Bin(_, a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Nullish(a, b)
+        | Expr::Comma(a, b) => count_var_in_expr(name, a) + count_var_in_expr(name, b),
+        Expr::Cond(c, a, b) => count_var_in_expr(name, c) + count_var_in_expr(name, a) + count_var_in_expr(name, b),
+        Expr::Call(n, args) | Expr::New(n, args) => {
+            usize::from(n == name) + args.iter().map(|a| count_var_in_expr(name, a)).sum::<usize>()
+        }
+        Expr::Apply(c, args) | Expr::OptApply(c, args) => {
+            count_var_in_expr(name, c) + args.iter().map(|a| count_var_in_expr(name, a)).sum::<usize>()
+        }
+        Expr::Method(b, _, args) | Expr::OptMethod(b, _, args) => {
+            count_var_in_expr(name, b) + args.iter().map(|a| count_var_in_expr(name, a)).sum::<usize>()
+        }
+        Expr::Mutate(t, _, args) => {
+            count_var_in_target(name, t) + args.iter().map(|a| count_var_in_expr(name, a)).sum::<usize>()
+        }
+        Expr::Assign(t, _, v) => count_var_in_target(name, t) + count_var_in_expr(name, v),
+        Expr::Update(t, _, _) => count_var_in_target(name, t),
+        Expr::Template { parts, .. } => parts
+            .iter()
+            .map(|p| match p {
+                TplPart::Lit(..) => 0,
+                TplPart::Expr(e) => count_var_in_expr(name, e),
+            })
+            .sum(),
+        Expr::Lambda(l) => {
+            if l.captures.iter().any(|c| c == name) || l.params.iter().any(|p| &p.name == name) {
+                2
+            } else {
+                0
+            }
+        }
+        _ => 2,
+    }
+}
+
+fn rest_ok_target(r: &Sym, t: &Target, fixed_params: &[Sym]) -> bool {
+    match t {
+        Target::Var(n) => n != r,
+        Target::Attr(b, _) | Target::Private(b, _) => rest_ok_target(r, b, fixed_params),
+        Target::Index(b, k) => rest_ok_target(r, b, fixed_params) && rest_ok_expr(r, k, false, fixed_params),
+        Target::Expr(e) => rest_ok_expr(r, e, false, fixed_params),
+        Target::Temp(_) => true,
+    }
+}
+
+fn rest_ok_expr(r: &Sym, expr: &Expr, allow_escape: bool, fixed_params: &[Sym]) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::Temp(_) => true,
+        Expr::Var(n) => n != r || allow_escape,
+        Expr::Attr(b, field) => {
+            if let Expr::Var(n) = &**b
+                && n == r
+            {
+                return &**field == "length" || allow_escape;
+            }
+            rest_ok_expr(r, b, false, fixed_params)
+        }
+        Expr::Index(b, idx) => {
+            if let Expr::Var(n) = &**b
+                && n == r
+            {
+                return rest_ok_expr(r, idx, false, fixed_params);
+            }
+            rest_ok_expr(r, b, false, fixed_params) && rest_ok_expr(r, idx, false, fixed_params)
+        }
+        Expr::Call(n, args) => {
+            if n == r {
+                return false;
+            }
+            if args.len() == 1
+                && let Expr::Spread(inner) = &args[0]
+                && let Expr::Var(v) = &**inner
+                && v == r
+            {
+                return fixed_params.iter().any(|p| p == n) || allow_escape;
+            }
+            args.iter().all(|a| rest_ok_expr(r, a, allow_escape, fixed_params))
+        }
+        Expr::Apply(c, args) => {
+            if args.len() == 1
+                && let Expr::Spread(inner) = &args[0]
+                && let Expr::Var(v) = &**inner
+                && v == r
+                && !matches!(
+                    &**c,
+                    Expr::Attr(..) | Expr::Index(..) | Expr::OptAttr(..) | Expr::OptIndex(..)
+                )
+            {
+                return rest_ok_expr(r, c, false, fixed_params);
+            }
+            rest_ok_expr(r, c, false, fixed_params)
+                && args.iter().all(|a| rest_ok_expr(r, a, allow_escape, fixed_params))
+        }
+        Expr::Method(b, _, args) => {
+            if let Expr::Var(n) = &**b
+                && n == r
+            {
+                return allow_escape && args.iter().all(|a| rest_ok_expr(r, a, false, fixed_params));
+            }
+            rest_ok_expr(r, b, false, fixed_params)
+                && args.iter().all(|a| rest_ok_expr(r, a, allow_escape, fixed_params))
+        }
+        Expr::New(n, args) => n != r && args.iter().all(|a| rest_ok_expr(r, a, allow_escape, fixed_params)),
+        Expr::OptAttr(b, _) => rest_ok_expr(r, b, false, fixed_params),
+        Expr::OptIndex(b, k) => rest_ok_expr(r, b, false, fixed_params) && rest_ok_expr(r, k, false, fixed_params),
+        Expr::OptApply(c, args) | Expr::OptMethod(c, _, args) => {
+            rest_ok_expr(r, c, false, fixed_params) && args.iter().all(|a| rest_ok_expr(r, a, false, fixed_params))
+        }
+        Expr::List(xs) => xs.iter().all(|x| rest_ok_expr(r, x, allow_escape, fixed_params)),
+        Expr::Map(entries) => entries
+            .iter()
+            .all(|(k, v)| rest_ok_expr(r, k, false, fixed_params) && rest_ok_expr(r, v, allow_escape, fixed_params)),
+        Expr::Neg(b)
+        | Expr::Not(b)
+        | Expr::Truthy(b)
+        | Expr::ToString(b)
+        | Expr::Keys(b)
+        | Expr::Unary(_, b)
+        | Expr::Typeof(b)
+        | Expr::Chain(b)
+        | Expr::Spread(b) => rest_ok_expr(r, b, allow_escape, fixed_params),
+        Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Nullish(a, b) | Expr::Comma(a, b) => {
+            rest_ok_expr(r, a, allow_escape, fixed_params) && rest_ok_expr(r, b, allow_escape, fixed_params)
+        }
+        Expr::Cond(c, a, b) => {
+            rest_ok_expr(r, c, false, fixed_params)
+                && rest_ok_expr(r, a, allow_escape, fixed_params)
+                && rest_ok_expr(r, b, allow_escape, fixed_params)
+        }
+        Expr::Assign(t, _, v) => rest_ok_target(r, t, fixed_params) && rest_ok_expr(r, v, false, fixed_params),
+        Expr::Update(t, _, _) => rest_ok_target(r, t, fixed_params),
+        Expr::Mutate(t, _, args) => {
+            rest_ok_target(r, t, fixed_params) && args.iter().all(|a| rest_ok_expr(r, a, false, fixed_params))
+        }
+        Expr::Template { parts, .. } => parts.iter().all(|p| match p {
+            TplPart::Lit(..) => true,
+            TplPart::Expr(e) => rest_ok_expr(r, e, false, fixed_params),
+        }),
+        Expr::Lambda(l) => !l.captures.iter().any(|c| c == r) && !l.params.iter().any(|p| &p.name == r),
+        _ => false,
+    }
+}
+
+fn rest_ok_stmts(r: &Sym, stmts: &[Stmt], fixed_params: &[Sym]) -> bool {
+    for s in stmts {
+        let ok = match s {
+            Stmt::Line(_) | Stmt::Break(_) | Stmt::Continue(_) => true,
+            Stmt::Let(n, e) | Stmt::Init(n, e) => n != r && rest_ok_expr(r, e, false, fixed_params),
+            Stmt::LetPattern(p, e, _) => !pattern_binds_name(p, r) && rest_ok_expr(r, e, false, fixed_params),
+            Stmt::Expr(e) | Stmt::Throw(e) => rest_ok_expr(r, e, false, fixed_params),
+            Stmt::Return(e) => {
+                rest_ok_expr(r, e, false, fixed_params)
+                    || (count_var_in_expr(r, e) == 1 && rest_ok_expr(r, e, true, fixed_params))
+            }
+            Stmt::Block(b) => rest_ok_stmts(r, b, fixed_params),
+            Stmt::If(branches, els) => {
+                branches
+                    .iter()
+                    .all(|(c, b)| rest_ok_expr(r, c, false, fixed_params) && rest_ok_stmts(r, b, fixed_params))
+                    && els.as_ref().is_none_or(|e| rest_ok_stmts(r, e, fixed_params))
+            }
+            Stmt::While(c, b) | Stmt::DoWhile(b, c) => {
+                rest_ok_expr(r, c, false, fixed_params) && rest_ok_stmts(r, b, fixed_params)
+            }
+            Stmt::ForC(init, cond, step, body) => {
+                rest_ok_stmts(r, init, fixed_params)
+                    && rest_ok_expr(r, cond, false, fixed_params)
+                    && rest_ok_stmts(r, step, fixed_params)
+                    && rest_ok_stmts(r, body, fixed_params)
+            }
+            Stmt::For(p, iter, body) => {
+                !pattern_binds_name(p, r)
+                    && rest_ok_expr(r, iter, false, fixed_params)
+                    && rest_ok_stmts(r, body, fixed_params)
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the `...rest` parameter name if it is never captured, mutated, or aliased before return
+/// so it can live as a virtual `(rest_start, rest_len)` window on `reg_stack`.
+fn detect_virtual_rest(params: &[Param], stmts: &[Stmt], captured: &HashSet<Sym>) -> Option<Sym> {
+    let rest = params.iter().find(|p| p.rest)?;
+    if captured.contains(&rest.name) {
+        return None;
+    }
+    let fixed: Vec<Sym> = params.iter().filter(|p| !p.rest).map(|p| p.name.clone()).collect();
+    rest_ok_stmts(&rest.name, stmts, &fixed).then(|| rest.name.clone())
+}
+
 struct LoopCtx {
     breaks: Vec<usize>,
     continues: Vec<usize>,
@@ -234,6 +479,7 @@ struct Compiler {
     map_spreads: Vec<MapSpreadPlan>,
 
     captured_names: HashSet<Sym>,
+    virtual_rest_name: Option<Sym>,
     line_table: Vec<(u32, u32)>,
     scopes: Vec<Vec<ScopeBinding>>,
     next_reg: u16,
@@ -247,7 +493,7 @@ struct Compiler {
 }
 
 impl Compiler {
-    fn new(captured_names: HashSet<Sym>) -> Self {
+    fn new(captured_names: HashSet<Sym>, virtual_rest_name: Option<Sym>) -> Self {
         Self {
             ops: Vec::new(),
             consts: Vec::new(),
@@ -258,6 +504,7 @@ impl Compiler {
             spreads: Vec::new(),
             map_spreads: Vec::new(),
             captured_names,
+            virtual_rest_name,
             line_table: Vec::new(),
             scopes: vec![Vec::new()],
             next_reg: 0,
@@ -378,10 +625,16 @@ impl Compiler {
         id
     }
 
+    #[inline]
+    fn is_virtual_rest_var(&self, name: &Sym) -> bool {
+        self.virtual_rest_name.as_ref() == Some(name)
+    }
+
     /// If `expr` is a plain non-TDZ local register variable, return its register directly so
     /// callers can read it without emitting a `Move` into a scratch register.
     fn plain_local_reg(&self, expr: &Expr) -> Option<u16> {
         if let Expr::Var(name) = expr
+            && !self.is_virtual_rest_var(name)
             && let Some((LocalSlot::Reg(r), false)) = self.lookup_local(name)
         {
             return Some(r);
@@ -522,6 +775,22 @@ impl Compiler {
                         return vec![at];
                     }
                     BinOp::InstanceOf => {
+                        if let Expr::Var(name) = b.as_ref()
+                            && self.lookup_local(name).is_none()
+                            && !self.is_virtual_rest_var(name)
+                        {
+                            let ra = self.eval_in_reg(a, true);
+                            let sym = self.sym(name);
+                            let ic = self.alloc_ic();
+                            let at = self.ops.len();
+                            self.ops.push(if jump_on_true {
+                                RegOp::JumpIfInstanceOfGlobal(ra, sym, ic, 0)
+                            } else {
+                                RegOp::JumpIfNotInstanceOfGlobal(ra, sym, ic, 0)
+                            });
+                            self.next_reg = saved;
+                            return vec![at];
+                        }
                         let ra = self.eval_in_reg(a, is_pure_arg(b));
                         let rb = self.eval_in_reg(b, true);
                         let at = self.ops.len();
@@ -581,6 +850,8 @@ impl Compiler {
             | RegOp::JumpIfNotLt(_, _, p)
             | RegOp::JumpIfInstanceOf(_, _, p)
             | RegOp::JumpIfNotInstanceOf(_, _, p)
+            | RegOp::JumpIfInstanceOfGlobal(_, _, _, p)
+            | RegOp::JumpIfNotInstanceOfGlobal(_, _, _, p)
             | RegOp::OptCheck(_, p)
             | RegOp::OptCall(_, _, _, _, p)
             | RegOp::OptCallMethod(_, _, _, _, _, p)
@@ -1153,6 +1424,10 @@ impl Compiler {
     }
 
     fn emit_var(&mut self, name: &Sym, dst: u16) {
+        if self.is_virtual_rest_var(name) {
+            self.ops.push(RegOp::RestToList(dst));
+            return;
+        }
         if let Some((slot, tdz)) = self.lookup_local(name) {
             match slot {
                 LocalSlot::Reg(r) => {
@@ -1306,9 +1581,15 @@ impl Compiler {
                 self.next_reg = saved;
             }
             Expr::Attr(base, field) => {
+                if let Expr::Var(n) = &**base
+                    && self.is_virtual_rest_var(n)
+                    && &**field == "length"
+                {
+                    self.ops.push(RegOp::RestLen(dst));
+                    return;
+                }
                 let saved = self.next_reg;
-                let obj = self.alloc_reg();
-                self.emit_expr(base, obj);
+                let obj = self.eval_in_reg(base, true);
                 let sym = self.sym(field);
                 let is_tok =
                     matches!(&**base, Expr::Var(t) if &**t == "tok") && self.lookup_local(&Rc::from("tok")).is_none();
@@ -1337,10 +1618,32 @@ impl Compiler {
             }
             Expr::Index(base, idx) => {
                 let saved = self.next_reg;
-                let obj = self.alloc_reg();
-                self.emit_expr(base, obj);
-                let key = self.alloc_reg();
-                self.emit_expr(idx, key);
+                if let Expr::Var(n) = &**base
+                    && self.is_virtual_rest_var(n)
+                {
+                    if let Expr::Lit(Value::Int(k)) = &**idx
+                        && *k >= 0
+                        && *k <= u16::MAX as i64
+                    {
+                        self.ops.push(RegOp::RestGetConst(dst, *k as u16));
+                    } else {
+                        let kr = self.eval_in_reg(idx, true);
+                        self.ops.push(RegOp::RestGet(dst, kr));
+                    }
+                    self.next_reg = saved;
+                    return;
+                }
+                if let Expr::Lit(Value::Int(k)) = &**idx
+                    && *k >= 0
+                    && *k <= u16::MAX as i64
+                {
+                    let obj = self.eval_in_reg(base, true);
+                    self.ops.push(RegOp::GetIndexConst(dst, obj, *k as u16));
+                    self.next_reg = saved;
+                    return;
+                }
+                let obj = self.eval_in_reg(base, is_pure_arg(idx));
+                let key = self.eval_in_reg(idx, true);
                 self.ops.push(RegOp::GetIndex(dst, obj, key));
                 self.next_reg = saved;
             }
@@ -1475,6 +1778,29 @@ impl Compiler {
             Expr::Call(name, args) => {
                 let saved = self.next_reg;
                 if let Some((slot, tdz)) = self.lookup_local(name) {
+                    if args.len() == 1
+                        && let Expr::Spread(inner) = &args[0]
+                        && let Expr::Var(r) = &**inner
+                        && self.is_virtual_rest_var(r)
+                    {
+                        let callee = match (slot, tdz) {
+                            (LocalSlot::Reg(r), false) => r,
+                            (LocalSlot::Reg(r), true) => {
+                                let sym = self.sym(name);
+                                self.ops.push(RegOp::CheckTdz(r, sym));
+                                r
+                            }
+                            (LocalSlot::Cell(c), _) => {
+                                let tmp = self.alloc_reg();
+                                let sym = self.sym(name);
+                                self.ops.push(RegOp::LoadCell(tmp, c, sym));
+                                tmp
+                            }
+                        };
+                        self.ops.push(RegOp::CallRest(dst, callee));
+                        self.next_reg = saved;
+                        return;
+                    }
                     let callee = self.alloc_reg();
                     match slot {
                         LocalSlot::Reg(r) => {
@@ -1529,6 +1855,20 @@ impl Compiler {
                     return;
                 }
                 let saved = self.next_reg;
+                if args.len() == 1
+                    && let Expr::Spread(inner) = &args[0]
+                    && let Expr::Var(r) = &**inner
+                    && self.is_virtual_rest_var(r)
+                    && !matches!(
+                        &**callee,
+                        Expr::Attr(..) | Expr::Index(..) | Expr::OptAttr(..) | Expr::OptIndex(..)
+                    )
+                {
+                    let cf = self.eval_in_reg(callee, true);
+                    self.ops.push(RegOp::CallRest(dst, cf));
+                    self.next_reg = saved;
+                    return;
+                }
                 let cf = self.alloc_reg();
                 self.emit_expr(callee, cf);
                 let (base, len, spread) = self.emit_args(args);
@@ -1832,6 +2172,9 @@ impl Compiler {
         let mut rest_binding: Option<(&Sym, LocalSlot)> = None;
         for p in params {
             if p.rest {
+                if self.is_virtual_rest_var(&p.name) {
+                    break;
+                }
                 simple = false;
                 let slot = self.alloc_slot(&p.name);
                 rest_param = Some(slot);
@@ -1930,6 +2273,7 @@ impl Compiler {
             num_iters: self.next_iter,
             num_ic: self.next_ic,
             simple_params,
+            virtual_rest: self.virtual_rest_name.is_some(),
             name,
             file,
             start_line,
@@ -1953,7 +2297,8 @@ pub(crate) fn compile_func(f: &Func) -> Option<Rc<Chunk>> {
     if !collect_captures_stmts(&f.body, &mut captured) {
         return None;
     }
-    let mut c = Compiler::new(captured);
+    let vrest = detect_virtual_rest(&f.params, &f.body, &captured);
+    let mut c = Compiler::new(captured, vrest);
     let (param_slots, rest_param, this_slot, simple_params) = c.emit_params(&f.params, !f.arrow && f.uses_this);
     for s in &f.body {
         c.emit_stmt(s);
@@ -1999,7 +2344,14 @@ pub(crate) fn compile_lambda(l: &Lambda) -> Option<Rc<Chunk>> {
             }
         }
     }
-    let mut c = Compiler::new(captured);
+    let vrest = match &l.body {
+        LambdaBody::Block(b) => detect_virtual_rest(&l.params, b, &captured),
+        LambdaBody::Expr(e) => {
+            let ret = [Stmt::Return(e.clone())];
+            detect_virtual_rest(&l.params, &ret, &captured)
+        }
+    };
+    let mut c = Compiler::new(captured, vrest);
     let (param_slots, rest_param, this_slot, simple_params) = c.emit_params(&l.params, !l.arrow && l.uses_this);
     match &l.body {
         LambdaBody::Expr(e) => {

@@ -253,7 +253,13 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
     const places = [];
     if (safeText() && pieces) {
       // `pieces` merges adjacent pieces with the same origin, so a placeholder in the format's own
-      // text lies wholly inside a single non-data piece.
+      // text lies wholly inside a single non-data piece. Skip counting UTF-8 lengths when absent.
+      let anyFound = false;
+      for (let i = 0; i < pieces.length; i++) {
+        const p = pieces[i];
+        if (!p[1] && p[0].includes(token)) { anyFound = true; break; }
+      }
+      if (!anyFound) return places;
       let off = 0;
       for (let i = 0; i < pieces.length; i++) {
         const p = pieces[i], t = p[0];
