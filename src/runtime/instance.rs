@@ -2015,6 +2015,283 @@ impl Instance {
         Ok(out)
     }
 
+    /// Commit any hook writes made during a handler step, lowering large values to blobs and
+    /// bumping `version` when non-ref state changed.
+    fn apply_hook_writes(&mut self, old: &Map, live: &Rc<std::cell::RefCell<Map>>) -> Result<(), String> {
+        let mut ui = live.borrow().clone();
+        let changed: Vec<Rc<str>> = ui
+            .iter()
+            .filter(|(k, v)| old.get(&**k).is_none_or(|o| !same(o, v)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if changed.is_empty() && ui.len() == old.len() {
+            return Ok(());
+        }
+        // Large strings the handler wrote go to disk before they are kept.
+        if let Some(b) = &self.blobs {
+            for k in &changed {
+                let v = b.lower_value(&ui[&*k.clone()])?;
+                ui.insert(k.clone(), v);
+            }
+        }
+        // What the agent keeps is frozen (a setter froze its value; lowering may have
+        // rebuilt a parent).
+        for k in &changed {
+            crate::value::freeze(&ui[&*k.clone()]);
+        }
+        // Refs (`useRef`, `~` keys) do not render: writes to them alone keep the last
+        // evaluated document current (a render cannot read a ref).
+        if changed.iter().any(|k| !k.starts_with('~')) || ui.len() != old.len() {
+            self.version += 1;
+        }
+        Rc::make_mut(&mut self.state).insert(Rc::from("__ui"), Value::Map(Rc::new(crate::value::Obj::frozen(ui))));
+        Ok(())
+    }
+
+    /// Record and issue one host effect produced by handler `id`.
+    fn dispatch_effect(
+        &mut self,
+        view: &View,
+        enc: &Encoder,
+        id: u64,
+        origin: &Origin,
+        request: Request,
+        out: &mut Vec<Command>,
+    ) -> Result<(), String> {
+        let Some(handler) = self.handlers.get_mut(&id) else {
+            return Ok(());
+        };
+        let i = handler.next_effect;
+        handler.next_effect += 1;
+        // A stopped instance issues nothing more: a request made after the stop (the
+        // loop's next model call) stays pending, as a closed page's would.
+        if self.stopped.is_some() && !matches!(request, Request::Now | Request::Random | Request::Stop { .. }) {
+            return Ok(());
+        }
+        handler.effects.insert(i, request.clone());
+        let signal = match &request {
+            Request::Call { signal, .. } => *signal,
+            Request::Render { options, .. } => options["signal"].as_u64(),
+            _ => None,
+        };
+        self.open.insert(
+            (id, i),
+            Open {
+                signal,
+                ..Open::default()
+            },
+        );
+        match request {
+            Request::Now => {
+                self.resolve(id, i, Outcome::Ok(json!(self.clock_ms)));
+            }
+            Request::Random => {
+                self.rng ^= self.rng << 13;
+                self.rng ^= self.rng >> 7;
+                self.rng ^= self.rng << 17;
+                self.resolve(id, i, Outcome::Ok(json!((self.rng >> 11) as f64 / (1u64 << 53) as f64)));
+            }
+            Request::Stop { value } => {
+                self.stopped = Some(value.clone());
+                self.note(json!({"t": "stop", "value": value}));
+                self.resolve(id, i, Outcome::Ok(J::Null));
+            }
+            // `model(<View/>)`, an ad-hoc call: its ids go to this instance's model; the reply resolves it.
+            // Options: `max_new` (default the instance's), `sampling` over the binding's, a
+            // `tag` for captures and traces, `priority` in admission. A prompt over
+            // `max_prompt` is never sent: the render fails and the handler can catch it.
+            Request::Render { ids, spans, options } => {
+                let call_max_new = options["max_new"].as_u64().map_or(self.cfg.max_new, |n| n as usize);
+                if let Some(e) = self.over_context(ids.len(), call_max_new, &spans) {
+                    self.resolve(id, i, Outcome::Error(e));
+                    return Ok(());
+                }
+                if let Some(m) = self.cfg.max_prompt.filter(|m| ids.len() > *m) {
+                    self.resolve(
+                        id,
+                        i,
+                        Outcome::Error(format!(
+                            "model(): a prompt of {} tokens is over max_prompt ({m})",
+                            ids.len()
+                        )),
+                    );
+                    return Ok(());
+                }
+                let stop = protocol_stop(&spans);
+                let media = media_runs(&spans);
+                let images = match image_sources(&spans) {
+                    Ok(images) => images,
+                    Err(e) => {
+                        self.resolve(id, i, Outcome::Error(format!("model(): {e}")));
+                        return Ok(());
+                    }
+                };
+                self.metrics.prompt_tokens += ids.len() as u64;
+                self.metrics.uncached_tokens += ids.len() as u64;
+                self.metrics.max_prompt = self.metrics.max_prompt.max(ids.len());
+                // The call's own retry policy, if it states one, over its binding's.
+                match self.cfg.retry.with(&options["retry"]) {
+                    Ok(policy) if !options["retry"].is_null() => {
+                        self.open.entry((id, i)).or_default().policy = Some(policy)
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.resolve(id, i, Outcome::Error(format!("model(): {e}")));
+                        return Ok(());
+                    }
+                }
+                let max_new = options["max_new"].as_u64().map_or(self.cfg.max_new, |n| n as usize);
+                let opts = GenOptions {
+                    sampling: options["sampling"].clone(),
+                    tag: options["tag"].as_str().map(str::to_owned),
+                    priority: options["priority"].as_bool().unwrap_or(false),
+                    abortable: self.open.get(&(id, i)).is_some_and(|o| o.signal.is_some()),
+                    pipe: (!options["pipe"].is_null()).then(|| Box::new(options["pipe"].clone())),
+                };
+                let in_think = Some(starts_in_think(&spans, &ids, enc));
+                let publisher = spans
+                    .iter()
+                    .find(|s| s.label == "protocol" && s.kind == "label")
+                    .and_then(|p| p.meta.get("publisher"))
+                    .filter(|p| p.is_object())
+                    .cloned();
+                out.push(self.new_task(Some((id, i)), |task| Command::Generate {
+                    task,
+                    ids: ids.into(),
+                    stop,
+                    max_new,
+                    opts,
+                    prompt_hash: None,
+                    images,
+                    media,
+                    in_think,
+                    publisher,
+                }));
+            }
+            Request::Call { app, args, .. } => match app.as_str() {
+                // `model(opts)`: the page's own view to the model.
+                "model" => {
+                    let (outcome, commands) = self.issue_model(view, enc, (id, i), &args)?;
+                    out.extend(commands);
+                    if let Some(outcome) = outcome {
+                        self.resolve(id, i, outcome);
+                    }
+                }
+                // `dispatch(output)`: run its calls (the result arrives when they have answered).
+                "dispatch" => {
+                    let only = args["calls"]
+                        .as_array()
+                        .map(|a| a.iter().map(|v| v.as_u64()).collect::<Vec<_>>());
+                    let (outcome, commands) = self.dispatch(view, enc, (id, i), args["call"].as_u64(), only)?;
+                    out.extend(commands);
+                    if let Some(outcome) = outcome {
+                        self.resolve(id, i, outcome);
+                    }
+                }
+                // `harness.wait({ms, events})`: until `ms` passes (none: no deadline) or an event in `events` arrives.
+                "wait" => {
+                    let wake_on: Vec<String> = args
+                        .get("events")
+                        .and_then(J::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                        .unwrap_or_default();
+                    // Milliseconds as `setTimeout` reads them: any number, truncated (a fraction is not "no deadline").
+                    let until_ms = args
+                        .get("ms")
+                        .and_then(J::as_f64)
+                        .filter(|ms| ms.is_finite())
+                        .map_or(i64::MAX, |ms| self.clock_ms.saturating_add(ms.max(0.0) as i64));
+                    // An event journaled after the render this task runs from (the model had
+                    // not seen it), and after the last one a wait of this task consumed,
+                    // wakes the wait at once.
+                    let since = self.handlers.get(&id).map_or(u64::MAX, |h| h.at.max(h.consumed));
+                    if let Some((at, name, payload)) = self
+                        .event_log
+                        .iter()
+                        .find(|(at, name, _)| *at > since && wake_on.contains(name))
+                        .cloned()
+                    {
+                        if let Some(handler) = self.handlers.get_mut(&id) {
+                            handler.consumed = at;
+                        }
+                        self.resolve(
+                            id,
+                            i,
+                            Outcome::Ok(json!({"woke": "event", "event": name, "payload": payload})),
+                        );
+                        return Ok(());
+                    }
+                    self.open.entry((id, i)).or_default().wait = Some(Waiting { until_ms, wake_on });
+                    if until_ms != i64::MAX {
+                        out.push(Command::Timer { at_ms: until_ms });
+                    }
+                }
+                // A machine call: only to a machine bound to this agent ("" is its first).
+                name if name.starts_with("machine:") => {
+                    let role = &name["machine:".len()..];
+                    let bound = if role.is_empty() {
+                        self.cfg.machines.first()
+                    } else {
+                        self.cfg.machines.iter().find(|m| *m == role)
+                    };
+                    match bound.cloned() {
+                        None => {
+                            let err = if role.is_empty() {
+                                "no machine is bound to this agent".to_string()
+                            } else {
+                                format!("no machine {role} is bound to this agent")
+                            };
+                            self.resolve(id, i, Outcome::Error(err));
+                        }
+                        Some(role) => {
+                            let mut args = args.clone();
+                            if let Some(b) = &self.blobs {
+                                b.lower(&mut args)?;
+                            }
+                            out.push(self.new_task(Some((id, i)), |task| Command::Call {
+                                task,
+                                name: format!("machine:{role}"),
+                                args,
+                            }));
+                            // Whose call it is: a frontend showing a command's output as it
+                            // runs (the observer's `Output`, by task) can put it under the tool
+                            // call that started it, also when several run at once.
+                            if let Origin::Tool { name, call_id, .. } = origin {
+                                let task = self.next_task - 1;
+                                self.note(json!({"t": "call", "task": task, "machine": role, "tool": trace_tool_name(name), "call_id": call_id}));
+                            }
+                        }
+                    }
+                }
+                // A setter applies its write inside the interpreter. If its updater
+                // suspends, that write stays pending while its own requests settle.
+                "write" => {}
+                "parent" => {
+                    out.push(Command::Callback {
+                        name: args["name"].as_str().unwrap_or_default().into(),
+                        args: args["args"].clone(),
+                    });
+                    self.resolve(id, i, Outcome::Ok(J::Null));
+                }
+                "send" | "store.put" | "store.get" | "store.search" | "store.list" | "inspect" => {
+                    let mut args = args.clone();
+                    if let Some(b) = &self.blobs {
+                        b.lower(&mut args)?;
+                    }
+                    out.push(self.new_task(Some((id, i)), |task| Command::Call {
+                        task,
+                        name: app.clone(),
+                        args: args.clone(),
+                    }))
+                }
+                other => {
+                    self.resolve(id, i, Outcome::Error(format!("{other} is not a harness API (model, dispatch, harness.machine.call, harness.store.*, harness.send, harness.inspect, ...)")));
+                }
+            },
+        }
+        Ok(())
+    }
+
     fn run_task(&mut self, view: &View, enc: &Encoder, id: u64) -> Result<Vec<Command>, String> {
         let mut out = vec![];
         let Some(h) = self.handlers.get(&id).cloned() else {
@@ -2045,7 +2322,9 @@ impl Instance {
                     });
                 match evaluated {
                     Ok(p) => {
-                        self.handlers.get_mut(&id).unwrap().prepared = Some(p.clone());
+                        if let Some(handler) = self.handlers.get_mut(&id) {
+                            handler.prepared = Some(p.clone());
+                        }
                         p
                     }
                     Err(e) => {
@@ -2065,322 +2344,65 @@ impl Instance {
                 }
             },
         };
-        {
-            let next_effect = self.handlers[&id].next_effect;
-            // Setters apply directly to the current hook state in execution order.
-            let old = hooks(&self.state);
-            let live = Rc::new(std::cell::RefCell::new(old.clone()));
-            let run = prepared.step(
-                &self.handlers[&id].args,
-                next_effect,
-                live.clone(),
-                self.realm.clone(),
-                id,
-                (self.clock_ms, &mut self.rng, &mut self.signals),
-            );
-            let mut ui = live.borrow().clone();
-            let changed: Vec<Rc<str>> = ui
-                .iter()
-                .filter(|(k, v)| old.get(&**k).is_none_or(|o| !same(o, v)))
-                .map(|(k, _)| k.clone())
-                .collect();
-            if !changed.is_empty() || ui.len() != old.len() {
-                // Large strings the handler wrote go to disk before they are kept.
-                if let Some(b) = &self.blobs {
-                    for k in &changed {
-                        let v = b.lower_value(&ui[&*k.clone()])?;
-                        ui.insert(k.clone(), v);
-                    }
-                }
-                // What the agent keeps is frozen (a setter froze its value; lowering may have
-                // rebuilt a parent).
-                for k in &changed {
-                    crate::value::freeze(&ui[&*k.clone()]);
-                }
-                // Refs (`useRef`, `~` keys) do not render: writes to them alone keep the last
-                // evaluated document current (a render cannot read a ref).
-                if changed.iter().any(|k| !k.starts_with('~')) || ui.len() != old.len() {
-                    self.version += 1;
-                }
-                Rc::make_mut(&mut self.state)
-                    .insert(Rc::from("__ui"), Value::Map(Rc::new(crate::value::Obj::frozen(ui))));
-            }
-            let mut run = match run {
-                Ok(run) => run,
-                Err(e) => {
-                    out.extend(self.take_aborts(enc));
-                    self.finish_handler(id, Err(e));
-                    return Ok(out);
-                }
-            };
-            if let Some(b) = &self.blobs {
-                b.lower(&mut run.value)?;
-            }
-            for effect in run.effects {
-                let handler = self.handlers.get_mut(&id).unwrap();
-                let i = handler.next_effect;
-                handler.next_effect += 1;
-                // A stopped instance issues nothing more: a request made after the stop (the
-                // loop's next model call) stays pending, as a closed page's would.
-                if self.stopped.is_some()
-                    && !matches!(effect.request, Request::Now | Request::Random | Request::Stop { .. })
-                {
-                    continue;
-                }
-                handler.effects.insert(i, effect.request.clone());
-                let signal = match &effect.request {
-                    Request::Call { signal, .. } => *signal,
-                    Request::Render { options, .. } => options["signal"].as_u64(),
-                    _ => None,
-                };
-                self.open.insert(
-                    (id, i),
-                    Open {
-                        signal,
-                        ..Open::default()
-                    },
-                );
-                match effect.request {
-                    Request::Now => {
-                        self.resolve(id, i, Outcome::Ok(json!(self.clock_ms)));
-                    }
-                    Request::Random => {
-                        self.rng ^= self.rng << 13;
-                        self.rng ^= self.rng >> 7;
-                        self.rng ^= self.rng << 17;
-                        self.resolve(id, i, Outcome::Ok(json!((self.rng >> 11) as f64 / (1u64 << 53) as f64)));
-                    }
-                    Request::Stop { value } => {
-                        self.stopped = Some(value.clone());
-                        self.note(json!({"t": "stop", "value": value}));
-                        self.resolve(id, i, Outcome::Ok(J::Null));
-                    }
-                    // `model(<View/>)`, an ad-hoc call: its ids go to this instance's model; the reply resolves it.
-                    // Options: `max_new` (default the instance's), `sampling` over the binding's, a
-                    // `tag` for captures and traces, `priority` in admission. A prompt over
-                    // `max_prompt` is never sent: the render fails and the handler can catch it.
-                    Request::Render { ids, spans, options } => {
-                        let call_max_new = options["max_new"].as_u64().map_or(self.cfg.max_new, |n| n as usize);
-                        if let Some(e) = self.over_context(ids.len(), call_max_new, &spans) {
-                            self.resolve(id, i, Outcome::Error(e));
-                            continue;
-                        }
-                        if let Some(m) = self.cfg.max_prompt.filter(|m| ids.len() > *m) {
-                            self.resolve(
-                                id,
-                                i,
-                                Outcome::Error(format!(
-                                    "model(): a prompt of {} tokens is over max_prompt ({m})",
-                                    ids.len()
-                                )),
-                            );
-                            continue;
-                        }
-                        let stop = protocol_stop(&spans);
-                        let media = media_runs(&spans);
-                        let images = match image_sources(&spans) {
-                            Ok(images) => images,
-                            Err(e) => {
-                                self.resolve(id, i, Outcome::Error(format!("model(): {e}")));
-                                continue;
-                            }
-                        };
-                        self.metrics.prompt_tokens += ids.len() as u64;
-                        self.metrics.uncached_tokens += ids.len() as u64;
-                        self.metrics.max_prompt = self.metrics.max_prompt.max(ids.len());
-                        // The call's own retry policy, if it states one, over its binding's.
-                        match self.cfg.retry.with(&options["retry"]) {
-                            Ok(policy) if !options["retry"].is_null() => {
-                                self.open.entry((id, i)).or_default().policy = Some(policy)
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                self.resolve(id, i, Outcome::Error(format!("model(): {e}")));
-                                continue;
-                            }
-                        }
-                        let max_new = options["max_new"].as_u64().map_or(self.cfg.max_new, |n| n as usize);
-                        let opts = GenOptions {
-                            sampling: options["sampling"].clone(),
-                            tag: options["tag"].as_str().map(str::to_owned),
-                            priority: options["priority"].as_bool().unwrap_or(false),
-                            abortable: self.open.get(&(id, i)).is_some_and(|o| o.signal.is_some()),
-                            pipe: (!options["pipe"].is_null()).then(|| Box::new(options["pipe"].clone())),
-                        };
-                        let in_think = Some(starts_in_think(&spans, &ids, enc));
-                        let publisher = spans
-                            .iter()
-                            .find(|s| s.label == "protocol" && s.kind == "label")
-                            .and_then(|p| p.meta.get("publisher"))
-                            .filter(|p| p.is_object())
-                            .cloned();
-                        out.push(self.new_task(Some((id, i)), |task| Command::Generate {
-                            task,
-                            ids: ids.into(),
-                            stop,
-                            max_new,
-                            opts,
-                            prompt_hash: None,
-                            images,
-                            media,
-                            in_think,
-                            publisher,
-                        }));
-                    }
-                    Request::Call { app, args, .. } => match app.as_str() {
-                        // `model(opts)`: the page's own view to the model.
-                        "model" => {
-                            let (outcome, commands) = self.issue_model(view, enc, (id, i), &args)?;
-                            out.extend(commands);
-                            if let Some(outcome) = outcome {
-                                self.resolve(id, i, outcome);
-                            }
-                        }
-                        // `dispatch(output)`: run its calls (the result arrives when they have answered).
-                        "dispatch" => {
-                            let only = args["calls"]
-                                .as_array()
-                                .map(|a| a.iter().map(|v| v.as_u64()).collect::<Vec<_>>());
-                            let (outcome, commands) = self.dispatch(view, enc, (id, i), args["call"].as_u64(), only)?;
-                            out.extend(commands);
-                            if let Some(outcome) = outcome {
-                                self.resolve(id, i, outcome);
-                            }
-                        }
-                        // `harness.wait({ms, events})`: until `ms` passes (none: no deadline) or an event in `events` arrives.
-                        "wait" => {
-                            let wake_on: Vec<String> = args
-                                .get("events")
-                                .and_then(J::as_array)
-                                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
-                                .unwrap_or_default();
-                            // Milliseconds as `setTimeout` reads them: any number, truncated (a fraction is not "no deadline").
-                            let until_ms = args
-                                .get("ms")
-                                .and_then(J::as_f64)
-                                .filter(|ms| ms.is_finite())
-                                .map_or(i64::MAX, |ms| self.clock_ms.saturating_add(ms.max(0.0) as i64));
-                            // An event journaled after the render this task runs from (the model had
-                            // not seen it), and after the last one a wait of this task consumed,
-                            // wakes the wait at once.
-                            let since = self.handlers.get(&id).map_or(u64::MAX, |h| h.at.max(h.consumed));
-                            if let Some((at, name, payload)) = self
-                                .event_log
-                                .iter()
-                                .find(|(at, name, _)| *at > since && wake_on.contains(name))
-                                .cloned()
-                            {
-                                if let Some(handler) = self.handlers.get_mut(&id) {
-                                    handler.consumed = at;
-                                }
-                                self.resolve(
-                                    id,
-                                    i,
-                                    Outcome::Ok(json!({"woke": "event", "event": name, "payload": payload})),
-                                );
-                                continue;
-                            }
-                            self.open.entry((id, i)).or_default().wait = Some(Waiting { until_ms, wake_on });
-                            if until_ms != i64::MAX {
-                                out.push(Command::Timer { at_ms: until_ms });
-                            }
-                        }
-                        // A machine call: only to a machine bound to this agent ("" is its first).
-                        name if name.starts_with("machine:") => {
-                            let role = &name["machine:".len()..];
-                            let bound = if role.is_empty() {
-                                self.cfg.machines.first()
-                            } else {
-                                self.cfg.machines.iter().find(|m| *m == role)
-                            };
-                            match bound.cloned() {
-                                None => {
-                                    let err = if role.is_empty() {
-                                        "no machine is bound to this agent".to_string()
-                                    } else {
-                                        format!("no machine {role} is bound to this agent")
-                                    };
-                                    self.resolve(id, i, Outcome::Error(err));
-                                }
-                                Some(role) => {
-                                    let mut args = args.clone();
-                                    if let Some(b) = &self.blobs {
-                                        b.lower(&mut args)?;
-                                    }
-                                    out.push(self.new_task(Some((id, i)), |task| Command::Call {
-                                        task,
-                                        name: format!("machine:{role}"),
-                                        args,
-                                    }));
-                                    // Whose call it is: a frontend showing a command's output as it
-                                    // runs (the observer's `Output`, by task) can put it under the tool
-                                    // call that started it, also when several run at once.
-                                    if let Origin::Tool { name, call_id, .. } = &h.origin {
-                                        let task = self.next_task - 1;
-                                        self.note(json!({"t": "call", "task": task, "machine": role, "tool": trace_tool_name(name), "call_id": call_id}));
-                                    }
-                                }
-                            }
-                        }
-                        // A setter applies its write inside the interpreter. If its updater
-                        // suspends, that write stays pending while its own requests settle.
-                        "write" => {}
-                        "parent" => {
-                            out.push(Command::Callback {
-                                name: args["name"].as_str().unwrap_or_default().into(),
-                                args: args["args"].clone(),
-                            });
-                            self.resolve(id, i, Outcome::Ok(J::Null));
-                        }
-                        "send" | "store.put" | "store.get" | "store.search" | "store.list" | "inspect" => {
-                            let mut args = args.clone();
-                            if let Some(b) = &self.blobs {
-                                b.lower(&mut args)?;
-                            }
-                            out.push(self.new_task(Some((id, i)), |task| Command::Call {
-                                task,
-                                name: app.clone(),
-                                args: args.clone(),
-                            }))
-                        }
-                        other => {
-                            self.resolve(id, i, Outcome::Error(format!("{other} is not a harness API (model, dispatch, harness.machine.call, harness.store.*, harness.send, harness.inspect, ...)")));
-                        }
-                    },
-                }
-            }
-            // Signals it aborted stop their calls, including ones it just made.
-            out.extend(self.take_aborts(enc));
-            if !self.handlers.contains_key(&id) {
+        let next_effect = self.handlers[&id].next_effect;
+        // Setters apply directly to the current hook state in execution order.
+        let old = hooks(&self.state);
+        let live = Rc::new(std::cell::RefCell::new(old.clone()));
+        let run = prepared.step(
+            &self.handlers[&id].args,
+            next_effect,
+            live.clone(),
+            self.realm.clone(),
+            id,
+            (self.clock_ms, &mut self.rng, &mut self.signals),
+        );
+        self.apply_hook_writes(&old, &live)?;
+        let mut run = match run {
+            Ok(run) => run,
+            Err(e) => {
+                out.extend(self.take_aborts(enc));
+                self.finish_handler(id, Err(e));
                 return Ok(out);
             }
-            if run.done {
-                // A setup's returned function is its cleanup.
-                if let (Origin::Effect { key }, Value::Lambda(..) | Value::Func(_) | Value::Bound(_)) =
-                    (&h.origin, &run.returned)
-                    && let Some((_, cleanup)) = self.effect_state.get_mut(key)
-                {
-                    crate::value::freeze(&run.returned);
-                    *cleanup = Some((snapshot.clone(), run.returned.clone()));
-                }
-                // Work it started and did not await lives on: the task ends when that settles.
-                let effects = &self.handlers[&id].effects;
-                let pending = !effects.is_empty() || self.realm.borrow().has_jobs(id);
-
-                if pending {
-                    // A tool has answered when its body returns (a Service Worker's `respondWith`;
-                    // the work it did not await goes on, as with `waitUntil`).
-                    if self.handlers[&id].done.is_none() {
-                        self.respond(id, &h.origin, &Ok(run.value.clone()));
-                        self.handlers.get_mut(&id).unwrap().done = Some(run.value);
-                    }
-                    return Ok(out);
-                }
-                self.finish_handler(id, Ok(run.value));
-                return Ok(out);
-            }
-            Ok(out)
+        };
+        if let Some(b) = &self.blobs {
+            b.lower(&mut run.value)?;
         }
+        for effect in run.effects {
+            self.dispatch_effect(view, enc, id, &h.origin, effect.request, &mut out)?;
+        }
+        // Signals it aborted stop their calls, including ones it just made.
+        out.extend(self.take_aborts(enc));
+        if !self.handlers.contains_key(&id) {
+            return Ok(out);
+        }
+        if run.done {
+            // A setup's returned function is its cleanup.
+            if let (Origin::Effect { key }, Value::Lambda(..) | Value::Func(_) | Value::Bound(_)) =
+                (&h.origin, &run.returned)
+                && let Some((_, cleanup)) = self.effect_state.get_mut(key)
+            {
+                crate::value::freeze(&run.returned);
+                *cleanup = Some((snapshot.clone(), run.returned.clone()));
+            }
+            // Work it started and did not await lives on: the task ends when that settles.
+            let effects = &self.handlers[&id].effects;
+            let pending = !effects.is_empty() || self.realm.borrow().has_jobs(id);
+
+            if pending {
+                // A tool has answered when its body returns (a Service Worker's `respondWith`;
+                // the work it did not await goes on, as with `waitUntil`).
+                if self.handlers[&id].done.is_none() {
+                    self.respond(id, &h.origin, &Ok(run.value.clone()));
+                    if let Some(handler) = self.handlers.get_mut(&id) {
+                        handler.done = Some(run.value);
+                    }
+                }
+                return Ok(out);
+            }
+            self.finish_handler(id, Ok(run.value));
+        }
+        Ok(out)
     }
 
     /// A finished handler: a tool's return value (or error) becomes its dispatch's result.

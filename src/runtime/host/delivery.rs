@@ -53,10 +53,10 @@ impl Ack {
             ),
             Reply::Group(group) => {
                 if !delivered {
-                    group.failed.lock().unwrap().insert(self.target.clone());
+                    super::lock(&group.failed).insert(self.target.clone());
                 }
                 if group.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    let failed = group.failed.lock().unwrap();
+                    let failed = super::lock(&group.failed);
                     let undelivered: Vec<_> = group.targets.iter().filter(|id| failed.contains(*id)).collect();
                     answer(
                         &shared,
@@ -221,7 +221,7 @@ pub(super) fn post(
         )));
         return;
     }
-    if !shared.route.read().unwrap().contains_key(target) {
+    if !super::read_lock(&shared.route).contains_key(target) {
         let _ = reply.send(Err(format!("no instance {target}")));
         return;
     }

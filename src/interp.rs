@@ -331,6 +331,8 @@ pub struct Interp<'p> {
     pub(crate) thrown: Option<Value>,
     /// The error text the last `throw` raised (a `catch` of that error binds `thrown`).
     pub(crate) thrown_text: String,
+    /// True once step fuel is exhausted in this render/handler; uncatchable by `try/catch`.
+    pub(crate) out_of_fuel: bool,
     /// `memoScan`'s store (an agent's renders), and this render's count of calls per scan site.
     memo: Option<Rc<std::cell::RefCell<crate::memo::MemoStore>>>,
     /// The agent's last tool table (`RunCache::tools`), bound with its memo store.
@@ -556,6 +558,7 @@ impl<'p> Interp<'p> {
             turn_origins: Rc::default(),
             thrown: None,
             thrown_text: String::new(),
+            out_of_fuel: false,
             json_path: vec![],
             pending_this: None,
             pending_super: None,
@@ -1664,6 +1667,7 @@ impl<'p> Interp<'p> {
     pub(crate) fn spend(&mut self) -> RResult<()> {
         self.steps += 1;
         if self.steps > FUEL {
+            self.out_of_fuel = true;
             return err(format!(
                 "out of fuel: more than {FUEL} steps (loop iterations and calls) in one render or handler"
             ));
@@ -2441,10 +2445,17 @@ impl<'p> Interp<'p> {
     /// What `catch (e)` binds: the thrown value itself, or for a failed operation an error
     /// object (`{name, message, stack}`).
     pub(crate) fn caught(&mut self, e: &str) -> Value {
-        if self.thrown.is_some() && crate::error_message(e) == self.thrown_text {
+        let same = !self.thrown_text.is_empty()
+            && (e == self.thrown_text
+                || e.strip_prefix(&self.thrown_text).is_some_and(|rest| {
+                    rest.starts_with("\n    at ") || rest.starts_with("\n    while rendering TurnStrategy")
+                }));
+        if self.thrown.is_some() && same {
+            self.thrown_text.clear();
             return self.thrown.take().unwrap();
         }
         self.thrown = None;
+        self.thrown_text.clear();
         self.error_object(e)
     }
 
@@ -4516,4 +4527,106 @@ impl Interp<'_> {
 
 fn method_value(function: Value, home: Rc<crate::value::Class>) -> Value {
     Value::Method(Rc::new(crate::value::Method { function, home }))
+}
+
+#[cfg(test)]
+mod error_semantics_tests {
+    use crate::emit::{Encoder, RunCache};
+    use crate::{View, state_from_json};
+    use serde_json::json;
+
+    fn render_src(name: &str, src: &str) -> Result<String, String> {
+        let enc = Encoder::from_file(crate::test_support::path().to_str().unwrap())?;
+        let dir = std::env::temp_dir().join(format!("aff-err-sem-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.tsx"));
+        std::fs::write(&path, src).unwrap();
+        let res = (|| {
+            let view = View::load(&path, "Main", &enc)?;
+            let state = state_from_json(&json!({"messages": []}), &json!({}));
+            let out = view.render(
+                &enc,
+                state,
+                &mut RunCache::new(true),
+                chrono::DateTime::from_timestamp(1_791_000_000, 0).unwrap().naive_utc(),
+            )?;
+            enc.decode(&out.ids)
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn catch_preserves_thrown_object_with_stack_shaped_message() {
+        let out = render_src(
+            "stack_shaped",
+            r#"export default function Main() {
+                try {
+                    const err = new Error("boom\n    at Fake (fake.tsx:1)");
+                    err.code = 42;
+                    throw err;
+                } catch (e) {
+                    return String(e.code) + ":" + e.message.includes("at Fake");
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(out, "42:true");
+    }
+
+    #[test]
+    fn catch_allows_thrown_out_of_fuel_string_but_not_real_exhaustion() {
+        let caught = render_src(
+            "thrown_fuel_text",
+            r#"export default function Main() {
+                try {
+                    throw new Error("out of fuel");
+                } catch (e) {
+                    return "caught:" + e.message;
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(caught, "caught:out of fuel");
+
+        let real = render_src(
+            "real_fuel",
+            r#"export default function Main() {
+                try {
+                    let i = 0;
+                    while (true) { i++; }
+                } catch (e) {
+                    return "should_not_catch";
+                }
+            }"#,
+        );
+        assert!(real.is_err() && real.unwrap_err().contains("out of fuel"));
+    }
+
+    #[test]
+    fn catch_cannot_swallow_promise_job_fuel_exhaustion() {
+        let res = render_src(
+            "promise_job_fuel",
+            r#"export default function Main() {
+                async function run() {
+                    const p = Promise.resolve(1);
+                    const batch = [];
+                    for (let i = 0; i < 10000; i++) batch.push(p);
+                    try {
+                        while (true) {
+                            await Promise.all(batch);
+                        }
+                    } catch (e) {
+                        return "caught:" + e.message;
+                    }
+                }
+                return run();
+            }"#,
+        );
+        assert!(
+            res.is_err() && res.as_ref().unwrap_err().contains("out of fuel"),
+            "expected uncaught Promise-job fuel error, got: {res:?}"
+        );
+    }
 }

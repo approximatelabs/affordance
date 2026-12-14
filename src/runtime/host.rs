@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 mod alloc;
 mod batching;
@@ -144,7 +144,7 @@ struct Gather {
 fn inspect_here(shared: &Shared, slots: &BTreeMap<String, Slot>, g: &Gather, ids: &[String]) {
     // Only the instances asked for, copied out: not the whole map, on every worker, per request.
     let status: HashMap<String, Status> = {
-        let all = shared.status.lock().unwrap();
+        let all = lock(&shared.status);
         ids.iter()
             .filter_map(|id| all.get(id).map(|s| (id.clone(), *s)))
             .collect()
@@ -175,14 +175,14 @@ fn inspect_here(shared: &Shared, slots: &BTreeMap<String, Slot>, g: &Gather, ids
         };
         parts.push((id.clone(), entry));
     }
-    g.parts.lock().unwrap().extend(parts);
+    lock(&g.parts).extend(parts);
     if g.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
         answer_inspect(shared, g)
     }
 }
 
 fn answer_inspect(shared: &Shared, g: &Gather) {
-    let parts = std::mem::take(&mut *g.parts.lock().unwrap());
+    let parts = std::mem::take(&mut *lock(&g.parts));
     let since: serde_json::Map<String, J> = parts
         .iter()
         .filter_map(|(id, (_, c))| c.clone().map(|c| (id.clone(), c)))
@@ -288,7 +288,7 @@ impl Pool {
                 .spawn(move || {
                     loop {
                         let job = {
-                            let r = rx.lock().unwrap();
+                            let r = lock(&rx);
                             r.recv()
                         };
                         // A job that panics loses its own work only: the thread serves the next one.
@@ -317,7 +317,7 @@ impl Pool {
         }
     }
     fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        let _ = self.tx.lock().unwrap().send(job);
+        let _ = lock(&self.tx).send(job);
     }
 }
 
@@ -421,9 +421,9 @@ impl Permits {
         }
     }
     fn take(&self) -> Permit<'_> {
-        let mut free = self.free.lock().unwrap();
+        let mut free = lock(&self.free);
         while *free == 0 {
-            free = self.wake.wait(free).unwrap();
+            free = wait(&self.wake, free);
         }
         *free -= 1;
         Permit(self)
@@ -431,7 +431,7 @@ impl Permits {
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap() += 1;
+        *lock(&self.0.free) += 1;
         self.0.wake.notify_one();
     }
 }
@@ -455,19 +455,19 @@ impl Clock {
         }))
     }
     fn now(&self) -> i64 {
-        let c = self.0.lock().unwrap();
+        let c = lock(&self.0);
         c.at + c.since.map_or(0, |t| t.elapsed().as_millis() as i64)
     }
     /// Let time pass (once the agents are running), unless the run is already closing.
     fn start(&self) {
-        let mut c = self.0.lock().unwrap();
+        let mut c = lock(&self.0);
         if !c.stopped && c.since.is_none() {
             c.since = Some(Instant::now());
         }
     }
     /// Stop it for good at this moment.
     fn stop(&self) {
-        let mut c = self.0.lock().unwrap();
+        let mut c = lock(&self.0);
         if let Some(t) = c.since.take() {
             c.at += t.elapsed().as_millis() as i64;
         }
@@ -515,7 +515,7 @@ impl Shared {
     /// List a machine call as live; cancelling its token stops it.
     fn token(&self, agent: &str, incarnation: u64, task: u64) -> CancelToken {
         let token = CancelToken::new();
-        self.cancels.lock().unwrap().insert(
+        lock(&self.cancels).insert(
             (agent.to_string(), incarnation, task),
             Live {
                 token: token.clone(),
@@ -527,7 +527,7 @@ impl Shared {
     /// List a model call as live: its token, and the flag the app's abort signal sets.
     fn model_token(&self, agent: &str, incarnation: u64, task: u64) -> (CancelToken, Arc<AtomicBool>) {
         let (token, abort) = (CancelToken::new(), Arc::new(AtomicBool::new(false)));
-        self.cancels.lock().unwrap().insert(
+        lock(&self.cancels).insert(
             (agent.to_string(), incarnation, task),
             Live {
                 token: token.clone(),
@@ -550,10 +550,7 @@ impl Shared {
         0
     }
     fn done(&self, agent: &str, incarnation: u64, task: u64) {
-        self.cancels
-            .lock()
-            .unwrap()
-            .remove(&(agent.to_string(), incarnation, task));
+        lock(&self.cancels).remove(&(agent.to_string(), incarnation, task));
     }
     fn post(&self, worker: usize, msg: Msg) {
         self.inflight.fetch_add(1, Ordering::SeqCst);
@@ -570,7 +567,7 @@ impl Shared {
         }
     }
     fn post_to(&self, agent: &str, kind: InputKind) -> bool {
-        let w = self.route.read().unwrap().get(agent).copied();
+        let w = read_lock(&self.route).get(agent).copied();
         match w {
             Some(w) => {
                 self.post(w, Msg::Input(agent.into(), kind, Instant::now()));
@@ -673,7 +670,7 @@ impl Control {
     /// agent's state, the model bindings' windows and the model queue. Refreshed about every
     /// 100 ms while the run runs.
     pub fn status(&self) -> J {
-        self.status.lock().unwrap().clone()
+        lock(&self.status).clone()
     }
 }
 
@@ -1083,7 +1080,7 @@ impl Runtime {
                 .map(|s| s.id.clone())
                 .collect();
             {
-                let mut status = shared.status.lock().unwrap();
+                let mut status = lock(&shared.status);
                 for s in &specs {
                     status.insert(
                         s.id.clone(),
@@ -1181,27 +1178,21 @@ impl Runtime {
                 let value = status_value(&shared, state, &windows);
                 status_writer.put(json!({"clock_ms": value["clock_ms"]}));
                 if let Some(control) = &control {
-                    *control.status.lock().unwrap() = value;
+                    *lock(&control.status) = value;
                 }
             }
             if let Some((deadline, why)) = closing {
                 if Instant::now() >= deadline {
                     // Taken out first: a cancel runs callbacks, which must not run under the lock
                     // every call takes.
-                    let tokens: Vec<CancelToken> = shared
-                        .cancels
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .map(|l| l.token.clone())
-                        .collect();
+                    let tokens: Vec<CancelToken> = lock(&shared.cancels).values().map(|l| l.token.clone()).collect();
                     for token in tokens {
                         token.cancel_by_host("the run is closing");
                     }
                 }
                 // A lost worker's messages are never consumed: the drain cannot finish, and need not.
                 // A run closing while it boots ends once the boot has: its work is then held.
-                if (booted && shared.inflight.load(Ordering::SeqCst) == 0 && shared.cancels.lock().unwrap().is_empty())
+                if (booted && shared.inflight.load(Ordering::SeqCst) == 0 && lock(&shared.cancels).is_empty())
                     || handles.iter().any(|h| h.is_finished())
                 {
                     break if handles.iter().any(|h| h.is_finished()) {
@@ -1212,7 +1203,7 @@ impl Runtime {
                 }
                 continue;
             }
-            let status = shared.status.lock().unwrap();
+            let status = lock(&shared.status);
             // Stopped only once every worker has started its agents (a stopped parent's children
             // may not be in the status yet).
             let all_stopped = booted && status.values().all(|s| s.stopped);
@@ -1232,6 +1223,8 @@ impl Runtime {
             // can be restored.
             if handles.iter().any(|h| h.is_finished()) {
                 close(&mut closing, Duration::ZERO, Ended::WorkerLost);
+            } else if durable.is_failed() {
+                close(&mut closing, Duration::ZERO, Ended::Closed);
             } else if self.cfg.max_wall.is_some_and(|m| started.elapsed() > m) {
                 close(&mut closing, Duration::ZERO, Ended::MaxWall);
             }
@@ -1241,7 +1234,7 @@ impl Runtime {
         status_writer.finish();
         shared.begin_closing();
         // Taken out first, as above: callbacks do not run under the lock every call takes.
-        let live: Vec<Live> = shared.cancels.lock().unwrap().drain().map(|(_, l)| l).collect();
+        let live: Vec<Live> = lock(&shared.cancels).drain().map(|(_, l)| l).collect();
         for live in live {
             live.token.cancel_by_host("the run is closing");
         }
@@ -1260,24 +1253,18 @@ impl Runtime {
                 // Its instances are failed (a restore rebuilds them from their journals).
                 Err(panic) => {
                     let error = format!("render worker {w} {}", panicked(panic));
-                    let held: Vec<String> = shared
-                        .route
-                        .read()
-                        .unwrap()
+                    let held: Vec<String> = read_lock(&shared.route)
                         .iter()
                         .filter(|(_, at)| **at == w)
                         .map(|(id, _)| id.clone())
                         .collect();
-                    for id in held
-                        .into_iter()
-                        .filter(|id| !shared.retired.lock().unwrap().contains_key(id))
-                    {
+                    for id in held.into_iter().filter(|id| !lock(&shared.retired).contains_key(id)) {
                         lost(&shared, w, &id, error.clone());
                     }
                 }
             }
         }
-        agents.extend(std::mem::take(&mut *shared.retired.lock().unwrap()).into_values());
+        agents.extend(std::mem::take(&mut *lock(&shared.retired)).into_values());
         // Every worker has stopped: no line is written after this commit, which closes the log.
         committing.1 = true;
         drop(committing);
@@ -1290,7 +1277,7 @@ impl Runtime {
         if let Some(control) = &control {
             let mut status = status_value(&shared, "closed", &windows);
             status["ended"] = json!(ended);
-            *control.status.lock().unwrap() = status;
+            *lock(&control.status) = status;
         }
         agents.sort_by(|a, b| a.id.cmp(&b.id));
         print_tsx_profile(&shared);
@@ -1311,13 +1298,7 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
     // Copied out under the lock (every worker takes it after every input); the JSON is built after
     // it is released. A model call retrying a failure is shown as such; the agent is still healthy
     // (an outage is retried for as long as it lasts).
-    let statuses: Vec<(String, Status)> = shared
-        .status
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(id, s)| (id.clone(), *s))
-        .collect();
+    let statuses: Vec<(String, Status)> = lock(&shared.status).iter().map(|(id, s)| (id.clone(), *s)).collect();
     let agents: Vec<J> = statuses.iter().map(|(id,s)| json!({"id":id,"state":if s.failed {"failed"} else if s.stopped {"stopped"} else if s.last_activity_ms == 0 {"starting"} else if s.retrying.is_some() {"retrying"} else {s.phase}, "healthy":!s.failed && !s.stopped && s.last_activity_ms > 0,
         "retrying":s.retrying.map(|(failures, error)| json!({"failures":failures,"error":error})),"turns":s.turns,"generated_tokens":s.generated_tokens,"handler_errors":s.handler_errors,"last_activity_ms":s.last_activity_ms,"outstanding":s.outstanding})).collect();
     let (model_active, model_queued) = shared.model_gate.counts();
@@ -1332,7 +1313,7 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
         .map(|(w, g)| {
             let since = g.busy_since_ms.load(Ordering::Relaxed);
             let busy = if since == 0 { 0 } else { (now - since).max(0) };
-            json!({"worker": w, "busy_ms": busy, "current": if busy > 0 { J::String(g.current.lock().unwrap().clone()) } else { J::Null },
+            json!({"worker": w, "busy_ms": busy, "current": if busy > 0 { J::String(lock(&g.current).clone()) } else { J::Null },
                 "queued": g.queued.load(Ordering::Relaxed).max(0), "last_wait_ms": g.last_wait_ms.load(Ordering::Relaxed),
                 "long_turns": g.long_turns.load(Ordering::Relaxed)})
         })
@@ -1350,7 +1331,7 @@ pub(super) fn atomic_value(path: &std::path::Path, value: &J) -> Result<(), Stri
 /// component had the same props as its last render at the same place (what `React.memo` would
 /// skip), the most own time first.
 fn print_tsx_profile(shared: &Shared) {
-    let merged = std::mem::take(&mut *shared.tsx_profile.lock().unwrap());
+    let merged = std::mem::take(&mut *lock(&shared.tsx_profile));
     if merged.is_empty() {
         return;
     }
@@ -1541,12 +1522,49 @@ pub(crate) fn restore_timing() -> String {
         .join(" ")
 }
 
+/// Lock a host mutex or rwlock, recovering the inner value and clearing poison if a contained
+/// panic poisoned it so one failing instance cannot cascade-panic healthy instances on the host.
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
+}
+
+pub(super) fn read_lock<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
+}
+
+pub(super) fn write_lock<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
+}
+
+pub(super) fn wait<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn wait_timeout<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+) -> (MutexGuard<'a, T>, std::sync::WaitTimeoutResult) {
+    cv.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner())
+}
+
 /// Run an instance's own code (loading its app, starting it, replaying its journal, handling an
 /// input) with a panic in it as its error. Like a crashed tab, the instance fails and nothing
 /// else does: an error stops it for good, so the state a panic left half-updated is never run
 /// again or saved as an image, and its worker goes on serving the other instances.
 fn contained<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| Err(panicked(panic)))
+    crate::console::scoped(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| Err(panicked(panic)))
+    })
 }
 
 fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
@@ -1561,7 +1579,7 @@ fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
 /// its report the error.
 fn lost(shared: &Shared, w: usize, id: &str, error: String) {
     eprintln!("{id}: {error}");
-    shared.status.lock().unwrap().insert(
+    lock(&shared.status).insert(
         id.to_string(),
         Status {
             stopped: true,
@@ -1570,7 +1588,7 @@ fn lost(shared: &Shared, w: usize, id: &str, error: String) {
             ..Status::default()
         },
     );
-    shared.retired.lock().unwrap().insert(
+    lock(&shared.retired).insert(
         id.to_string(),
         InstanceReport {
             id: id.to_string(),
@@ -1873,7 +1891,7 @@ fn start_instance(
             .map(|(_, client)| client.retry())
             .unwrap_or_default(),
     };
-    shared.route.write().unwrap().insert(spec.id.clone(), w);
+    write_lock(&shared.route).insert(spec.id.clone(), w);
     let fail = |slots: &mut BTreeMap<String, Slot>,
                 cfg: InstanceConfig,
                 spec: InstanceSpec,
@@ -2237,7 +2255,7 @@ fn worker(
             shared.released.store(true, Ordering::SeqCst);
             eprintln!(
                 "affordance: started {} agents on {} workers in {} ms{}",
-                shared.route.read().unwrap().len(),
+                read_lock(&shared.route).len(),
                 shared.workers.len(),
                 shared.started.elapsed().as_millis(),
                 if std::env::var("AFFORDANCE_RESTORE_TIMING").is_ok() {
@@ -2422,7 +2440,7 @@ fn worker(
         }
     }
     if profiling {
-        let mut merged = shared.tsx_profile.lock().unwrap();
+        let mut merged = lock(&shared.tsx_profile);
         for (name, p) in crate::profile::tsx_take() {
             let e = merged.entry(name).or_default();
             e.calls += p.calls;
@@ -2499,7 +2517,7 @@ fn worker(
 fn report_of(shared: &Shared, s: &Slot) -> InstanceReport {
     InstanceReport {
         id: s.spec.id.clone(),
-        worker: shared.route.read().unwrap().get(&s.spec.id).copied().unwrap_or(0),
+        worker: read_lock(&shared.route).get(&s.spec.id).copied().unwrap_or(0),
         diverged_at: s.agent.diverged_at(),
         metrics: s.agent.metrics.clone(),
         render_stats: s.agent.render_stats.clone(),
@@ -2558,7 +2576,7 @@ fn feed(
                 lost(shared, w, id, why.clone());
                 return;
             }
-            shared.retired.lock().unwrap().remove(id);
+            lock(&shared.retired).remove(id);
             // The child's bindings come from its parent: machines a subset, the model one that exists.
             let base = PathBuf::from(&app);
             let mut spec = InstanceSpec::new(id, props);
@@ -2632,10 +2650,7 @@ fn feed(
                     (std::mem::take(&mut slot.held).len() + std::mem::take(&mut slot.parked).len()) as i64,
                     Ordering::SeqCst,
                 );
-                let tokens: Vec<CancelToken> = shared
-                    .cancels
-                    .lock()
-                    .unwrap()
+                let tokens: Vec<CancelToken> = lock(&shared.cancels)
                     .iter()
                     .filter(|((agent, _, _), _)| *agent == k)
                     .map(|(_, live)| live.token.clone())
@@ -2661,13 +2676,9 @@ fn feed(
                         ),
                     );
                 }
-                shared
-                    .retired
-                    .lock()
-                    .unwrap()
-                    .insert(k.clone(), report_of(shared, &slot));
-                shared.status.lock().unwrap().remove(&k);
-                shared.route.write().unwrap().remove(&k);
+                lock(&shared.retired).insert(k.clone(), report_of(shared, &slot));
+                lock(&shared.status).remove(&k);
+                write_lock(&shared.route).remove(&k);
             }
             // Its store (and its children's) is read from its file if it is mounted again; the
             // commit syncs its last puts through descriptors of its own (`Durable::stored`).
@@ -2920,7 +2931,7 @@ fn take_turn(
     let gauge = &shared.gauges[w];
     let started = Instant::now();
     let count = inputs.len();
-    *gauge.current.lock().unwrap() = id.to_string();
+    *lock(&gauge.current) = id.to_string();
     gauge.busy_since_ms.store(now_ms(), Ordering::Relaxed);
     let before = slots
         .get(id)
@@ -3030,7 +3041,7 @@ fn flush(shared: &Shared, slot: &mut Slot, timers: &mut Timers) {
     timers.keep(&slot.spec.id, &live);
     let (outstanding, phase, retrying) = (summary.count, summary.phase, summary.retrying);
     let stopped = slot.agent.stopped().is_some() || slot.error.is_some();
-    shared.status.lock().unwrap().insert(
+    lock(&shared.status).insert(
         slot.spec.id.clone(),
         Status {
             stopped,
@@ -3182,7 +3193,7 @@ fn dispatch_now(
             }
         }
         Command::Cancel { task } => {
-            let live = shared.cancels.lock().unwrap().remove(&(id.clone(), incarnation, task));
+            let live = lock(&shared.cancels).remove(&(id.clone(), incarnation, task));
             if let Some(live) = live {
                 live.token.cancel("the agent no longer needs it");
             }
@@ -3190,427 +3201,470 @@ fn dispatch_now(
         // The model call stops at its next tokens and answers with what it has. A call already
         // answered is not found: its whole reply is journaled.
         Command::Abort { task } => {
-            if let Some(flag) = shared
-                .cancels
-                .lock()
-                .unwrap()
+            if let Some(flag) = lock(&shared.cancels)
                 .get(&(id.clone(), incarnation, task))
                 .and_then(|live| live.abort.as_ref())
             {
                 flag.store(true, Ordering::SeqCst);
             }
         }
-        Command::Generate {
-            task,
-            ids,
-            stop,
-            max_new,
-            opts,
-            prompt_hash,
-            images,
-            media,
-            in_think,
-            publisher,
-        } => {
-            if shared.closing.load(Ordering::SeqCst) {
-                return;
-            }
-            let Some((binding_enc, model)) = slot
-                .agent
-                .cfg
-                .model
-                .as_ref()
-                .and_then(|m| shared.models.get(m))
-                .cloned()
-            else {
-                shared.done(&id, incarnation, task);
-                return push_local(
-                    shared,
-                    local,
-                    (
-                        id.clone(),
-                        InputKind::ModelError {
-                            task,
-                            kind: super::model::FailureKind::Refused,
-                            retry_after_ms: None,
-                            error: format!("no model binding {:?}", slot.agent.cfg.model),
-                        },
-                    ),
-                );
-            };
-            // The call is live from here: one record, with its token and its abort flag.
-            let (cancel, abort) = shared.model_token(&id, incarnation, task);
-            // Listed, then checked: the run's close either sees this call or this call sees the
-            // close (and stays outstanding for a restore), never neither.
-            if shared.closing.load(Ordering::SeqCst) {
-                shared.done(&id, incarnation, task);
-                return;
-            }
-            let ranks = model.ranks();
-            let rank = slot
-                .spec
-                .rank
-                .or_else(|| (ranks > 1).then(|| (stable_hash(&id) % ranks as u64) as usize));
-            let req = GenRequest {
-                sampling: opts.sampling,
-                tag: opts.tag,
-                images,
-                media,
-                diagnostics: shared.diagnostics.clone(),
-                ..GenRequest::new(&id, ids, max_new, stop, rank, cancel)
-            };
-            // A pipe: the machine its pieces are written to, which the agent must be bound to (the
-            // host holds the authority, as for any machine call), and the call's context.
-            let pipe = if let Some(options) = opts.pipe.as_deref() {
-                let role = options["machine"].as_str().unwrap_or_default();
-                let exec = shared
-                    .machines
-                    .get(role)
-                    .cloned()
-                    .filter(|_| slot.agent.cfg.machines.iter().any(|m| m == role));
-                let Some(exec) = exec else {
-                    shared.done(&id, incarnation, task);
-                    return push_local(
-                        shared,
-                        local,
-                        (
-                            id.clone(),
-                            InputKind::ModelError {
-                                task,
-                                kind: super::model::FailureKind::Refused,
-                                retry_after_ms: None,
-                                error: format!("model(): pipe: no machine {role:?} is bound to this agent"),
-                            },
-                        ),
-                    );
-                };
-                let ctx = CallContext {
-                    client: Client {
-                        id: shared.instance_key(&id),
-                        name: id.clone(),
-                    },
-                    call: task,
-                    env: slot.agent.cfg.env.clone(),
-                    // The call's own token: cancelling the call stops the generation and the pipe.
-                    cancel: req.cancel.clone(),
-                    blobs: None,
-                    output: None,
-                };
-                Some(Pipe::new(exec, ctx, options, Some(binding_enc.clone())))
-            } else {
-                None
-            };
-            let stream = opts.abortable || pipe.is_some();
-            // The job's inflight unit is released when the worker consumes the reply it posts.
-            shared.inflight.fetch_add(1, Ordering::SeqCst);
-            let job_shared = shared.clone();
-            let queued_at = Instant::now();
-            submit_model(
-                shared,
-                shared.lane_of(slot.agent.cfg.model.as_deref().unwrap_or("default"), rank.unwrap_or(0)),
+        cmd @ Command::Generate { .. } => dispatch_generate(shared, w, slot, cmd, local),
+        Command::Call { task, name, args } => dispatch_call(shared, w, slot, task, name, args, local),
+    }
+}
+
+fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Command, local: &mut VecDeque<Msg>) {
+    let Command::Generate {
+        task,
+        ids,
+        stop,
+        max_new,
+        opts,
+        prompt_hash,
+        images,
+        media,
+        in_think,
+        publisher,
+    } = cmd
+    else {
+        unreachable!();
+    };
+    let id = slot.spec.id.clone();
+    let incarnation = slot.incarnation;
+    if shared.closing.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some((binding_enc, model)) = slot
+        .agent
+        .cfg
+        .model
+        .as_ref()
+        .and_then(|m| shared.models.get(m))
+        .cloned()
+    else {
+        shared.done(&id, incarnation, task);
+        return push_local(
+            shared,
+            local,
+            (
                 id.clone(),
-                incarnation,
-                task,
-                opts.priority,
-                Box::new(move || {
-                    let (started, at_ms) = (Instant::now(), job_shared.clock_ms());
-                    let queue_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
-                    let observer = job_shared
-                        .cfg
-                        .observer
-                        .clone()
-                        .filter(|_| job_shared.cfg.observe_deltas);
-                    let mut pipe = pipe;
-                    // Stopped by its signal: what was generated before is the reply.
-                    let mut aborted = abort.load(Ordering::SeqCst);
-                    // A client that panics fails this call, which the agent hears as a model error.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if aborted {
-                            return Ok(super::model::GenReply::default());
-                        }
-                        if observer.is_none() && !stream {
-                            return model.generate(&req);
-                        }
-                        model.generate_stream(&req, &mut |delta| {
-                            if let Some(pipe) = &mut pipe {
-                                pipe.write(delta);
-                            }
-                            if let Some(f) = &observer {
-                                (f.0)(&req.client, task, delta.into());
-                            }
-                            aborted = abort.load(Ordering::SeqCst);
-                            !aborted
-                        })
-                    }))
-                    .unwrap_or_else(|panic| {
-                        Err(super::model::ModelError::fatal(format!(
-                            "the model client {}",
-                            panicked(panic)
-                        )))
+                InputKind::ModelError {
+                    task,
+                    kind: super::model::FailureKind::Refused,
+                    retry_after_ms: None,
+                    error: format!("no model binding {:?}", slot.agent.cfg.model),
+                },
+            ),
+        );
+    };
+    // The call is live from here: one record, with its token and its abort flag.
+    let (cancel, abort) = shared.model_token(&id, incarnation, task);
+    // Listed, then checked: the run's close either sees this call or this call sees the
+    // close (and stays outstanding for a restore), never neither.
+    if shared.closing.load(Ordering::SeqCst) {
+        shared.done(&id, incarnation, task);
+        return;
+    }
+    let ranks = model.ranks();
+    let rank = slot
+        .spec
+        .rank
+        .or_else(|| (ranks > 1).then(|| (stable_hash(&id) % ranks as u64) as usize));
+    let req = GenRequest {
+        sampling: opts.sampling,
+        tag: opts.tag,
+        images,
+        media,
+        diagnostics: shared.diagnostics.clone(),
+        ..GenRequest::new(&id, ids, max_new, stop, rank, cancel)
+    };
+    // A pipe: the machine its pieces are written to, which the agent must be bound to (the
+    // host holds the authority, as for any machine call), and the call's context.
+    let pipe = if let Some(options) = opts.pipe.as_deref() {
+        let role = options["machine"].as_str().unwrap_or_default();
+        let exec = shared
+            .machines
+            .get(role)
+            .cloned()
+            .filter(|_| slot.agent.cfg.machines.iter().any(|m| m == role));
+        let Some(exec) = exec else {
+            shared.done(&id, incarnation, task);
+            return push_local(
+                shared,
+                local,
+                (
+                    id.clone(),
+                    InputKind::ModelError {
+                        task,
+                        kind: super::model::FailureKind::Refused,
+                        retry_after_ms: None,
+                        error: format!("model(): pipe: no machine {role:?} is bound to this agent"),
+                    },
+                ),
+            );
+        };
+        let ctx = CallContext {
+            client: Client {
+                id: shared.instance_key(&id),
+                name: id.clone(),
+            },
+            call: task,
+            env: slot.agent.cfg.env.clone(),
+            // The call's own token: cancelling the call stops the generation and the pipe.
+            cancel: req.cancel.clone(),
+            blobs: None,
+            output: None,
+        };
+        Some(Pipe::new(exec, ctx, options, Some(binding_enc.clone())))
+    } else {
+        None
+    };
+    let stream = opts.abortable || pipe.is_some();
+    // The job's inflight unit is released when the worker consumes the reply it posts.
+    shared.inflight.fetch_add(1, Ordering::SeqCst);
+    let job_shared = shared.clone();
+    let queued_at = Instant::now();
+    submit_model(
+        shared,
+        shared.lane_of(slot.agent.cfg.model.as_deref().unwrap_or("default"), rank.unwrap_or(0)),
+        id.clone(),
+        incarnation,
+        task,
+        opts.priority,
+        Box::new(move || {
+            let (started, at_ms) = (Instant::now(), job_shared.clock_ms());
+            let queue_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
+            let observer = job_shared
+                .cfg
+                .observer
+                .clone()
+                .filter(|_| job_shared.cfg.observe_deltas);
+            let mut pipe = pipe;
+            // Stopped by its signal: what was generated before is the reply.
+            let mut aborted = abort.load(Ordering::SeqCst);
+            // A client that panics fails this call, which the agent hears as a model error.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if aborted {
+                    return Ok(super::model::GenReply::default());
+                }
+                if observer.is_none() && !stream {
+                    return model.generate(&req);
+                }
+                model.generate_stream(&req, &mut |delta| {
+                    if let Some(pipe) = &mut pipe {
+                        pipe.write(delta);
+                    }
+                    if let Some(f) = &observer {
+                        (f.0)(&req.client, task, delta.into());
+                    }
+                    aborted = abort.load(Ordering::SeqCst);
+                    !aborted
+                })
+            }))
+            .unwrap_or_else(|panic| {
+                Err(super::model::ModelError::fatal(format!(
+                    "the model client {}",
+                    panicked(panic)
+                )))
+            });
+            // A call the host cancelled (the run closing) is not the model's failure:
+            // nothing is journaled, the call stays outstanding, and a restore issues it again.
+            if result.is_err() && req.cancel.cancelled_by_host() {
+                job_shared.done(&req.client, incarnation, task);
+                job_shared.inflight.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            let kind = match result {
+                Ok(r) => {
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let stats = json!({"t": "generate", "task": task, "at_ms": at_ms, "prompt_tokens": req.ids.len(), "tokens": r.ids.len(), "ms": ms, "harness_queue_ms": queue_ms,
+                    "first_token_ms": r.first_token_ms, "tokens_per_s": r.ids.len() as f64 / (ms / 1000.0).max(1e-9),
+                    "cached_tokens": r.cached_tokens, "cut_off": r.cut_off, "aborted": aborted, "rank": req.rank, "tag": req.tag,
+                    "model_meta": r.model_meta, "request_id": r.request_id, "attempts": r.attempts});
+                    InputKind::Reply {
+                        task,
+                        ids: r.ids,
+                        cut_off: r.cut_off,
+                        aborted,
+                        stats,
+                        prompt: prompt_hash.unwrap_or_else(|| super::instance::prompt_hash(&req.ids)),
+                        in_think,
+                        publisher: publisher.map(Box::new),
+                    }
+                }
+                // A reply partly written to a pipe cannot be started again: whoever reads
+                // the pipe would get its beginning twice. The app gets the error.
+                Err(e) if pipe.as_ref().is_some_and(|p| p.wrote) => InputKind::ModelError {
+                    task,
+                    kind: super::model::FailureKind::Partial,
+                    retry_after_ms: None,
+                    error: format!(
+                        "{e}, after part of the reply was written to its pipe ({}ms)",
+                        started.elapsed().as_millis()
+                    ),
+                },
+                Err(e) => InputKind::ModelError {
+                    task,
+                    kind: e.kind,
+                    retry_after_ms: e.retry_after.map(|d| d.as_millis() as u64),
+                    error: format!("{e} ({}ms)", started.elapsed().as_millis()),
+                },
+            };
+            job_shared.done(&req.client, incarnation, task);
+            let post = move || {
+                job_shared.answer(
+                    w,
+                    Msg::Input(
+                        req.client,
+                        InputKind::Completion {
+                            incarnation,
+                            input: Box::new(kind),
+                        },
+                        Instant::now(),
+                    ),
+                )
+            };
+            // The reply reaches the app after every piece piped before it reached its sink
+            // (what the app writes next comes after them), on the pipe's own time: this
+            // model thread is free for the next call.
+            match pipe {
+                Some(pipe) => {
+                    std::thread::spawn(move || {
+                        pipe.finish();
+                        post();
                     });
-                    // A call the host cancelled (the run closing) is not the model's failure:
-                    // nothing is journaled, the call stays outstanding, and a restore issues it again.
-                    if result.is_err() && req.cancel.cancelled_by_host() {
-                        job_shared.done(&req.client, incarnation, task);
-                        job_shared.inflight.fetch_sub(1, Ordering::SeqCst);
-                        return;
-                    }
-                    let kind = match result {
-                        Ok(r) => {
-                            let ms = started.elapsed().as_secs_f64() * 1000.0;
-                            let stats = json!({"t": "generate", "task": task, "at_ms": at_ms, "prompt_tokens": req.ids.len(), "tokens": r.ids.len(), "ms": ms, "harness_queue_ms": queue_ms,
-                            "first_token_ms": r.first_token_ms, "tokens_per_s": r.ids.len() as f64 / (ms / 1000.0).max(1e-9),
-                            "cached_tokens": r.cached_tokens, "cut_off": r.cut_off, "aborted": aborted, "rank": req.rank, "tag": req.tag,
-                            "model_meta": r.model_meta, "request_id": r.request_id, "attempts": r.attempts});
-                            InputKind::Reply {
-                                task,
-                                ids: r.ids,
-                                cut_off: r.cut_off,
-                                aborted,
-                                stats,
-                                prompt: prompt_hash.unwrap_or_else(|| super::instance::prompt_hash(&req.ids)),
-                                in_think,
-                                publisher: publisher.map(Box::new),
-                            }
-                        }
-                        // A reply partly written to a pipe cannot be started again: whoever reads
-                        // the pipe would get its beginning twice. The app gets the error.
-                        Err(e) if pipe.as_ref().is_some_and(|p| p.wrote) => InputKind::ModelError {
-                            task,
-                            kind: super::model::FailureKind::Partial,
-                            retry_after_ms: None,
-                            error: format!(
-                                "{e}, after part of the reply was written to its pipe ({}ms)",
-                                started.elapsed().as_millis()
-                            ),
-                        },
-                        Err(e) => InputKind::ModelError {
-                            task,
-                            kind: e.kind,
-                            retry_after_ms: e.retry_after.map(|d| d.as_millis() as u64),
-                            error: format!("{e} ({}ms)", started.elapsed().as_millis()),
-                        },
-                    };
-                    job_shared.done(&req.client, incarnation, task);
-                    let post = move || {
-                        job_shared.answer(
-                            w,
-                            Msg::Input(
-                                req.client,
-                                InputKind::Completion {
-                                    incarnation,
-                                    input: Box::new(kind),
-                                },
-                                Instant::now(),
-                            ),
-                        )
-                    };
-                    // The reply reaches the app after every piece piped before it reached its sink
-                    // (what the app writes next comes after them), on the pipe's own time: this
-                    // model thread is free for the next call.
-                    match pipe {
-                        Some(pipe) => {
-                            std::thread::spawn(move || {
-                                pipe.finish();
-                                post();
-                            });
-                        }
-                        None => post(),
-                    }
-                }),
+                }
+                None => post(),
+            }
+        }),
+    );
+}
+
+fn dispatch_call(
+    shared: &Arc<Shared>,
+    w: usize,
+    slot: &mut Slot,
+    task: u64,
+    name: String,
+    args: J,
+    local: &mut VecDeque<Msg>,
+) {
+    // Held requests remain outstanding and are reissued by journal recovery.
+    if shared.closing.load(Ordering::SeqCst) {
+        return;
+    }
+    let id = slot.spec.id.clone();
+    let incarnation = slot.incarnation;
+    let reply = |local: &mut VecDeque<Msg>, outcome: Outcome| {
+        push_local(shared, local, (id.clone(), InputKind::Result { task, outcome }))
+    };
+    if name != "inspect" && !name.starts_with("machine:") && !slot.spec.allows(&name) {
+        return reply(local, Outcome::Error(format!("this instance may not call {name}")));
+    }
+    match name.as_str() {
+        "send" => {
+            if let Err(error) = delivery::send(shared, &id, incarnation, task, &args) {
+                reply(local, Outcome::Error(error));
+            }
+        }
+        "inspect" => dispatch_inspect(shared, w, slot, task, &args, local),
+        n if n.starts_with("store.") => {
+            let before = (n == "store.put").then(|| shared.store.file_len(&id)).flatten();
+            // Identified by the call (the incarnation's task), which a restore issues again
+            // with the same id: a put made again returns the key it already got.
+            let request = format!("{incarnation}:{task}");
+            let outcome = shared.store.call_for(&id, n, &args, Some(&request));
+            // A put's record is committed with the journals: synced and recorded in the
+            // cut before any line that learns its key, and cut back with them.
+            if let Some((path, was)) = before
+                && let Some((_, len)) = shared.store.file_len(&id)
+                && len != was
+            {
+                let writer = shared.store.writer(&id);
+                shared.durable.stored(&id, incarnation, &path, writer, len, was == 0);
+            }
+            reply(local, outcome.map_or_else(Outcome::Error, Outcome::Ok))
+        }
+        n if n.starts_with("machine:") => {
+            dispatch_machine_call(shared, w, slot, task, &n["machine:".len()..], args, local)
+        }
+        other => reply(local, Outcome::Error(format!("{other} is not a harness API"))),
+    }
+}
+
+/// A copy of other instances' state, made on their workers between their inputs.
+fn dispatch_inspect(shared: &Arc<Shared>, w: usize, slot: &Slot, task: u64, args: &J, local: &mut VecDeque<Msg>) {
+    let id = slot.spec.id.clone();
+    let incarnation = slot.incarnation;
+    let reply = |local: &mut VecDeque<Msg>, outcome: Outcome| {
+        push_local(shared, local, (id.clone(), InputKind::Result { task, outcome }))
+    };
+    if slot.spec.inspect.is_empty() {
+        return reply(
+            local,
+            Outcome::Error("this instance may not call inspect (its spec grants no `inspect`)".into()),
+        );
+    }
+    let select = match super::inspect::parse_select(&args["select"]) {
+        Ok(s) => s,
+        Err(e) => return reply(local, Outcome::Error(e)),
+    };
+    let text = match &args["as"] {
+        J::Null => false,
+        J::String(a) if a == "text" => true,
+        _ => return reply(local, Outcome::Error("inspect: `as` is \"text\" or absent".into())),
+    };
+    let star = args["targets"] == "*";
+    let route = shared.route.read().unwrap_or_else(|e| e.into_inner());
+    let ids: Vec<String> = match &args["targets"] {
+        _ if star => {
+            let mut ids: Vec<String> = route
+                .keys()
+                .filter(|t| **t != id && slot.spec.may_inspect(t))
+                .cloned()
+                .collect();
+            ids.sort();
+            ids
+        }
+        J::String(t) => vec![t.clone()],
+        J::Array(a) if a.iter().all(J::is_string) => a.iter().map(|t| t.as_str().unwrap().to_string()).collect(),
+        _ => {
+            return reply(
+                local,
+                Outcome::Error("inspect(targets): an id, a list of ids, or \"*\"".into()),
             );
         }
-        Command::Call { task, name, args } => {
-            // Held requests remain outstanding and are reissued by journal recovery.
-            if shared.closing.load(Ordering::SeqCst) {
-                return;
-            }
-            let reply = |local: &mut VecDeque<Msg>, outcome: Outcome| {
-                push_local(shared, local, (id.clone(), InputKind::Result { task, outcome }))
-            };
-            if name != "inspect" && !name.starts_with("machine:") && !slot.spec.allows(&name) {
-                return reply(local, Outcome::Error(format!("this instance may not call {name}")));
-            }
-            match name.as_str() {
-                "send" => {
-                    if let Err(error) = delivery::send(shared, &id, incarnation, task, &args) {
-                        reply(local, Outcome::Error(error));
-                    }
-                }
-                // A copy of other instances' state, made on their workers between their inputs.
-                "inspect" => {
-                    if slot.spec.inspect.is_empty() {
-                        return reply(
-                            local,
-                            Outcome::Error("this instance may not call inspect (its spec grants no `inspect`)".into()),
-                        );
-                    }
-                    let select = match super::inspect::parse_select(&args["select"]) {
-                        Ok(s) => s,
-                        Err(e) => return reply(local, Outcome::Error(e)),
-                    };
-                    let text = match &args["as"] {
-                        J::Null => false,
-                        J::String(a) if a == "text" => true,
-                        _ => return reply(local, Outcome::Error("inspect: `as` is \"text\" or absent".into())),
-                    };
-                    let star = args["targets"] == "*";
-                    let route = shared.route.read().unwrap();
-                    let ids: Vec<String> = match &args["targets"] {
-                        _ if star => {
-                            let mut ids: Vec<String> = route
-                                .keys()
-                                .filter(|t| **t != id && slot.spec.may_inspect(t))
-                                .cloned()
-                                .collect();
-                            ids.sort();
-                            ids
-                        }
-                        J::String(t) => vec![t.clone()],
-                        J::Array(a) if a.iter().all(J::is_string) => {
-                            a.iter().map(|t| t.as_str().unwrap().to_string()).collect()
-                        }
-                        _ => {
-                            return reply(
-                                local,
-                                Outcome::Error("inspect(targets): an id, a list of ids, or \"*\"".into()),
-                            );
-                        }
-                    };
-                    if let Some(t) = ids.iter().find(|t| !slot.spec.may_inspect(t)) {
-                        return reply(
-                            local,
-                            Outcome::Error(format!(
-                                "this agent may not inspect {t} (its spec's `inspect` does not name it)"
-                            )),
-                        );
-                    }
-                    let mut by_worker: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-                    let mut parts = BTreeMap::new();
-                    for t in ids {
-                        match route.get(&t) {
-                            Some(&tw) => by_worker.entry(tw).or_default().push(t),
-                            None => {
-                                parts.insert(t.clone(), (json!({"error": format!("no instance {t}")}), None));
-                            }
-                        }
-                    }
-                    drop(route);
-                    let g = Arc::new(Gather {
-                        caller: id.clone(),
-                        incarnation,
-                        worker: w,
-                        task,
-                        select,
-                        since: args["since"].clone(),
-                        text,
-                        star,
-                        pending: AtomicUsize::new(by_worker.len().max(1)),
-                        parts: Mutex::new(parts),
-                    });
-                    if by_worker.is_empty() {
-                        answer_inspect(shared, &g)
-                    }
-                    for (tw, ids) in by_worker {
-                        shared.post(tw, Msg::Inspect(g.clone(), ids));
-                    }
-                }
-                n if n.starts_with("store.") => {
-                    let before = (n == "store.put").then(|| shared.store.file_len(&id)).flatten();
-                    // Identified by the call (the incarnation's task), which a restore issues again
-                    // with the same id: a put made again returns the key it already got.
-                    let request = format!("{incarnation}:{task}");
-                    let outcome = shared.store.call_for(&id, n, &args, Some(&request));
-                    // A put's record is committed with the journals: synced and recorded in the
-                    // cut before any line that learns its key, and cut back with them.
-                    if let Some((path, was)) = before
-                        && let Some((_, len)) = shared.store.file_len(&id)
-                        && len != was
-                    {
-                        let writer = shared.store.writer(&id);
-                        shared.durable.stored(&id, incarnation, &path, writer, len, was == 0);
-                    }
-                    reply(local, outcome.map_or_else(Outcome::Error, Outcome::Ok))
-                }
-                // A machine call, checked against the agent's bindings here too: the host, not the
-                // agent, holds the authority.
-                n if n.starts_with("machine:") => match shared
-                    .machines
-                    .get(&n["machine:".len()..])
-                    .cloned()
-                    .filter(|_| slot.agent.cfg.machines.iter().any(|m| *m == n["machine:".len()..]))
-                {
-                    None => reply(
-                        local,
-                        Outcome::Error(format!("no machine {} is bound to this agent", &n["machine:".len()..])),
-                    ),
-                    Some(exec) => {
-                        let ctx = CallContext {
-                            client: Client {
-                                id: shared.instance_key(&id),
-                                name: id.clone(),
-                            },
-                            call: task,
-                            env: slot.agent.cfg.env.clone(),
-                            cancel: shared.token(&id, incarnation, task),
-                            blobs: shared.store.blobs().cloned(),
-                            // A command's output as it is written, for live views.
-                            output: shared.cfg.observer.clone().map(|f| {
-                                let agent = id.clone();
-                                super::exec::Output(Arc::new(move |bytes: &[u8]| {
-                                    (f.0)(&agent, task, Observed::Output(bytes))
-                                }))
-                            }),
-                        };
-                        // Listed (above), then checked, as a model call is.
-                        if shared.closing.load(Ordering::SeqCst) {
-                            shared.done(&id, incarnation, task);
-                            return;
-                        }
-                        let limit = shared.cfg.call_timeout;
-                        shared.inflight.fetch_add(1, Ordering::SeqCst);
-                        let job_shared = shared.clone();
-                        shared.exec_pool.submit(Box::new(move || {
-                            let (agent, token) = (ctx.client.name.clone(), ctx.cancel.clone());
-                            // Executors get text, never references; a large result goes to disk here,
-                            // on the executor's thread, before it is queued for the agent.
-                            let blobs = job_shared.store.blobs().cloned();
-                            let outcome = match blobs.as_ref().map_or_else(|| Ok(args.clone()), |b| b.expand(&args)) {
-                                Ok(args) => super::exec::with_deadline(move || exec.call(&ctx, &args), limit, &token),
-                                Err(e) => Err(e),
-                            };
-                            // A call the host cancelled (the run closing) is not the app's
-                            // failure: no result is journaled, the call stays outstanding, and a
-                            // restore issues it again.
-                            if outcome.is_err() && token.cancelled_by_host() {
-                                job_shared.done(&agent, incarnation, task);
-                                job_shared.inflight.fetch_sub(1, Ordering::SeqCst);
-                                return;
-                            }
-                            let outcome = match (outcome, &blobs) {
-                                (Ok(mut v), Some(b)) => b.lower(&mut v).map(|_| v),
-                                (other, _) => other,
-                            }
-                            .map_or_else(Outcome::Error, Outcome::Ok);
-                            job_shared.done(&agent, incarnation, task);
-                            job_shared.answer(
-                                w,
-                                Msg::Input(
-                                    id,
-                                    InputKind::Completion {
-                                        incarnation,
-                                        input: Box::new(InputKind::Result { task, outcome }),
-                                    },
-                                    Instant::now(),
-                                ),
-                            );
-                        }));
-                    }
-                },
-                other => reply(local, Outcome::Error(format!("{other} is not a harness API"))),
+    };
+    if let Some(t) = ids.iter().find(|t| !slot.spec.may_inspect(t)) {
+        return reply(
+            local,
+            Outcome::Error(format!(
+                "this agent may not inspect {t} (its spec's `inspect` does not name it)"
+            )),
+        );
+    }
+    let mut by_worker: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut parts = BTreeMap::new();
+    for t in ids {
+        match route.get(&t) {
+            Some(&tw) => by_worker.entry(tw).or_default().push(t),
+            None => {
+                parts.insert(t.clone(), (json!({"error": format!("no instance {t}")}), None));
             }
         }
     }
+    drop(route);
+    let g = Arc::new(Gather {
+        caller: id.clone(),
+        incarnation,
+        worker: w,
+        task,
+        select,
+        since: args["since"].clone(),
+        text,
+        star,
+        pending: AtomicUsize::new(by_worker.len().max(1)),
+        parts: Mutex::new(parts),
+    });
+    if by_worker.is_empty() {
+        answer_inspect(shared, &g)
+    }
+    for (tw, ids) in by_worker {
+        shared.post(tw, Msg::Inspect(g.clone(), ids));
+    }
+}
+
+/// A machine call, checked against the agent's bindings here too: the host, not the agent, holds
+/// the authority.
+fn dispatch_machine_call(
+    shared: &Arc<Shared>,
+    w: usize,
+    slot: &Slot,
+    task: u64,
+    role: &str,
+    args: J,
+    local: &mut VecDeque<Msg>,
+) {
+    let id = slot.spec.id.clone();
+    let incarnation = slot.incarnation;
+    let Some(exec) = shared
+        .machines
+        .get(role)
+        .cloned()
+        .filter(|_| slot.agent.cfg.machines.iter().any(|m| m == role))
+    else {
+        return push_local(
+            shared,
+            local,
+            (
+                id,
+                InputKind::Result {
+                    task,
+                    outcome: Outcome::Error(format!("no machine {role} is bound to this agent")),
+                },
+            ),
+        );
+    };
+    let ctx = CallContext {
+        client: Client {
+            id: shared.instance_key(&id),
+            name: id.clone(),
+        },
+        call: task,
+        env: slot.agent.cfg.env.clone(),
+        cancel: shared.token(&id, incarnation, task),
+        blobs: shared.store.blobs().cloned(),
+        // A command's output as it is written, for live views.
+        output: shared.cfg.observer.clone().map(|f| {
+            let agent = id.clone();
+            super::exec::Output(Arc::new(move |bytes: &[u8]| {
+                (f.0)(&agent, task, Observed::Output(bytes))
+            }))
+        }),
+    };
+    // Listed (above), then checked, as a model call is.
+    if shared.closing.load(Ordering::SeqCst) {
+        shared.done(&id, incarnation, task);
+        return;
+    }
+    let limit = shared.cfg.call_timeout;
+    shared.inflight.fetch_add(1, Ordering::SeqCst);
+    let job_shared = shared.clone();
+    shared.exec_pool.submit(Box::new(move || {
+        let (agent, token) = (ctx.client.name.clone(), ctx.cancel.clone());
+        // Executors get text, never references; a large result goes to disk here,
+        // on the executor's thread, before it is queued for the agent.
+        let blobs = job_shared.store.blobs().cloned();
+        let outcome = match blobs.as_ref().map_or_else(|| Ok(args.clone()), |b| b.expand(&args)) {
+            Ok(args) => super::exec::with_deadline(move || exec.call(&ctx, &args), limit, &token),
+            Err(e) => Err(e),
+        };
+        // A call the host cancelled (the run closing) is not the app's
+        // failure: no result is journaled, the call stays outstanding, and a
+        // restore issues it again.
+        if outcome.is_err() && token.cancelled_by_host() {
+            job_shared.done(&agent, incarnation, task);
+            job_shared.inflight.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        let outcome = match (outcome, &blobs) {
+            (Ok(mut v), Some(b)) => b.lower(&mut v).map(|_| v),
+            (other, _) => other,
+        }
+        .map_or_else(Outcome::Error, Outcome::Ok);
+        job_shared.done(&agent, incarnation, task);
+        job_shared.answer(
+            w,
+            Msg::Input(
+                id,
+                InputKind::Completion {
+                    incarnation,
+                    input: Box::new(InputKind::Result { task, outcome }),
+                },
+                Instant::now(),
+            ),
+        );
+    }));
 }
 
 #[cfg(test)]

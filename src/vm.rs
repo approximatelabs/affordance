@@ -226,8 +226,8 @@ impl Frame {
                     self.restore(it, scope, marks);
                     if phase == TryPhase::Body
                         && let Some(pc) = catch
-                        && let Completion::Throw(text, value) = &completion
-                        && !text.starts_with("out of fuel")
+                        && let Completion::Throw(_, value) = &completion
+                        && !it.out_of_fuel
                     {
                         if let Some(name) = &name {
                             it.scopes.push((name.clone(), Slot::Val(value.clone())));
@@ -282,7 +282,7 @@ impl Frame {
             Completion::Flow(flow) => Ok(flow),
             Completion::Throw(text, value) => {
                 it.thrown = Some(value);
-                it.thrown_text = crate::error_message(&text).into();
+                it.thrown_text = text.clone();
                 Err(text)
             }
         })

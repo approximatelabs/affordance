@@ -35,11 +35,11 @@ impl ModelGate {
     pub(super) fn set_limit(&self, n: usize) -> bool {
         // Serialize changes with admission. A decrease drains existing calls;
         // zero holds queued calls until the controller assigns capacity again.
-        let _lanes = self.lanes.lock().unwrap();
+        let _lanes = super::lock(&self.lanes);
         self.limit.swap(n, Ordering::SeqCst) != n
     }
     pub(super) fn take_next(&self) -> Option<(usize, QueuedModel)> {
-        let mut lanes = self.lanes.lock().unwrap();
+        let mut lanes = super::lock(&self.lanes);
         let limit = self.limit.load(Ordering::SeqCst);
         if lanes.iter().map(|l| l.inflight).sum::<usize>() >= limit {
             return None;
@@ -59,11 +59,11 @@ impl ModelGate {
         Some((i, job))
     }
     pub(super) fn release(&self, lane: usize) {
-        self.lanes.lock().unwrap()[lane].inflight -= 1;
+        super::lock(&self.lanes)[lane].inflight -= 1;
     }
     /// (in flight, queued) over all lanes.
     pub(super) fn counts(&self) -> (usize, usize) {
-        let lanes = self.lanes.lock().unwrap();
+        let lanes = super::lock(&self.lanes);
         (
             lanes.iter().map(|l| l.inflight).sum(),
             lanes.iter().map(|l| l.queue.len()).sum(),
@@ -81,7 +81,7 @@ pub(super) fn submit_model(
     job: Box<dyn FnOnce() + Send>,
 ) {
     {
-        let mut lanes = shared.model_gate.lanes.lock().unwrap();
+        let mut lanes = super::lock(&shared.model_gate.lanes);
         // Checked under the lanes' lock, which closing's `suspend_queued_models` also takes: a call
         // queued after the run began closing would sit in a queue nothing drains any more.
         if shared.closing.load(Ordering::SeqCst) {
@@ -132,11 +132,7 @@ pub(super) fn pump_model(shared: &Arc<Shared>) {
 }
 
 pub(super) fn suspend_queued_models(shared: &Shared) {
-    let queued: Vec<_> = shared
-        .model_gate
-        .lanes
-        .lock()
-        .unwrap()
+    let queued: Vec<_> = super::lock(&shared.model_gate.lanes)
         .iter_mut()
         .flat_map(|lane| lane.queue.drain(..))
         .collect();

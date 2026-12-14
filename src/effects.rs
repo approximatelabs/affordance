@@ -222,14 +222,19 @@ impl Interp<'_> {
             && let Some(realm) = self.realm.clone()
         {
             while realm.borrow_mut().next_task() == Some(self.task) {
-                crate::microtasks::Queue::native(&realm, self.task)?;
+                if let Err(e) = crate::microtasks::Queue::native(&realm, self.task) {
+                    if realm.borrow().fuel > crate::interp::FUEL {
+                        self.out_of_fuel = true;
+                    }
+                    return Err(e);
+                }
             }
         }
         p.handled.set(true);
         match p.completed() {
             Some(Settle::Ok(value)) => Ok(value),
             Some(Settle::Err(error)) => {
-                self.thrown_text = crate::error_message(&error.text).into();
+                self.thrown_text = error.text.clone();
                 self.thrown = Some(error.reason);
                 Err(error.text)
             }

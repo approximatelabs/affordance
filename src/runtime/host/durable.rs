@@ -210,7 +210,7 @@ impl Durable {
     }
 
     fn mark(&self, journal: &Journal, dir: Option<PathBuf>) -> u64 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = super::lock(&self.state);
         let e = st.open;
         st.put(
             Kind::Journal,
@@ -247,7 +247,7 @@ impl Durable {
         created: bool,
     ) {
         let dev = std::fs::metadata(path).ok().as_ref().and_then(device);
-        let mut st = self.state.lock().unwrap();
+        let mut st = super::lock(&self.state);
         // A store record is written too: a wait for everything written (before a remount moves
         // its file) covers it.
         st.written = st.open;
@@ -272,20 +272,24 @@ impl Durable {
     /// The epoch of the latest line written (or journal registered) anywhere: its commit covers
     /// everything before now.
     pub(super) fn written(&self) -> u64 {
-        self.state.lock().unwrap().written
+        super::lock(&self.state).written
     }
 
     pub(super) fn failed(&self) -> Option<String> {
         if !self.failed.load(Ordering::Acquire) {
             return None;
         }
-        self.state.lock().unwrap().failed.clone()
+        super::lock(&self.state).failed.clone()
+    }
+
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// Whether epoch `e` is committed. If not yet, instance `id` on worker `w` is woken
     /// (`Msg::Durable`) when it is, and a barrier starts at once.
     pub(super) fn watch(&self, w: usize, id: &str, e: u64) -> Ready {
-        let mut st = self.state.lock().unwrap();
+        let mut st = super::lock(&self.state);
         if let Some(error) = &st.failed {
             return Ready::Failed(error.clone());
         }
@@ -302,7 +306,7 @@ impl Durable {
     /// median, 99th percentile and longest of the latest ones, in milliseconds (for the status).
     pub(super) fn commit_times(&self) -> J {
         let (mut recent, count, syncfs) = {
-            let t = self.timings.lock().unwrap();
+            let t = super::lock(&self.timings);
             (t.0.iter().copied().collect::<Vec<u64>>(), t.1, t.2)
         };
         recent.sort_unstable();
@@ -316,7 +320,7 @@ impl Durable {
 
     /// Wait until epoch `e` is committed.
     pub(super) fn wait(&self, e: u64) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = super::lock(&self.state);
         loop {
             if let Some(error) = &st.failed {
                 return Err(error.clone());
@@ -324,12 +328,12 @@ impl Durable {
             if st.committed >= e {
                 return Ok(());
             }
-            if self.thread.lock().unwrap().is_none() {
+            if super::lock(&self.thread).is_none() {
                 return Err("the journal barrier is not running".into());
             }
             st.requested = true;
             self.work.notify_one();
-            st = self.done.wait(st).unwrap();
+            st = super::wait(&self.done, st);
         }
     }
 
@@ -337,27 +341,27 @@ impl Durable {
     /// descriptor (with its directory entry, when `dir` is given): what waits for that commit waits
     /// for it too. Without a run directory, nothing.
     pub(super) fn defer(&self, path: &Path, file: File, dir: Option<&Path>) {
-        if let Some(u) = self.unsynced.lock().unwrap().as_ref() {
+        if let Some(u) = super::lock(&self.unsynced).as_ref() {
             u.add_open(path, file, dir);
         }
     }
 
     /// Whether a commit is syncing blob and store files now: a sync started here would wait for it.
     pub(super) fn files_busy(&self) -> bool {
-        self.unsynced.lock().unwrap().as_ref().is_some_and(|u| u.busy())
+        super::lock(&self.unsynced).as_ref().is_some_and(|u| u.busy())
     }
 
     /// Sync the blob and store files written so far, on this thread. A failure fails the run,
     /// as a failed commit does: the kernel may report a lost write once, so a later sync of
     /// the same file can succeed with the data gone.
     pub(super) fn sync_files(&self) -> Result<(), String> {
-        let unsynced = self.unsynced.lock().unwrap().clone();
+        let unsynced = super::lock(&self.unsynced).clone();
         let Some(Err(error)) = unsynced.map(|u| u.sync_now()) else {
             return Ok(());
         };
         let error = format!("journal durability failed: syncing blob and store files: {error}");
         eprintln!("affordance: {error}");
-        let mut st = self.state.lock().unwrap();
+        let mut st = super::lock(&self.state);
         st.failed.get_or_insert(error.clone());
         self.failed.store(true, Ordering::Release);
         self.done.notify_all();
@@ -366,7 +370,7 @@ impl Durable {
 
     /// A worker has nothing queued: commit what it wrote now rather than after `GROUP`.
     pub(super) fn request(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = super::lock(&self.state);
         if !st.dirty.is_empty() && !st.requested {
             st.requested = true;
             self.work.notify_one();
@@ -382,7 +386,7 @@ impl Durable {
         shared: Weak<Shared>,
         syncfs: bool,
     ) -> Result<(), String> {
-        *self.unsynced.lock().unwrap() = Some(unsynced.clone());
+        *super::lock(&self.unsynced) = Some(unsynced.clone());
         let fs = if syncfs {
             File::open(dir)
                 .ok()
@@ -399,6 +403,8 @@ impl Durable {
             cut,
             unsynced,
             fs,
+            #[cfg(test)]
+            on_commit: None,
         };
         log.snapshot(0).map_err(|e| format!("{}: {e}", log.path.display()))?;
         let me = self.clone();
@@ -406,7 +412,7 @@ impl Durable {
             .name("journal-commit".into())
             .spawn(move || me.run(log, shared))
             .map_err(|e| e.to_string())?;
-        *self.thread.lock().unwrap() = Some(thread);
+        *super::lock(&self.thread) = Some(thread);
         Ok(())
     }
 
@@ -415,23 +421,59 @@ impl Durable {
     /// restore after a clean shutdown truncates nothing, so the journals stay authoritative.
     pub(super) fn finish(&self, close: bool) -> Result<(), String> {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = super::lock(&self.state);
             st.stop = true;
             st.close |= close;
             st.requested = true;
             self.work.notify_one();
         }
-        let thread = self.thread.lock().unwrap().take();
+        let thread = super::lock(&self.thread).take();
         if let Some(thread) = thread {
             thread.join().map_err(|_| "the journal barrier panicked".to_string())?;
         }
         self.failed().map_or(Ok(()), Err)
     }
 
+    fn fail_on_panic(&self, shared: &Weak<Shared>) {
+        let error = "journal durability failed: the journal barrier panicked".to_string();
+        // Publish terminal failure and wake all waiters before best-effort stderr output so a
+        // broken stderr cannot double-panic and abort the process during unwinding.
+        let waiting = {
+            let mut st = super::lock(&self.state);
+            st.failed.get_or_insert(error.clone());
+            self.failed.store(true, Ordering::Release);
+            self.done.notify_all();
+            std::mem::take(&mut st.waiting)
+        };
+        if let Some(shared) = shared.upgrade() {
+            for (w, ids) in waiting {
+                shared.post(w, Msg::Durable(ids.into_iter().collect()));
+            }
+        }
+        let _ = writeln!(std::io::stderr(), "affordance: {error}");
+    }
+
     fn run(&self, mut log: Log, shared: Weak<Shared>) {
+        // If the commit thread panics, publish a terminal failure and wake every waiter so
+        // `Durable::wait` and queued workers never hang indefinitely.
+        struct PanicGuard<'a> {
+            barrier: &'a Durable,
+            shared: Weak<Shared>,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.barrier.fail_on_panic(&self.shared);
+                }
+            }
+        }
+        let _guard = PanicGuard {
+            barrier: self,
+            shared: shared.clone(),
+        };
         loop {
             let (epoch, batch) = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = super::lock(&self.state);
                 loop {
                     if !st.dirty.is_empty() {
                         if st.requested || st.stop {
@@ -441,7 +483,7 @@ impl Durable {
                         if since >= GROUP {
                             break;
                         }
-                        st = self.work.wait_timeout(st, GROUP - since).unwrap().0;
+                        st = super::wait_timeout(&self.work, st, GROUP - since).0;
                     } else if st.stop {
                         if st.close
                             && st.failed.is_none()
@@ -451,9 +493,10 @@ impl Durable {
                             st.failed = Some(format!("journal durability failed: {error}"));
                             self.failed.store(true, Ordering::Release);
                         }
+                        self.done.notify_all();
                         return;
                     } else {
-                        st = self.work.wait(st).unwrap();
+                        st = super::wait(&self.work, st);
                     }
                 }
                 let e = st.open;
@@ -462,10 +505,14 @@ impl Durable {
                 st.since = None;
                 (e, std::mem::take(&mut st.dirty))
             };
+            #[cfg(test)]
+            if let Some(hook) = log.on_commit.take() {
+                hook();
+            }
             let started = Instant::now();
             let result = log.commit(epoch, batch);
             {
-                let mut t = self.timings.lock().unwrap();
+                let mut t = super::lock(&self.timings);
                 if t.0.len() == TIMINGS {
                     t.0.pop_front();
                 }
@@ -476,7 +523,7 @@ impl Durable {
             let result = result.map(|_| ());
             let failed = result.is_err();
             let waiting = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = super::lock(&self.state);
                 match result {
                     Ok(()) => st.committed = epoch,
                     Err(error) => {
@@ -513,6 +560,8 @@ struct Log {
     /// syncs that file system through it (`syncfs`). Opened once, so a write error anywhere on
     /// the file system since the run started is reported to it.
     fs: Option<(File, u64)>,
+    #[cfg(test)]
+    on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn record(epoch: u64, cut: &Cut) -> String {
@@ -1353,6 +1402,78 @@ mod tests {
         // The last line may be torn, whatever it holds.
         std::fs::write(d.join(LOG), format!("{good}\n{{\"epoch\":2,\"jour")).unwrap();
         assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 100));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn waiter_wakes_with_failure_when_commit_thread_panics() {
+        let d = dir("commit-panic");
+        let cut = recover(&d).unwrap();
+        instance(&d, "a", 1, "");
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(at(&d, "a").join("journal.jsonl"))
+            .unwrap();
+        let journal = Journal::new(file, "a", 1).unwrap();
+
+        let durable = Arc::new(Durable::new());
+        durable.register(&journal, &at(&d, "a"));
+        let e = durable.written();
+        assert!(matches!(durable.watch(0, "a", e), Ready::Later));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut log = Log {
+            path: d.join(LOG),
+            dir: d.clone(),
+            file: None,
+            bytes: 0,
+            cut,
+            unsynced: Default::default(),
+            fs: None,
+            on_commit: Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                panic!("simulated commit panic");
+            })),
+        };
+        log.snapshot(0).unwrap();
+        let me = durable.clone();
+        let thread = std::thread::spawn(move || me.run(log, Weak::new()));
+        *super::lock(&durable.thread) = Some(thread);
+
+        // Wait until the real commit loop has dequeued the batch, then register a waiter and
+        // release the panic inside `Durable::run`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("commit thread should reach hook");
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        let d2 = durable.clone();
+        let waiter = std::thread::spawn(move || {
+            let _ = wait_tx.send(d2.wait(e));
+        });
+        // Wait until `wait(e)` has re-requested the commit before releasing the panic.
+        while !super::lock(&durable.state).requested {
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+
+        let err = wait_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter should wake instead of hanging")
+            .unwrap_err();
+        assert!(err.contains("panicked"), "unexpected error: {err}");
+        assert!(durable.is_failed(), "durable must record terminal failure");
+        assert!(
+            matches!(durable.watch(0, "a", e), Ready::Failed(msg) if msg.contains("panicked")),
+            "subsequent watch must see failure"
+        );
+        assert!(
+            super::lock(&durable.state).waiting.is_empty(),
+            "waiting workers must be drained on panic"
+        );
+        waiter.join().unwrap();
+        let _ = super::lock(&durable.thread).take().map(|t| t.join());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

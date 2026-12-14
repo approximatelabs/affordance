@@ -570,9 +570,9 @@ impl Drop for Queue {
     }
 }
 pub(crate) fn error(e: &str) -> Rejection {
-    let text = crate::error_message(e)
-        .trim_start_matches("raise: ")
-        .trim_start_matches("host effect failed: ");
+    let text = crate::error_message(e);
+    let text = text.strip_prefix("raise: ").unwrap_or(text);
+    let text = text.strip_prefix("host effect failed: ").unwrap_or(text);
     let (name, message) = match crate::effects::typed_error(text) {
         Some(n) => (n, &text[n.len() + 2..]),
         None => ("Error", text),
@@ -617,4 +617,22 @@ fn custom_thenable(value: &Value) -> bool {
         return true;
     }
     matches!(value,Value::Map(m) if m.ext().is_some_and(|ext|ext.class.find("then",|c|&c.methods).is_some()||ext.class.find("then",|c|&c.getters).is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_strips_internal_prefix_at_most_once() {
+        let rej = error("raise: raise: user message");
+        let Value::Map(m) = &rej.reason else {
+            panic!("expected error map");
+        };
+        let hidden = m.ext().unwrap().hidden.borrow();
+        assert_eq!(
+            hidden.get("message").and_then(Value::as_str),
+            Some("raise: user message")
+        );
+    }
 }
