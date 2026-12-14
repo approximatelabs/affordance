@@ -132,11 +132,7 @@ pub(super) fn pump_model(shared: &Arc<Shared>) {
 }
 
 pub(super) fn suspend_queued_models(shared: &Shared) {
-    let queued: Vec<_> = shared
-        .model_gate
-        .lanes
-        .lock()
-        .unwrap()
+    let queued: Vec<_> = super::lock(&shared.model_gate.lanes)
         .iter_mut()
         .flat_map(|lane| lane.queue.drain(..))
         .collect();

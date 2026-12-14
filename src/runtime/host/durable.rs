@@ -282,6 +282,10 @@ impl Durable {
         super::lock(&self.state).failed.clone()
     }
 
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     /// Whether epoch `e` is committed. If not yet, instance `id` on worker `w` is woken
     /// (`Msg::Durable`) when it is, and a barrier starts at once.
     pub(super) fn watch(&self, w: usize, id: &str, e: u64) -> Ready {
@@ -399,6 +403,8 @@ impl Durable {
             cut,
             unsynced,
             fs,
+            #[cfg(test)]
+            on_commit: None,
         };
         log.snapshot(0).map_err(|e| format!("{}: {e}", log.path.display()))?;
         let me = self.clone();
@@ -430,10 +436,11 @@ impl Durable {
 
     fn fail_on_panic(&self, shared: &Weak<Shared>) {
         let error = "journal durability failed: the journal barrier panicked".to_string();
-        eprintln!("affordance: {error}");
+        // Publish terminal failure and wake all waiters before best-effort stderr output so a
+        // broken stderr cannot double-panic and abort the process during unwinding.
         let waiting = {
             let mut st = super::lock(&self.state);
-            st.failed.get_or_insert(error);
+            st.failed.get_or_insert(error.clone());
             self.failed.store(true, Ordering::Release);
             self.done.notify_all();
             std::mem::take(&mut st.waiting)
@@ -443,6 +450,7 @@ impl Durable {
                 shared.post(w, Msg::Durable(ids.into_iter().collect()));
             }
         }
+        let _ = writeln!(std::io::stderr(), "affordance: {error}");
     }
 
     fn run(&self, mut log: Log, shared: Weak<Shared>) {
@@ -451,19 +459,17 @@ impl Durable {
         struct PanicGuard<'a> {
             barrier: &'a Durable,
             shared: Weak<Shared>,
-            clean: bool,
         }
         impl Drop for PanicGuard<'_> {
             fn drop(&mut self) {
-                if !self.clean {
+                if std::thread::panicking() {
                     self.barrier.fail_on_panic(&self.shared);
                 }
             }
         }
-        let mut guard = PanicGuard {
+        let _guard = PanicGuard {
             barrier: self,
             shared: shared.clone(),
-            clean: false,
         };
         loop {
             let (epoch, batch) = {
@@ -488,7 +494,6 @@ impl Durable {
                             self.failed.store(true, Ordering::Release);
                         }
                         self.done.notify_all();
-                        guard.clean = true;
                         return;
                     } else {
                         st = super::wait(&self.work, st);
@@ -500,6 +505,10 @@ impl Durable {
                 st.since = None;
                 (e, std::mem::take(&mut st.dirty))
             };
+            #[cfg(test)]
+            if let Some(hook) = log.on_commit.take() {
+                hook();
+            }
             let started = Instant::now();
             let result = log.commit(epoch, batch);
             {
@@ -532,7 +541,6 @@ impl Durable {
                 }
             }
             if failed {
-                guard.clean = true;
                 return;
             }
         }
@@ -552,6 +560,8 @@ struct Log {
     /// syncs that file system through it (`syncfs`). Opened once, so a write error anywhere on
     /// the file system since the run started is reported to it.
     fs: Option<(File, u64)>,
+    #[cfg(test)]
+    on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn record(epoch: u64, cut: &Cut) -> String {
@@ -1397,28 +1407,73 @@ mod tests {
 
     #[test]
     fn waiter_wakes_with_failure_when_commit_thread_panics() {
+        let d = dir("commit-panic");
+        let cut = recover(&d).unwrap();
+        instance(&d, "a", 1, "");
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(at(&d, "a").join("journal.jsonl"))
+            .unwrap();
+        let journal = Journal::new(file, "a", 1).unwrap();
+
         let durable = Arc::new(Durable::new());
-        // Spawn a thread simulating a commit thread that panics after a waiter begins waiting.
-        let d_wait = durable.clone();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let panic_thread = std::thread::spawn(move || {
-            struct PanicGuard<'a>(&'a Durable);
-            impl Drop for PanicGuard<'_> {
-                fn drop(&mut self) {
-                    self.0.fail_on_panic(&Weak::new());
-                }
-            }
-            let _guard = PanicGuard(&d_wait);
-            let _ = started_rx.recv();
-            panic!("simulated commit panic");
-        });
-        *super::lock(&durable.thread) = Some(panic_thread);
+        durable.register(&journal, &at(&d, "a"));
+        let e = durable.written();
+        assert!(matches!(durable.watch(0, "a", e), Ready::Later));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut log = Log {
+            path: d.join(LOG),
+            dir: d.clone(),
+            file: None,
+            bytes: 0,
+            cut,
+            unsynced: Default::default(),
+            fs: None,
+            on_commit: Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                panic!("simulated commit panic");
+            })),
+        };
+        log.snapshot(0).unwrap();
+        let me = durable.clone();
+        let thread = std::thread::spawn(move || me.run(log, Weak::new()));
+        *super::lock(&durable.thread) = Some(thread);
+
+        // Wait until the real commit loop has dequeued the batch, then register a waiter and
+        // release the panic inside `Durable::run`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("commit thread should reach hook");
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
         let d2 = durable.clone();
-        let waiter = std::thread::spawn(move || d2.wait(1));
-        std::thread::sleep(Duration::from_millis(20));
-        let _ = started_tx.send(());
-        let err = waiter.join().unwrap().unwrap_err();
+        let waiter = std::thread::spawn(move || {
+            let _ = wait_tx.send(d2.wait(e));
+        });
+        // Wait until `wait(e)` has re-requested the commit before releasing the panic.
+        while !super::lock(&durable.state).requested {
+            std::thread::yield_now();
+        }
+        let _ = release_tx.send(());
+
+        let err = wait_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter should wake instead of hanging")
+            .unwrap_err();
         assert!(err.contains("panicked"), "unexpected error: {err}");
+        assert!(durable.is_failed(), "durable must record terminal failure");
+        assert!(
+            matches!(durable.watch(0, "a", e), Ready::Failed(msg) if msg.contains("panicked")),
+            "subsequent watch must see failure"
+        );
+        assert!(
+            super::lock(&durable.state).waiting.is_empty(),
+            "waiting workers must be drained on panic"
+        );
+        waiter.join().unwrap();
         let _ = super::lock(&durable.thread).take().map(|t| t.join());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

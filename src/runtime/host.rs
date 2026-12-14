@@ -550,10 +550,7 @@ impl Shared {
         0
     }
     fn done(&self, agent: &str, incarnation: u64, task: u64) {
-        self.cancels
-            .lock()
-            .unwrap()
-            .remove(&(agent.to_string(), incarnation, task));
+        lock(&self.cancels).remove(&(agent.to_string(), incarnation, task));
     }
     fn post(&self, worker: usize, msg: Msg) {
         self.inflight.fetch_add(1, Ordering::SeqCst);
@@ -570,7 +567,7 @@ impl Shared {
         }
     }
     fn post_to(&self, agent: &str, kind: InputKind) -> bool {
-        let w = self.route.read().unwrap().get(agent).copied();
+        let w = read_lock(&self.route).get(agent).copied();
         match w {
             Some(w) => {
                 self.post(w, Msg::Input(agent.into(), kind, Instant::now()));
@@ -1188,13 +1185,7 @@ impl Runtime {
                 if Instant::now() >= deadline {
                     // Taken out first: a cancel runs callbacks, which must not run under the lock
                     // every call takes.
-                    let tokens: Vec<CancelToken> = shared
-                        .cancels
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .map(|l| l.token.clone())
-                        .collect();
+                    let tokens: Vec<CancelToken> = lock(&shared.cancels).values().map(|l| l.token.clone()).collect();
                     for token in tokens {
                         token.cancel_by_host("the run is closing");
                     }
@@ -1232,6 +1223,8 @@ impl Runtime {
             // can be restored.
             if handles.iter().any(|h| h.is_finished()) {
                 close(&mut closing, Duration::ZERO, Ended::WorkerLost);
+            } else if durable.is_failed() {
+                close(&mut closing, Duration::ZERO, Ended::Closed);
             } else if self.cfg.max_wall.is_some_and(|m| started.elapsed() > m) {
                 close(&mut closing, Duration::ZERO, Ended::MaxWall);
             }
@@ -1260,10 +1253,7 @@ impl Runtime {
                 // Its instances are failed (a restore rebuilds them from their journals).
                 Err(panic) => {
                     let error = format!("render worker {w} {}", panicked(panic));
-                    let held: Vec<String> = shared
-                        .route
-                        .read()
-                        .unwrap()
+                    let held: Vec<String> = read_lock(&shared.route)
                         .iter()
                         .filter(|(_, at)| **at == w)
                         .map(|(id, _)| id.clone())
@@ -1308,13 +1298,7 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
     // Copied out under the lock (every worker takes it after every input); the JSON is built after
     // it is released. A model call retrying a failure is shown as such; the agent is still healthy
     // (an outage is retried for as long as it lasts).
-    let statuses: Vec<(String, Status)> = shared
-        .status
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(id, s)| (id.clone(), *s))
-        .collect();
+    let statuses: Vec<(String, Status)> = lock(&shared.status).iter().map(|(id, s)| (id.clone(), *s)).collect();
     let agents: Vec<J> = statuses.iter().map(|(id,s)| json!({"id":id,"state":if s.failed {"failed"} else if s.stopped {"stopped"} else if s.last_activity_ms == 0 {"starting"} else if s.retrying.is_some() {"retrying"} else {s.phase}, "healthy":!s.failed && !s.stopped && s.last_activity_ms > 0,
         "retrying":s.retrying.map(|(failures, error)| json!({"failures":failures,"error":error})),"turns":s.turns,"generated_tokens":s.generated_tokens,"handler_errors":s.handler_errors,"last_activity_ms":s.last_activity_ms,"outstanding":s.outstanding})).collect();
     let (model_active, model_queued) = shared.model_gate.counts();
@@ -1538,10 +1522,27 @@ pub(crate) fn restore_timing() -> String {
         .join(" ")
 }
 
-/// Lock a host mutex, recovering the inner value if a contained panic poisoned it so one failing
-/// instance cannot cascade-panic healthy instances on the host.
+/// Lock a host mutex or rwlock, recovering the inner value and clearing poison if a contained
+/// panic poisoned it so one failing instance cannot cascade-panic healthy instances on the host.
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
+}
+
+pub(super) fn read_lock<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
+}
+
+pub(super) fn write_lock<T>(m: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
 }
 
 pub(super) fn wait<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
@@ -1890,7 +1891,7 @@ fn start_instance(
             .map(|(_, client)| client.retry())
             .unwrap_or_default(),
     };
-    shared.route.write().unwrap().insert(spec.id.clone(), w);
+    write_lock(&shared.route).insert(spec.id.clone(), w);
     let fail = |slots: &mut BTreeMap<String, Slot>,
                 cfg: InstanceConfig,
                 spec: InstanceSpec,
@@ -2254,7 +2255,7 @@ fn worker(
             shared.released.store(true, Ordering::SeqCst);
             eprintln!(
                 "affordance: started {} agents on {} workers in {} ms{}",
-                shared.route.read().unwrap().len(),
+                read_lock(&shared.route).len(),
                 shared.workers.len(),
                 shared.started.elapsed().as_millis(),
                 if std::env::var("AFFORDANCE_RESTORE_TIMING").is_ok() {
@@ -2516,7 +2517,7 @@ fn worker(
 fn report_of(shared: &Shared, s: &Slot) -> InstanceReport {
     InstanceReport {
         id: s.spec.id.clone(),
-        worker: shared.route.read().unwrap().get(&s.spec.id).copied().unwrap_or(0),
+        worker: read_lock(&shared.route).get(&s.spec.id).copied().unwrap_or(0),
         diverged_at: s.agent.diverged_at(),
         metrics: s.agent.metrics.clone(),
         render_stats: s.agent.render_stats.clone(),
@@ -2649,10 +2650,7 @@ fn feed(
                     (std::mem::take(&mut slot.held).len() + std::mem::take(&mut slot.parked).len()) as i64,
                     Ordering::SeqCst,
                 );
-                let tokens: Vec<CancelToken> = shared
-                    .cancels
-                    .lock()
-                    .unwrap()
+                let tokens: Vec<CancelToken> = lock(&shared.cancels)
                     .iter()
                     .filter(|((agent, _, _), _)| *agent == k)
                     .map(|(_, live)| live.token.clone())
@@ -2678,13 +2676,9 @@ fn feed(
                         ),
                     );
                 }
-                shared
-                    .retired
-                    .lock()
-                    .unwrap()
-                    .insert(k.clone(), report_of(shared, &slot));
+                lock(&shared.retired).insert(k.clone(), report_of(shared, &slot));
                 lock(&shared.status).remove(&k);
-                shared.route.write().unwrap().remove(&k);
+                write_lock(&shared.route).remove(&k);
             }
             // Its store (and its children's) is read from its file if it is mounted again; the
             // commit syncs its last puts through descriptors of its own (`Durable::stored`).

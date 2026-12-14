@@ -30,10 +30,11 @@ own switches at their own defaults (`preserve_thinking` off for Qwen3.6, `drop_t
 DeepSeek V4.1, `clear_thinking` off for GLM-5.3). Each switch is a template option. Where a
 template writes a past reply as exactly the text the model generated, the reply's own tokens
 are kept, so the prompt extends the last one and the server reuses its work.
-`"template_options":{"keep_replies":true}` keeps every reply's tokens always, for a deployment
+`"template_options":{"keep_replies":true}` keeps each reply's generated tokens, for a deployment
 that prefers that reuse to the publisher's rewriting. When a format embeds a tool result inside
-the calling assistant turn (Gemma 4, Nemotron Bolt, FunctionGemma), that calling turn is written
-the publisher's way so the tool result stays intact while earlier replies remain kept as generated.
+the calling assistant turn (such as Gemma 4, Nemotron Bolt, or FunctionGemma) or needs the
+calling turn's structured calls to format the following tool result, calling turns followed by a
+tool result are written the publisher's way while other replies stay kept as generated.
 Lumine 2 keeps them by default, since it
 was trained on its replies as it wrote them. A logged reply therefore needs what it
 said (its `content`, `reasoning` and `calls`) as well as its `ids`; the records the loop writes

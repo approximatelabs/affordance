@@ -221,7 +221,7 @@ pub(super) fn post(
         )));
         return;
     }
-    if !shared.route.read().unwrap().contains_key(target) {
+    if !super::read_lock(&shared.route).contains_key(target) {
         let _ = reply.send(Err(format!("no instance {target}")));
         return;
     }

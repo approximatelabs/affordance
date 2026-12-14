@@ -4537,19 +4537,24 @@ mod error_semantics_tests {
 
     fn render_src(name: &str, src: &str) -> Result<String, String> {
         let enc = Encoder::from_file(crate::test_support::path().to_str().unwrap())?;
-        let dir = std::env::temp_dir().join(format!("aff-err-sem-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aff-err-sem-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{name}.tsx"));
         std::fs::write(&path, src).unwrap();
-        let view = View::load(&path, "Main", &enc)?;
-        let state = state_from_json(&json!({"messages": []}), &json!({}));
-        let out = view.render(
-            &enc,
-            state,
-            &mut RunCache::new(true),
-            chrono::DateTime::from_timestamp(1_791_000_000, 0).unwrap().naive_utc(),
-        )?;
-        enc.decode(&out.ids)
+        let res = (|| {
+            let view = View::load(&path, "Main", &enc)?;
+            let state = state_from_json(&json!({"messages": []}), &json!({}));
+            let out = view.render(
+                &enc,
+                state,
+                &mut RunCache::new(true),
+                chrono::DateTime::from_timestamp(1_791_000_000, 0).unwrap().naive_utc(),
+            )?;
+            enc.decode(&out.ids)
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        res
     }
 
     #[test]
@@ -4597,5 +4602,31 @@ mod error_semantics_tests {
             }"#,
         );
         assert!(real.is_err() && real.unwrap_err().contains("out of fuel"));
+    }
+
+    #[test]
+    fn catch_cannot_swallow_promise_job_fuel_exhaustion() {
+        let res = render_src(
+            "promise_job_fuel",
+            r#"export default function Main() {
+                async function run() {
+                    const p = Promise.resolve(1);
+                    const batch = [];
+                    for (let i = 0; i < 10000; i++) batch.push(p);
+                    try {
+                        while (true) {
+                            await Promise.all(batch);
+                        }
+                    } catch (e) {
+                        return "caught:" + e.message;
+                    }
+                }
+                return run();
+            }"#,
+        );
+        assert!(
+            res.is_err() && res.as_ref().unwrap_err().contains("out of fuel"),
+            "expected uncaught Promise-job fuel error, got: {res:?}"
+        );
     }
 }

@@ -90,12 +90,12 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
     if (isParts(m.content)) {
       // A kind the format has no placeholder for is given as text ("[audio]" where one was); the
       // parts it can place stay.
-      const content = m.content.map(p => {
+      const content = m.content.map((p, pi) => {
         const kind = kindOf(p);
         if (!kind) return p;
         if (!tokens[kind]) return {type: "text", text: "[" + kind + "]"};
         const token = tokens[kind];
-        (files[token] ??= []).push({kind, src: sourceOf(p, kind), msg: i, role: m.role});
+        (files[token] ??= []).push({kind, src: sourceOf(p, kind), msg: i, partIdx: pi, role: m.role});
         return {type: kind};
       });
       // (A message whose only media were given as text is text, as one without them was.)
@@ -276,11 +276,13 @@ function otherwiseAccepted(turns, write, first) {
 }
 
 // Match each placeholder offset in `places` to the message file that produced it.
-// Fast path (0 extra renders): a single media message or all-user media with matching counts.
-// Otherwise, ablate by role first (1 render per non-user role that drops all its media), then by
-// individual message, locating vanished slots inside the changed text window so dropped or
-// reordered turns (GLM-4.5V, Qwen3-VL, MiniCPM-V, Dolphin, K-EXAONE, Muse-Glimmer, Gemma 4) get
-// their own files.
+// Fast path (0 extra renders): counts match, no turn manually spelled the placeholder in non-safe
+// mode, and either there is one media message, all media are in user turns, or the one-shot format
+// probe (`mediaOrder`) showed this format preserves media order for the roles present.
+// Otherwise, ablate by role first (1 render per role that drops all its media), then by individual
+// message (and individual part when a message partially drops its media, as MiniCPM-V does inside
+// `</think>`), locating vanished slots across renumbered wrappers (`add_vision_id`) and adjacent
+// placeholders (Gemma 4).
 function matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, own, places, them) {
   if (!places.length || !them.length) return places.map(() => null);
   const byMsg = new Map();
@@ -288,15 +290,20 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
     if (!byMsg.has(f.msg)) byMsg.set(f.msg, []);
     byMsg.get(f.msg).push(f);
   }
-  if (places.length === them.length && (byMsg.size === 1 || them.every(f => f.role === "user"))) {
+  const order = options.media_order?.[token];
+  const ordered = byMsg.size === 1 || them.every(f => f.role === "user")
+    || Boolean(order?.all) || (Boolean(order?.noAsst) && !them.some(f => f.role === "assistant"));
+  const spelledInText = !safeText() && turns.some(m => contentText(m.content).includes(token));
+  if (places.length === them.length && ordered && !spelledInText) {
     return them;
   }
-  const ablate = (dropSet, fill = "") => {
+  const ablate = (dropSet, fill = "", onlyPart = null) => {
     const next = turns.map((m, i) => {
       if (!dropSet.has(i) || !isParts(m.content)) return m;
       return {
         ...m,
-        content: m.content.map(p => {
+        content: m.content.map((p, pi) => {
+          if (onlyPart !== null && pi !== onlyPart) return p;
           const kind = kindOf(p);
           return kind && tokens[kind] === token ? {type: "text", text: fill} : p;
         }),
@@ -324,10 +331,13 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
     for (let k = 0; k < places.length; k++) {
       if (places[k] + token.length > pre && places[k] < baseEnd) inBase.push(k);
     }
-    const altIn = [];
-    for (const p of altPlaces) if (p + token.length > pre && p < altEnd) altIn.push(p);
-    return {inBase, altIn};
+    const altInIdx = [];
+    for (let j = 0; j < altPlaces.length; j++) {
+      if (altPlaces[j] + token.length > pre && altPlaces[j] < altEnd) altInIdx.push(j);
+    }
+    return {inBase, altInIdx};
   };
+  const maskDigits = s => s.replace(/\d+/g, "#");
   const vanishedSlots = (altOwn, altPlaces) => {
     const delta = places.length - altPlaces.length;
     if (delta <= 0) return {pinned: []};
@@ -344,16 +354,16 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
       for (let k = lo; k <= hi; k++) run.push(k);
       return {run, delta};
     }
-    if (L.inBase.length - L.altIn.length !== delta) return null;
-    // Narrow out surviving slots whose surrounding text still matches `altOwn`.
-    let lo = 0, hi = L.inBase.length, alo = 0, ahi = L.altIn.length;
-    const near = (a, b) => {
-      const aL = own.slice(Math.max(0, a - 8), a), bL = altOwn.slice(Math.max(0, b - 8), b);
-      const aR = own.slice(a + token.length, a + token.length + 8), bR = altOwn.slice(b + token.length, b + token.length + 8);
-      return aL.length > 0 && aL === bL && aR.length > 0 && aR === bR;
-    };
-    while (hi - lo > delta && alo < ahi && near(places[L.inBase[lo]], L.altIn[alo])) { lo++; alo++; }
-    while (hi - lo > delta && alo < ahi && near(places[L.inBase[hi - 1]], L.altIn[ahi - 1])) { hi--; ahi--; }
+    if (L.inBase.length - L.altInIdx.length !== delta) return null;
+    // Narrow out surviving slots inside a wider changed window (such as renumbered `Picture N:`
+    // labels under `add_vision_id`) by comparing full digit-masked gaps between placeholders.
+    const baseBefore = k => maskDigits(own.slice(k > 0 ? places[k - 1] + token.length : 0, places[k]));
+    const altBefore = j => maskDigits(altOwn.slice(j > 0 ? altPlaces[j - 1] + token.length : 0, altPlaces[j]));
+    const baseAfter = k => maskDigits(own.slice(places[k] + token.length, k + 1 < places.length ? places[k + 1] : own.length));
+    const altAfter = j => maskDigits(altOwn.slice(altPlaces[j] + token.length, j + 1 < altPlaces.length ? altPlaces[j + 1] : altOwn.length));
+    let lo = 0, hi = L.inBase.length, alo = 0, ahi = L.altInIdx.length;
+    while (hi - lo > delta && alo < ahi && baseBefore(L.inBase[lo]) === altBefore(L.altInIdx[alo])) { lo++; alo++; }
+    while (hi - lo > delta && alo < ahi && baseAfter(L.inBase[hi - 1]) === altAfter(L.altInIdx[ahi - 1])) { hi--; ahi--; }
     return hi - lo === delta ? {pinned: L.inBase.slice(lo, hi)} : null;
   };
   // Group media messages by role so a role whose format drops all its media costs 1 render total.
@@ -377,6 +387,19 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
     }
     return true;
   };
+  const resolveResult = (msgIdx, res, filesForUnit, onlyPart = null) => {
+    if (res === null) return false;
+    // If adjacent placeholders left a contiguous run, retry with a marker in place of the media
+    // so a message whose text lands at its placeholder breaks the symmetry.
+    if (res.run) {
+      const rm = ablate(new Set([msgIdx]), probeMark, onlyPart);
+      const resM = rm && vanishedSlots(rm.own, rm.placesOf[token]);
+      if (resM?.pinned) res = resM;
+    }
+    if (res.pinned) return claim(res.pinned, filesForUnit);
+    deferred.push({msgFiles: filesForUnit, run: res.run, delta: res.delta});
+    return true;
+  };
   for (const [, msgList] of byRole) {
     let singleRoleResult = null;
     if (msgList.length > 1) {
@@ -390,21 +413,27 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
     for (const msgIdx of msgList) {
       const r = msgList.length === 1 ? singleRoleResult : ablate(new Set([msgIdx]));
       if (!r) { ambiguous = true; break; }
-      let res = vanishedSlots(r.own, r.placesOf[token]);
-      if (res === null) { ambiguous = true; break; }
-      // If adjacent placeholders left a contiguous run, retry with a marker in place of the media
-      // so a message whose text lands at its placeholder breaks the symmetry.
-      if (res.run) {
-        const rm = ablate(new Set([msgIdx]), probeMark);
-        const resM = rm && vanishedSlots(rm.own, rm.placesOf[token]);
-        if (resM?.pinned) res = resM;
-      }
+      const delta = places.length - r.placesOf[token].length;
+      if (delta <= 0) continue;
       const msgFiles = byMsg.get(msgIdx);
-      if (res.pinned) {
-        if (!claim(res.pinned, msgFiles)) { ambiguous = true; break; }
-      } else {
-        deferred.push({msgFiles, run: res.run, delta: res.delta});
+      // If a multi-media message partially dropped its files (e.g. MiniCPM-V stripping a picture
+      // inside `</think>` while keeping a later picture), ablate each part individually so the
+      // surviving file receives its slot instead of the dropped earlier file.
+      if (delta < msgFiles.length && msgFiles.length > 1) {
+        for (const f of msgFiles) {
+          const rp = ablate(new Set([msgIdx]), "", f.partIdx);
+          if (!rp) { ambiguous = true; break; }
+          const dp = places.length - rp.placesOf[token].length;
+          if (dp <= 0) continue;
+          if (!resolveResult(msgIdx, vanishedSlots(rp.own, rp.placesOf[token]), [f], f.partIdx)) {
+            ambiguous = true;
+            break;
+          }
+        }
+      } else if (!resolveResult(msgIdx, vanishedSlots(r.own, r.placesOf[token]), msgFiles)) {
+        ambiguous = true;
       }
+      if (ambiguous) break;
     }
     if (ambiguous) break;
   }
@@ -425,7 +454,7 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
     if (!progress) { ambiguous = true; break; }
     pending = nextPending;
   }
-  if (ambiguous) return places.map(() => null);
+  if (ambiguous) return places.length === them.length && !spelledInText ? them : places.map(() => null);
   // In non-safe mode, if counts match and a turn manually spelled its own placeholder (Qwen3-VL
   // ordinary rendering), pin ablated slots and fill remaining slots only with unused files whose
   // own message spelled `token`.
@@ -439,6 +468,69 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
   return assigned;
 }
 
+// Probe once per format and option set whether each placeholder token stays in message order across
+// roles, so multi-turn image conversations avoid per-message ablation.
+function mediaOrder(Format, options) {
+  const tokens = options.media ?? {};
+  const uniqueTokens = [...new Set(Object.values(tokens))];
+  if (!uniqueTokens.length) return {};
+  const {args_json, content_parts} = options;
+  const baseOpts = formatOptions(options);
+  return memoScan([Format], null, (s, F) => {
+    const out = {};
+    const inner = {...baseOpts, args_json, content_parts, media: tokens, media_ablate: false};
+    const tool = {type: "function", function: {name: "f", description: "", parameters: {type: "object", properties: {k: {type: "string"}}}}};
+    const call = {type: "function", id: "c1ab3de5f", function: {name: "f", arguments: args_json ? "{\"k\":\"1\"}" : {k: "1"}}};
+    const run = msgs => {
+      try {
+        return firstAccepted(msgs, given => renderedWith(F, given, [tool], inner, false, null));
+      } catch (e) {
+        return null;
+      }
+    };
+    for (const token of uniqueTokens) {
+      const kind = MEDIA.find(m => tokens[m] === token);
+      if (!kind) { out[token] = {all: false, noAsst: false}; continue; }
+      const mAll = [
+        {role: "user", content: [{type: kind}, {type: "text", text: "\uE201"}]},
+        {role: "assistant", content: [{type: kind}, {type: "text", text: "\uE202"}], tool_calls: [call]},
+        {role: "tool", tool_call_id: "c1ab3de5f", name: "f", content: [{type: kind}, {type: "text", text: "\uE203"}]},
+        {role: "user", content: [{type: kind}, {type: "text", text: "\uE204"}]},
+      ];
+      let all = false;
+      const rAll = run(mAll);
+      if (rAll && rAll.placesOf[token].length === 4) {
+        const rNoAsst = run([mAll[0], {...mAll[1], content: [{type: "text", text: "\uE209"}, {type: "text", text: "\uE202"}]}, mAll[2], mAll[3]]);
+        const rNoTool = run([mAll[0], mAll[1], {...mAll[2], content: [{type: "text", text: "\uE209"}, {type: "text", text: "\uE203"}]}, mAll[3]]);
+        const p = rAll.placesOf[token];
+        const mark = rNoAsst ? rNoAsst.own.indexOf("\uE209") : -1;
+        const aGone = rNoAsst && rNoAsst.placesOf[token].length === 3 && mark > p[0] && mark <= p[1];
+        const tGone = rNoTool && rNoTool.placesOf[token].length === 3 && rNoTool.placesOf[token][0] === p[0] && rNoTool.placesOf[token][1] === p[1];
+        all = Boolean(aGone && tGone);
+      }
+      let noAsst = all;
+      if (!noAsst) {
+        const mNoAsst = [
+          {role: "user", content: [{type: kind}, {type: "text", text: "\uE201"}]},
+          {role: "assistant", content: "", tool_calls: [call]},
+          {role: "tool", tool_call_id: "c1ab3de5f", name: "f", content: [{type: kind}, {type: "text", text: "\uE203"}]},
+          {role: "user", content: [{type: kind}, {type: "text", text: "\uE204"}]},
+        ];
+        const rBase = run(mNoAsst);
+        const rDropTool = rBase && rBase.placesOf[token].length === 3
+          ? run([mNoAsst[0], mNoAsst[1], {...mNoAsst[2], content: [{type: "text", text: ""}, {type: "text", text: "\uE203"}]}, mNoAsst[3]])
+          : null;
+        if (rBase && rDropTool && rDropTool.placesOf[token].length === 2) {
+          const p0 = rBase.placesOf[token][0], p2 = rBase.placesOf[token][2];
+          noAsst = rDropTool.placesOf[token][0] === p0 && rDropTool.placesOf[token][1] <= p2;
+        }
+      }
+      out[token] = {all, noAsst};
+    }
+    return [null, out];
+  }, [JSON.stringify(baseOpts), JSON.stringify(tokens), args_json, content_parts]).outs[0];
+}
+
 // The prompt with every reply's own tokens: the prompt the model saw, its reply, and what the
 // format writes after a reply. `read` gets what the last render says of where the reply starts
 // (its `think` and `generation`), and the turns it rendered (`turns`).
@@ -446,14 +538,16 @@ function keeping(Format, turns, tools, options, stop, read = {}) {
   let last = -1;
   turns.forEach((m, i) => { if (m.generated) last = i; });
   // A format that writes a call's result inside the calling reply's turn (before its content, as
-  // Gemma 4 does, or after its content with the call repeated and no turn stop in between, as
-  // Nemotron Bolt and FunctionGemma do) cannot splice that reply without dropping the result or
-  // duplicating the call: write that calling turn as the publisher writes it while keeping earlier
-  // replies as generated.
-  if (last >= 0 && turns[last + 1]?.role === "tool" && options.inline_results) {
+  // Gemma 4 does, or after its content with no turn stop in between, as Nemotron Bolt and
+  // FunctionGemma do) or omits assistant content while needing `tool_calls` to render the tool
+  // turn cannot splice that calling reply: write it as the publisher writes it while keeping
+  // other replies as generated.
+  const followedByTool = last >= 0 && turns[last + 1]?.role === "tool";
+  if (followedByTool && options.inline_results === "rewrite") {
     return keeping(Format, turns.map((m, i) => i === last ? said(m) : m), tools, options, stop, read);
   }
-  let held = turns.map(m => heldReply(m, options.args_json));
+  const stripLastCalls = followedByTool && options.inline_results === "strip_calls";
+  let held = turns.map((m, i) => heldReply(m, options.args_json, stripLastCalls && i === last));
   let all;
   try {
     all = rendered(Format, held, tools, options, true);
@@ -485,20 +579,29 @@ function keeping(Format, turns, tools, options, stop, read = {}) {
 // writes it). Whatever else the format writes for the turn is discarded, so it is given an
 // empty thinking (some formats refuse an assistant turn without one) and its calls without
 // their data (a later tool result may be written from their names and ids).
-function heldReply(m, args_json) {
+function heldReply(m, args_json, strip_calls = false) {
   if (!m.generated) return m;
   const {generated, ids, reply, ...rest} = m;
   if (rest.reasoning_content === undefined) rest.reasoning_content = "";
-  // (Arguments as the format reads them: JSON text for one that reads them so, `args_json`.)
-  if (rest.tool_calls) rest.tool_calls = rest.tool_calls.map(c => ({...c, function: {...c.function, arguments: args_json ? "{}" : {}}}));
+  if (strip_calls) {
+    delete rest.tool_calls;
+  } else if (rest.tool_calls) {
+    // (Arguments as the format reads them: JSON text for one that reads them so, `args_json`.)
+    rest.tool_calls = rest.tool_calls.map(c => ({...c, function: {...c.function, arguments: args_json ? "{}" : {}}}));
+  }
   return rest;
 }
 
-// Whether a format embeds a call's tool result inside the calling assistant turn (Gemma 4 writes
-// results before assistant content; Nemotron Bolt and FunctionGemma write calls after content
-// with no stop token separating call from result): probed once per format.
+// How a format handles a tool result after a calling assistant turn, probed once per format:
+// - "rewrite": result is embedded inside the calling turn or omitting `tool_calls` changes/breaks
+//   the tool turn, so the calling turn is written the publisher's way under `keep_replies`.
+// - "strip_calls": format omits assistant content when `tool_calls` is present, but separates the
+//   call and tool turns with a stop token and formats the tool turn identically without `tool_calls`
+//   (Llama 3.1), so dropping `tool_calls` from the held placeholder keeps the exact generated reply.
+// - "none": normal splicing works as-is.
 function inlineResults(Format, options, stop) {
   const {args_json, content_parts} = options;
+  const baseOpts = formatOptions(options);
   return memoScan([Format], null, (s, F) => {
     const name = "f";
     const id = "c1ab3de5f";
@@ -509,22 +612,42 @@ function inlineResults(Format, options, stop) {
       {role: "assistant", content: "\uE101", tool_calls: [call]},
       {role: "tool", tool_call_id: id, name, content: "\uE102"},
     ];
+    const firstStopAfter = (txt, from) => {
+      const hit = stop.map(st => [txt.indexOf(st, from), st]).filter(([at]) => at >= 0).sort((a, b) => a[0] - b[0])[0];
+      return hit ?? null;
+    };
     try {
-      const {text} = firstAccepted(messages, given => rendered(F, given, [tool], {...formatOptions(options), args_json, content_parts}, false));
+      const {text} = firstAccepted(messages, given => rendered(F, given, [tool], {...baseOpts, args_json, content_parts}, false));
       const iContent = text.indexOf("\uE101"), iResult = text.indexOf("\uE102"), iArg = text.indexOf("\uE103");
-      if (iResult < 0) return [null, false];
-      if (iContent < 0 || iResult < iContent) return [null, true];
-      if (iArg > iContent && iArg < iResult && !stop.some(st => text.slice(iArg, iResult).includes(st))) return [null, true];
-      return [null, false];
+      if (iResult < 0) return [null, "none"];
+      if (iContent >= 0) {
+        if (iResult < iContent) return [null, "rewrite"];
+        if (iArg > iContent && iArg < iResult && !stop.some(st => text.slice(iArg, iResult).includes(st))) return [null, "rewrite"];
+        return [null, "none"];
+      }
+      const callStop = iArg >= 0 && iArg < iResult ? firstStopAfter(text, iArg) : null;
+      if (callStop && callStop[0] < iResult) {
+        const stripped = [messages[0], {role: "assistant", content: "\uE101"}, messages[2]];
+        try {
+          const {text: text2} = firstAccepted(stripped, given => rendered(F, given, [tool], {...baseOpts, args_json, content_parts}, false));
+          const iC2 = text2.indexOf("\uE101"), iR2 = text2.indexOf("\uE102");
+          const stop2 = iC2 >= 0 ? firstStopAfter(text2, iC2) : null;
+          if (iC2 >= 0 && iR2 > iC2 && stop2 && stop2[0] < iR2
+              && text2.slice(stop2[0] + stop2[1].length) === text.slice(callStop[0] + callStop[1].length)) {
+            return [null, "strip_calls"];
+          }
+        } catch (e) {}
+      }
+      return [null, "rewrite"];
     } catch (e) {
-      return [null, false];
+      return [null, "none"];
     }
-  }, [args_json, content_parts, stop.join("\0")]).outs[0];
+  }, [JSON.stringify(baseOpts), args_json, content_parts, stop.join("\0")]).outs[0];
 }
 
 // The options a format is given: the caller's, without the app's own.
 function formatOptions(options) {
-  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, media_ablate, inline_results, ...kwargs} = options;
+  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, media_ablate, media_order, inline_results, ...kwargs} = options;
   return kwargs;
 }
 
@@ -599,7 +722,10 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
       held_marks = null;
     }
   }
-  const options = {...given_options, held_marks, anything_held};
+  const hasNonUserMedia = given_options.media
+    && turns.some(m => m.role !== "user" && isParts(m.content) && m.content.some(p => kindOf(p) && given_options.media[kindOf(p)]));
+  const media_order = hasNonUserMedia ? mediaOrder(Format, given_options) : null;
+  const options = {...given_options, held_marks, anything_held, media_order};
   const write = (messages, generate) => written(Format, messages, tools, options, generate);
   const state = publisherState(turns, keep_replies, write,
     {stops: stop.map(idOf).filter(id => id !== undefined), refuse: mediaIds(given_options.media)}, true);
@@ -615,14 +741,14 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   // generation prompt; something else written: none found). Asked only when the format can think.
   // The conversation as said, or, when the publisher refuses it (a kept reply it would not write),
   // as the render that kept the replies has it.
-  const said = state.rendered ? {rendered: state.rendered, turns: state.written, write: written}
+  const spoken = state.rendered ? {rendered: state.rendered, turns: state.written, write: written}
     : {rendered: read, turns: read.turns ?? turns.map(m => heldReply(m, options.args_json)), write: rendered};
-  const {think: declared, generation: marked} = said.rendered;
+  const {think: declared, generation: marked} = spoken.rendered;
   let generation = marked;
   if (thinks && declared === undefined && marked === undefined) {
     try {
-      const R = state.rendered ? state.rendered.text : said.write(Format, said.turns, tools, options, true).text;
-      const without = said.write(Format, said.turns, tools, options, false).text;
+      const R = state.rendered ? state.rendered.text : spoken.write(Format, spoken.turns, tools, options, true).text;
+      const without = spoken.write(Format, spoken.turns, tools, options, false).text;
       if (R.startsWith(without)) generation = R.slice(without.length);
     } catch (e) {}
   }
