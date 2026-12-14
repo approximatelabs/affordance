@@ -92,6 +92,7 @@ pub(crate) enum IcEntry {
     CompiledFunc {
         chunk: Rc<Chunk>,
         module: Rc<crate::modules::Instance>,
+        ic_id: usize,
         recv: Option<Value>,
     },
     /// Pre-resolved `Value::Func` (non-`this`) for `LoadModProp` (skips `recv` clone).
@@ -252,7 +253,6 @@ pub(crate) enum RegOp {
     JumpIfNotInstanceOf(u16, u16, u32),
     Return(u16),
     Throw(u16),
-    Line(u32),
 }
 
 #[derive(Debug)]
@@ -296,6 +296,21 @@ pub(crate) struct Chunk {
     pub name: Option<Sym>,
     pub file: Option<Sym>,
     pub start_line: u32,
+    /// Cold `(pc, line)` source-line table consulted only on error unwind or slow fallbacks.
+    pub line_table: Vec<(u32, u32)>,
+}
+
+impl Chunk {
+    #[inline]
+    pub(crate) fn line_at(&self, pc: usize) -> u32 {
+        let target = pc as u32;
+        let idx = self.line_table.partition_point(|(p, _)| *p <= target);
+        if idx > 0 {
+            self.line_table[idx - 1].1
+        } else {
+            self.start_line
+        }
+    }
 }
 
 mod compile;

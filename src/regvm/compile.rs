@@ -234,6 +234,7 @@ struct Compiler {
     map_spreads: Vec<MapSpreadPlan>,
 
     captured_names: HashSet<Sym>,
+    line_table: Vec<(u32, u32)>,
     scopes: Vec<Vec<ScopeBinding>>,
     next_reg: u16,
     max_reg: u16,
@@ -257,6 +258,7 @@ impl Compiler {
             spreads: Vec::new(),
             map_spreads: Vec::new(),
             captured_names,
+            line_table: Vec::new(),
             scopes: vec![Vec::new()],
             next_reg: 0,
             max_reg: 0,
@@ -602,7 +604,18 @@ impl Compiler {
 
     fn emit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Line(n) => self.ops.push(RegOp::Line(*n)),
+            Stmt::Line(n) => {
+                let pc = self.ops.len() as u32;
+                if let Some(last) = self.line_table.last_mut() {
+                    if last.0 == pc {
+                        last.1 = *n;
+                    } else if last.1 != *n {
+                        self.line_table.push((pc, *n));
+                    }
+                } else {
+                    self.line_table.push((pc, *n));
+                }
+            }
             Stmt::Declare(names) => {
                 for n in names {
                     let slot = self.declare_local(n, true);
@@ -1197,7 +1210,22 @@ impl Compiler {
                 if let Expr::Spread(inner) = a {
                     flags.push(true);
                     self.emit_expr(inner, r);
-                    self.ops.push(RegOp::SpreadSnap(r, r));
+                    // Only snapshot eagerly when a later argument could mutate `inner` or throw
+                    // before iteration (literals and plain non-TDZ locals are side-effect-free).
+                    let need_snap = args[i + 1..].iter().any(|later| {
+                        let e = match later {
+                            Expr::Spread(x) => x,
+                            other => other,
+                        };
+                        match e {
+                            Expr::Lit(_) => false,
+                            Expr::Var(_) => self.plain_local_reg(e).is_none(),
+                            _ => true,
+                        }
+                    });
+                    if need_snap {
+                        self.ops.push(RegOp::SpreadSnap(r, r));
+                    }
                 } else {
                     flags.push(false);
                     self.emit_expr(a, r);
@@ -1905,6 +1933,7 @@ impl Compiler {
             name,
             file,
             start_line,
+            line_table: self.line_table,
         }))
     }
 }

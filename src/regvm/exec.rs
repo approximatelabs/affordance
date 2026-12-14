@@ -62,7 +62,6 @@ struct VmFrame {
     base: usize,
     ic_id: usize,
     dst: u16,
-    line: u32,
     extra: Option<Box<FrameExtra>>,
 }
 
@@ -91,6 +90,21 @@ impl VmFramePool {
 }
 
 impl Interp<'_> {
+    #[inline]
+    fn sync_scope(&mut self, module: &Rc<crate::modules::Instance>) {
+        if !Rc::ptr_eq(&self.scope, module) {
+            self.scope = module.clone();
+        }
+    }
+
+    #[inline]
+    fn sync_frame(&mut self, frame: &VmFrame) {
+        if !Rc::ptr_eq(&self.scope, &frame.module) {
+            self.scope = frame.module.clone();
+        }
+        self.line = frame.chunk.line_at(frame.pc.saturating_sub(1));
+    }
+
     /// Look up a non-local name in the current module/env/globals with a per-run frozen cache.
     #[inline]
     fn regvm_load_global(&mut self, sym: &Sym, env: Option<&Rc<Env>>, observing: bool) -> RResult<Value> {
@@ -219,7 +233,7 @@ impl Interp<'_> {
     }
 
     #[inline]
-    fn regvm_instanceof(&mut self, base: usize, a: u16, b: u16) -> RResult<bool> {
+    fn regvm_instanceof(&mut self, frames: &[VmFrame], fi: usize, base: usize, a: u16, b: u16) -> RResult<bool> {
         let fast = match (&self.reg_stack[base + a as usize], &self.reg_stack[base + b as usize]) {
             (Value::Map(m), Value::Class(c)) => Some(m.class().is_some_and(|k| k.is_a(c))),
             (_, Value::Class(_)) => Some(false),
@@ -231,6 +245,7 @@ impl Interp<'_> {
         if let Some(res) = fast {
             Ok(res)
         } else {
+            self.sync_frame(&frames[fi]);
             let va = self.reg_stack[base + a as usize].clone();
             let vb = self.reg_stack[base + b as usize].clone();
             Ok(crate::jsvalue::truthy(&self.bin(BinOp::InstanceOf, &va, &vb)?))
@@ -282,6 +297,7 @@ impl Interp<'_> {
         arg_vec: Option<Vec<Value>>,
         this_val: Option<Value>,
         ctor_this: Option<Value>,
+        cached_ic_id: Option<usize>,
         profiling: bool,
     ) -> RResult<()> {
         self.spend()?;
@@ -398,17 +414,14 @@ impl Interp<'_> {
         } else {
             None
         };
-        let no_env_locals = env.as_ref().is_none_or(|e| e.locals.is_empty());
-        let ic_id = if self.initializing == 0 && no_env_locals && chunk.num_ic > 0 {
+        let ic_id = if let Some(id) = cached_ic_id {
+            id
+        } else if self.initializing == 0 && chunk.num_ic > 0 && env.as_ref().is_none_or(|e| e.locals.is_empty()) {
             self.ic_store
                 .get_or_alloc(Rc::as_ptr(&chunk) as usize, Rc::as_ptr(&module) as usize, chunk.num_ic)
         } else {
             usize::MAX
         };
-        let line = chunk.start_line;
-        if !Rc::ptr_eq(&self.scope, &module) {
-            self.scope = module.clone();
-        }
         frames.push(VmFrame {
             chunk,
             module,
@@ -417,7 +430,6 @@ impl Interp<'_> {
             base: new_base,
             ic_id,
             dst,
-            line,
             extra,
         });
         Ok(())
@@ -451,6 +463,7 @@ impl Interp<'_> {
             Some(args),
             this_val,
             None,
+            None,
             profiling,
         ) {
             self.vm_frame_pool.put(frames);
@@ -472,7 +485,8 @@ impl Interp<'_> {
                         crate::interp::profile_pop_frame(name, started.elapsed().as_nanos() as u64);
                     }
                     if let (Some(name), Some(file)) = (&f.chunk.name, &f.chunk.file) {
-                        e = self.regvm_frame_error(e, name, file, f.line, f.base, f.chunk.num_regs as usize);
+                        let line = f.chunk.line_at(f.pc.saturating_sub(1));
+                        e = self.regvm_frame_error(e, name, file, line, f.base, f.chunk.num_regs as usize);
                     }
                 }
                 Err(e)
@@ -517,10 +531,12 @@ impl Interp<'_> {
     fn regvm_loop(&mut self, frames: &mut Vec<VmFrame>, profiling: bool, observing: bool) -> RResult<Value> {
         loop {
             let fi = frames.len() - 1;
-            let base = frames[fi].base;
-            let pc = frames[fi].pc;
-            let op = frames[fi].chunk.ops[pc];
-            frames[fi].pc = pc + 1;
+            let (base, pc, op) = {
+                let frame = &mut frames[fi];
+                let pc = frame.pc;
+                frame.pc = pc + 1;
+                (frame.base, pc, frame.chunk.ops[pc])
+            };
 
             match op {
                 RegOp::LoadConst(dst, idx) => {
@@ -608,6 +624,7 @@ impl Interp<'_> {
                         self.reg_stack[base + dst as usize] = cached.clone();
                         continue;
                     }
+                    self.sync_scope(&frames[fi].module);
                     let sym_ref = &frames[fi].chunk.syms[sym as usize];
                     let env_ref = frames[fi].env.as_ref();
                     let v = self.regvm_load_global(sym_ref, env_ref, observing)?;
@@ -644,6 +661,7 @@ impl Interp<'_> {
                             _ => {}
                         }
                     }
+                    self.sync_frame(&frames[fi]);
                     let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
                     let p_ref = &frames[fi].chunk.syms[prop_sym as usize];
                     let env_ref = frames[fi].env.as_ref();
@@ -673,12 +691,14 @@ impl Interp<'_> {
                     self.reg_stack[base + callee_dst as usize] = callee;
                 }
                 RegOp::StoreGlobal(sym, src) => {
+                    self.sync_scope(&frames[fi].module);
                     let sym_ref = &frames[fi].chunk.syms[sym as usize];
                     let env_ref = frames[fi].env.as_ref();
                     let v = self.reg_stack[base + src as usize].clone();
                     self.regvm_store_global(sym_ref, env_ref, v)?;
                 }
                 RegOp::TypeOfGlobal(dst, sym) => {
+                    self.sync_scope(&frames[fi].module);
                     let sym = frames[fi].chunk.syms[sym as usize].clone();
                     let env = frames[fi].env.clone();
                     let v = if let Some(env) = &env
@@ -855,7 +875,7 @@ impl Interp<'_> {
                     self.reg_stack[base + dst as usize] = res;
                 }
                 RegOp::InstanceOf(dst, a, b) => {
-                    let res = self.regvm_instanceof(base, a, b)?;
+                    let res = self.regvm_instanceof(frames, fi, base, a, b)?;
                     self.reg_stack[base + dst as usize] = Value::Bool(res);
                 }
                 RegOp::In(dst, key, obj) => {
@@ -1010,9 +1030,11 @@ impl Interp<'_> {
                             None,
                             Some(recv),
                             None,
+                            None,
                             profiling,
                         )?;
                     } else {
+                        self.sync_frame(&frames[fi]);
                         let k = sym_ref.clone();
                         let o = self.reg_stack[base + obj as usize].clone();
                         let v = self.get_prop(&o, &k)?;
@@ -1020,6 +1042,7 @@ impl Interp<'_> {
                     }
                 }
                 RegOp::GetAttrTokCheck(dst, obj, sym) => {
+                    self.sync_frame(&frames[fi]);
                     let k = frames[fi].chunk.syms[sym as usize].clone();
                     let o = self.reg_stack[base + obj as usize].clone();
                     let v = self.get_prop(&o, &k)?;
@@ -1047,6 +1070,7 @@ impl Interp<'_> {
                         false
                     };
                     if !fast_done {
+                        self.sync_frame(&frames[fi]);
                         let k = sym_ref.clone();
                         let o = self.reg_stack[base + obj as usize].clone();
                         let v = self.reg_stack[base + val as usize].clone();
@@ -1082,6 +1106,7 @@ impl Interp<'_> {
                     if let Some(v) = fast {
                         self.reg_stack[base + dst as usize] = v;
                     } else {
+                        self.sync_frame(&frames[fi]);
                         let o = self.reg_stack[base + obj as usize].clone();
                         let k = self.reg_stack[base + key as usize].clone();
                         let v = self.get_dynamic(&o, &k)?;
@@ -1089,6 +1114,7 @@ impl Interp<'_> {
                     }
                 }
                 RegOp::SetIndex(obj, key, val) => {
+                    self.sync_frame(&frames[fi]);
                     let o = self.reg_stack[base + obj as usize].clone();
                     let k = self.reg_stack[base + key as usize].clone();
                     let v = self.reg_stack[base + val as usize].clone();
@@ -1114,9 +1140,14 @@ impl Interp<'_> {
                     let flags = plan.flags.clone();
                     let mut v = Vec::with_capacity(flags.len());
                     for (i, is_spread) in flags.into_iter().enumerate() {
-                        let item = self.reg_stack[start + i].clone();
+                        let item = std::mem::replace(&mut self.reg_stack[start + i], Value::Undef);
                         if is_spread {
                             match item {
+                                Value::List(l) => {
+                                    let r = l.read();
+                                    crate::jsvalue::bulk_array(v.len() + r.len())?;
+                                    v.extend_from_slice(&r);
+                                }
                                 Value::Str(s) => {
                                     crate::jsvalue::bulk_array(v.len() + s.char_count())?;
                                     v.extend(s.chars().map(|c| Value::string(c.to_string())));
@@ -1259,6 +1290,7 @@ impl Interp<'_> {
                         };
                         self.reg_stack[base + dst as usize] = Value::Int(new_len as i64);
                     } else {
+                        self.sync_frame(&frames[fi]);
                         let recv = self.reg_stack[l_idx].clone();
                         let a_start = base + arg_base as usize;
                         let args = self.reg_stack[a_start..a_start + argc as usize].to_vec();
@@ -1288,6 +1320,7 @@ impl Interp<'_> {
                         };
                         self.reg_stack[base + dst as usize] = Value::Int(new_len as i64);
                     } else {
+                        self.sync_frame(&frames[fi]);
                         let a_start = base + arg_base as usize;
                         let args = self.reg_stack[a_start..a_start + argc as usize].to_vec();
                         let res = self.method(&recv, "push", args)?;
@@ -1302,9 +1335,15 @@ impl Interp<'_> {
                     let ac = argc as usize;
                     if ic_id != usize::MAX && self.initializing == 0 {
                         match &self.ic_store.arena[ic_id][ic as usize] {
-                            IcEntry::CompiledFunc { chunk, module, .. } => {
+                            IcEntry::CompiledFunc {
+                                chunk,
+                                module,
+                                ic_id: callee_ic,
+                                ..
+                            } => {
                                 let chunk = chunk.clone();
                                 let module = module.clone();
+                                let callee_ic = *callee_ic;
                                 let new_base = base + frames[fi].chunk.num_regs as usize;
                                 self.push_vm_frame(
                                     frames,
@@ -1317,6 +1356,7 @@ impl Interp<'_> {
                                     None,
                                     None,
                                     None,
+                                    Some(callee_ic),
                                     profiling,
                                 )?;
                                 continue;
@@ -1367,7 +1407,12 @@ impl Interp<'_> {
                     let ac = argc as usize;
                     if ic_id != usize::MAX && self.initializing == 0 {
                         match &self.ic_store.arena[ic_id][ic as usize] {
-                            IcEntry::CompiledFunc { chunk, module, recv } => {
+                            IcEntry::CompiledFunc {
+                                chunk,
+                                module,
+                                ic_id: callee_ic,
+                                recv,
+                            } => {
                                 if observing
                                     && let Some(r) = recv
                                     && matches!(r, Value::Map(_))
@@ -1377,6 +1422,7 @@ impl Interp<'_> {
                                 }
                                 let chunk = chunk.clone();
                                 let module = module.clone();
+                                let callee_ic = *callee_ic;
                                 let new_base = base + frames[fi].chunk.num_regs as usize;
                                 self.push_vm_frame(
                                     frames,
@@ -1389,6 +1435,7 @@ impl Interp<'_> {
                                     None,
                                     None,
                                     None,
+                                    Some(callee_ic),
                                     profiling,
                                 )?;
                                 continue;
@@ -1412,6 +1459,7 @@ impl Interp<'_> {
                             _ => {}
                         }
                     }
+                    self.sync_frame(&frames[fi]);
                     let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
                     let p_ref = &frames[fi].chunk.syms[prop_sym as usize];
                     let env_ref = frames[fi].env.as_ref();
@@ -1427,6 +1475,11 @@ impl Interp<'_> {
                         let entry = match &callee {
                             Value::Func(f) if !f.is_async && f.props.is_none() && !f.uses_this => {
                                 if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
+                                    let callee_ic = self.ic_store.get_or_alloc(
+                                        Rc::as_ptr(chunk) as usize,
+                                        Rc::as_ptr(&f.module) as usize,
+                                        chunk.num_ic,
+                                    );
                                     let obs_recv = if matches!(&recv, Value::Map(_)) {
                                         Some(recv.clone())
                                     } else {
@@ -1435,6 +1488,7 @@ impl Interp<'_> {
                                     IcEntry::CompiledFunc {
                                         chunk: chunk.clone(),
                                         module: f.module.clone(),
+                                        ic_id: callee_ic,
                                         recv: obs_recv,
                                     }
                                 } else {
@@ -1460,6 +1514,16 @@ impl Interp<'_> {
                     let ac = argc as usize;
                     // Inline fast paths for ultra-hot non-shadowable native methods & plain-object dispatch.
                     let fast_map_callee = match &self.reg_stack[base + obj_reg as usize] {
+                        Value::Func(_) | Value::Lambda(..) if &**sym_ref == "bind" && ac <= 1 => {
+                            let recv = self.reg_stack[base + obj_reg as usize].clone();
+                            let this_arg = if ac == 1 {
+                                std::mem::replace(&mut self.reg_stack[a_start], Value::Undef)
+                            } else {
+                                Value::Undef
+                            };
+                            self.reg_stack[base + dst as usize] = Value::Bound(Rc::new((recv, this_arg, Vec::new())));
+                            continue;
+                        }
                         Value::Native(n) if &**n == "Array" && &**sym_ref == "isArray" => {
                             let is_arr = ac > 0 && matches!(self.reg_stack[a_start], Value::List(_));
                             self.reg_stack[base + dst as usize] = Value::Bool(is_arr);
@@ -1534,6 +1598,7 @@ impl Interp<'_> {
                         Value::Map(m) if &**sym_ref == "call" && m.read().contains_key("__machine") => {
                             let role = m.read()["__machine"].clone();
                             let args = self.reg_stack[a_start..a_start + ac].to_vec();
+                            self.sync_frame(&frames[fi]);
                             let res = self.machine_call(role, args)?;
                             self.reg_stack[base + dst as usize] = res;
                             continue;
@@ -1554,6 +1619,7 @@ impl Interp<'_> {
                         self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling)?;
                         continue;
                     }
+                    self.sync_frame(&frames[fi]);
                     let method_name = sym_ref.clone();
                     let recv = self.reg_stack[base + obj_reg as usize].clone();
                     let callee = self.get_prop(&recv, &method_name)?;
@@ -1595,6 +1661,7 @@ impl Interp<'_> {
                     self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)?;
                 }
                 RegOp::CallMethodSpread(dst, obj_reg, sym, plan_idx) => {
+                    self.sync_frame(&frames[fi]);
                     let method_name = frames[fi].chunk.syms[sym as usize].clone();
                     let recv = self.reg_stack[base + obj_reg as usize].clone();
                     if &*method_name == "call"
@@ -1632,6 +1699,7 @@ impl Interp<'_> {
                     }
                 }
                 RegOp::OptCallMethod(dst, obj_reg, sym, arg_base, argc, short_pc) => {
+                    self.sync_frame(&frames[fi]);
                     let method_name = frames[fi].chunk.syms[sym as usize].clone();
                     let recv = self.reg_stack[base + obj_reg as usize].clone();
                     let callee = self.get_prop(&recv, &method_name)?;
@@ -1687,6 +1755,7 @@ impl Interp<'_> {
                                         None,
                                         Some(obj.clone()),
                                         Some(obj),
+                                        None,
                                         profiling,
                                     )?;
                                     continue;
@@ -1695,18 +1764,21 @@ impl Interp<'_> {
                             _ => {}
                         }
                     }
+                    self.sync_frame(&frames[fi]);
                     let ctor = self.reg_stack[base + ctor_reg as usize].clone();
                     let args = self.reg_stack[a_start..a_start + ac].to_vec();
                     let res = self.construct_value(&ctor, args)?;
                     self.reg_stack[base + dst as usize] = res;
                 }
                 RegOp::NewSpread(dst, ctor_reg, plan_idx) => {
+                    self.sync_frame(&frames[fi]);
                     let ctor = self.reg_stack[base + ctor_reg as usize].clone();
                     let args = self.collect_spread_args(frames, fi, plan_idx)?;
                     let res = self.construct_value(&ctor, args)?;
                     self.reg_stack[base + dst as usize] = res;
                 }
                 RegOp::MutateVal(dst, recv_reg, sym, arg_base, argc) => {
+                    self.sync_frame(&frames[fi]);
                     let name = frames[fi].chunk.syms[sym as usize].clone();
                     let recv = self.reg_stack[base + recv_reg as usize].clone();
                     let a_start = base + arg_base as usize;
@@ -1715,6 +1787,7 @@ impl Interp<'_> {
                     self.reg_stack[base + dst as usize] = res;
                 }
                 RegOp::MutateValSpread(dst, recv_reg, sym, plan_idx) => {
+                    self.sync_frame(&frames[fi]);
                     let name = frames[fi].chunk.syms[sym as usize].clone();
                     let recv = self.reg_stack[base + recv_reg as usize].clone();
                     let args = self.collect_spread_args(frames, fi, plan_idx)?;
@@ -1724,6 +1797,7 @@ impl Interp<'_> {
 
                 // ---- Iteration & destructuring ----
                 RegOp::Keys(dst, src) => {
+                    self.sync_frame(&frames[fi]);
                     let v = self.reg_stack[base + src as usize].clone();
                     let keys = self.eval_keys(&v)?;
                     self.reg_stack[base + dst as usize] = keys;
@@ -1901,20 +1975,17 @@ impl Interp<'_> {
                     }
                 }
                 RegOp::JumpIfInstanceOf(a, b, target) => {
-                    if self.regvm_instanceof(base, a, b)? {
+                    if self.regvm_instanceof(frames, fi, base, a, b)? {
                         frames[fi].pc = target as usize;
                     }
                 }
                 RegOp::JumpIfNotInstanceOf(a, b, target) => {
-                    if !self.regvm_instanceof(base, a, b)? {
+                    if !self.regvm_instanceof(frames, fi, base, a, b)? {
                         frames[fi].pc = target as usize;
                     }
                 }
-                RegOp::Line(n) => {
-                    frames[fi].line = n;
-                    self.line = n;
-                }
                 RegOp::Throw(r) => {
+                    self.sync_frame(&frames[fi]);
                     let val = self.reg_stack[base + r as usize].clone();
                     return Err(self.throw_value(val));
                 }
@@ -1933,12 +2004,18 @@ impl Interp<'_> {
                             crate::interp::profile_pop_frame(name, started.elapsed().as_nanos() as u64);
                         }
                     }
-                    self.reg_stack.truncate(popped.base);
-                    if let Some(parent) = frames.last() {
-                        if !Rc::ptr_eq(&self.scope, &parent.module) {
-                            self.scope = parent.module.clone();
+                    // Clear heap-holding registers in place without shrinking `reg_stack`, avoiding
+                    // per-call `truncate` + `resize` churn while releasing any `Rc` promptly.
+                    let end = (popped.base + popped.chunk.num_regs as usize).min(self.reg_stack.len());
+                    for slot in &mut self.reg_stack[popped.base..end] {
+                        if !matches!(
+                            slot,
+                            Value::Undef | Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        ) {
+                            *slot = Value::Undef;
                         }
-                        self.line = parent.line;
+                    }
+                    if let Some(parent) = frames.last() {
                         self.reg_stack[parent.base + popped.dst as usize] = val;
                     } else {
                         return Ok(val);
@@ -1954,11 +2031,20 @@ impl Interp<'_> {
         let flags = plan.flags.clone();
         let mut args = Vec::with_capacity(flags.len());
         for (i, is_spread) in flags.into_iter().enumerate() {
-            let item = self.reg_stack[start + i].clone();
+            let item = std::mem::replace(&mut self.reg_stack[start + i], Value::Undef);
             if is_spread {
-                let items = crate::interp::iterate(&item)?;
-                crate::jsvalue::bulk_array(args.len() + items.len())?;
-                args.extend(items);
+                match item {
+                    Value::List(l) => {
+                        let r = l.read();
+                        crate::jsvalue::bulk_array(args.len() + r.len())?;
+                        args.extend_from_slice(&r);
+                    }
+                    other => {
+                        let items = crate::interp::iterate(&other)?;
+                        crate::jsvalue::bulk_array(args.len() + items.len())?;
+                        args.extend(items);
+                    }
+                }
             } else {
                 args.push(item);
             }
@@ -1982,6 +2068,7 @@ impl Interp<'_> {
         ic_slot: Option<(usize, usize)>,
         profiling: bool,
     ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
         if let Some(env) = &frames[fi].env {
             for (n, c) in env.locals.iter().rev() {
                 if n == sym {
@@ -2036,9 +2123,15 @@ impl Interp<'_> {
                 let entry = match &lv {
                     Value::Func(f) if !f.is_async && f.props.is_none() => {
                         if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
+                            let callee_ic = self.ic_store.get_or_alloc(
+                                Rc::as_ptr(chunk) as usize,
+                                Rc::as_ptr(&f.module) as usize,
+                                chunk.num_ic,
+                            );
                             IcEntry::CompiledFunc {
                                 chunk: chunk.clone(),
                                 module: f.module.clone(),
+                                ic_id: callee_ic,
                                 recv: None,
                             }
                         } else {
@@ -2082,9 +2175,6 @@ impl Interp<'_> {
         self.depth += frames.len();
         let res = self.builtin(sym, args);
         self.depth = saved_depth;
-        if !Rc::ptr_eq(&self.scope, &frames[fi].module) {
-            self.scope = frames[fi].module.clone();
-        }
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
     }
@@ -2134,7 +2224,7 @@ impl Interp<'_> {
                 _ => {}
             }
         }
-        // Direct VM-to-VM call for compiled Func / Lambda / Method (zero Rust recursion, zero Vec!).
+        // Direct VM-to-VM call for compiled Func / Lambda / Method / Bound (zero Rust recursion, zero Vec!).
         let new_base = frames[fi].base + frames[fi].chunk.num_regs as usize;
         match callee {
             Value::Func(ref f) if !f.is_async && f.props.is_none() => {
@@ -2149,6 +2239,7 @@ impl Interp<'_> {
                         Some((arg_start, argc)),
                         None,
                         receiver,
+                        None,
                         None,
                         profiling,
                     );
@@ -2169,10 +2260,50 @@ impl Interp<'_> {
                         None,
                         receiver,
                         None,
+                        None,
                         profiling,
                     );
                 }
             }
+            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
+                Value::Func(f) if !f.is_async && f.props.is_none() => {
+                    if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
+                        return self.push_vm_frame(
+                            frames,
+                            chunk.clone(),
+                            f.module.clone(),
+                            None,
+                            dst,
+                            new_base,
+                            Some((arg_start, argc)),
+                            None,
+                            Some(b.1.clone()),
+                            None,
+                            None,
+                            profiling,
+                        );
+                    }
+                }
+                Value::Lambda(l, env) if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() => {
+                    if let Some(chunk) = l.reg.get_or_init(|| compile_lambda(l)) {
+                        return self.push_vm_frame(
+                            frames,
+                            chunk.clone(),
+                            env.module.clone(),
+                            Some(env.clone()),
+                            dst,
+                            new_base,
+                            Some((arg_start, argc)),
+                            None,
+                            Some(b.1.clone()),
+                            None,
+                            None,
+                            profiling,
+                        );
+                    }
+                }
+                _ => {}
+            },
             Value::Method(ref m) if m.home.private_members.is_empty() => {
                 if let Value::Lambda(ref l, ref env) = m.function
                     && !l.is_async
@@ -2192,6 +2323,7 @@ impl Interp<'_> {
                         None,
                         receiver,
                         None,
+                        None,
                         profiling,
                     );
                 }
@@ -2199,6 +2331,7 @@ impl Interp<'_> {
             _ => {}
         }
         // General fallback (builtins, intrinsic methods, async/JSX/class/bound functions).
+        self.sync_frame(&frames[fi]);
         let args = self.reg_stack[arg_start..arg_start + argc].to_vec();
         let saved_depth = self.depth;
         self.depth += frames.len();
@@ -2208,9 +2341,6 @@ impl Interp<'_> {
             self.call_value(&callee, args)
         };
         self.depth = saved_depth;
-        if !Rc::ptr_eq(&self.scope, &frames[fi].module) {
-            self.scope = frames[fi].module.clone();
-        }
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
     }
@@ -2241,6 +2371,7 @@ impl Interp<'_> {
                         Some(args),
                         receiver,
                         None,
+                        None,
                         profiling,
                     );
                 }
@@ -2260,12 +2391,53 @@ impl Interp<'_> {
                         Some(args),
                         receiver,
                         None,
+                        None,
                         profiling,
                     );
                 }
             }
+            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
+                Value::Func(f) if !f.is_async && f.props.is_none() => {
+                    if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
+                        return self.push_vm_frame(
+                            frames,
+                            chunk.clone(),
+                            f.module.clone(),
+                            None,
+                            dst,
+                            new_base,
+                            None,
+                            Some(args),
+                            Some(b.1.clone()),
+                            None,
+                            None,
+                            profiling,
+                        );
+                    }
+                }
+                Value::Lambda(l, env) if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() => {
+                    if let Some(chunk) = l.reg.get_or_init(|| compile_lambda(l)) {
+                        return self.push_vm_frame(
+                            frames,
+                            chunk.clone(),
+                            env.module.clone(),
+                            Some(env.clone()),
+                            dst,
+                            new_base,
+                            None,
+                            Some(args),
+                            Some(b.1.clone()),
+                            None,
+                            None,
+                            profiling,
+                        );
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
+        self.sync_frame(&frames[fi]);
         let saved_depth = self.depth;
         self.depth += frames.len();
         let res = if let Some(recv) = receiver {
@@ -2274,9 +2446,6 @@ impl Interp<'_> {
             self.call_value(&callee, args)
         };
         self.depth = saved_depth;
-        if !Rc::ptr_eq(&self.scope, &frames[fi].module) {
-            self.scope = frames[fi].module.clone();
-        }
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
     }
