@@ -409,11 +409,22 @@ fn a_past_reply_is_written_the_way_the_publisher_writes_one() {
 fn a_reply_from_a_format_with_no_tool_calls_is_read_as_text() {
     use affordance::reply::{ActionSet, Problem, Syntax, parse_reply_typed};
     let index = load(root().join("views/index.json"));
+    let protocols = load(root().join("views/reply_protocols.json"));
     let models: Vec<(&String, &J)> = index
         .as_object()
         .unwrap()
         .iter()
-        .filter(|(_, e)| e["converted"] == true && e["agent"].is_object() && e["agent"]["syntax"].is_null())
+        .filter(|(_, e)| {
+            if e["converted"] != true || !e["agent"].is_object() || !e["agent"]["syntax"].is_null() {
+                return false;
+            }
+            let key = format!(
+                "{}::{}",
+                e["view"].as_str().unwrap_or(""),
+                e["entry"].as_str().unwrap_or("")
+            );
+            protocols.get(&key).and_then(|p| p.get("syntax")).is_none_or(J::is_null)
+        })
         .collect();
     assert!(models.len() >= 100, "{} models have no call syntax", models.len());
     // In the suite: every eighth of them. tools/check-models.sh runs them all.
