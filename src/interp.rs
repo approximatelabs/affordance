@@ -1435,15 +1435,17 @@ impl<'p> Interp<'p> {
                 if matches!(mode, Call::Normal)
                     && !l.is_async
                     && l.props.is_none()
-                    && !l.uses_this
                     && !l.uses_super
                     && l.self_name.is_none()
+                    && self.pending_super.as_ref().is_none_or(|c| c.private_members.is_empty())
                     && let Some(chunk) = l.reg.get_or_init(|| crate::regvm::compile_lambda(l))
                 {
+                    let this = self.pending_this.take();
+                    self.pending_super = None;
                     let chunk = chunk.clone();
                     let module = env.module.clone();
                     let env = env.clone();
-                    return self.run_regvm(chunk, module, args, Some(env));
+                    return self.run_regvm(chunk, module, args, Some(env), this);
                 }
                 let this = self.pending_this.take();
                 let home = self.pending_super.take();
@@ -1714,11 +1716,12 @@ impl<'p> Interp<'p> {
         }
         if !f.is_async
             && f.props.is_none()
-            && !f.uses_this
+            && self.pending_super.as_ref().is_none_or(|c| c.private_members.is_empty())
             && let Some(chunk) = f.reg.get_or_init(|| crate::regvm::compile_func(f))
         {
-            self.pending_this = None;
-            return self.run_regvm(chunk.clone(), f.module.clone(), pos, None);
+            let this = self.pending_this.take();
+            self.pending_super = None;
+            return self.run_regvm(chunk.clone(), f.module.clone(), pos, None, this);
         }
         self.invoke_body(f, pos, None)
     }

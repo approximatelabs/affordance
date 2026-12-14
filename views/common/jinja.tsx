@@ -353,8 +353,14 @@ export function slice(v, a, b, c) {
     const hi = b === undefined || b === null ? n : Math.min(Math.max(idx(b, n), 0), n);
     return lo < hi ? cut(v, lo, hi) : "";
   }
-  const items = isStr(v) ? [...v] : isList(v) ? v : fail("TypeError: object is not subscriptable");
+  const items = typeof v === "string" ? [...v] : Array.isArray(v) ? v : fail("TypeError: object is not subscriptable");
   const n = items.length, step = c === undefined || c === null ? 1 : c;
+  if (step === 1) {
+    const lo = a === undefined || a === null ? 0 : Math.min(Math.max(a < 0 ? a + n : a, 0), n);
+    const hi = b === undefined || b === null ? n : Math.min(Math.max(b < 0 ? b + n : b, 0), n);
+    const sliced = items.slice(lo, hi);
+    return typeof v === "string" ? sliced.join("") : sliced;
+  }
   let out = [];
   if (step > 0) {
     let lo = a === undefined || a === null ? 0 : Math.min(Math.max(idx(a, n), 0), n);
