@@ -61,7 +61,16 @@ struct Request {
     #[serde(default)]
     headers: BTreeMap<String, String>,
     body: Option<String>,
+    body_base64: Option<String>,
+    response_encoding: Option<String>,
     timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseEncoding {
+    Utf8,
+    Base64,
+    DataUrl,
 }
 
 /// A generic HTTP executor on Affordance's one HTTP client (`runtime::http`), whose connection
@@ -153,10 +162,26 @@ impl Http {
         if timeout == 0 || timeout > self.config.timeout_ms {
             return Err("http: request timeout must be positive and no greater than the deployment limit".into());
         }
-        let body = request.body.unwrap_or_default();
+        if request.body.is_some() && request.body_base64.is_some() {
+            return Err("http: specify body or body_base64, not both".into());
+        }
+        let body = match (request.body, request.body_base64) {
+            (Some(text), None) => text.into_bytes(),
+            (None, Some(b64)) => {
+                crate::media::decode_base64_or_data_url(&b64).map_err(|e| format!("http: body_base64: {e}"))?
+            }
+            (None, None) => Vec::new(),
+            (Some(_), Some(_)) => unreachable!(),
+        };
         if body.len() > self.config.max_request_bytes {
             return Err("http: request body exceeds deployment byte limit".into());
         }
+        let response_encoding = match request.response_encoding.as_deref() {
+            None | Some("utf8") => ResponseEncoding::Utf8,
+            Some("base64") => ResponseEncoding::Base64,
+            Some("data_url") => ResponseEncoding::DataUrl,
+            Some(_) => return Err("http: response_encoding must be \"utf8\", \"base64\" or \"data_url\"".into()),
+        };
         let mut headers = HeaderMap::new();
         for (key, value) in request.headers {
             let key = header_name(&key)?;
@@ -192,7 +217,8 @@ impl Http {
             method: method.as_str().to_string(),
             url,
             headers,
-            body: body.into_bytes(),
+            body,
+            response_encoding,
             timeout: Duration::from_millis(timeout),
         })
     }
@@ -228,10 +254,54 @@ impl Http {
             }
             body.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8(body).map_err(|_| "http: response body is not UTF-8")?;
-        Ok(
-            json!({"status": status, "statusText": status_text, "url": request.url.as_str(), "headers": headers, "body": body}),
-        )
+        let spill = |text: String| -> Result<String, String> {
+            if let Some(blobs) = &ctx.blobs
+                && text.len() >= blobs.min_bytes()
+            {
+                return blobs.put(&text);
+            }
+            Ok(text)
+        };
+        match request.response_encoding {
+            ResponseEncoding::Utf8 => {
+                let body = String::from_utf8(body).map_err(|_| "http: response body is not UTF-8")?;
+                let body = spill(body)?;
+                Ok(
+                    json!({"status": status, "statusText": status_text, "url": request.url.as_str(), "headers": headers, "body": body}),
+                )
+            }
+            ResponseEncoding::Base64 => {
+                let byte_length = body.len();
+                let body_base64 = spill(crate::media::base64_encode(&body))?;
+                Ok(json!({
+                    "status": status,
+                    "statusText": status_text,
+                    "url": request.url.as_str(),
+                    "headers": headers,
+                    "body": "",
+                    "body_base64": body_base64,
+                    "byte_length": byte_length,
+                }))
+            }
+            ResponseEncoding::DataUrl => {
+                let byte_length = body.len();
+                let mime = headers
+                    .get("content-type")
+                    .and_then(|v| v.first())
+                    .map(|ct| ct.split(';').next().unwrap_or("").trim())
+                    .filter(|ct| !ct.is_empty())
+                    .unwrap_or("application/octet-stream");
+                let data_url = spill(format!("data:{mime};base64,{}", crate::media::base64_encode(&body)))?;
+                Ok(json!({
+                    "status": status,
+                    "statusText": status_text,
+                    "url": request.url.as_str(),
+                    "headers": headers,
+                    "body": data_url,
+                    "byte_length": byte_length,
+                }))
+            }
+        }
     }
 }
 
@@ -241,6 +311,7 @@ struct Prepared {
     url: Url,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    response_encoding: ResponseEncoding,
     timeout: Duration,
 }
 
@@ -262,8 +333,9 @@ impl Executor for Http {
         if ctx.cancel.is_cancelled() {
             return Err(format!("AbortError: {}", ctx.cancel.reason()));
         }
-        let request: Request = serde_json::from_value(args.clone())
-            .map_err(|_| "http: expected {path?, method?, headers?, body?, timeout_ms?}, with text headers and body")?;
+        let request: Request = serde_json::from_value(args.clone()).map_err(
+            |_| "http: expected {path?, method?, headers?, body?, body_base64?, response_encoding?, timeout_ms?}",
+        )?;
         let request = self.prepare(ctx, request)?;
         self.fetch(ctx, request)
     }

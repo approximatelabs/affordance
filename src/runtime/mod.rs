@@ -21,9 +21,10 @@ mod model_config;
 pub mod store;
 
 pub use cancel::CancelToken;
-pub use exec::{CallContext, Client, CommandMachine, Exec, Executor, Output, Target};
+pub use exec::{CallContext, Client, CommandMachine, Exec, Executor, Output, PersistentCommandMachine, Target};
 pub use host::{
-    Control, Delivery, Ended, InstanceReport, InstanceSpec, Observed, Observer, Report, Runtime, RuntimeConfig,
+    Control, Delivery, Ended, InstanceReport, InstanceSpec, Observed, Observer, PostOptions, Report, Runtime,
+    RuntimeConfig,
 };
 pub use model::{
     Api, Chat, Completions, Credentials, Delta, FnModel, GenReply, GenRequest, LimitField, Model, Sessions, Sglang,

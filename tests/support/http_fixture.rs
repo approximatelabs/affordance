@@ -19,6 +19,7 @@ pub struct Request {
     pub path: String,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+    pub raw_body: Vec<u8>,
 }
 
 pub struct Response {
@@ -94,7 +95,8 @@ fn read(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<Request>> {
         method,
         path,
         headers,
-        body: String::from_utf8(body).unwrap(),
+        body: String::from_utf8_lossy(&body).into_owned(),
+        raw_body: body,
     }))
 }
 

@@ -331,7 +331,9 @@ to run it.
   with a sync for each file.
   It also writes out everything else waiting on that file system, and a write error there from
   another program fails the run: on a disk shared with other busy programs, `syncfs: false` in
-  the deployment syncs each file instead. A model-free round trip between two instances costs a fraction of a millisecond instead
+  the deployment syncs each file instead. For low-latency loops that still want full replayable
+  journals on disk without per-commit `fdatasync` waits, `fsync: false` (`RuntimeConfig.fsync` in
+  Rust) buffers live journal and blob writes and syncs them on clean shutdown. A model-free round trip between two instances costs a fraction of a millisecond instead
   of four disk syncs. This is the browser's IndexedDB with relaxed durability: a transaction
   completes before it reaches the disk, and the platform flushes in the background. Here,
   though, nothing outside the process sees a result before it is durable.
@@ -404,11 +406,13 @@ events. It takes `run`'s options and `--listen HOST:PORT` (or `serve: {listen, m
 timeout_s}` in the deployment), and keeps running.
 
 - Each request reaches the first instance (the root, or the only one) as the event `request`:
-  `{id, method, path, query, headers, body}` (headers lowercase; the body as text). It is a
+  `{id, method, path, query, headers, body, body_base64?}` (headers lowercase; UTF-8 bodies arrive
+  in `body`, and non-UTF-8 binary uploads arrive base64-encoded in `body_base64`). It is a
   journaled input, so a served app replays exactly.
-- The app answers on the machine `client`: `{respond: id, status, headers, body}` (a body that is
-  not a string is sent as JSON), or `{respond: id, status, headers, stream: true}`, then
-  `{respond: id, chunk}`..., then `{respond: id, end: true}`. An answer to a request that is gone
+- The app answers on the machine `client`: `{respond: id, status, headers, body | body_base64}` (a
+  non-string `body` is sent as JSON; `body_base64` sends decoded raw bytes, defaulting to
+  `application/octet-stream`), or `{respond: id, status, headers, stream: true}`, then
+  `{respond: id, chunk | chunk_base64}`..., then `{respond: id, end: true}`. An answer to a request that is gone
   (answered, disconnected, or from before a restart) fails as a call error.
 - A request not answered within `timeout_s` (default 600) gets a 504; a streamed response is cut
   off at the same limit. HTTP/1.1 is hyper's server: connections are kept alive, a body may be
@@ -430,7 +434,7 @@ timeout_s}` in the deployment), and keeps running.
   a native binding's are its new token ids, decoded with its tokenizer.
 
 `views/lib/http_server.tsx` gives an app `useRequests(async (req, res) => ...)` with `res.json`,
-`res.text` and `res.stream` (whose `out.pipe(frames)` makes the `pipe` option, with `PIECE` as the
+`res.text`, `res.bytes` and `res.stream` (whose `out.writeBase64` sends binary chunks and `out.pipe(frames)` makes the `pipe` option, with `PIECE` as the
 placeholder); `views/lib/openai_server.tsx` builds an OpenAI-compatible
 `/v1/chat/completions` (streamed or not; a streamed request hands the app a `pipe` for its model
 call, so the reply streams as it is generated) and `/v1/models` on it. `views/demo/memory_server` is a
@@ -499,7 +503,7 @@ handle, over whichever channel it has. It never writes files into the run direct
 
 | Operation | What it does |
 |---|---|
-| `event {target?, name, payload?, key?}` | Posts an event, as `postMessage` does. The answer comes once the target's journal line is committed, or says why the event was not delivered (no such instance, the run is closing). With a `key`, a second post of the same key is journaled but not taken again, so a controller can post again after a lost answer or a restore. |
+| `event {target?, name, payload?, key?, priority?, coalesce?}` | Posts an event, as `postMessage` does. The answer comes once the target's journal line is committed, or says why the event was not delivered (no such instance, superseded by a newer coalesced event, or the run is closing). With a `key`, a second post of the same key is journaled but not taken again. `priority: "immediate"` jumps ahead of non-urgent queued inputs on the target worker. `coalesce` replaces any older undelivered event queued for the same target and key. |
 | `close {timeout_ms?}` | Closes the run. The clock stops and no new model or machine call starts. Calls still running get `timeout_ms` to finish (default 0), then are cancelled. The journals are committed and the run can be restored with `--restore`. |
 | `status` | The run's `state` (`starting`, `running`, `closing`, `closed`), its `clock_ms`, each instance's state, the model bindings' windows, the model queue, each worker's `busy_ms` (how long its current turn has run, 0 while it waits for input), `current` (that turn's instance), `queued` (inputs waiting for it), `last_wait_ms` (how long its latest turn waited to start) and `long_turns`, and `commits` (`count`, how many synced the file system at once as `syncfs`, and the `p50_ms`, `p99_ms` and `max_ms` of recent commits). A stall shows in `busy_ms` and `last_wait_ms` while it lasts. |
 | `set_model_limit {limit}` | How many model calls may run at once. 0 holds every model call while the rest of the run goes on. |

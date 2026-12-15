@@ -29,6 +29,7 @@ pub const TOP: &[Field] = &[
     f("input_batch"),
     f("long_input_ms"),
     f("syncfs"),
+    f("fsync"),
     f("model_threads"),
     f("exec_threads"),
     f("model_inflight"),
@@ -92,7 +93,13 @@ const BWRAP: &[Field] = &[
     f("timeout_s"),
     f("count"),
 ];
-const COMMAND: &[Field] = &[f("kind"), f("argv"), f("max_reply_bytes")];
+const COMMAND: &[Field] = &[
+    f("kind"),
+    f("argv"),
+    f("max_reply_bytes"),
+    f("persistent"),
+    f("events_target"),
+];
 
 /// A machine of `kind`. An `http` machine's fields are its own type's (`HttpConfig`); an unknown
 /// kind has none.

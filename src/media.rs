@@ -1733,7 +1733,8 @@ fn resample(src: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Vec<u8> {
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_encode(data: &[u8]) -> String {
+/// Encode raw bytes as standard base64.
+pub fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n =
@@ -1754,7 +1755,8 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+/// Decode standard or URL-safe base64 (ignoring ASCII whitespace and padding).
+pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut bits, mut have) = (0u32, 0u8);
     for c in text.bytes() {
@@ -1775,6 +1777,18 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Decode either bare base64 or a `data:<mime>;base64,<payload>` URL into raw bytes.
+pub fn decode_base64_or_data_url(text: &str) -> Result<Vec<u8>, String> {
+    let payload = if let Some(rest) = text.strip_prefix("data:") {
+        rest.split_once(";base64,")
+            .ok_or("data URL must be base64-encoded (data:<type>;base64,...)")?
+            .1
+    } else {
+        text
+    };
+    base64_decode(payload).map_err(|_| "invalid base64 payload".into())
 }
 
 #[cfg(test)]

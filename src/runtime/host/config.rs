@@ -21,6 +21,10 @@ pub struct RuntimeConfig {
     /// It also writes out everything else waiting on that file system; on a disk shared with
     /// other busy programs, `false` syncs each file instead.
     pub syncfs: bool,
+    /// Call `fdatasync`/`fsync` on journal, blob and commit writes during the run (`true` by
+    /// default). Setting `false` keeps writing full replayable journals and blobs to disk while
+    /// skipping per-commit disk syncs for low-latency real-time loops; clean shutdown still syncs.
+    pub fsync: bool,
     /// Threads that make model calls.
     pub model_threads: usize,
     /// Threads that run machine commands and other host calls.
@@ -147,6 +151,7 @@ impl RuntimeConfig {
             input_batch: 1,
             long_input_ms: Some(50),
             syncfs: true,
+            fsync: true,
             model_threads: 64,
             exec_threads: 64,
             model_inflight: None,

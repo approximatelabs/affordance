@@ -5,20 +5,10 @@ const MAX_BYTES: usize = 1024 * 1024;
 
 fn eligible(input: &InputKind) -> bool {
     match input {
+        InputKind::Event { urgent: true, .. } => false,
         InputKind::Event { .. } | InputKind::Result { .. } => true,
         InputKind::Completion { input, .. } => matches!(&**input, InputKind::Result { .. }),
         _ => false,
-    }
-}
-pub(super) fn fill(queue: &mut VecDeque<Msg>, rx: &Receiver<Msg>, limit: usize) {
-    let window = if limit == 1 { 1 } else { WINDOW };
-    while queue.len() < window {
-        let Ok(message) = rx.try_recv() else { break };
-        let barrier = !matches!(&message, Msg::Input(_, kind, _) if eligible(kind));
-        queue.push_back(message);
-        if barrier {
-            break;
-        }
     }
 }
 pub(super) fn collect(queue: &mut VecDeque<Msg>, id: &str, first: InputKind, limit: usize) -> Vec<InputKind> {
@@ -110,14 +100,16 @@ pub(super) fn feed_group(
         };
         let clock_ms = shared.clock_ms().max(slot.agent.clock_ms());
         let (mut input, ack) = match kind {
-            InputKind::Event { name, payload, ack, id } => (
+            InputKind::Event {
+                name, payload, ack, id, ..
+            } => (
                 Input::Event {
                     name,
                     payload,
                     id,
                     clock_ms,
                 },
-                ack,
+                ack.map(|a| *a),
             ),
             InputKind::Result { task, outcome } => (
                 Input::Result {

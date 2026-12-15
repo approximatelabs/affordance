@@ -385,9 +385,10 @@ impl Durable {
         unsynced: Arc<Unsynced>,
         shared: Weak<Shared>,
         syncfs: bool,
+        fsync: bool,
     ) -> Result<(), String> {
         *super::lock(&self.unsynced) = Some(unsynced.clone());
-        let fs = if syncfs {
+        let fs = if syncfs && fsync {
             File::open(dir)
                 .ok()
                 .filter(syncfs_is_trusted)
@@ -403,6 +404,7 @@ impl Durable {
             cut,
             unsynced,
             fs,
+            fsync,
             #[cfg(test)]
             on_commit: None,
         };
@@ -560,6 +562,8 @@ struct Log {
     /// syncs that file system through it (`syncfs`). Opened once, so a write error anywhere on
     /// the file system since the run started is reported to it.
     fs: Option<(File, u64)>,
+    /// Whether live commits call `fdatasync`/`fsync` (false = buffered writes, synced at close).
+    fsync: bool,
     #[cfg(test)]
     on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -578,7 +582,9 @@ impl Log {
         let temp = self.path.with_extension("tmp");
         let mut file = File::create(&temp)?;
         file.write_all(line.as_bytes())?;
-        file.sync_all()?;
+        if self.fsync {
+            file.sync_all()?;
+        }
         // The log's next appends go through a handle opened before the rename publishes it (it
         // follows the file): nothing that can fail on its own comes after the new log is in place
         // but its directory's sync.
@@ -586,7 +592,9 @@ impl Log {
         std::fs::rename(&temp, &self.path)?;
         self.file = Some(append);
         self.bytes = line.len() as u64;
-        File::open(&self.dir)?.sync_all()?;
+        if self.fsync {
+            File::open(&self.dir)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -614,55 +622,60 @@ impl Log {
         // directory once (every new instance's entry is in `instances/`).
         let mut files: Vec<&Entry> = batch.values().collect();
         let mut whole = false;
-        // The directory entries of the journals created in this epoch: each directory once (every
-        // new instance's entry is in `instances/`).
-        let mut dirs: Vec<&Path> = files
-            .iter()
-            .filter_map(|e| e.dir.as_deref())
-            .flat_map(|d| [Some(d), d.parent()])
-            .flatten()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        // Many files on the run's file system: one `syncfs` makes all of them durable, with every
-        // directory entry on that file system and the blob and record files waiting to be synced
-        // there, where one sync per file grows with the fleet. Files and directories elsewhere,
-        // and a commit of few files, are synced one by one.
-        let on_fs = |p: &Path, dev: u64| std::fs::metadata(p).ok().as_ref().and_then(device) == Some(dev);
-        match &self.fs {
-            Some((fs, dev))
-                if files.iter().filter(|e| e.dev == Some(*dev)).count() + self.unsynced.len() >= SYNCFS_FROM =>
-            {
-                self.unsynced
-                    .sync_with(|pending_files, pending_dirs, open| {
-                        sync_file_system(fs).map_err(std::io::Error::other)?;
-                        // Files written through a kept descriptor elsewhere are synced through it.
-                        let open_elsewhere: Vec<&(PathBuf, File)> =
-                            open.iter().filter(|(p, _)| !on_fs(p, *dev)).collect();
-                        open_elsewhere.iter().try_for_each(|(p, f)| {
-                            f.sync_data()
-                                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", p.display())))
-                        })?;
-                        let elsewhere = |set: &BTreeSet<PathBuf>| -> BTreeSet<PathBuf> {
-                            set.iter().filter(|p| !on_fs(p, *dev)).cloned().collect()
-                        };
-                        super::super::blobs::sync_all_paths(&elsewhere(pending_files))?;
-                        super::super::blobs::sync_all_dirs(&elsewhere(pending_dirs))
-                    })
-                    .map_err(|e| e.to_string())?;
-                whole = true;
-                files.retain(|e| e.dev != Some(*dev));
-                dirs.retain(|d| !on_fs(d, *dev));
+        if self.fsync {
+            // The directory entries of the journals created in this epoch: each directory once (every
+            // new instance's entry is in `instances/`).
+            let mut dirs: Vec<&Path> = files
+                .iter()
+                .filter_map(|e| e.dir.as_deref())
+                .flat_map(|d| [Some(d), d.parent()])
+                .flatten()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            // Many files on the run's file system: one `syncfs` makes all of them durable, with every
+            // directory entry on that file system and the blob and record files waiting to be synced
+            // there, where one sync per file grows with the fleet. Files and directories elsewhere,
+            // and a commit of few files, are synced one by one.
+            let on_fs = |p: &Path, dev: u64| std::fs::metadata(p).ok().as_ref().and_then(device) == Some(dev);
+            match &self.fs {
+                Some((fs, dev))
+                    if files.iter().filter(|e| e.dev == Some(*dev)).count() + self.unsynced.len() >= SYNCFS_FROM =>
+                {
+                    self.unsynced
+                        .sync_with(|pending_files, pending_dirs, open| {
+                            sync_file_system(fs).map_err(std::io::Error::other)?;
+                            // Files written through a kept descriptor elsewhere are synced through it.
+                            let open_elsewhere: Vec<&(PathBuf, File)> =
+                                open.iter().filter(|(p, _)| !on_fs(p, *dev)).collect();
+                            open_elsewhere.iter().try_for_each(|(p, f)| {
+                                f.sync_data()
+                                    .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", p.display())))
+                            })?;
+                            let elsewhere = |set: &BTreeSet<PathBuf>| -> BTreeSet<PathBuf> {
+                                set.iter().filter(|p| !on_fs(p, *dev)).cloned().collect()
+                            };
+                            super::super::blobs::sync_all_paths(&elsewhere(pending_files))?;
+                            super::super::blobs::sync_all_dirs(&elsewhere(pending_dirs))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    whole = true;
+                    files.retain(|e| e.dev != Some(*dev));
+                    dirs.retain(|d| !on_fs(d, *dev));
+                }
+                _ => self.unsynced.sync_now().map_err(|e| e.to_string())?,
             }
-            _ => self.unsynced.sync_now().map_err(|e| e.to_string())?,
+            parallel(&files, |e| sync_data(e)).map_err(|e| e.to_string())?;
+            parallel(&dirs, |d| {
+                File::open(d)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", d.display())))
+            })
+            .map_err(|e| e.to_string())?;
+        } else {
+            // Buffered durability: drain pending blob/store descriptors without blocking on disk syncs.
+            self.unsynced.sync_with(|_, _, _| Ok(())).map_err(|e| e.to_string())?;
         }
-        parallel(&files, |e| sync_data(e)).map_err(|e| e.to_string())?;
-        parallel(&dirs, |d| {
-            File::open(d)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", d.display())))
-        })
-        .map_err(|e| e.to_string())?;
         let mut changes = Cut::default();
         for ((kind, id), e) in &batch {
             changes.of_mut(*kind).insert(id.clone(), (e.incarnation, e.len));
@@ -673,7 +686,11 @@ impl Log {
         } else {
             let line = record(epoch, &changes);
             let file = self.file.as_mut().expect("the commit log is open");
-            let done = file.write_all(line.as_bytes()).and_then(|_| file.sync_data());
+            let done = if self.fsync {
+                file.write_all(line.as_bytes()).and_then(|_| file.sync_data())
+            } else {
+                file.write_all(line.as_bytes())
+            };
             if done.is_err() {
                 // The run fails and reports this commit as not made: its record must not stay
                 // in the file (or the page cache) for a restore to read as committed. Best
@@ -1253,7 +1270,9 @@ mod tests {
         assert!(first.registered.contains("a") && !first.registered.contains("x"));
         // The restarted run writes its first log (the recovered cut), then dies.
         let durable = Arc::new(Durable::new());
-        durable.start(&d, first, Default::default(), Weak::new(), true).unwrap();
+        durable
+            .start(&d, first, Default::default(), Weak::new(), true, true)
+            .unwrap();
         durable.finish(false).unwrap();
         let second = recover(&d).unwrap();
         assert!(second.registered.contains("a"));
@@ -1285,7 +1304,9 @@ mod tests {
         assert!(e > 0, "the registration is something to wait for");
         assert!(matches!(durable.watch(0, "a", e), Ready::Later));
         // The commit that records it releases the call.
-        durable.start(&d, cut, Default::default(), Weak::new(), true).unwrap();
+        durable
+            .start(&d, cut, Default::default(), Weak::new(), true, true)
+            .unwrap();
         durable.wait(e).unwrap();
         assert!(matches!(durable.watch(0, "a", e), Ready::Now));
         durable.finish(false).unwrap();
@@ -1328,7 +1349,9 @@ mod tests {
                 .map(|j| durable.append(j, b"line\n").unwrap())
                 .max()
                 .unwrap();
-            durable.start(&d, cut, Default::default(), Weak::new(), true).unwrap();
+            durable
+                .start(&d, cut, Default::default(), Weak::new(), true, true)
+                .unwrap();
             durable.wait(e).unwrap();
             let times = durable.commit_times();
             durable.finish(false).unwrap();
@@ -1350,7 +1373,7 @@ mod tests {
         instance(&d, "a", 1, "");
         let durable = Arc::new(Durable::new());
         durable
-            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new(), true)
+            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new(), true, true)
             .unwrap();
         let file = std::fs::OpenOptions::new()
             .append(true)
@@ -1369,7 +1392,7 @@ mod tests {
         // A clean shutdown closes the log: the journals are complete as they stand.
         let durable = Arc::new(Durable::new());
         durable
-            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new(), true)
+            .start(&d, recover(&d).unwrap(), Default::default(), Weak::new(), true, true)
             .unwrap();
         durable.finish(true).unwrap();
         assert!(read_log(&d.join(LOG)).unwrap().unwrap().1, "closed");
@@ -1431,6 +1454,7 @@ mod tests {
             cut,
             unsynced: Default::default(),
             fs: None,
+            fsync: true,
             on_commit: Some(Box::new(move || {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();

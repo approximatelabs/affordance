@@ -715,6 +715,7 @@ fn terminate(owned: std::sync::Weak<Mutex<Option<Process>>>, grace: Duration) {
             let members = group_members(owner);
             let _ = Proc::new("kill")
                 .args(["-TERM", "--", &format!("-{}", owner.group)])
+                .stderr(Stdio::null())
                 .status();
             members
         };
@@ -727,6 +728,7 @@ fn terminate(owned: std::sync::Weak<Mutex<Option<Process>>>, grace: Duration) {
         {
             let _ = Proc::new("kill")
                 .args(["-KILL", "--", &format!("-{}", owner.group)])
+                .stderr(Stdio::null())
                 .status();
         }
     });
@@ -797,5 +799,309 @@ impl Executor for CommandMachine {
             ));
         }
         serde_json::from_slice(&reply).map_err(|e| format!("{}: result is not JSON ({e})", self.argv[0]))
+    }
+}
+
+/// Read one `\n`-terminated line up to `max` bytes. Returns `Ok(None)` at EOF, or `Err(true)` if
+/// the line exceeded `max` bytes.
+fn read_bounded_line(
+    reader: &mut std::io::BufReader<std::process::ChildStdout>,
+    max: usize,
+) -> Result<Option<Vec<u8>>, Result<std::io::Error, ()>> {
+    use std::io::BufRead;
+    let mut line = Vec::new();
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok([]) => return Ok((!line.is_empty()).then_some(line)),
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Ok(e)),
+        };
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if line.len() + pos > max {
+                reader.consume(take);
+                return Err(Err(()));
+            }
+            line.extend_from_slice(&buf[..pos]);
+            reader.consume(take);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Some(line));
+        }
+        let n = buf.len();
+        if line.len() + n > max {
+            reader.consume(n);
+            return Err(Err(()));
+        }
+        line.extend_from_slice(buf);
+        reader.consume(n);
+    }
+}
+
+type PendingReplies = Arc<Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<J, String>>>>>;
+
+struct LiveWorker {
+    stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    pending: PendingReplies,
+    owned: Arc<Mutex<Option<Process>>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A long-lived JSON-lines subprocess machine that stays alive across calls and can push
+/// unsolicited inbound events into a running runtime via [`super::Control`].
+///
+/// Wire protocol (one UTF-8 JSON object per line):
+/// - Host -> worker (stdin):
+///   - Call: `{"id": N, "client": {"id": ..., "name": ...}, "call": M, "env": {...}, "args": ...}`
+///   - Cancel: `{"cancel": N}`
+/// - Worker -> host (stdout):
+///   - Reply: `{"id": N, "ok": <value>}` or `{"id": N, "error": "<message>"}`
+///   - Push event (when configured with [`Self::set_push`]):
+///     `{"event": "<name>", "target?": "<id>", "payload?": <value>, "key?": "<key>", "priority?": "immediate", "coalesce?": "<key>"}`
+pub struct PersistentCommandMachine {
+    /// The command and its arguments.
+    pub argv: Vec<String>,
+    /// Maximum bytes allowed for a single stdout JSON line.
+    pub max_reply: usize,
+    push: Arc<Mutex<Option<(super::Control, String)>>>,
+    live: Arc<Mutex<Option<Arc<LiveWorker>>>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl PersistentCommandMachine {
+    /// A persistent JSON-lines machine running `argv`.
+    pub fn new(argv: Vec<String>) -> Self {
+        PersistentCommandMachine {
+            argv,
+            max_reply: CommandMachine::MAX_REPLY,
+            push: Arc::new(Mutex::new(None)),
+            live: Arc::new(Mutex::new(None)),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Attach a [`super::Control`] handle and default target instance so unsolicited event lines
+    /// emitted by the worker on stdout are posted straight into the running runtime.
+    pub fn set_push(&self, control: super::Control, default_target: String) {
+        *self.push.lock().unwrap() = Some((control, default_target));
+    }
+
+    /// Start the persistent worker process eagerly if it is not already running (useful for
+    /// streaming push sources that emit events before any machine call).
+    pub fn start(&self) -> Result<(), String> {
+        self.ensure_worker().map(|_| ())
+    }
+
+    fn ensure_worker(&self) -> Result<Arc<LiveWorker>, String> {
+        let mut slot = self.live.lock().unwrap();
+        if let Some(worker) = slot.as_ref()
+            && worker.alive.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(worker.clone());
+        }
+        use std::os::unix::process::CommandExt;
+        if self.argv.is_empty() {
+            return Err("persistent command machine: argv is empty".into());
+        }
+        let mut child = Proc::new(&self.argv[0])
+            .args(&self.argv[1..])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{}: {e}", self.argv[0]))?;
+        let owned = Arc::new(Mutex::new(process(child.id())));
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let pending: PendingReplies = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker = Arc::new(LiveWorker {
+            stdin: stdin.clone(),
+            pending: pending.clone(),
+            owned: owned.clone(),
+            alive: alive.clone(),
+        });
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_reader = stderr_buf.clone();
+        std::thread::spawn(move || {
+            let mut kept = vec![];
+            let _ = (&mut stderr).take(STDERR_KEPT as u64).read_to_end(&mut kept);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            *stderr_reader.lock().unwrap() = kept;
+        });
+        let push = self.push.clone();
+        let max_reply = self.max_reply;
+        let program = self.argv[0].clone();
+        let live_ref = Arc::downgrade(&self.live);
+        let worker_weak = Arc::downgrade(&worker);
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut over_limit = false;
+            let mut bad_json: Option<String> = None;
+            loop {
+                match read_bounded_line(&mut reader, max_reply) {
+                    Ok(None) => break,
+                    Ok(Some(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        let msg = match serde_json::from_slice::<J>(&bytes) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                bad_json = Some(format!("{program}: stdout line is not JSON ({e})"));
+                                terminate(Arc::downgrade(&owned), Duration::from_secs(2));
+                                break;
+                            }
+                        };
+                        if let Some(id) = msg["id"].as_u64() {
+                            let tx = pending.lock().unwrap().remove(&id);
+                            if let Some(tx) = tx {
+                                let result = if let Some(err) = msg.get("error").and_then(J::as_str) {
+                                    Err(err.to_string())
+                                } else if let Some(ok) = msg.get("ok") {
+                                    Ok(ok.clone())
+                                } else {
+                                    Err(format!("{program}: reply for id {id} missing ok or error"))
+                                };
+                                let _ = tx.send(result);
+                            }
+                        } else if let Some(event) = msg["event"].as_str()
+                            && let Some((control, default_target)) = push.lock().unwrap().clone()
+                        {
+                            let target = msg["target"].as_str().unwrap_or(default_target.as_str());
+                            let payload = msg.get("payload").cloned().unwrap_or_else(|| json!({}));
+                            let key = msg["key"].as_str().map(str::to_owned);
+                            let urgent = msg["priority"].as_str() == Some("immediate");
+                            let coalesce = msg["coalesce"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                            let _ =
+                                control.post_with(target, event, payload, super::PostOptions { key, urgent, coalesce });
+                        }
+                    }
+                    Err(Err(())) => {
+                        over_limit = true;
+                        terminate(Arc::downgrade(&owned), Duration::from_secs(2));
+                        break;
+                    }
+                    Err(Ok(_)) => break,
+                }
+            }
+            alive.store(false, std::sync::atomic::Ordering::Release);
+            *stdin.lock().unwrap() = None;
+            let status = child.wait().ok();
+            *owned.lock().unwrap() = None;
+            let err_msg = if over_limit {
+                format!("{program}: result exceeds {max_reply} bytes (max_reply_bytes)")
+            } else if let Some(msg) = bad_json {
+                msg
+            } else {
+                let err_tail = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
+                match status {
+                    Some(s) => format!("{program} exited {s}: {err_tail}"),
+                    None => format!("{program} closed stdout: {err_tail}"),
+                }
+            };
+            let waiters: Vec<_> = pending.lock().unwrap().drain().map(|(_, tx)| tx).collect();
+            for tx in waiters {
+                let _ = tx.send(Err(err_msg.clone()));
+            }
+            if let Some(live) = live_ref.upgrade() {
+                let mut guard = live.lock().unwrap();
+                if let (Some(current), Some(mine)) = (guard.as_ref(), worker_weak.upgrade())
+                    && Arc::ptr_eq(current, &mine)
+                {
+                    *guard = None;
+                }
+            }
+        });
+        *slot = Some(worker.clone());
+        Ok(worker)
+    }
+}
+
+impl Drop for PersistentCommandMachine {
+    fn drop(&mut self) {
+        if let Some(worker) = self.live.lock().unwrap().take() {
+            worker.alive.store(false, std::sync::atomic::Ordering::Release);
+            *worker.stdin.lock().unwrap() = None;
+            terminate(Arc::downgrade(&worker.owned), Duration::from_secs(2));
+        }
+    }
+}
+
+impl Executor for PersistentCommandMachine {
+    fn call(&self, ctx: &CallContext, args: &J) -> Result<J, String> {
+        ctx.cancel.check()?;
+        let worker = self.ensure_worker()?;
+        let req_id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.pending.lock().unwrap().insert(req_id, tx);
+        // On cancellation, immediately wake the caller and tell the persistent worker to abort
+        // this request without killing the shared process.
+        {
+            let pending = worker.pending.clone();
+            let stdin = worker.stdin.clone();
+            let token = ctx.cancel.clone();
+            ctx.cancel.on_cancel(move || {
+                if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
+                    let _ = tx.send(Err(format!("cancelled: {}", token.reason())));
+                }
+                let cancel_line = format!("{}\n", json!({"cancel": req_id}));
+                let sent = if let Ok(mut guard) = stdin.try_lock() {
+                    if let Some(pipe) = guard.as_mut() {
+                        let _ = pipe.write_all(cancel_line.as_bytes());
+                        let _ = pipe.flush();
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !sent {
+                    // Never block the cancellation callback; deliver off-thread if stdin is busy.
+                    run_on_pool(Box::new(move || {
+                        if let Ok(mut guard) = stdin.lock()
+                            && let Some(pipe) = guard.as_mut()
+                        {
+                            let _ = pipe.write_all(cancel_line.as_bytes());
+                            let _ = pipe.flush();
+                        }
+                    }));
+                }
+            });
+        }
+        let line = format!(
+            "{}\n",
+            json!({
+                "id": req_id,
+                "client": {"id": instance_of(ctx), "name": ctx.client.name},
+                "call": ctx.call,
+                "env": ctx.env,
+                "args": args,
+            })
+        );
+        {
+            let mut guard = worker.stdin.lock().unwrap();
+            let Some(pipe) = guard.as_mut() else {
+                worker.pending.lock().unwrap().remove(&req_id);
+                return Err(format!("{}: worker is not running", self.argv[0]));
+            };
+            if let Err(e) = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush()) {
+                worker.pending.lock().unwrap().remove(&req_id);
+                return Err(format!("{}: write failed: {e}", self.argv[0]));
+            }
+        }
+        match rx.recv() {
+            Ok(result) => {
+                ctx.cancel.check()?;
+                result
+            }
+            Err(_) => {
+                ctx.cancel.check()?;
+                Err(format!("{}: worker closed before replying", self.argv[0]))
+            }
+        }
     }
 }
