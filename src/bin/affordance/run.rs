@@ -515,6 +515,11 @@ pub fn run(
     prepare(&mut rt)?;
     let control = rt.control();
     let default_target = rt.specs().first().map(|s| s.id.clone()).unwrap_or_default();
+    crate::control::close_on_signals(control.clone());
+    let socket = match control_socket {
+        Some(path) => Some(crate::control::listen(path, control.clone(), default_target.clone())?),
+        None => None,
+    };
     for (pm, target) in &persistent_machines {
         pm.set_push(
             control.clone(),
@@ -522,11 +527,6 @@ pub fn run(
         );
         pm.start()?;
     }
-    crate::control::close_on_signals(control.clone());
-    let socket = match control_socket {
-        Some(path) => Some(crate::control::listen(path, control, default_target)?),
-        None => None,
-    };
     let report = rt.run();
     drop(persistent_machines);
     if let (Some(socket), Ok(report)) = (&socket, &report) {

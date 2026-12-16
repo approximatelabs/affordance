@@ -405,6 +405,9 @@ impl Durable {
             unsynced,
             fs,
             fsync,
+            deferred_entries: HashMap::new(),
+            deferred_dirs: BTreeSet::new(),
+            deferred_log_dir: false,
             #[cfg(test)]
             on_commit: None,
         };
@@ -564,6 +567,14 @@ struct Log {
     fs: Option<(File, u64)>,
     /// Whether live commits call `fdatasync`/`fsync` (false = buffered writes, synced at close).
     fsync: bool,
+    /// Journal and store files written while `fsync == false`, synced on clean shutdown before
+    /// `{"closed":true}` is appended to `commit.jsonl`.
+    deferred_entries: HashMap<(Kind, String), Entry>,
+    /// Directories whose entries were created while `fsync == false`, synced on clean shutdown.
+    deferred_dirs: BTreeSet<PathBuf>,
+    /// Whether `commit.jsonl`'s directory entry was updated while `fsync == false` and must be
+    /// synced on clean shutdown.
+    deferred_log_dir: bool,
     #[cfg(test)]
     on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -594,16 +605,43 @@ impl Log {
         self.bytes = line.len() as u64;
         if self.fsync {
             File::open(&self.dir)?.sync_all()?;
+        } else {
+            self.deferred_log_dir = true;
         }
         Ok(())
     }
 
     fn close(&mut self) -> Result<(), String> {
+        if !self.deferred_entries.is_empty() {
+            let entries: Vec<Entry> = self.deferred_entries.drain().map(|(_, e)| e).collect();
+            let refs: Vec<&Entry> = entries.iter().collect();
+            parallel(&refs, |e| sync_data(e)).map_err(|e| format!("syncing journals and stores: {e}"))?;
+        }
+        if !self.deferred_dirs.is_empty() {
+            let dirs: Vec<PathBuf> = std::mem::take(&mut self.deferred_dirs)
+                .into_iter()
+                .filter(|d| d.exists())
+                .collect();
+            parallel(&dirs, |d| {
+                File::open(d)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", d.display())))
+            })
+            .map_err(|e| format!("syncing journal directories: {e}"))?;
+        }
         self.unsynced
             .sync_now()
             .map_err(|e| format!("syncing blob and store files: {e}"))?;
+        if self.deferred_log_dir {
+            File::open(&self.dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| format!("{}: {e}", self.dir.display()))?;
+            self.deferred_log_dir = false;
+        }
         let file = self.file.as_mut().expect("the commit log is open");
-        let done = file.write_all(b"{\"closed\":true}\n").and_then(|_| file.sync_data());
+        let done = file
+            .write_all(b"{\"closed\":true}\n")
+            .and_then(|_| if self.fsync { file.sync_data() } else { file.sync_all() });
         if done.is_err() {
             // Not closed: a restore must cut the journals to the last commit, not trust them.
             let _ = file.set_len(self.bytes).and_then(|_| file.sync_all());
@@ -673,13 +711,39 @@ impl Log {
             })
             .map_err(|e| e.to_string())?;
         } else {
-            // Buffered durability: drain pending blob/store descriptors without blocking on disk syncs.
-            self.unsynced.sync_with(|_, _, _| Ok(())).map_err(|e| e.to_string())?;
+            // Buffered durability: keep every written journal, store, blob and directory queued
+            // so clean shutdown (and any recovery-image write) syncs them before closing the log,
+            // while releasing open blob descriptors so FD usage stays bounded.
+            self.unsynced.release_open();
+            for e in &files {
+                if let Some(d) = e.dir.as_deref() {
+                    self.deferred_dirs.insert(d.to_path_buf());
+                    if let Some(parent) = d.parent() {
+                        self.deferred_dirs.insert(parent.to_path_buf());
+                    }
+                }
+            }
         }
         let mut changes = Cut::default();
-        for ((kind, id), e) in &batch {
-            changes.of_mut(*kind).insert(id.clone(), (e.incarnation, e.len));
-            self.cut.of_mut(*kind).insert(id.clone(), (e.incarnation, e.len));
+        for ((kind, id), e) in batch {
+            let new_inc = e.incarnation;
+            changes.of_mut(kind).insert(id.clone(), (new_inc, e.len));
+            self.cut.of_mut(kind).insert(id.clone(), (new_inc, e.len));
+            if !self.fsync
+                && let Some(old) = self.deferred_entries.insert((kind, id), e)
+            {
+                // If a remount replaced an older incarnation before shutdown, keep its
+                // directory synced and sync the retired file if still present.
+                if let Some(d) = old.dir.as_deref() {
+                    if let Some(parent) = d.parent() {
+                        self.deferred_dirs.insert(parent.to_path_buf());
+                    }
+                    self.deferred_dirs.insert(d.to_path_buf());
+                }
+                if old.incarnation != new_inc {
+                    let _ = sync_data(&old);
+                }
+            }
         }
         let written = if self.bytes > COMPACT_BYTES {
             self.snapshot(epoch)
@@ -1455,6 +1519,9 @@ mod tests {
             unsynced: Default::default(),
             fs: None,
             fsync: true,
+            deferred_entries: HashMap::new(),
+            deferred_dirs: BTreeSet::new(),
+            deferred_log_dir: false,
             on_commit: Some(Box::new(move || {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
@@ -1498,6 +1565,74 @@ mod tests {
         );
         waiter.join().unwrap();
         let _ = super::lock(&durable.thread).take().map(|t| t.join());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn buffered_fsync_false_retains_unsynced_files_and_syncs_everything_on_close() {
+        let d = dir("buffered-close");
+        let cut = recover(&d).unwrap();
+        let inst_dir = at(&d, "a");
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        let jpath = inst_dir.join("journal.jsonl");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&jpath)
+            .unwrap();
+        let mut journal = Journal::new(file, "a", 1).unwrap();
+        let blob_path = d.join("blob.bin");
+        let mut blob_file = File::create(&blob_path).unwrap();
+        blob_file.write_all(b"payload").unwrap();
+
+        let unsynced = Arc::new(Unsynced::default());
+        unsynced.add_open(&blob_path, blob_file, Some(&d));
+
+        let mut log = Log {
+            path: d.join(LOG),
+            dir: d.clone(),
+            file: None,
+            bytes: 0,
+            cut,
+            unsynced: unsynced.clone(),
+            fs: None,
+            fsync: false,
+            deferred_entries: HashMap::new(),
+            deferred_dirs: BTreeSet::new(),
+            deferred_log_dir: false,
+            on_commit: None,
+        };
+        log.snapshot(0).unwrap();
+        assert!(log.deferred_log_dir);
+
+        let line = b"{\"kind\":\"start\"}\n";
+        (&*journal.file).write_all(line).unwrap();
+        journal.len += line.len() as u64;
+        let mut batch = HashMap::new();
+        batch.insert(
+            (Kind::Journal, "a".into()),
+            Entry {
+                file: Ok(journal.file.clone()),
+                incarnation: 1,
+                len: journal.len,
+                dir: Some(inst_dir.clone()),
+                dev: journal.dev,
+            },
+        );
+        log.commit(1, batch).unwrap();
+
+        // Live buffered commit must not discard unsynced blobs or deferred journal/dir syncs.
+        assert!(!unsynced.is_empty(), "unsynced blob must stay queued until close");
+        assert!(log.deferred_entries.contains_key(&(Kind::Journal, "a".into())));
+        assert!(log.deferred_dirs.contains(&inst_dir));
+
+        log.close().unwrap();
+        assert!(unsynced.is_empty(), "close() must sync all pending blobs");
+        assert!(log.deferred_entries.is_empty(), "close() must sync deferred journals");
+        assert!(log.deferred_dirs.is_empty(), "close() must sync deferred dirs");
+        assert!(!log.deferred_log_dir, "close() must sync commit log dir");
+        let commit_log = std::fs::read_to_string(d.join(LOG)).unwrap();
+        assert!(commit_log.ends_with("{\"closed\":true}\n"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

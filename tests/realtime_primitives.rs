@@ -1010,3 +1010,131 @@ fn binary_http_fetch_and_send_reject_invalid_options_cleanly() {
     assert!(stopped["badPrio"].as_str().unwrap().contains("priority"));
     assert!(stopped["badCoal"].as_str().unwrap().contains("coalesce"));
 }
+
+#[test]
+fn persistent_command_machine_stalled_stdin_does_not_block_cancel_or_deadlock_drop() {
+    let dir = Scratch::new("pcm-stalled-stdin");
+    let pid_file = dir.0.join("worker.pid");
+    // A subprocess that writes its PID and sleeps without ever reading stdin, so >64 KiB writes
+    // fill the OS pipe buffer.
+    let script = format!(
+        "echo $$ > '{}'; exec sleep 60",
+        pid_file.to_string_lossy().replace('\'', "'\\''")
+    );
+    let machine = Arc::new(PersistentCommandMachine::new(vec!["sh".into(), "-c".into(), script]));
+    machine.start().unwrap();
+
+    // Wait for the child to write its PID file.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let pid: u32 = loop {
+        if let Ok(s) = std::fs::read_to_string(&pid_file)
+            && let Ok(p) = s.trim().parse::<u32>()
+        {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "worker did not write pid file");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Issue a large call (>128 KiB) that stalls the writer thread in the pipe buffer, then cancel.
+    let big_payload = json!({"blob": "x".repeat(200_000)});
+    let cancel = CancelToken::new();
+    let m2 = machine.clone();
+    let c2 = cancel.clone();
+    let call_thread = std::thread::spawn(move || {
+        let ctx = CallContext {
+            client: Client {
+                id: "a".into(),
+                name: "a".into(),
+            },
+            call: 1,
+            env: BTreeMap::new(),
+            cancel: c2,
+            blobs: None,
+            output: None,
+        };
+        m2.call(&ctx, &big_payload)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Cancelling must return promptly without blocking on the full stdin pipe.
+    let t0 = Instant::now();
+    cancel.cancel("abort-stalled");
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "cancel blocked on stalled stdin pipe ({:?})",
+        t0.elapsed()
+    );
+    let err = call_thread.join().unwrap().unwrap_err();
+    assert!(err.contains("cancelled"), "unexpected error: {err}");
+
+    // Dropping the machine must not deadlock on stdin and must synchronously reap the child.
+    let drop_start = Instant::now();
+    drop(machine);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(3),
+        "Drop took too long: {:?}",
+        drop_start.elapsed()
+    );
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(!alive, "persistent worker pid {pid} survived Drop as an orphan");
+}
+
+#[test]
+fn persistent_command_machine_eager_startup_push_reaches_mounted_child() {
+    let dir = Scratch::new("pcm-startup-push");
+    dir.write(
+        "sensor.tsx",
+        r#"export function Sensor({ onGot }) {
+  useEvent("boot_frame", (p) => onGot(p));
+  return <text>sensor</text>;
+}"#,
+    );
+    let app = dir.write(
+        "root.tsx",
+        r#"import { Sensor } from "./sensor.tsx";
+export default function Main() {
+  useEffect(() => {}, []);
+  return (
+    <box>
+      <Mount key="sensor">
+        <Sensor onGot={(p) => harness.stop({ got: p })} />
+      </Mount>
+    </box>
+  );
+}"#,
+    );
+    let mut cfg = RuntimeConfig::new(&app);
+    cfg.workers = 1;
+    cfg.serve = true;
+    cfg.max_wall = Some(Duration::from_secs(5));
+    cfg.library = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let mut rt = Runtime::new(cfg, enc(), no_model());
+    let mut spec = InstanceSpec::new("root", json!({}));
+    spec.model = None;
+    rt.add_instance(spec).unwrap();
+    let control = rt.control();
+
+    // Subprocess emits a startup push immediately targeting the <Mount> child before rt.run() starts.
+    let script = r#"printf '{"event":"boot_frame","target":"root/sensor","payload":{"seq":42}}\n'; exec sleep 10"#;
+    let pm = Arc::new(PersistentCommandMachine::new(vec![
+        "sh".into(),
+        "-c".into(),
+        script.into(),
+    ]));
+    pm.set_push(control, "root".into());
+    pm.start().unwrap();
+    // Give the subprocess a moment to emit its line BEFORE rt.run() begins.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let report = rt.run().unwrap();
+    drop(pm);
+    assert!(report.complete, "{report:?}");
+    let stopped = report.instances[0].stopped.as_ref().expect("root stopped");
+    assert_eq!(stopped["got"], json!({"seq": 42}));
+}

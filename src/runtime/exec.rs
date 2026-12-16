@@ -699,38 +699,61 @@ fn group_members(owner: &Process) -> Vec<Process> {
         .collect()
 }
 
+/// Stop the call's process group synchronously (SIGTERM, poll until gone or `grace` elapses,
+/// then SIGKILL). Used both by the async `terminate` wrapper and by synchronous `Drop` cleanup.
+fn terminate_sync(owned: &Arc<Mutex<Option<Process>>>, grace: Duration) {
+    let members = {
+        let guard = owned.lock().unwrap();
+        let Some(owner) = guard.as_ref() else { return };
+        if !process(owner.pid).is_some_and(|live| live.start == owner.start && live.group == owner.group) {
+            return;
+        }
+        // Note the members while the leader still owns the group, so a stubborn descendant
+        // is found even after a cooperative leader has exited.
+        let members = group_members(owner);
+        let _ = Proc::new("kill")
+            .args(["-TERM", "--", &format!("-{}", owner.group)])
+            .stderr(Stdio::null())
+            .status();
+        members
+    };
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        let still_alive = {
+            let guard = owned.lock().unwrap();
+            let Some(owner) = guard.as_ref() else { return };
+            members
+                .iter()
+                .any(|m| process(m.pid).is_some_and(|live| live.start == m.start && live.group == owner.group))
+        };
+        if !still_alive {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10).min(deadline - now));
+    }
+    let guard = owned.lock().unwrap();
+    let Some(owner) = guard.as_ref() else { return };
+    if members
+        .iter()
+        .any(|m| process(m.pid).is_some_and(|live| live.start == m.start && live.group == owner.group))
+    {
+        let _ = Proc::new("kill")
+            .args(["-KILL", "--", &format!("-{}", owner.group)])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// Stop the call's process group on its own thread: a cancel (a fleet closing cancels many calls at
 /// once) must never wait or scan /proc.
 fn terminate(owned: std::sync::Weak<Mutex<Option<Process>>>, grace: Duration) {
     std::thread::spawn(move || {
         let Some(state) = owned.upgrade() else { return };
-        let members = {
-            let guard = state.lock().unwrap();
-            let Some(owner) = guard.as_ref() else { return };
-            if !process(owner.pid).is_some_and(|live| live.start == owner.start && live.group == owner.group) {
-                return;
-            }
-            // Note the members while the leader still owns the group, so a stubborn descendant
-            // is found even after a cooperative leader has exited.
-            let members = group_members(owner);
-            let _ = Proc::new("kill")
-                .args(["-TERM", "--", &format!("-{}", owner.group)])
-                .stderr(Stdio::null())
-                .status();
-            members
-        };
-        std::thread::sleep(grace);
-        let guard = state.lock().unwrap();
-        let Some(owner) = guard.as_ref() else { return };
-        if members
-            .iter()
-            .any(|m| process(m.pid).is_some_and(|live| live.start == m.start && live.group == owner.group))
-        {
-            let _ = Proc::new("kill")
-                .args(["-KILL", "--", &format!("-{}", owner.group)])
-                .stderr(Stdio::null())
-                .status();
-        }
+        terminate_sync(&state, grace);
     });
 }
 
@@ -843,10 +866,13 @@ fn read_bounded_line(
 type PendingReplies = Arc<Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<Result<J, String>>>>>;
 
 struct LiveWorker {
-    stdin: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    /// Non-blocking FIFO channel to the dedicated stdin writer thread. Taking (`None`) closes
+    /// stdin without ever blocking on a stalled child pipe.
+    writer: Arc<Mutex<Option<std::sync::mpsc::Sender<String>>>>,
     pending: PendingReplies,
     owned: Arc<Mutex<Option<Process>>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// A long-lived JSON-lines subprocess machine that stays alive across calls and can push
@@ -914,14 +940,28 @@ impl PersistentCommandMachine {
             .spawn()
             .map_err(|e| format!("{}: {e}", self.argv[0]))?;
         let owned = Arc::new(Mutex::new(process(child.id())));
-        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let mut child_stdin = child.stdin.take().unwrap();
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<String>();
+        let writer = Arc::new(Mutex::new(Some(writer_tx)));
         let pending: PendingReplies = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        std::thread::spawn(move || {
+            while let Ok(line) = writer_rx.recv() {
+                if child_stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| child_stdin.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let worker = Arc::new(LiveWorker {
-            stdin: stdin.clone(),
+            writer: writer.clone(),
             pending: pending.clone(),
             owned: owned.clone(),
             alive: alive.clone(),
+            reaper: Mutex::new(None),
         });
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
@@ -938,10 +978,11 @@ impl PersistentCommandMachine {
         let program = self.argv[0].clone();
         let live_ref = Arc::downgrade(&self.live);
         let worker_weak = Arc::downgrade(&worker);
-        std::thread::spawn(move || {
+        let reaper = std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
             let mut over_limit = false;
             let mut bad_json: Option<String> = None;
+            let mut seen_targets = std::collections::HashSet::<String>::new();
             loop {
                 match read_bounded_line(&mut reader, max_reply) {
                     Ok(None) => break,
@@ -973,6 +1014,35 @@ impl PersistentCommandMachine {
                             && let Some((control, default_target)) = push.lock().unwrap().clone()
                         {
                             let target = msg["target"].as_str().unwrap_or(default_target.as_str());
+                            if !seen_targets.contains(target) {
+                                // If the worker started eagerly before `Runtime::run()` finished
+                                // booting initial instances and mounts, wait briefly for `target`
+                                // to appear in the running runtime so startup pushes are not lost.
+                                let has_target = |st: &J| {
+                                    st["state"].as_str() == Some("running")
+                                        && st["instances"]
+                                            .as_array()
+                                            .is_some_and(|arr| arr.iter().any(|a| a["id"].as_str() == Some(target)))
+                                };
+                                let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                                while alive.load(std::sync::atomic::Ordering::Acquire) {
+                                    let st = control.status();
+                                    if has_target(&st) {
+                                        seen_targets.insert(target.to_owned());
+                                        break;
+                                    }
+                                    let state = st["state"].as_str();
+                                    if (state != Some("starting") && state != Some("running"))
+                                        || std::time::Instant::now() >= wait_deadline
+                                    {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                if !alive.load(std::sync::atomic::Ordering::Acquire) {
+                                    break;
+                                }
+                            }
                             let payload = msg.get("payload").cloned().unwrap_or_else(|| json!({}));
                             let key = msg["key"].as_str().map(str::to_owned);
                             let urgent = msg["priority"].as_str() == Some("immediate");
@@ -990,7 +1060,7 @@ impl PersistentCommandMachine {
                 }
             }
             alive.store(false, std::sync::atomic::Ordering::Release);
-            *stdin.lock().unwrap() = None;
+            *writer.lock().unwrap() = None;
             let status = child.wait().ok();
             *owned.lock().unwrap() = None;
             let err_msg = if over_limit {
@@ -1017,6 +1087,7 @@ impl PersistentCommandMachine {
                 }
             }
         });
+        *worker.reaper.lock().unwrap() = Some(reaper);
         *slot = Some(worker.clone());
         Ok(worker)
     }
@@ -1024,10 +1095,19 @@ impl PersistentCommandMachine {
 
 impl Drop for PersistentCommandMachine {
     fn drop(&mut self) {
-        if let Some(worker) = self.live.lock().unwrap().take() {
+        let worker = self.live.lock().unwrap().take();
+        if let Some(worker) = worker {
             worker.alive.store(false, std::sync::atomic::Ordering::Release);
-            *worker.stdin.lock().unwrap() = None;
-            terminate(Arc::downgrade(&worker.owned), Duration::from_secs(2));
+            // Close the FIFO writer channel immediately (never blocks on a full stdin pipe), then
+            // synchronously terminate the process group and join the reaper so no subprocess can
+            // outlive the host.
+            *worker.writer.lock().unwrap() = None;
+            terminate_sync(&worker.owned, Duration::from_millis(500));
+            if let Some(handle) = worker.reaper.lock().unwrap().take()
+                && handle.thread().id() != std::thread::current().id()
+            {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -1038,40 +1118,6 @@ impl Executor for PersistentCommandMachine {
         let worker = self.ensure_worker()?;
         let req_id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
-        worker.pending.lock().unwrap().insert(req_id, tx);
-        // On cancellation, immediately wake the caller and tell the persistent worker to abort
-        // this request without killing the shared process.
-        {
-            let pending = worker.pending.clone();
-            let stdin = worker.stdin.clone();
-            let token = ctx.cancel.clone();
-            ctx.cancel.on_cancel(move || {
-                if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
-                    let _ = tx.send(Err(format!("cancelled: {}", token.reason())));
-                }
-                let cancel_line = format!("{}\n", json!({"cancel": req_id}));
-                let sent = if let Ok(mut guard) = stdin.try_lock() {
-                    if let Some(pipe) = guard.as_mut() {
-                        let _ = pipe.write_all(cancel_line.as_bytes());
-                        let _ = pipe.flush();
-                    }
-                    true
-                } else {
-                    false
-                };
-                if !sent {
-                    // Never block the cancellation callback; deliver off-thread if stdin is busy.
-                    run_on_pool(Box::new(move || {
-                        if let Ok(mut guard) = stdin.lock()
-                            && let Some(pipe) = guard.as_mut()
-                        {
-                            let _ = pipe.write_all(cancel_line.as_bytes());
-                            let _ = pipe.flush();
-                        }
-                    }));
-                }
-            });
-        }
         let line = format!(
             "{}\n",
             json!({
@@ -1082,16 +1128,36 @@ impl Executor for PersistentCommandMachine {
                 "args": args,
             })
         );
+        // Check cancellation, enqueue the request on the FIFO writer channel, and register the
+        // waiter together under `pending` -> `writer`. Because `on_cancel` takes the same lock
+        // order and only sends `{"cancel": req_id}` if `pending.remove(&req_id)` succeeds, a
+        // cancel can never overtake its request and an already-cancelled call is never sent.
         {
-            let mut guard = worker.stdin.lock().unwrap();
-            let Some(pipe) = guard.as_mut() else {
-                worker.pending.lock().unwrap().remove(&req_id);
+            let mut pending = worker.pending.lock().unwrap();
+            ctx.cancel.check()?;
+            let writer_guard = worker.writer.lock().unwrap();
+            let Some(wtx) = writer_guard.as_ref() else {
                 return Err(format!("{}: worker is not running", self.argv[0]));
             };
-            if let Err(e) = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush()) {
-                worker.pending.lock().unwrap().remove(&req_id);
-                return Err(format!("{}: write failed: {e}", self.argv[0]));
+            if wtx.send(line).is_err() {
+                return Err(format!("{}: worker stdin closed", self.argv[0]));
             }
+            pending.insert(req_id, tx);
+        }
+        // On cancellation, immediately wake the caller and enqueue `{"cancel": req_id}` without
+        // blocking the render/coordinator thread on pipe I/O.
+        {
+            let pending = worker.pending.clone();
+            let writer = worker.writer.clone();
+            let token = ctx.cancel.clone();
+            ctx.cancel.on_cancel(move || {
+                if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
+                    let _ = tx.send(Err(format!("cancelled: {}", token.reason())));
+                    if let Some(wtx) = writer.lock().unwrap().as_ref() {
+                        let _ = wtx.send(format!("{}\n", json!({"cancel": req_id})));
+                    }
+                }
+            });
         }
         match rx.recv() {
             Ok(result) => {

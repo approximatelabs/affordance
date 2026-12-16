@@ -76,6 +76,16 @@ impl Unsynced {
         let p = self.pending.lock().unwrap();
         p.0.len() + self.open.lock().unwrap().len()
     }
+    /// Release open write descriptors while keeping their paths queued for a later `sync_now()`.
+    /// Used by buffered durability (`fsync: false`) so live commits do not hold descriptors open
+    /// indefinitely while clean shutdown and recovery-image writes still sync every file.
+    pub fn release_open(&self) {
+        let mut p = self.pending.lock().unwrap();
+        let open = std::mem::take(&mut *self.open.lock().unwrap());
+        for (path, _file) in open {
+            p.0.insert(path);
+        }
+    }
     /// Sync everything added before this call (files, then directories, each in parallel).
     pub fn sync_now(&self) -> std::io::Result<()> {
         self.sync_with(|files, dirs, open| {

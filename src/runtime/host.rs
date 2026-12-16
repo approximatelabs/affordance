@@ -1163,6 +1163,7 @@ impl Runtime {
             None => (None, None),
         };
         let mut last_status = Instant::now() - Duration::from_secs(1);
+        let mut was_booted = false;
         let mut last_trim = Instant::now();
         let status_writer = StatusWriter::start(self.cfg.dir.clone(), durable.clone());
         // Closing: when running calls are cancelled, and why the run ends. A later close may bring
@@ -1192,10 +1193,13 @@ impl Runtime {
             } else {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            while let Some(op) = next_op
-                .take()
-                .or_else(|| ops.as_ref().and_then(|rx| rx.try_recv().ok()))
+            let mut ops_drained = 0usize;
+            while ops_drained < 256
+                && let Some(op) = next_op
+                    .take()
+                    .or_else(|| ops.as_ref().and_then(|rx| rx.try_recv().ok()))
             {
+                ops_drained += 1;
                 match op {
                     Op::Post { reply, .. } if closing.is_some() => {
                         let _ = reply.send(Err(delivery::CLOSING.into()));
@@ -1223,8 +1227,9 @@ impl Runtime {
             }
             // A failed boot never counts as booted: the run ends as a lost worker, not as stopped.
             let booted = shared.released.load(Ordering::SeqCst) && !shared.boot_failed.load(Ordering::SeqCst);
-            if last_status.elapsed() >= Duration::from_millis(100) {
+            if last_status.elapsed() >= Duration::from_millis(100) || (booted && !was_booted) {
                 last_status = Instant::now();
+                was_booted = booted;
                 let state = match (&closing, booted) {
                     (Some(_), _) => "closing",
                     (None, false) => "starting",
@@ -2318,7 +2323,8 @@ fn enqueue(queue: &mut VecDeque<Msg>, msg: Msg, shared: &Shared, queued_worker: 
 }
 
 fn drain_rx(pending: &mut VecDeque<Msg>, rx: &Receiver<Msg>, shared: &Shared, w: usize) {
-    while let Ok(message) = rx.try_recv() {
+    for _ in 0..1024 {
+        let Ok(message) = rx.try_recv() else { break };
         enqueue(pending, message, shared, Some(w));
     }
 }

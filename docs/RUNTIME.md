@@ -333,10 +333,12 @@ to run it.
   another program fails the run: on a disk shared with other busy programs, `syncfs: false` in
   the deployment syncs each file instead. For low-latency loops that still want full replayable
   journals on disk without per-commit `fdatasync` waits, `fsync: false` (`RuntimeConfig.fsync` in
-  Rust) buffers live journal and blob writes and syncs them on clean shutdown. A model-free round trip between two instances costs a fraction of a millisecond instead
-  of four disk syncs. This is the browser's IndexedDB with relaxed durability: a transaction
-  completes before it reaches the disk, and the platform flushes in the background. Here,
-  though, nothing outside the process sees a result before it is durable.
+  Rust) buffers live journal and blob writes in the page cache and syncs every touched journal,
+  store, blob, and directory on clean shutdown before closing the commit log. With the default
+  `fsync: true`, a model-free round trip between two instances costs a fraction of a millisecond
+  instead of four disk syncs, and nothing outside the process sees a result before it is durable.
+  With `fsync: false`, external calls do not wait for a disk flush during the run, so power loss
+  before clean shutdown can lose buffered tail writes.
 - **A crash restores from the last commit.** A restore first truncates every journal and store to
   the last committed length (bytes past it are kept in `uncommitted-journal-<offset>.bin` or
   `uncommitted-store-<offset>.bin`). A file the commit does not name for its instance's
