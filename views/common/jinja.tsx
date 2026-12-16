@@ -573,8 +573,12 @@ const STR = {
   zfill: s => n => s.padStart(n, "0"), encode: s => () => s,
 };
 function dictGetMethod(k, v) {
-  if (k instanceof Data) k = k._text !== undefined ? k._text : textOf(k);
-  return typeof k === "string" && k in this ? this[k] : (v === undefined ? null : v);
+  if (typeof k !== "string" && k instanceof Data) k = k._text !== undefined ? k._text : textOf(k);
+  if (typeof k === "string") {
+    const val = this[k];
+    if (val !== undefined || k in this) return val;
+  }
+  return v === undefined ? null : v;
 }
 function dictItemsMethod() {
   const ks = keysOf(this);
@@ -640,7 +644,7 @@ export function attr(o, name) {
   if (isPlainObject(o)) {
     if (o instanceof Data) return name in STR ? textMethod(o, name) : undefined;
     if (!(name in DICT)) return o[name];
-    if (o instanceof Namespace || o instanceof Loop || o instanceof Cycler || o instanceof Joiner) return o[name];
+    if (!(o instanceof DataDict) && (o instanceof Namespace || o instanceof Loop || o instanceof Cycler || o instanceof Joiner)) return o[name];
     if (name === "get") return dictGetMethod.bind(o);
     if (name === "items") return dictItemsMethod.bind(o);
     return DICT[name](o);
@@ -684,7 +688,7 @@ export function call(f, ...args) {
 }
 
 // ---- namespace, loop, cycler, joiner ----
-export class Namespace { constructor(o) { const ks = Object.keys(o); for (let i = 0; i < ks.length; i++) { const k = ks[i]; if (k !== "__kw") this[k] = o[k]; } } }
+export class Namespace { constructor(o) { Object.assign(this, o); delete this.__kw; } }
 function namespaceRest(a) {
   const [p, k] = split(a);
   return new Namespace({...(p[0] || {}), ...k});
@@ -749,10 +753,8 @@ export function dict(...a) {
     const src = a[0], k = a[1];
     if (isPlainObject(src) && !(src instanceof Data) && isPlainObject(k) && !(k instanceof Data) && k.__kw === true) {
       const o = (src instanceof DataDict || k instanceof DataDict) ? new DataDict() : {};
-      const sk = Object.keys(src);
-      for (let i = 0; i < sk.length; i++) { const key = sk[i]; o[key] = src[key]; }
-      const kk = Object.keys(k);
-      for (let i = 0; i < kk.length; i++) { const key = kk[i]; if (key !== "__kw") o[key] = k[key]; }
+      Object.assign(o, src, k);
+      delete o.__kw;
       return o;
     }
   }

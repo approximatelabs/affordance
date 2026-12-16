@@ -956,6 +956,11 @@ impl From<String> for Text {
 
 #[derive(Clone, Debug)]
 /// A value of the language.
+///
+/// Variants are grouped by runtime property so hot tag checks compile to a single range compare:
+/// - `0..=4`: copy-only scalars (no `Rc` refcount or drop glue).
+/// - `5..=11`: non-container values that cannot close a reference cycle.
+/// - `12..=20`: container and graph-node values that may participate in cycles.
 pub enum Value {
     /// `undefined`: a missing key or unset variable.
     Undef,
@@ -965,12 +970,22 @@ pub enum Value {
     Bool(bool),
     /// An integer.
     Int(i64),
-    /// A JSON integer that does not fit in `i64`, kept as its exact decimal string.
-    BigInt(Rc<str>),
     /// A number with a fraction, or one beyond `i64`.
     Float(f64),
     /// A string.
     Str(Text),
+    /// A JSON integer that does not fit in `i64`, kept as its exact decimal string.
+    BigInt(Rc<str>),
+    /// The setter returned by `useState` (key into the `__ui` state map).
+    Setter(Rc<str>),
+    /// A native builtin or method, retaining its defining prototype when borrowed.
+    Native(Native),
+    /// A special token as a first-class value (`tok.im_start`): never text.
+    Token(u32, Rc<str>),
+    /// A rendered fragment (e.g. a component's `children`).
+    Frag(Rc<Vec<crate::emit::Item>>),
+    /// A compiled JavaScript regular expression (`/re/g`, `new RegExp(..)`).
+    Regex(Rc<crate::jsregex::JsRegex>),
     /// An array.
     List(Rc<Arr>),
     /// A plain object or a class instance.
@@ -983,23 +998,13 @@ pub enum Value {
     Method(Rc<Method>),
     /// A class (`typeof` is "function"; `new` makes an instance).
     Class(Rc<Class>),
-    /// A rendered fragment (e.g. a component's `children`).
-    Frag(Rc<Vec<crate::emit::Item>>),
     /// A closure: the lambda and the enclosing variables it uses, shared with the scope that
     /// created it (JavaScript closures see and make later assignments).
     Lambda(Rc<Lambda>, Rc<Env>),
     /// A named top-level function used as a value (`xs.map(render)`).
     Func(Rc<Function>),
-    /// The setter returned by `useState` (key into the `__ui` state map).
-    Setter(Rc<str>),
-    /// A native builtin or method, retaining its defining prototype when borrowed.
-    Native(Native),
-    /// A special token as a first-class value (`tok.im_start`): never text.
-    Token(u32, Rc<str>),
     /// Host effects are interpreter values, never forgeable JSON request objects.
     Promise(Rc<crate::effects::Promise>),
-    /// A compiled JavaScript regular expression (`/re/g`, `new RegExp(..)`).
-    Regex(Rc<crate::jsregex::JsRegex>),
 }
 
 impl Value {
@@ -1603,11 +1608,36 @@ pub fn state(j: &serde_json::Value) -> Rc<Map> {
 }
 
 // Mutation sites register possible cycle-closing edges with the exhaustive heap graph.
-pub(crate) fn note_write(target: &Value, value: &Value) {
-    crate::heap::note_write(target, value)
+#[inline(always)]
+fn is_cycle_free_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Undef
+            | Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::BigInt(_)
+            | Value::Setter(_)
+            | Value::Native(_)
+            | Value::Token(..)
+            | Value::Frag(_)
+            | Value::Regex(_)
+    )
 }
+
+#[inline(always)]
+pub(crate) fn note_write(target: &Value, value: &Value) {
+    if !is_cycle_free_value(value) {
+        crate::heap::note_write(target, value)
+    }
+}
+#[inline(always)]
 pub(crate) fn note_cell_write(cell: &Rc<VarCell>, value: &Value) {
-    crate::heap::note_cell_write(cell, value)
+    if !is_cycle_free_value(value) {
+        crate::heap::note_cell_write(cell, value)
+    }
 }
 pub(crate) fn sweep() {
     crate::heap::sweep()

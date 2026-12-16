@@ -950,6 +950,44 @@ impl Compiler {
             }
             Stmt::Return(expr) => {
                 let saved = self.next_reg;
+                let tail_callee = match expr {
+                    Expr::Call(name, args)
+                        if args.len() == 1
+                            && matches!(&args[0], Expr::Spread(s) if matches!(&**s, Expr::Var(v) if self.is_virtual_rest_var(v))) =>
+                    {
+                        self.lookup_local(name).map(|(slot, tdz)| match (slot, tdz) {
+                            (LocalSlot::Reg(r), false) => r,
+                            (LocalSlot::Reg(r), true) => {
+                                let sym = self.sym(name);
+                                self.ops.push(RegOp::CheckTdz(r, sym));
+                                r
+                            }
+                            (LocalSlot::Cell(c), _) => {
+                                let tmp = self.alloc_reg();
+                                let sym = self.sym(name);
+                                self.ops.push(RegOp::LoadCell(tmp, c, sym));
+                                tmp
+                            }
+                        })
+                    }
+                    Expr::Apply(callee, args)
+                        if args.len() == 1
+                            && matches!(&args[0], Expr::Spread(s) if matches!(&**s, Expr::Var(v) if self.is_virtual_rest_var(v)))
+                            && !matches!(
+                                &**callee,
+                                Expr::Attr(..) | Expr::Index(..) | Expr::OptAttr(..) | Expr::OptIndex(..)
+                            ) =>
+                    {
+                        Some(self.eval_in_reg(callee, true))
+                    }
+                    _ => None,
+                };
+                if let Some(r_callee) = tail_callee {
+                    self.ops.push(RegOp::TailCallRest(r_callee));
+                    self.ops.push(RegOp::Return(r_callee));
+                    self.next_reg = saved;
+                    return;
+                }
                 let dst = self.eval_in_reg(expr, true);
                 self.ops.push(RegOp::Return(dst));
                 self.next_reg = saved;
@@ -2258,8 +2296,10 @@ impl Compiler {
             return None;
         }
         let virtual_rest = self.virtual_rest_name.is_some();
-        let fast_frame =
-            simple_params && !virtual_rest && self.next_cell == 0 && self.next_iter == 0 && this_slot.is_none();
+        let fast_frame = simple_params
+            && self.next_cell == 0
+            && self.next_iter == 0
+            && !matches!(this_slot, Some(LocalSlot::Cell(_)));
         Some(Rc::new(Chunk {
             ops: self.ops,
             consts: self.consts,

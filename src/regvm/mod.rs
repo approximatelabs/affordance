@@ -79,6 +79,21 @@ pub(crate) enum FastNative {
     IsArray,
     ObjectKeys,
     ObjectValues,
+    ObjectAssign,
+}
+
+impl FastNative {
+    #[inline]
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "isPlainObject" => Some(Self::IsPlainObject),
+            "Array.isArray" => Some(Self::IsArray),
+            "Object.keys" => Some(Self::ObjectKeys),
+            "Object.values" => Some(Self::ObjectValues),
+            "Object.assign" => Some(Self::ObjectAssign),
+            _ => None,
+        }
+    }
 }
 
 /// One per-site inline cache entry for a `(Chunk, Module)` pair within a run.
@@ -201,6 +216,7 @@ pub(crate) enum RegOp {
     RestGetConst(u16, u16),
     RestToList(u16),
     CallRest(u16, u16),
+    TailCallRest(u16),
     OptCheck(u16, u32),
     MakeList(u16, u16, u16),
     MakeListSpread(u16, u16),
