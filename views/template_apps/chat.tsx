@@ -26,10 +26,41 @@ const tokens_of = ids => tokens(ids);
 // Held content is marked in the format's text by two private-use characters that occur nowhere
 // in what the format is given (a message may hold any character), nor as a JSON escape a format
 // may decode (a call's arguments), nor in `avoid`.
+// Private-use code points (U+E000..U+F8FF, literal or `\uXXXX` escape) present in one message.
+function puaInTurn(m) {
+  const s = JSON.stringify(typeof m.content === "string" || isParts(m.content) ? m : {...m, content: null});
+  const used = [];
+  const hits = s.match(/[\uE000-\uF8FF]/g);
+  if (hits) {
+    for (let i = 0; i < hits.length; i++) used.push(hits[i].charCodeAt(0));
+  }
+  if (s.includes("\\u") || s.includes("\\U")) {
+    const lower = s.toLowerCase();
+    for (let i = lower.indexOf("\\u"); i >= 0; i = lower.indexOf("\\u", i + 2)) {
+      const hex = lower.slice(i + 2, i + 6);
+      if (/^[ef][0-9a-f]{3}$/.test(hex)) {
+        const c = parseInt(hex, 16);
+        if (c >= 0xE000 && c <= 0xF8FF) used.push(c);
+      }
+    }
+  }
+  return used;
+}
+
+function scanPuaTurns(turns) {
+  return memoScan(turns, null, (s, m) => [null, puaInTurn(m)], null).outs;
+}
+
 function markers(turns, tools, options, avoid) {
-  const given = JSON.stringify([turns.map(m => typeof m.content === "string" || isParts(m.content) ? m : {...m, content: null}), tools, options]);
-  const lower = given.toLowerCase();
-  const free = c => !given.includes(String.fromCharCode(c)) && !avoid.includes(String.fromCharCode(c)) && !lower.includes("\\u" + c.toString(16));
+  const used = new Set();
+  const perTurn = turns.length >= 4 ? scanPuaTurns(turns) : turns.map(puaInTurn);
+  for (let i = 0; i < perTurn.length; i++) {
+    const list = perTurn[i];
+    for (let j = 0; j < list.length; j++) used.add(list[j]);
+  }
+  const rest = JSON.stringify([tools, options]);
+  const lower = rest.toLowerCase();
+  const free = c => !used.has(c) && !rest.includes(String.fromCharCode(c)) && !avoid.includes(String.fromCharCode(c)) && !lower.includes("\\u" + c.toString(16));
   let open = null;
   for (let c = 0xE000; c <= 0xF8FF; c++) {
     if (!free(c)) continue;
@@ -77,37 +108,35 @@ function rendered(Format, turns, tools, options, generate) {
   }
 }
 
+// Prepare non-parts messages (held markers + `content_parts` + `J.data` provenance) incrementally
+// across turns via `memoScan` so unchanged history messages are wrapped once per agent session.
+function scanPlainShown(turns, OPEN, CLOSE, content_parts, provenance) {
+  return memoScan(turns, 0, (heldCount, m) => {
+    const isPlain = m.content === null || m.content === undefined || typeof m.content === "string";
+    if (isPlain) {
+      const msg = content_parts && typeof m.content === "string" ? {...m, content: [{type: "text", text: m.content}]} : m;
+      if (!provenance) return [heldCount, {shown: msg, hasHeld: false}];
+      const d = J.data(msg);
+      if (ROLES.includes(m.role)) d.role = m.role;
+      return [heldCount, {shown: d, hasHeld: false}];
+    }
+    const marker = OPEN + heldCount + CLOSE;
+    const content = content_parts ? [{type: "text", text: marker}] : marker;
+    if (!provenance) return [heldCount + 1, {shown: {...m, content}, hasHeld: true, held: m.content}];
+    const d = J.data({...m, content: null});
+    if (ROLES.includes(m.role)) d.role = m.role;
+    d.content = content;
+    return [heldCount + 1, {shown: d, hasHeld: true, held: m.content}];
+  }, [OPEN, CLOSE, Boolean(content_parts), Boolean(provenance)]).outs;
+}
+
 function renderedWith(Format, turns, tools, options, generate, marks) {
   const [OPEN, CLOSE] = marks ?? ["", ""];
   const held = [];
   const tokens = options.media ?? {};
-  const heldAt = new Set();
   // The files each placeholder stands for, in the order the messages hold them (two kinds may
   // share one), each with its kind, file source, message index, and sender role.
   const files = {};
-  const messages = turns.map((m, i) => {
-    if (m.content === null || m.content === undefined || typeof m.content === "string") return m;
-    if (isParts(m.content)) {
-      // A kind the format has no placeholder for is given as text ("[audio]" where one was); the
-      // parts it can place stay.
-      const content = m.content.map((p, pi) => {
-        const kind = kindOf(p);
-        if (!kind) return p;
-        if (!tokens[kind]) return {type: "text", text: "[" + kind + "]"};
-        const token = tokens[kind];
-        (files[token] ??= []).push({kind, src: sourceOf(p, kind), msg: i, partIdx: pi, role: m.role});
-        return {type: kind};
-      });
-      // (A message whose only media were given as text is text, as one without them was.)
-      const replaced = m.content.some(p => kindOf(p));
-      return {...m, content: replaced && content.every(p => p.type === "text") ? contentText(content) : content};
-    }
-    held.push(m.content);
-    heldAt.add(i);
-    return {...m, content: OPEN + (held.length - 1) + CLOSE};
-  });
-  // A format that reads content as a list of parts is given each content as one text part.
-  const given = options.content_parts ? messages.map(m => typeof m.content === "string" ? {...m, content: [{type: "text", text: m.content}]} : m) : messages;
   const {provenance, special_keys = []} = options;
   const kwargs = formatOptions(options);
   // In a safe program a converted format is given the conversation as data (`J.data`): the
@@ -116,12 +145,47 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   const asData = v => provenance ? J.data(v) : v;
   const inputs = {};
   for (const k of Object.keys(kwargs)) inputs[k] = special_keys.includes(k) ? kwargs[k] : asData(kwargs[k]);
-  const shown = !provenance ? given : given.map((m, i) => {
-    const d = J.data(heldAt.has(i) ? {...m, content: null} : m);
-    if (ROLES.includes(m.role)) d.role = m.role;
-    if (heldAt.has(i)) d.content = m.content;
-    return d;
-  });
+  let shown;
+  if (turns.length >= 4 && !turns.some(m => isParts(m.content))) {
+    const entries = scanPlainShown(turns, OPEN, CLOSE, options.content_parts, provenance);
+    shown = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      shown.push(e.shown);
+      if (e.hasHeld) held.push(e.held);
+    }
+  } else {
+    const heldAt = new Set();
+    const messages = turns.map((m, i) => {
+      if (m.content === null || m.content === undefined || typeof m.content === "string") return m;
+      if (isParts(m.content)) {
+        // A kind the format has no placeholder for is given as text ("[audio]" where one was); the
+        // parts it can place stay.
+        const content = m.content.map((p, pi) => {
+          const kind = kindOf(p);
+          if (!kind) return p;
+          if (!tokens[kind]) return {type: "text", text: "[" + kind + "]"};
+          const token = tokens[kind];
+          (files[token] ??= []).push({kind, src: sourceOf(p, kind), msg: i, partIdx: pi, role: m.role});
+          return {type: kind};
+        });
+        // (A message whose only media were given as text is text, as one without them was.)
+        const replaced = m.content.some(p => kindOf(p));
+        return {...m, content: replaced && content.every(p => p.type === "text") ? contentText(content) : content};
+      }
+      held.push(m.content);
+      heldAt.add(i);
+      return {...m, content: OPEN + (held.length - 1) + CLOSE};
+    });
+    // A format that reads content as a list of parts is given each content as one text part.
+    const given = options.content_parts ? messages.map(m => typeof m.content === "string" ? {...m, content: [{type: "text", text: m.content}]} : m) : messages;
+    shown = !provenance ? given : given.map((m, i) => {
+      const d = J.data(heldAt.has(i) ? {...m, content: null} : m);
+      if (ROLES.includes(m.role)) d.role = m.role;
+      if (heldAt.has(i)) d.content = m.content;
+      return d;
+    });
+  }
   // (A tool's keys, its parameter names and schema words, are the app's.)
   const wrote = Format({...inputs, messages: shown, tools: tools.length ? (provenance ? J.data(tools, true) : tools) : null, add_generation_prompt: generate});
   // A hand-written format gives what `laidText` reads in its content too: where its own tokens
@@ -129,18 +193,41 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   // converted one in a safe program gives pieces, each the template's or data: its control tokens
   // are those in its own pieces.
   const pieces = J.piecesOfText(wrote) ?? (provenance && typeof wrote === "string" ? [[wrote, false]] : null);
-  const {text, controls = null, think, generation} = pieces ? {text: pieces.map(p => p[0]).join(""), controls: pieceControls(pieces)}
+  if (options.text_only) {
+    const text = pieces ? J.textOf(wrote) : typeof wrote === "string" ? wrote : wrote.text;
+    if (marks) {
+      const segs = text.split(OPEN);
+      for (let i = 1; i < segs.length; i++) {
+        const seg = segs[i];
+        const close = seg.indexOf(CLOSE);
+        const number = close > 0 ? seg.slice(0, close) : "";
+        const index = Number(number);
+        if (!(index < held.length) || String(index) !== number) return {clean: false, marks: OPEN + CLOSE};
+      }
+    }
+    return {clean: true, text};
+  }
+  const {text, controls = null, think, generation} = pieces
+    ? {text: J.textOf(wrote), controls: pieceControls(pieces)}
     : typeof wrote === "string" ? {text: wrote} : wrote;
   // Where held content and media go, in the format's text (`cuts`). A marker whose number is not
   // one the app wrote is the format's own text, and the format is asked again with other markers.
   const cuts = [];
+  let heldParts = null;
   if (marks) {
-    for (let open = text.indexOf(OPEN); open >= 0; open = text.indexOf(OPEN, open + 1)) {
-      const close = text.indexOf(CLOSE, open);
-      const number = close > open + 1 ? text.slice(open + 1, close) : "";
+    const segs = text.split(OPEN);
+    let pos = segs[0].length;
+    heldParts = [segs[0]];
+    for (let i = 1; i < segs.length; i++) {
+      const seg = segs[i];
+      const close = seg.indexOf(CLOSE);
+      const number = close > 0 ? seg.slice(0, close) : "";
       const index = Number(number);
       if (!(index < held.length) || String(index) !== number) return {clean: false, marks: OPEN + CLOSE};
-      cuts.push({at: open, len: close + 1 - open, part: {held: held[index], raw: number.length + 2}});
+      const part = {held: held[index], raw: number.length + 2};
+      cuts.push({at: pos, len: close + 2, part});
+      heldParts.push(part, seg.slice(close + 1));
+      pos += 1 + seg.length;
     }
   }
   // Each media placeholder the format wrote, as its own part: the picture, sound or video in its
@@ -148,9 +235,47 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
   // where each is and which file it is. The places stand for the files in the order the messages
   // hold them. In a safe program only the format's own placeholders count (a message's spelling is
   // text).
-  const own = !safeText() ? text : pieces ? pieces.map(([t, d]) => d ? "\u0000".repeat(t.length) : t).join("")
-    : controls ? ownPlaceholders(text, controls, Object.values(tokens)) : text;
+  let ownCache = null;
+  const getOwn = () => {
+    if (ownCache !== null) return ownCache;
+    if (!safeText()) return (ownCache = text);
+    if (pieces) {
+      const buf = [];
+      for (let i = 0; i < pieces.length; i++) {
+        const [t, d] = pieces[i];
+        buf.push(d ? "\u0000".repeat(t.length) : t);
+      }
+      return (ownCache = buf.join(""));
+    }
+    return (ownCache = controls ? ownPlaceholders(text, controls, Object.values(tokens)) : text);
+  };
+  const findOwnPlaces = token => {
+    const places = [];
+    if (safeText() && pieces) {
+      // `pieces` merges adjacent pieces with the same origin, so a placeholder in the format's own
+      // text lies wholly inside a single non-data piece. Skip counting UTF-8 lengths when absent.
+      let anyFound = false;
+      for (let i = 0; i < pieces.length; i++) {
+        const p = pieces[i];
+        if (!p[1] && p[0].includes(token)) { anyFound = true; break; }
+      }
+      if (!anyFound) return places;
+      let off = 0;
+      for (let i = 0; i < pieces.length; i++) {
+        const p = pieces[i], t = p[0];
+        if (!p[1]) {
+          for (let j = t.indexOf(token); j >= 0; j = t.indexOf(token, j + token.length)) places.push(off + j);
+        }
+        off += t.length;
+      }
+      return places;
+    }
+    const own = getOwn();
+    for (let j = own.indexOf(token); j >= 0; j = own.indexOf(token, j + token.length)) places.push(j);
+    return places;
+  };
   if (options.media_ablate === false) {
+    const own = getOwn();
     const placesOf = {};
     for (const token of new Set(Object.values(tokens))) {
       const places = [];
@@ -159,30 +284,39 @@ function renderedWith(Format, turns, tools, options, generate, marks) {
     }
     return {clean: true, own, placesOf};
   }
-  for (const token of new Set(Object.values(tokens))) {
+  const heldCount = cuts.length;
+  const uniqueTokens = [...new Set(Object.values(tokens))];
+  for (let ti = 0; ti < uniqueTokens.length; ti++) {
+    const token = uniqueTokens[ti];
     const them = files[token] ?? [];
-    const places = [];
-    for (let j = own.indexOf(token); j >= 0; j = own.indexOf(token, j + token.length)) places.push(j);
-    const matched = matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, own, places, them);
+    const places = findOwnPlaces(token);
+    if (!places.length) continue;
+    const matched = matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, getOwn, places, them);
     const fallbackKind = MEDIA.find(m => tokens[m] === token);
     places.forEach((j, k) => {
       const f = matched[k];
       cuts.push({at: j, len: token.length, part: {media: f ? f.kind : fallbackKind, src: f ? f.src : null, raw: token.length}});
     });
   }
-  cuts.sort((a, b) => a.at - b.at);
-  // Each placed file's number among those of its kind placed, and whether it is the last real file.
-  const placed = {};
-  for (const c of cuts) if (c.part.media && c.part.src) c.part.at = placed[c.part.media] = (placed[c.part.media] ?? -1) + 1;
-  for (const c of cuts) if (c.part.media && c.part.src) c.part.last = c.part.at === placed[c.part.media];
-  const parts = [];
-  let at = 0;
-  for (const c of cuts) {
-    parts.push(text.slice(at, c.at), c.part);
-    at = c.at + c.len;
+  let parts;
+  if (cuts.length === heldCount) {
+    parts = heldParts ?? [text];
+  } else {
+    cuts.sort((a, b) => a.at - b.at);
+    // Each placed file's number among those of its kind placed, and whether it is the last real file.
+    const placed = {};
+    for (const c of cuts) if (c.part.media && c.part.src) c.part.at = placed[c.part.media] = (placed[c.part.media] ?? -1) + 1;
+    for (const c of cuts) if (c.part.media && c.part.src) c.part.last = c.part.at === placed[c.part.media];
+    parts = [];
+    let at = 0;
+    for (const c of cuts) {
+      parts.push(text.slice(at, c.at), c.part);
+      at = c.at + c.len;
+    }
+    parts.push(text.slice(at));
   }
-  parts.push(text.slice(at));
-  return {clean: true, parts, tokens, text, controls, think, generation, metrics: options.media_metrics ?? {}};
+  const tail = pieces && pieces.length && !pieces[pieces.length - 1][1] ? pieces[pieces.length - 1][0] : null;
+  return {clean: true, parts, tokens, text, controls, think, generation, tail, metrics: options.media_metrics ?? {}};
 }
 
 // A media element: the format's placeholder token, carrying the image or the clip to the
@@ -283,7 +417,7 @@ function otherwiseAccepted(turns, write, first) {
 // message (and individual part when a message partially drops its media, as MiniCPM-V does inside
 // `</think>`), locating vanished slots across renumbered wrappers (`add_vision_id`) and adjacent
 // placeholders (Gemma 4).
-function matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, own, places, them) {
+function matchPlaces(Format, turns, tools, options, generate, marks, token, tokens, getOwn, places, them) {
   if (!places.length || !them.length) return places.map(() => null);
   const byMsg = new Map();
   for (const f of them) {
@@ -297,6 +431,7 @@ function matchPlaces(Format, turns, tools, options, generate, marks, token, toke
   if (places.length === them.length && ordered && !spelledInText) {
     return them;
   }
+  const own = getOwn();
   const ablate = (dropSet, fill = "", onlyPart = null) => {
     const next = turns.map((m, i) => {
       if (!dropSet.has(i) || !isParts(m.content)) return m;
@@ -647,7 +782,7 @@ function inlineResults(Format, options, stop) {
 
 // The options a format is given: the caller's, without the app's own.
 function formatOptions(options) {
-  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, media_ablate, media_order, inline_results, ...kwargs} = options;
+  const {content_parts, media, media_metrics, held_marks, anything_held, provenance, special_keys, args_json, media_ablate, media_order, inline_results, text_only, ...kwargs} = options;
   return kwargs;
 }
 
@@ -707,6 +842,30 @@ function mediaWriter(messages, tokens, metrics) {
   };
 }
 
+// The generation prompt a format appends after a user or tool turn, probed once on a minimal
+// conversation so multi-turn prompts do not render the full history twice just to confirm it.
+function generationProbe(Format, options, hasTools, lastRole) {
+  if (lastRole !== "user" && lastRole !== "tool") return null;
+  const {args_json, content_parts} = options;
+  const baseOpts = formatOptions(options);
+  return memoScan([Format], null, (s, F) => {
+    const tool = {type: "function", function: {name: "f", description: "", parameters: {type: "object", properties: {k: {type: "string"}}}}};
+    const tools = hasTools ? [tool] : [];
+    const call = {type: "function", id: "c1ab3de5f", function: {name: "f", arguments: args_json ? "{\"k\":\"v\"}" : {k: "v"}}};
+    const msgs = lastRole === "tool"
+      ? [{role: "user", content: "x"}, {role: "assistant", content: "", tool_calls: [call]}, {role: "tool", tool_call_id: "c1ab3de5f", name: "f", content: "y"}]
+      : [{role: "user", content: "x"}];
+    const probeOpts = {...baseOpts, args_json, content_parts, text_only: true};
+    try {
+      const a = firstAccepted(msgs, given => rendered(F, given, tools, probeOpts, true)).text;
+      const b = firstAccepted(msgs, given => rendered(F, given, tools, probeOpts, false)).text;
+      return [null, a.startsWith(b) && a.length > b.length ? a.slice(b.length) : null];
+    } catch (e) {
+      return [null, null];
+    }
+  }, [JSON.stringify(baseOpts), args_json, content_parts, hasTools, lastRole]).outs[0];
+}
+
 // The prompt for `turns`, ending where the model writes next.
 export function chatPrompt(Format, turns, tools, given_options, stop, keep_replies = false, thinks = false) {
   // Held-content markers are chosen once, for the whole conversation, not for each prefix a
@@ -747,9 +906,16 @@ export function chatPrompt(Format, turns, tools, given_options, stop, keep_repli
   let generation = marked;
   if (thinks && declared === undefined && marked === undefined) {
     try {
-      const R = state.rendered ? state.rendered.text : spoken.write(Format, spoken.turns, tools, options, true).text;
-      const without = spoken.write(Format, spoken.turns, tools, options, false).text;
-      if (R.startsWith(without)) generation = R.slice(without.length);
+      const R = state.rendered ? state.rendered.text : spoken.write(Format, spoken.turns, tools, {...options, text_only: true}, true).text;
+      const lastRole = spoken.turns.length ? spoken.turns[spoken.turns.length - 1].role : null;
+      const probed = spoken.turns.length >= 2 ? generationProbe(Format, options, tools.length > 0, lastRole) : null;
+      const tail = state.rendered?.tail ?? null;
+      if (probed && R.endsWith(probed) && (tail === null || tail.endsWith(probed))) {
+        generation = probed;
+      } else {
+        const without = spoken.write(Format, spoken.turns, tools, {...options, text_only: true}, false).text;
+        if (R.startsWith(without)) generation = R.slice(without.length);
+      }
     } catch (e) {}
   }
   return {prompt, publisher: state.publisher, declared, generation};
@@ -834,7 +1000,7 @@ function probed(Format, given_options, tools, turn, stop) {
   const user = {role: "user", content: "x"};
   const given = tools.length ? tools : null;
   let prompt, full;
-  const asText = w => typeof w === "string" ? w : w.text;
+  const asText = w => typeof w === "string" ? w : J.piecesOfText(w) ? J.textOf(w) : w.text;
   try { prompt = asText(Format({...options, messages: [user], tools: given, add_generation_prompt: true})); } catch (e) { return null; }
   // A turn with calls has no text. Formats differ on whether that is null or "", and one that
   // prints the wrong one as text ("None") is given the other: the shorter writing is kept.

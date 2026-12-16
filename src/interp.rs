@@ -183,6 +183,33 @@ fn profiling() -> bool {
     PROFILE.with(|p| p.borrow().is_some())
 }
 
+pub(crate) fn profiling_active() -> bool {
+    profiling()
+}
+
+pub(crate) fn profile_push_frame() {
+    PROFILE_CHILDREN.with(|c| c.borrow_mut().push(0));
+}
+
+pub(crate) fn profile_pop_frame(name: &str, ns: u64) {
+    let children = PROFILE_CHILDREN.with(|c| {
+        let mut c = c.borrow_mut();
+        let mine = c.pop().unwrap_or(0);
+        if let Some(parent) = c.last_mut() {
+            *parent += ns;
+        }
+        mine
+    });
+    PROFILE.with(|p| {
+        if let Some(m) = p.borrow_mut().as_mut() {
+            let e = m.entry(name.to_string()).or_default();
+            e.calls += 1;
+            e.inclusive_ns += ns;
+            e.self_ns += ns.saturating_sub(children);
+        }
+    });
+}
+
 /// A component rendered at `place` with `props`: counted as a repeat if every prop is the same
 /// value as at its last render there.
 fn profile_props(name: &str, place: String, props: &Value) {
@@ -269,6 +296,16 @@ impl Snapshot {
 #[derive(Clone)]
 pub struct Interp<'p> {
     temps: Vec<Value>,
+    /// Reusable contiguous register file for `regvm`.
+    pub(crate) reg_stack: Vec<Value>,
+    /// Reusable `Vec<VmFrame>` pool for re-entrant `regvm` calls.
+    pub(crate) vm_frame_pool: crate::regvm::VmFramePool,
+    /// Per-run frozen module lookup cache `(module_id, sym) -> Value` for `regvm`.
+    pub(crate) mod_cache: ahash::AHashMap<(u64, Sym), Value>,
+    /// Per-run frozen module property cache `(module_id, mod_sym, prop_sym) -> (recv, prop)`.
+    pub(crate) mod_prop_cache: ahash::AHashMap<(u64, Sym, Sym), (Value, Value)>,
+    /// Per-run dense per-chunk inline caches for `regvm`.
+    pub(crate) ic_store: crate::regvm::IcStore,
     pub(crate) realm: Option<crate::microtasks::Realm>,
     pub(crate) task: u64,
     pub(crate) services: Option<(i64, u64)>,
@@ -276,17 +313,17 @@ pub struct Interp<'p> {
     pub(crate) signals: crate::effects::Signals,
     pub(crate) prog: &'p Program,
     instances: HashMap<Sym, Rc<crate::modules::Instance>>,
-    scope: Rc<crate::modules::Instance>,
+    pub(crate) scope: Rc<crate::modules::Instance>,
     /// Steps taken by this run (`FUEL` bounds them).
     pub(crate) steps: u64,
-    initializing: usize,
+    pub(crate) initializing: usize,
     globals: Rc<Map>,
     specials: Rc<Map>,
     consts: Map,
     scopes: Vec<(Sym, Slot)>,
     frames: Vec<usize>,
     pub now: chrono::NaiveDateTime,
-    depth: usize,
+    pub(crate) depth: usize,
     // ---- useState / actions ----
     /// The elements being built, outermost first, for descendant selectors; kept only when a
     /// sheet has one (`descendants`).
@@ -324,9 +361,9 @@ pub struct Interp<'p> {
     pub(crate) window: Option<crate::emit::Window>,
     projection_cache: Option<(&'p std::cell::RefCell<crate::emit::RunCache>, bool)>,
     /// Line of the statement running now (TSX), for error locations.
-    line: u32,
+    pub(crate) line: u32,
     /// Turn maps handed to a template by `templateInput`, with the log record each came from.
-    turn_origins: Rc<TurnOrigins>,
+    pub(crate) turn_origins: Rc<TurnOrigins>,
     /// The pending thrown value, restored when an await observes a rejected promise.
     pub(crate) thrown: Option<Value>,
     /// The error text the last `throw` raised (a `catch` of that error binds `thrown`).
@@ -410,7 +447,7 @@ pub(crate) fn uninitialized() -> Value {
     TDZ.with(|v| v.clone())
 }
 
-fn is_uninitialized(v: &Value) -> bool {
+pub(crate) fn is_uninitialized(v: &Value) -> bool {
     matches!(v, Value::Setter(k) if &**k == "\u{0}uninitialized")
 }
 
@@ -515,6 +552,11 @@ impl<'p> Interp<'p> {
         let mut it = Interp {
             prog,
             temps: vec![],
+            reg_stack: Vec::with_capacity(256),
+            vm_frame_pool: crate::regvm::VmFramePool::default(),
+            mod_cache: ahash::AHashMap::default(),
+            mod_prop_cache: ahash::AHashMap::default(),
+            ic_store: crate::regvm::IcStore::default(),
             realm: crate::microtasks::current(),
             task: if crate::microtasks::current().is_some() {
                 crate::microtasks::DOCUMENT
@@ -1393,6 +1435,21 @@ impl<'p> Interp<'p> {
                 self.run_async(|it, entry| it.call_value_with(f, args, Call::Body(Some(entry))))
             }
             Value::Lambda(l, env) => {
+                if matches!(mode, Call::Normal)
+                    && !l.is_async
+                    && l.props.is_none()
+                    && !l.uses_super
+                    && l.self_name.is_none()
+                    && self.pending_super.as_ref().is_none_or(|c| c.private_members.is_empty())
+                    && let Some(chunk) = l.reg.get_or_init(|| crate::regvm::compile_lambda(l))
+                {
+                    let this = self.pending_this.take();
+                    self.pending_super = None;
+                    let chunk = chunk.clone();
+                    let module = env.module.clone();
+                    let env = env.clone();
+                    return self.run_regvm(chunk, module, args, Some(env), this);
+                }
                 let this = self.pending_this.take();
                 let home = self.pending_super.take();
                 self.spend()?;
@@ -1660,12 +1717,27 @@ impl<'p> Interp<'p> {
         if f.is_async && self.async_active() {
             return self.run_async(|it, entry| it.invoke_body(f, pos, Some(entry)));
         }
+        if !f.is_async
+            && f.props.is_none()
+            && self.pending_super.as_ref().is_none_or(|c| c.private_members.is_empty())
+            && let Some(chunk) = f.reg.get_or_init(|| crate::regvm::compile_func(f))
+        {
+            let this = self.pending_this.take();
+            self.pending_super = None;
+            return self.run_regvm(chunk.clone(), f.module.clone(), pos, None, this);
+        }
         self.invoke_body(f, pos, None)
     }
 
     /// One step of the run's fuel.
     pub(crate) fn spend(&mut self) -> RResult<()> {
-        self.steps += 1;
+        self.spend_n(1)
+    }
+
+    /// `n` steps of the run's fuel.
+    #[inline]
+    pub(crate) fn spend_n(&mut self, n: u64) -> RResult<()> {
+        self.steps += n;
         if self.steps > FUEL {
             self.out_of_fuel = true;
             return err(format!(
@@ -1963,7 +2035,7 @@ impl<'p> Interp<'p> {
     /// A binary operator on two values. An operator that works on primitives first asks an
     /// object operand for its primitive (`primitive`); `===`, `in` and `instanceof` do not, and
     /// `==` does only against a primitive.
-    fn bin(&mut self, op: BinOp, a: &Value, b: &Value) -> RResult<Value> {
+    pub(crate) fn bin(&mut self, op: BinOp, a: &Value, b: &Value) -> RResult<Value> {
         let object = |v: &Value| matches!(v, Value::Map(_) | Value::List(_));
         let (object_a, object_b) = (object(a), object(b));
         if op == BinOp::In && object_a {
@@ -1991,7 +2063,7 @@ impl<'p> Interp<'p> {
     }
 
     /// Call a function value (`f(x)` of a computed `f`): a TypeError if it is not a function.
-    fn get_dynamic(&mut self, receiver: &Value, key: &Value) -> RResult<Value> {
+    pub(crate) fn get_dynamic(&mut self, receiver: &Value, key: &Value) -> RResult<Value> {
         if matches!(receiver, Value::Map(_) | Value::Class(_) | Value::Native(_)) {
             let key = self.primitive(key, true)?;
             return self.get_prop(receiver, &crate::jsvalue::to_string(&key));
@@ -2498,10 +2570,96 @@ impl<'p> Interp<'p> {
     /// updated (in place when nothing else holds it) and the method's result returned.
     /// A changing method (`xs.push(v)`, `delete o.k`, `Object.assign(o, ..)`) on the object a
     /// target names: the object changes in place, and every reference to it sees the change.
-    fn eval_mutate(&mut self, t: &Target, name: &str, args: &[Expr]) -> RResult<Value> {
-        let recv = self.target_value(t)?;
-        let pos = self.eval_args(args)?;
-        match (name, &recv) {
+    /// Non-local variable lookup for `regvm` (module bindings, consts, globals, intrinsics, with
+    /// exact ReferenceError / TDZ diagnostics).
+    pub(crate) fn lookup_raw(&self, name: &str) -> Value {
+        if self.scope.contains(name) {
+            return self.scope.get(name);
+        }
+        if let Some(value) = self.consts.get(name) {
+            return value.clone();
+        }
+        if let Some(v) = self.globals.get(name)
+            && matches!(intrinsic(name), Value::Undef)
+        {
+            return v.clone();
+        }
+        self.prog
+            .globals
+            .get(name)
+            .map_or_else(|| intrinsic(name), |key| self.binding_value(key))
+    }
+
+    pub(crate) fn is_declared_non_local(&self, name: &str) -> bool {
+        self.scope.contains(name) || self.prog.globals.contains_key(name) || self.consts.contains_key(name)
+    }
+
+    pub(crate) fn lookup_non_local(&self, name: &str) -> RResult<Value> {
+        match self.lookup_raw(name) {
+            Value::Undef => match self.scope.unavailable(name) {
+                Some(e) => err(format!("{e} (needed by const {name})")),
+                None => match crate::migrate::name(name) {
+                    Some(js) => err(format!("ReferenceError: {name} is not defined (Python; use {js})")),
+                    None if !self.scope.contains(name)
+                        && !self.prog.globals.contains_key(name)
+                        && !self.consts.contains_key(name)
+                        && !self.globals.contains_key(name)
+                        && name != "undefined"
+                        && matches!(intrinsic(name), Value::Undef) =>
+                    {
+                        err(match crate::migrate::platform(name) {
+                            Some(hint) => format!("ReferenceError: {name} is not defined ({hint})"),
+                            None => format!("ReferenceError: {name} is not defined"),
+                        })
+                    }
+                    None => Ok(Value::Undef),
+                },
+            },
+            v if is_uninitialized(&v) => tdz_error(name),
+            v => {
+                if matches!(v, Value::Map(_)) {
+                    crate::observe::escape(&v);
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    pub(crate) fn set_prop_value(&mut self, obj: &Value, key: &Sym, val: Value) -> RResult<()> {
+        self.set_member(obj, &Value::Str(key.clone().into()), val)
+    }
+
+    pub(crate) fn set_index_value(&mut self, obj: &Value, key: &Value, val: Value) -> RResult<()> {
+        let key = if matches!(key, Value::Map(_) | Value::List(_)) {
+            self.primitive(key, true)?
+        } else {
+            key.clone()
+        };
+        self.set_member(obj, &key, val)
+    }
+
+    pub(crate) fn eval_keys(&self, v: &Value) -> RResult<Value> {
+        Ok(Value::list(crate::jsvalue::keys(v)))
+    }
+
+    pub(crate) fn throw_value(&mut self, v: Value) -> String {
+        let msg = match member_read(&v, &Value::str("message")) {
+            Ok(m @ Value::Str(_)) if matches!(&v, Value::Map(_)) => crate::jsvalue::to_string(&m),
+            _ => crate::jsvalue::to_string(&v),
+        };
+        let type_error = matches!(&v, Value::Map(m) if m.class().is_some_and(|c| c.is_a(&error_class("TypeError"))));
+        let text = if type_error {
+            format!("TypeError: {msg}")
+        } else {
+            format!("raise: {msg}")
+        };
+        self.thrown = Some(v);
+        self.thrown_text = text.clone();
+        text
+    }
+
+    pub(crate) fn mutate_value(&mut self, recv: &Value, name: &str, pos: Vec<Value>) -> RResult<Value> {
+        match (name, recv) {
             ("__delete", Value::Map(m)) => {
                 let key = self.primitive(&pos[0], true)?;
                 m.write()?.shift_remove(crate::jsvalue::to_string(&key).as_str());
@@ -2512,7 +2670,7 @@ impl<'p> Interp<'p> {
             }
             ("__delete", Value::Undef | Value::None) => err(format!(
                 "TypeError: Cannot convert {} to object",
-                crate::jsvalue::to_string(&recv)
+                crate::jsvalue::to_string(recv)
             )),
             ("__delete", _) => Ok(Value::Bool(true)),
             ("__assign", Value::Map(m)) => {
@@ -2525,7 +2683,7 @@ impl<'p> Interp<'p> {
                                 if let Value::List(kv) = e
                                     && let Some(v) = kv.read().get(1)
                                 {
-                                    crate::value::note_write(&recv, v)
+                                    crate::value::note_write(recv, v)
                                 }
                             }
                             let mut w = m.write()?;
@@ -2548,14 +2706,19 @@ impl<'p> Interp<'p> {
             }
             ("__assign", Value::Undef | Value::None) => err("TypeError: Cannot convert undefined or null to object"),
             ("__assign", _) => err("Object.assign: the target must be an object"),
-            // Not an array (an object's own `push` function, a token run, ...): a plain call.
-            _ => self.method(&recv, name, pos),
+            _ => self.method(recv, name, pos),
         }
+    }
+
+    fn eval_mutate(&mut self, t: &Target, name: &str, args: &[Expr]) -> RResult<Value> {
+        let recv = self.target_value(t)?;
+        let pos = self.eval_args(args)?;
+        self.mutate_value(&recv, name, pos)
     }
 
     // ---------------- builtins ----------------
 
-    fn builtin(&mut self, name: &str, a: Vec<Value>) -> RResult<Value> {
+    pub(crate) fn builtin(&mut self, name: &str, a: Vec<Value>) -> RResult<Value> {
         if name == "\0compiler.loadModule" {
             return self.load_module(a);
         }
@@ -3161,7 +3324,7 @@ impl<'p> Interp<'p> {
         })
     }
 
-    fn method(&mut self, recv: &Value, name: &str, args: Vec<Value>) -> RResult<Value> {
+    pub(crate) fn method(&mut self, recv: &Value, name: &str, args: Vec<Value>) -> RResult<Value> {
         let function = self.get_prop(recv, name)?;
         self.call_with_receiver(&function, recv.clone(), args)
     }
@@ -3392,6 +3555,17 @@ pub(crate) fn not_a_function(kind: &str, name: &str) -> String {
         Some(hint) => format!("TypeError: {kind}.{name} is not a function (Python `.{name}()`: use {hint})"),
         None => format!("TypeError: {kind}.{name} is not a function"),
     }
+}
+
+pub(crate) fn not_a_function_msg(recv: &Value, name: &str) -> String {
+    not_a_function(
+        if matches!(recv, Value::List(_)) {
+            "array"
+        } else {
+            crate::jsvalue::type_of(recv)
+        },
+        name,
+    )
 }
 
 /// How deeply child lists nest (`{[[x]]}`), as `JSON.stringify` nests.
@@ -3952,6 +4126,7 @@ pub(crate) fn error_class(kind: &str) -> Rc<crate::value::Class> {
             statics: Rc::new(crate::value::Obj::frozen(Map::default())),
             static_getters: Map::default(),
             static_setters: Map::default(),
+            simple_props: false,
         });
         c.borrow_mut().insert(kind.to_string(), x.clone());
         x
@@ -4094,6 +4269,7 @@ impl Interp<'_> {
                 }
             }
         }
+        let simple_props = parent.is_none() && methods.is_empty() && getters.is_empty() && setters.is_empty();
         let class = Rc::new(Class {
             definition,
             name: def.name.clone().unwrap_or_else(|| Rc::from("")),
@@ -4110,6 +4286,7 @@ impl Interp<'_> {
             static_methods,
             static_getters,
             static_setters,
+            simple_props,
         });
         for (key, initializer, private) in static_fields {
             let value = if let Some(f) = initializer {
@@ -4131,7 +4308,7 @@ impl Interp<'_> {
     }
 
     /// `new Name(args)`: a class in scope, else a built-in constructor.
-    fn construct_value(&mut self, constructor: &Value, args: Vec<Value>) -> RResult<Value> {
+    pub(crate) fn construct_value(&mut self, constructor: &Value, args: Vec<Value>) -> RResult<Value> {
         match constructor {
             Value::Class(c) => self.construct(c, args),
             Value::Native(n) if n.owner.is_none() && !n.is_namespace() && !n.contains('.') => self.builtin(n, args),

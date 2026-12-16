@@ -46,3 +46,17 @@ const o = {toString() { return "b"; }}; const m = {a: 1, b: 2}; m[o] = 9; const 
 const a = {valueOf() { return 2; }}, b = {valueOf() { return 2; }}; return [a == b, a <= b, a >= b, a - b, a + b, a ** b, a % b, a | b, a != b];
 // case: a-list-that-contains-itself-still-prints
 const o = {toString() { return "T"; }}; const xs = [o]; xs.push(xs); return String(xs);
+// case: recursive-setter-hits-range-error
+class Loop { set x(v) { this.x = v; } } try { new Loop().x = 1; return "ok"; } catch (e) { return e.name; }
+// case: recursive-valueOf-hits-range-error
+const o = { valueOf() { return o + 1; } }; try { return o + 1; } catch (e) { return e.name; }
+// case: recursive-tail-rest-hits-range-error
+function f(...a) { return f(...a); } try { return f(1, 2); } catch (e) { return e.name; }
+// case: inlined-iife-param-captured-by-nested-closure
+return [((v) => () => v)(42)(), ((v) => { const g = () => v + 1; return g(); })(9)];
+// case: captured-let-and-const-in-loop-body-get-fresh-cells
+const fns = []; for (let i = 0; i < 3; i++) { const x = i * 10; let y = i + 1; fns.push(() => [x, y]); y += 100; } return fns.map(f => f());
+// case: simple-class-instance-exposes-constructor
+class Box { constructor(x) { this.x = x; } } const b = new Box(7); return [b.x, b.constructor === Box, b["constructor"] === Box];
+// case: method-call-evaluates-receiver-and-callee-before-impure-args
+const log = []; const o = { m(x) { log.push("m1:" + x); return x; } }; const evil = { valueOf() { log.push("evil"); o.m = (x) => { log.push("m2:" + x); return x; }; return 5; } }; o.m(evil + 0); let err = ""; try { null.m(undeclaredVar); } catch (e) { err = e.name; } return [log, err];

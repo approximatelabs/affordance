@@ -761,3 +761,28 @@ fn a_malformed_ernie_call_is_a_problem_not_a_panic() {
     assert_eq!(reply.calls.len(), 1, "{reply:?}");
     assert_eq!(reply.calls[0].args, json!({"a": "x"}));
 }
+
+#[test]
+fn repeated_load_module_does_not_reuse_ic_or_module_cache_entries() {
+    let f = Files::new();
+    let v = f.app(
+        r#"import { loadModule } from "affordance:compiler";
+export default function Main() {
+  const out = [];
+  for (let i = 0; i < 120; i++) {
+    const extra = i % 2 === 0 ? "export function f() { return X; }" : "export function f() { return X + Y + Z; }";
+    const src = `export const X = ${i}; export const Y = ${i + 1}; export const Z = ${i + 2}; ${extra}`;
+    const m = loadModule(src);
+    out.push(m.f());
+  }
+  return out.slice(0, 6).join(",") + ":" + out.slice(-2).join(",");
+}"#,
+    );
+    let r = v
+        .render(enc(), Rc::new(Default::default()), &mut RunCache::new(false), now())
+        .unwrap();
+    let text = enc().tok.decode(&r.ids, false).unwrap();
+    // Even i -> i; odd i -> 3*i + 3.
+    // i=0..5 -> 0,6,2,12,4,18; i=118,119 -> 118,360.
+    assert_eq!(text, "0,6,2,12,4,18:118,360");
+}

@@ -32,7 +32,7 @@ pub struct Obj<T: Contents> {
 pub struct Ext {
     pub(crate) class: Rc<Class>,
     pub(crate) private: std::cell::RefCell<PrivateMap>,
-    pub(crate) brands: std::cell::RefCell<std::collections::HashSet<ClassBrand>>,
+    pub(crate) brands: std::cell::RefCell<ahash::AHashSet<ClassBrand>>,
     pub(crate) hidden: std::cell::RefCell<Map>,
 }
 
@@ -83,6 +83,9 @@ pub struct Class {
     pub(crate) statics: Rc<Object>,
     pub(crate) static_getters: Map,
     pub(crate) static_setters: Map,
+    /// True when instances have no prototype chain, error kind, methods, getters, or setters, so
+    /// property reads, writes, and `in` checks behave like plain objects (when `ext.hidden` is empty).
+    pub(crate) simple_props: bool,
 }
 
 impl Class {
@@ -112,15 +115,22 @@ impl Class {
         self.parent.as_ref().and_then(|p| p.error_kind())
     }
     /// `x instanceof C`: `C` is this class or one of its ancestors.
+    #[inline]
     pub(crate) fn is_a(self: &Rc<Self>, c: &Rc<Class>) -> bool {
-        let mut k = Some(self.clone());
-        while let Some(x) = k {
-            if x.brand() == c.brand() {
+        if Rc::ptr_eq(self, c) {
+            return true;
+        }
+        let target = c.brand();
+        let mut cur = self;
+        loop {
+            if cur.brand() == target {
                 return true;
             }
-            k = x.parent.clone();
+            match &cur.parent {
+                Some(p) => cur = p,
+                None => return false,
+            }
         }
-        false
     }
 }
 
@@ -140,6 +150,12 @@ const DERIVED: u8 = 4;
 const CHECKED: u8 = 8;
 /// A deeply frozen subtree whose large strings are already on disk (`Blobs::lower_value`).
 const LOWERED: u8 = 16;
+/// A deeply frozen container proven not to lie on any cycle and reaching no mutable node, so the
+/// cycle collector never needs to revisit it or keep it in `WRITTEN`.
+const ACYCLIC: u8 = 32;
+/// Already present in the cycle collector's `WRITTEN` candidate list, so repeated writes do not
+/// push duplicate `Weak` pointers before the next sweep.
+const NOTED: u8 = 64;
 
 impl<T: Contents> Obj<T> {
     /// A new, unfrozen object holding `data`.
@@ -244,6 +260,23 @@ impl<T: Contents> Obj<T> {
         if self.is_deep() {
             self.flags.set(self.flags.get() | LOWERED)
         }
+    }
+    pub(crate) fn is_acyclic(&self) -> bool {
+        self.flags.get() & (ACYCLIC | DEEP) == ACYCLIC | DEEP
+    }
+    pub(crate) fn mark_acyclic(&self) {
+        if self.is_deep() {
+            self.flags.set(self.flags.get() | ACYCLIC)
+        }
+    }
+    pub(crate) fn is_noted(&self) -> bool {
+        self.flags.get() & NOTED != 0
+    }
+    pub(crate) fn mark_noted(&self) {
+        self.flags.set(self.flags.get() | NOTED)
+    }
+    pub(crate) fn clear_noted(&self) {
+        self.flags.set(self.flags.get() & !NOTED)
     }
     /// The contents, taken when this is the only reference (an in-place fast path), else cloned.
     pub fn into_data(self: Rc<Self>) -> T
@@ -689,30 +722,44 @@ pub fn freeze(v: &Value) {
     if work.is_empty() {
         return;
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = ahash::AHashSet::new();
     while let Some(node) = work.pop() {
         if !seen.insert(node.id()) || node.already_frozen() {
             continue;
         }
-        let children = node.children().expect("freezing a value while it is mutably borrowed");
+        node.for_each_child(|child| {
+            if !child.already_frozen() {
+                work.push(child);
+            }
+        })
+        .expect("freezing a value while it is mutably borrowed");
         node.freeze();
-        work.extend(children.into_iter().filter(|n| !n.already_frozen()));
     }
 }
 
 /// `freeze`, marking every object it freezes as derived: what a cache step made. Objects already
 /// frozen (state the step only passed through) are not marked.
 pub fn freeze_derived(v: &Value) {
-    let mut work = crate::heap::Node::of(v).into_iter().collect::<Vec<_>>();
-    let mut seen = std::collections::HashSet::new();
+    let mut work = crate::heap::Node::of(v)
+        .into_iter()
+        .filter(|n| !n.already_frozen())
+        .collect::<Vec<_>>();
+    if work.is_empty() {
+        return;
+    }
+    let mut seen = ahash::AHashSet::new();
     while let Some(node) = work.pop() {
         if !seen.insert(node.id()) || node.already_frozen() {
             continue;
         }
-        let children = node.children().expect("freezing a value while it is mutably borrowed");
+        node.for_each_child(|child| {
+            if !child.already_frozen() {
+                work.push(child);
+            }
+        })
+        .expect("freezing a value while it is mutably borrowed");
         node.freeze();
         node.mark_derived();
-        work.extend(children);
     }
 }
 
@@ -909,6 +956,11 @@ impl From<String> for Text {
 
 #[derive(Clone, Debug)]
 /// A value of the language.
+///
+/// Variants are grouped by runtime property so hot tag checks compile to a single range compare:
+/// - `0..=4`: copy-only scalars (no `Rc` refcount or drop glue).
+/// - `5..=11`: non-container values that cannot close a reference cycle.
+/// - `12..=20`: container and graph-node values that may participate in cycles.
 pub enum Value {
     /// `undefined`: a missing key or unset variable.
     Undef,
@@ -918,12 +970,22 @@ pub enum Value {
     Bool(bool),
     /// An integer.
     Int(i64),
-    /// A JSON integer that does not fit in `i64`, kept as its exact decimal string.
-    BigInt(Rc<str>),
     /// A number with a fraction, or one beyond `i64`.
     Float(f64),
     /// A string.
     Str(Text),
+    /// A JSON integer that does not fit in `i64`, kept as its exact decimal string.
+    BigInt(Rc<str>),
+    /// The setter returned by `useState` (key into the `__ui` state map).
+    Setter(Rc<str>),
+    /// A native builtin or method, retaining its defining prototype when borrowed.
+    Native(Native),
+    /// A special token as a first-class value (`tok.im_start`): never text.
+    Token(u32, Rc<str>),
+    /// A rendered fragment (e.g. a component's `children`).
+    Frag(Rc<Vec<crate::emit::Item>>),
+    /// A compiled JavaScript regular expression (`/re/g`, `new RegExp(..)`).
+    Regex(Rc<crate::jsregex::JsRegex>),
     /// An array.
     List(Rc<Arr>),
     /// A plain object or a class instance.
@@ -936,23 +998,13 @@ pub enum Value {
     Method(Rc<Method>),
     /// A class (`typeof` is "function"; `new` makes an instance).
     Class(Rc<Class>),
-    /// A rendered fragment (e.g. a component's `children`).
-    Frag(Rc<Vec<crate::emit::Item>>),
     /// A closure: the lambda and the enclosing variables it uses, shared with the scope that
     /// created it (JavaScript closures see and make later assignments).
     Lambda(Rc<Lambda>, Rc<Env>),
     /// A named top-level function used as a value (`xs.map(render)`).
     Func(Rc<Function>),
-    /// The setter returned by `useState` (key into the `__ui` state map).
-    Setter(Rc<str>),
-    /// A native builtin or method, retaining its defining prototype when borrowed.
-    Native(Native),
-    /// A special token as a first-class value (`tok.im_start`): never text.
-    Token(u32, Rc<str>),
     /// Host effects are interpreter values, never forgeable JSON request objects.
     Promise(Rc<crate::effects::Promise>),
-    /// A compiled JavaScript regular expression (`/re/g`, `new RegExp(..)`).
-    Regex(Rc<crate::jsregex::JsRegex>),
 }
 
 impl Value {
@@ -1556,11 +1608,36 @@ pub fn state(j: &serde_json::Value) -> Rc<Map> {
 }
 
 // Mutation sites register possible cycle-closing edges with the exhaustive heap graph.
-pub(crate) fn note_write(target: &Value, value: &Value) {
-    crate::heap::note_write(target, value)
+#[inline(always)]
+fn is_cycle_free_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Undef
+            | Value::None
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::BigInt(_)
+            | Value::Setter(_)
+            | Value::Native(_)
+            | Value::Token(..)
+            | Value::Frag(_)
+            | Value::Regex(_)
+    )
 }
+
+#[inline(always)]
+pub(crate) fn note_write(target: &Value, value: &Value) {
+    if !is_cycle_free_value(value) {
+        crate::heap::note_write(target, value)
+    }
+}
+#[inline(always)]
 pub(crate) fn note_cell_write(cell: &Rc<VarCell>, value: &Value) {
-    crate::heap::note_cell_write(cell, value)
+    if !is_cycle_free_value(value) {
+        crate::heap::note_cell_write(cell, value)
+    }
 }
 pub(crate) fn sweep() {
     crate::heap::sweep()

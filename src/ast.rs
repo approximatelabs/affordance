@@ -106,6 +106,7 @@ pub enum LambdaBody {
 #[derive(Debug)]
 pub struct Lambda {
     pub(crate) code: std::cell::OnceCell<Rc<crate::bytecode::Code>>,
+    pub(crate) reg: std::cell::OnceCell<Option<Rc<crate::regvm::Chunk>>>,
     /// Lexical file scope, also retained when a closure crosses a call or replay boundary.
     pub module: Sym,
     pub params: Vec<Param>,
@@ -354,6 +355,7 @@ pub struct Loc {
 #[derive(Debug)]
 pub struct Func {
     pub(crate) code: std::cell::OnceCell<Rc<crate::bytecode::Code>>,
+    pub(crate) reg: std::cell::OnceCell<Option<Rc<crate::regvm::Chunk>>>,
     pub name: Sym,
     pub params: Vec<Param>,
     /// the function takes one props object, destructured into these names.

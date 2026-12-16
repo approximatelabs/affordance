@@ -20,7 +20,7 @@
 //! The store also keeps the turn each transcript record maps to (`TurnStrategy`), by record.
 use crate::emit::Item;
 use crate::value::{Text, Value};
-use std::collections::{HashMap, HashSet};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::rc::Rc;
 
 pub type ScanKey = (usize, String, usize);

@@ -205,12 +205,16 @@ fn install(
     Ok(id)
 }
 
+static NEXT_MODULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A lexical module instance. Runtime functions own this environment, not a lookup into
 /// whichever startup Program happens to be executing them.
 #[derive(Debug)]
 pub struct Instance {
+    /// Monotonic id used as a cache key (immune to allocator address reuse after `loadModule` drops).
+    pub(crate) id: u64,
     pub(crate) types: Rc<HashMap<String, crate::tsx::TsType>>,
-    pub(crate) bindings: std::cell::RefCell<HashMap<Sym, Cell>>,
+    pub(crate) bindings: std::cell::RefCell<ahash::AHashMap<Sym, Cell>>,
     pub(crate) frozen: std::cell::Cell<bool>,
 }
 #[derive(Debug)]
@@ -224,6 +228,7 @@ pub(crate) enum Cell {
 impl Instance {
     pub(crate) fn new(types: Rc<HashMap<String, crate::tsx::TsType>>) -> Rc<Self> {
         Rc::new(Self {
+            id: NEXT_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             types,
             bindings: Default::default(),
             frozen: std::cell::Cell::new(false),

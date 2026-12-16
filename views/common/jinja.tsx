@@ -15,11 +15,27 @@ const fail = msg => { throw new TypeError(msg); };
 // text is a string, or a `Data` when any of it is data (`join`), which the chat app writes with the
 // template's control tokens as tokens and the data as text. Without safe text nothing is data, and
 // each helper takes its plain path (an `instanceof` check).
-class Data {
-  #pieces;
-  constructor(pieces) { this.#pieces = pieces; }
-  get pieces() { return this.#pieces; }
-  get text() { return this.#pieces.map(p => p[0]).join(""); }
+class Data {}
+function mkData(pieces, text) {
+  const d = new Data();
+  d.pieces = pieces;
+  d._text = text;
+  return d;
+}
+export function textOf(v) {
+  if (!(v instanceof Data)) return v;
+  if (v._text !== undefined) return v._text;
+  const ps = v.pieces;
+  let s;
+  if (ps.length === 1) {
+    s = ps[0][0];
+  } else {
+    const parts = [];
+    for (let i = 0; i < ps.length; i++) parts.push(ps[i][0]);
+    s = parts.join("");
+  }
+  if (!Object.isFrozen(v)) v._text = s;
+  return s;
 }
 const isData = v => v instanceof Data;
 // A dict from the conversation: a plain dict to the template, whose keys are data.
@@ -27,83 +43,187 @@ class DataDict {}
 const isDataDict = v => v instanceof DataDict;
 const dataDict = o => Object.assign(new DataDict(), o);
 // `o` (made from `from`) as a dict from the conversation when `from` is one.
-const sameKind = (from, o) => isDataDict(from) ? dataDict(o) : o;
+const sameKind = (from, o) => from instanceof DataDict ? dataDict(o) : o;
 // Pieces, joined where adjacent ones share an origin; a string when none is data.
 function pieces(list) {
-  if (!list.some(p => p[1])) return list.map(p => p[0]).join("");
-  const runs = [];
-  for (const [text, d] of list) {
-    if (text === "") continue;
-    const last = runs[runs.length - 1];
-    if (last && last.d === d) last.parts.push(text); else runs.push({d, parts: [text]});
+  let hasD = false;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i][1]) { hasD = true; break; }
   }
-  return new Data(runs.map(r => [r.parts.join(""), r.d]));
+  if (!hasD) {
+    const out = [];
+    for (let i = 0; i < list.length; i++) out.push(list[i][0]);
+    return out.join("");
+  }
+  const out = [];
+  let curStr = null, curParts = null, curD = false;
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i], text = p[0];
+    if (text === "") continue;
+    const d = p[1];
+    if (curStr !== null && curD === d) {
+      if (curParts === null) curParts = [curStr, text];
+      else curParts.push(text);
+    } else {
+      if (curStr !== null) {
+        out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+        curParts = null;
+      }
+      curStr = text;
+      curD = d;
+    }
+  }
+  if (curStr !== null) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+  return mkData(out);
 }
-const piecesOf = v => isData(v) ? v.pieces : [[v, false]];
+const piecesOf = v => v instanceof Data ? v.pieces : [[v, false]];
 // Text, with its origin dropped (to compare, count, look up).
-const plain = v => isData(v) ? v.text : v;
+const plain = v => v instanceof Data ? (v._text !== undefined ? v._text : textOf(v)) : v;
 // Whether a value holds data anywhere.
 function hasData(v) {
-  if (isData(v) || isDataDict(v)) return true;
-  if (isList(v)) return v.some(hasData);
-  if (isMap(v)) return Object.values(v).some(hasData);
+  if (v instanceof Data || v instanceof DataDict) return true;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) if (hasData(v[i])) return true;
+    return false;
+  }
+  if (isPlainObject(v)) {
+    const vals = Object.values(v);
+    for (let i = 0; i < vals.length; i++) if (hasData(vals[i])) return true;
+    return false;
+  }
   if (v instanceof Map) return [...v.entries()].some(e => hasData(e[0]) || hasData(e[1]));
   return false;
 }
 // A value with every piece list read as its text (for a serializer).
 function plainDeep(v) {
-  if (isData(v)) return v.text;
-  if (isList(v)) return v.map(plainDeep);
-  if (isMap(v)) { const o = {}; for (const k of Object.keys(v)) o[k] = plainDeep(v[k]); return o; }
+  if (v instanceof Data) return v._text !== undefined ? v._text : textOf(v);
+  if (Array.isArray(v)) {
+    const out = [];
+    for (let i = 0; i < v.length; i++) out.push(plainDeep(v[i]));
+    return out;
+  }
+  if (isPlainObject(v)) {
+    const o = {}, ks = Object.keys(v);
+    for (let i = 0; i < ks.length; i++) { const k = ks[i]; o[k] = plainDeep(v[k]); }
+    return o;
+  }
   if (v instanceof Map) return new Map([...v.entries()].map(([k, x]) => [plainDeep(k), plainDeep(x)]));
   return v;
 }
 // `text` (a result of an operation) as data when any of `from` holds data.
-const marked = (text, ...from) => isStr(text) && from.some(hasData) ? new Data([[text, true]]) : text;
+const marked = (text, ...from) => typeof text === "string" && from.some(hasData) ? mkData([[text, true]], text) : text;
 // A dict's keys, as data when the dict is from the conversation.
-const keyOf = (d, k) => isDataDict(d) ? new Data([[k, true]]) : k;
-const keysOf = d => Object.keys(d).map(k => keyOf(d, k));
+const keyOf = (d, k) => d instanceof DataDict ? mkData([[k, true]], k) : k;
+const keysOf = d => {
+  const ks = Object.keys(d);
+  if (!(d instanceof DataDict)) return ks;
+  const out = [];
+  for (let i = 0; i < ks.length; i++) out.push(mkData([[ks[i], true]], ks[i]));
+  return out;
+};
 // The conversation's value as data: what the chat app gives a format in a safe program. With
 // `ownKeys` its dicts' keys are the app's (a tool's parameter names and schema words).
 export function data(v, ownKeys = false) {
-  if (isStr(v)) return new Data([[v, true]]);
-  if (isList(v)) return v.map(x => data(x, ownKeys));
-  if (isMap(v)) { const out = ownKeys ? {} : dataDict({}); for (const k of Object.keys(v)) out[k] = data(v[k], ownKeys); return out; }
+  if (typeof v === "string") return mkData([[v, true]], v);
+  if (Array.isArray(v)) {
+    const out = [];
+    for (let i = 0; i < v.length; i++) out.push(data(v[i], ownKeys));
+    return out;
+  }
+  if (isPlainObject(v) && !(v instanceof Data)) {
+    const out = ownKeys ? {} : new DataDict();
+    const ks = Object.keys(v);
+    for (let i = 0; i < ks.length; i++) { const k = ks[i]; out[k] = data(v[k], ownKeys); }
+    return out;
+  }
   return v;
 }
+// Append text/Data items into coalesced `(text, isData)` runs without single-item array churn.
+function mergePieceRuns(items) {
+  const out = [];
+  let curStr = null, curParts = null, curD = -1;
+  const n = items.length;
+  for (let i = 0; i < n; i++) {
+    const x = items[i];
+    if (x instanceof Data) {
+      const ps = x.pieces, pn = ps.length;
+      for (let j = 0; j < pn; j++) {
+        const p = ps[j], txt = p[0];
+        if (txt === "") continue;
+        const d = p[1];
+        if (curD === d) {
+          if (curParts === null) curParts = [curStr, txt];
+          else curParts.push(txt);
+        } else {
+          if (curD !== -1) {
+            out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+            curParts = null;
+          }
+          curStr = txt;
+          curD = d;
+        }
+      }
+    } else if (x !== "" && x !== undefined) {
+      if (curD === false) {
+        if (curParts === null) curParts = [curStr, x];
+        else curParts.push(x);
+      } else {
+        if (curD !== -1) {
+          out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+          curParts = null;
+        }
+        curStr = x;
+        curD = false;
+      }
+    }
+  }
+  if (curD !== -1) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
+  return mkData(out);
+}
 // The format's text: a string, or a `Data` when any of it is data.
-export const join = out => out.some(isData) ? pieces(out.flatMap(x => piecesOf(x === undefined ? "" : x))) : out.join("");
+export function join(out) {
+  let anyData = false;
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] instanceof Data) { anyData = true; break; }
+  }
+  if (!anyData) return out.join("");
+  return mergePieceRuns(out);
+}
 // A format's text as `[text, data]` pairs, or null when none of it is data.
-export const piecesOfText = v => isData(v) ? v.pieces.map(p => [p[0], p[1]]) : null;
+export const piecesOfText = v => v instanceof Data ? v.pieces : null;
 
 const isStr = v => typeof v === "string";
 const isNum = v => typeof v === "number";
 const isBool = v => typeof v === "boolean";
 const isList = v => Array.isArray(v);
-const isMap = v => isPlainObject(v) && !isData(v);
+const isMap = v => isPlainObject(v) && !(v instanceof Data);
 const isFn = v => typeof v === "function";
 
 // Keyword arguments travel as a last argument marked this way: `named`, then a dict given as
 // `**more` (a dict from the conversation keeps its kind).
-export const kw = (named, more) => Object.assign(isDataDict(more) ? dataDict({}) : {}, named, more, {__kw: true});
-const isKw = v => isMap(v) && v.__kw === true;
+export const kw = (named, more) => more === undefined
+  ? {...named, __kw: true}
+  : Object.assign(more instanceof DataDict ? new DataDict() : {}, named, more, {__kw: true});
+const isKw = v => isPlainObject(v) && !(v instanceof Data) && v.__kw === true;
 const split = args => args.length && isKw(args[args.length - 1])
   ? [args.slice(0, -1), args[args.length - 1]] : [args, {}];
 
 // Python truthiness.
 export function t(v) {
-  if (v instanceof Data) v = v.text;
-  if (v === undefined || v === null || v === false || v === 0 || v === "") return false;
-  if (isList(v)) return v.length > 0;
-  if (isMap(v)) return Object.keys(v).length > 0;
+  if (typeof v === "boolean") return v;
+  if (v === undefined || v === null || v === "" || v === 0) return false;
+  if (typeof v === "string") return true;
+  if (v instanceof Data) return (v._text !== undefined ? v._text : textOf(v)) !== "";
+  if (Array.isArray(v)) return v.length > 0;
+  if (isPlainObject(v)) return Object.keys(v).length > 0;
   if (v instanceof Map) return v.size > 0;
   return true;
 }
 // What `{{ v }}` prints: Python's str(v); Undefined prints nothing.
 export function str(v) {
+  if (typeof v === "string" || v instanceof Data) return v;
   if (v === undefined) return "";
-  if (isStr(v) || isData(v)) return v;
-  if (isFn(v)) return "<bound method>";
+  if (typeof v === "function") return "<bound method>";
   return hasData(v) ? marked(formatPythonValue(plainDeep(v)), v) : formatPythonValue(v);
 }
 // str(v) where Undefined is an error (`~`, string methods).
@@ -112,29 +232,41 @@ const def = v => v === undefined ? fail("UndefinedError: value is undefined") : 
 
 // Python equality.
 export function eq(a, b) {
-  if (a instanceof Data) a = a.text;
-  if (b instanceof Data) b = b.text;
   if (a === b) return true;
-  if (a === undefined || b === undefined || a === null || b === null) return false;
-  if (isBool(a)) a = a ? 1 : 0;
-  if (isBool(b)) b = b ? 1 : 0;
-  if (isNum(a) && isNum(b)) return a === b;
-  if (isList(a) && isList(b)) return a.length === b.length && a.every((x, i) => eq(x, b[i]));
-  if (isMap(a) && isMap(b)) {
+  if (a instanceof Data) {
+    a = a._text !== undefined ? a._text : textOf(a);
+    if (a === b) return true;
+  }
+  if (b instanceof Data) {
+    b = b._text !== undefined ? b._text : textOf(b);
+    if (a === b) return true;
+  }
+  if (typeof a === "string" || typeof b === "string" || a === undefined || b === undefined || a === null || b === null) return false;
+  if (typeof a === "boolean") a = a ? 1 : 0;
+  if (typeof b === "boolean") b = b ? 1 : 0;
+  if (typeof a === "number" && typeof b === "number") return a === b;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!eq(a[i], b[i])) return false;
+    return true;
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every(k => k in b && eq(a[k], b[k]));
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) { const k = ka[i]; if (!(k in b) || !eq(a[k], b[k])) return false; }
+    return true;
   }
   return false;
 }
 function order(a, b) {
-  if (a instanceof Data) a = a.text;
-  if (b instanceof Data) b = b.text;
-  def(a); def(b);
-  if (isBool(a)) a = a ? 1 : 0;
-  if (isBool(b)) b = b ? 1 : 0;
-  if (isNum(a) && isNum(b)) return a < b ? -1 : a > b ? 1 : 0;
-  if (isStr(a) && isStr(b)) return a < b ? -1 : a > b ? 1 : 0;
-  if (isList(a) && isList(b)) {
+  if (a instanceof Data) a = a._text !== undefined ? a._text : textOf(a);
+  if (b instanceof Data) b = b._text !== undefined ? b._text : textOf(b);
+  if (a === undefined || b === undefined) fail("UndefinedError: value is undefined");
+  if (typeof a === "boolean") a = a ? 1 : 0;
+  if (typeof b === "boolean") b = b ? 1 : 0;
+  if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
+  if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
+  if (Array.isArray(a) && Array.isArray(b)) {
     for (let i = 0; i < Math.min(a.length, b.length); i++) { const c = order(a[i], b[i]); if (c) return c; }
     return a.length - b.length;
   }
@@ -146,26 +278,37 @@ export const gt = (a, b) => order(a, b) > 0;
 export const ge = (a, b) => order(a, b) >= 0;
 // `a in b`.
 export function has(a, b) {
-  if (a instanceof Data) a = a.text;
-  if (b instanceof Data) b = b.text;
-  if (isStr(b)) return isStr(a) ? b.includes(a) : fail("TypeError: 'in <string>' requires string as left operand");
-  if (isList(b)) return b.some(x => eq(x, a));
-  if (isMap(b)) return isStr(a) ? a in b : false;
-  if (b instanceof Map) return [...b.keys()].some(k => eq(k, a));
+  if (a instanceof Data) a = a._text !== undefined ? a._text : textOf(a);
+  if (b instanceof Data) b = b._text !== undefined ? b._text : textOf(b);
+  if (typeof b === "string") return typeof a === "string" ? b.includes(a) : fail("TypeError: 'in <string>' requires string as left operand");
+  if (Array.isArray(b)) {
+    for (let i = 0; i < b.length; i++) if (eq(b[i], a)) return true;
+    return false;
+  }
+  if (isPlainObject(b)) return typeof a === "string" ? a in b : false;
+  if (b instanceof Map) {
+    for (const k of b.keys()) if (eq(k, a)) return true;
+    return false;
+  }
   if (b === undefined) return false;
   return fail("TypeError: argument is not iterable");
 }
 
-const isText = v => isStr(v) || isData(v);
+const isText = v => typeof v === "string" || v instanceof Data;
 export function add(a, b) {
-  def(a); def(b);
-  if (isStr(a) && isStr(b)) return a + b;
-  if (isText(a) && isText(b)) return pieces([...piecesOf(a), ...piecesOf(b)]);
-  if (isList(a) && isList(b)) return [...a, ...b];
-  if ((isNum(a) || isBool(a)) && (isNum(b) || isBool(b))) return Number(a) + Number(b);
+  if (a === undefined || b === undefined) fail("UndefinedError: value is undefined");
+  if (typeof a === "string" && typeof b === "string") return a + b;
+  if (Array.isArray(a) && Array.isArray(b)) return [...a, ...b];
+  if (typeof a === "number" && typeof b === "number") return a + b;
+  if ((typeof a === "string" || a instanceof Data) && (typeof b === "string" || b instanceof Data)) {
+    if (a === "") return b;
+    if (b === "") return a;
+    return mergePieceRuns([a, b]);
+  }
+  if ((typeof a === "number" || typeof a === "boolean") && (typeof b === "number" || typeof b === "boolean")) return Number(a) + Number(b);
   return fail("TypeError: unsupported operand type(s) for +");
 }
-const num = v => { if (v instanceof Data) v = v.text; return isNum(v) || isBool(v) ? Number(v) : fail("TypeError: unsupported operand type(s)"); };
+const num = v => { if (v instanceof Data) v = textOf(v); return isNum(v) || isBool(v) ? Number(v) : fail("TypeError: unsupported operand type(s)"); };
 export const sub = (a, b) => num(def(a)) - num(def(b));
 export function mul(a, b) {
   def(a); def(b);
@@ -186,7 +329,22 @@ export function mod(a, b) {
 export const pow = (a, b) => num(def(a)) ** num(def(b));
 export const neg = a => -num(def(a));
 // `a ~ b` joins the text of each part; Undefined is empty text there.
-export const concat = (...parts) => { const texts = parts.map(str); return texts.some(isData) ? pieces(texts.flatMap(piecesOf)) : texts.join(""); };
+export function concat(...parts) {
+  let anyData = false;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (typeof p === "string") continue;
+    if (p instanceof Data) {
+      anyData = true;
+      continue;
+    }
+    const s = p === undefined ? "" : str(p);
+    if (s instanceof Data) anyData = true;
+    parts[i] = s;
+  }
+  if (!anyData) return parts.join("");
+  return mergePieceRuns(parts);
+}
 
 // Python's %-formatting: %s %r %d %i %f %x %%, with the flags `0`, `-`, `+`, a width and a precision.
 function format(pattern, args) {
@@ -212,13 +370,13 @@ export function iter(v) {
   if (v === undefined) return [];
   if (isList(v)) return v;
   if (isStr(v)) return [...v];
-  if (v instanceof Data) return [...v.text].map(c => new Data([[c, true]]));
+  if (v instanceof Data) return [...textOf(v)].map(c => mkData([[c, true]], c));
   if (isMap(v)) return keysOf(v);
   if (v instanceof Map) return [...v.keys()];
   return fail("TypeError: object is not iterable");
 }
 export function len(v) {
-  if (v instanceof Data) v = v.text;
+  if (v instanceof Data) v = textOf(v);
   if (v === undefined) return 0;
   if (isStr(v)) return [...v].length;
   if (isList(v)) return v.length;
@@ -232,14 +390,21 @@ export function slice(v, a, b, c) {
   def(v);
   if (v instanceof Data) {
     // A plain slice keeps each character's origin (strings already index by code point).
-    if (c !== undefined && c !== null && c !== 1) return marked(slice(v.text, a, b, c), v);
-    const n = v.text.length;
+    const s = textOf(v);
+    if (c !== undefined && c !== null && c !== 1) return marked(slice(s, a, b, c), v);
+    const n = s.length;
     const lo = a === undefined || a === null ? 0 : Math.min(Math.max(idx(a, n), 0), n);
     const hi = b === undefined || b === null ? n : Math.min(Math.max(idx(b, n), 0), n);
     return lo < hi ? cut(v, lo, hi) : "";
   }
-  const items = isStr(v) ? [...v] : isList(v) ? v : fail("TypeError: object is not subscriptable");
+  const items = typeof v === "string" ? [...v] : Array.isArray(v) ? v : fail("TypeError: object is not subscriptable");
   const n = items.length, step = c === undefined || c === null ? 1 : c;
+  if (step === 1) {
+    const lo = a === undefined || a === null ? 0 : Math.min(Math.max(a < 0 ? a + n : a, 0), n);
+    const hi = b === undefined || b === null ? n : Math.min(Math.max(b < 0 ? b + n : b, 0), n);
+    const sliced = items.slice(lo, hi);
+    return typeof v === "string" ? sliced.join("") : sliced;
+  }
   let out = [];
   if (step > 0) {
     let lo = a === undefined || a === null ? 0 : Math.min(Math.max(idx(a, n), 0), n);
@@ -332,7 +497,7 @@ function replaceText(v, a, b, n) {
     if (j < 0) break;
     out.push(cut(v, at, j));
     // (An insertion, where `from` is empty, is data beside data.)
-    out.push(hasData(cut(v, from === "" ? Math.max(j - 1, 0) : j, j + Math.max(from.length, 1))) ? new Data([[plain(b), true]]) : b);
+    out.push(hasData(cut(v, from === "" ? Math.max(j - 1, 0) : j, j + Math.max(from.length, 1))) ? mkData([[plain(b), true]]) : b);
     at = j + from.length;
     done++;
     if (from === "") { if (at < s.length) out.push(cut(v, at, at + 1)); at++; }
@@ -341,7 +506,47 @@ function replaceText(v, a, b, n) {
   return pieces(out.flatMap(piecesOf));
 }
 // `sep.join(xs)` with each part's origin.
-const joinText = (sep, xs) => pieces(xs.flatMap((x, i) => [...(i ? piecesOf(sep) : []), ...piecesOf(x)]));
+function joinText(sep, xs) {
+  const n = xs.length;
+  if (n === 0) return "";
+  if (n === 1) {
+    const x = xs[0];
+    return x instanceof Data ? (x.pieces.length > 0 ? x : "") : x;
+  }
+  const items = [];
+  for (let i = 0; i < n; i++) {
+    if (i > 0 && sep !== "") items.push(sep);
+    items.push(xs[i]);
+  }
+  return mergePieceRuns(items);
+}
+function joinValues(sep, xs) {
+  const n = xs.length;
+  if (n === 0) return "";
+  if (n === 1) {
+    const x = xs[0];
+    if (typeof x === "string") return x;
+    if (x instanceof Data) return x.pieces.length > 0 ? x : "";
+    return str(x);
+  }
+  let anyData = sep instanceof Data;
+  const items = [];
+  for (let i = 0; i < n; i++) {
+    const x = xs[i];
+    if (typeof x === "string") {
+      items.push(x);
+    } else if (x instanceof Data) {
+      anyData = true;
+      items.push(x);
+    } else {
+      const s = str(x);
+      if (s instanceof Data) anyData = true;
+      items.push(s);
+    }
+  }
+  if (!anyData) return items.join(sep);
+  return joinText(sep, items);
+}
 // Upper or lower case, piece by piece.
 const caseText = (v, f) => isData(v) ? pieces(v.pieces.map(([text, d]) => [f(text), d])) : f(v);
 const title = s => s.replace(/[A-Za-z]+/g, w => w[0].toUpperCase() + w.slice(1).toLowerCase());
@@ -373,9 +578,24 @@ const STR = {
   partition: s => sep => { const j = s.indexOf(sep); return j < 0 ? [s, "", ""] : [s.slice(0, j), sep, s.slice(j + sep.length)]; },
   zfill: s => n => s.padStart(n, "0"), encode: s => () => s,
 };
+function dictGetMethod(k, v) {
+  if (typeof k !== "string" && k instanceof Data) k = k._text !== undefined ? k._text : textOf(k);
+  if (typeof k === "string") {
+    const val = this[k];
+    if (val !== undefined || k in this) return val;
+  }
+  return v === undefined ? null : v;
+}
+function dictItemsMethod() {
+  const ks = keysOf(this);
+  const vs = Object.values(this);
+  const out = [];
+  for (let i = 0; i < ks.length; i++) out.push([ks[i], vs[i]]);
+  return out;
+}
 const DICT = {
-  get: d => (k, v) => (k = plain(k), isStr(k) && k in d ? d[k] : v === undefined ? null : v),
-  items: d => () => { const ks = keysOf(d); return Object.values(d).map((v, i) => [ks[i], v]); }, keys: d => () => keysOf(d),
+  get: d => dictGetMethod.bind(d),
+  items: d => dictItemsMethod.bind(d), keys: d => () => keysOf(d),
   values: d => () => Object.values(d),
   copy: d => () => sameKind(d, {...d}),
   update: () => mutation("update"), pop: () => mutation("pop"), popitem: () => mutation("popitem"), setdefault: () => mutation("setdefault"), clear: () => mutation("clear"),
@@ -407,12 +627,12 @@ const splitText = name => v => (...a) => {
   if (!isData(v)) return STR[name](v)(...given);
   const [p, k] = split(given);
   const sep = p[0] ?? k.sep;
-  return piecesAt(v, STR[name](v.text)(...given), sep === undefined || sep === null ? undefined : sep);
+  return piecesAt(v, STR[name](textOf(v))(...given), sep === undefined || sep === null ? undefined : sep);
 };
 const TEXT = {
   split: splitText("split"), rsplit: splitText("rsplit"),
-  partition: v => sep => isData(v) ? piecesAt(v, STR.partition(v.text)(plain(sep)), "") : STR.partition(v)(plain(sep)),
-  splitlines: v => () => isData(v) ? piecesAt(v, STR["splitlines"](v.text)()) : STR["splitlines"](v)(),
+  partition: v => sep => isData(v) ? piecesAt(v, STR.partition(textOf(v))(plain(sep)), "") : STR.partition(v)(plain(sep)),
+  splitlines: v => () => isData(v) ? piecesAt(v, STR["splitlines"](textOf(v))()) : STR["splitlines"](v)(),
   strip: v => c => stripText(v, c, true, true), lstrip: v => c => stripText(v, c, true, false), rstrip: v => c => stripText(v, c, false, true),
   join: v => xs => STR.join(v)(xs), replace: v => (a, b, n) => replaceText(v, a, b, n),
   upper: v => () => caseText(v, x => x.toUpperCase()), lower: v => () => caseText(v, x => x.toLowerCase()),
@@ -426,14 +646,19 @@ const textMethod = (o, name) => (...args) => {
   return isList(r) ? r.map(x => marked(x, o, ...args)) : marked(r, o, ...args);
 };
 export function attr(o, name) {
-  if (name instanceof Data) name = name.text;
+  if (typeof name !== "string" && name instanceof Data) name = name._text !== undefined ? name._text : textOf(name);
+  if (isPlainObject(o)) {
+    if (o instanceof Data) return name in STR ? textMethod(o, name) : undefined;
+    if (!(name in DICT)) return o[name];
+    if (!(o instanceof DataDict) && (o instanceof Namespace || o instanceof Loop || o instanceof Cycler || o instanceof Joiner)) return o[name];
+    if (name === "get") return dictGetMethod.bind(o);
+    if (name === "items") return dictItemsMethod.bind(o);
+    return DICT[name](o);
+  }
   if (o === undefined) return fail("UndefinedError: value is undefined and has no attribute '" + name + "'");
   if (o === null) return undefined;
-  if (isStr(o)) return name in STR ? (name in TEXT ? TEXT[name](o) : textMethod(o, name)) : undefined;
-  if (o instanceof Data) return name in STR ? textMethod(o, name) : undefined;
-  if (isList(o)) return name in LIST ? LIST[name](o) : undefined;
-  if (o instanceof Loop || o instanceof Namespace || o instanceof Cycler || o instanceof Joiner) return o[name];
-  if (isMap(o)) return name in DICT ? DICT[name](o) : o[name];
+  if (typeof o === "string") return name in STR ? (name in TEXT ? TEXT[name](o) : textMethod(o, name)) : undefined;
+  if (Array.isArray(o)) return name in LIST ? LIST[name](o) : undefined;
   if (o instanceof Map) return name in MAP ? MAP[name](o) : undefined;
   // `dict.x`: the class has no attribute x, so Jinja reads `dict['x']`, which on Python 3.9 and
   // later is a generic alias of dict, and calling it calls dict (GigaChat 3.5 writes
@@ -443,28 +668,44 @@ export function attr(o, name) {
 }
 // `o[key]` (Jinja tries an item, then an attribute).
 export function item(o, key) {
-  if (key instanceof Data) key = key.text;
+  if (key instanceof Data) key = key._text !== undefined ? key._text : textOf(key);
   if (o === undefined) return fail("UndefinedError: value is undefined and has no element");
   if (o === null) return undefined;
-  if (o instanceof Data) return isNum(key) ? marked(item(o.text, key), o) : attr(o, key);
-  if (isList(o) || isStr(o)) {
-    if (isNum(key)) { const items = isStr(o) ? [...o] : o; return items[idx(key, items.length)]; }
-    return isStr(key) ? attr(o, key) : undefined;
+  if (Array.isArray(o)) {
+    if (typeof key === "number") return o[key < 0 ? key + o.length : key];
+    return typeof key === "string" ? attr(o, key) : undefined;
   }
-  if (o instanceof Loop || o instanceof Namespace) return o[key];
-  if (isMap(o)) return isStr(key) && key in o ? o[key] : isStr(key) && key in DICT ? DICT[key](o) : undefined;
+  if (typeof o === "string") {
+    if (typeof key === "number") { const items = [...o]; return items[key < 0 ? key + items.length : key]; }
+    return typeof key === "string" ? attr(o, key) : undefined;
+  }
+  if (isPlainObject(o)) {
+    if (o instanceof Data) return typeof key === "number" ? marked(item(textOf(o), key), o) : attr(o, key);
+    if (o instanceof Loop || o instanceof Namespace) return o[key];
+    return typeof key === "string" && key in o ? o[key] : typeof key === "string" && key in DICT ? DICT[key](o) : undefined;
+  }
   if (o instanceof Map) { for (const [k, v] of o) if (eq(k, key)) return v; return undefined; }
   return undefined;
 }
 // A call: `f(args, kw({..}))`.
 export function call(f, ...args) {
-  if (!isFn(f)) return fail(f === undefined ? "UndefinedError: value is undefined and cannot be called" : "TypeError: object is not callable");
+  if (typeof f !== "function") return fail(f === undefined ? "UndefinedError: value is undefined and cannot be called" : "TypeError: object is not callable");
   return f(...args);
 }
 
 // ---- namespace, loop, cycler, joiner ----
-export class Namespace { constructor(o) { for (const k of Object.keys(o)) if (k !== "__kw") this[k] = o[k]; } }
-export const namespace = (...a) => { const [p, k] = split(a); return new Namespace({...(p[0] || {}), ...k}); };
+export class Namespace { constructor(o) { Object.assign(this, o); delete this.__kw; } }
+function namespaceRest(a) {
+  const [p, k] = split(a);
+  return new Namespace({...(p[0] || {}), ...k});
+}
+export function namespace(...a) {
+  if (a.length === 1) {
+    const a0 = a[0];
+    if (isPlainObject(a0) && !(a0 instanceof Data) && a0.__kw === true) return new Namespace(a0);
+  }
+  return namespaceRest(a);
+}
 export function setattr(ns, name, value) {
   if (!(ns instanceof Namespace)) fail("TemplateRuntimeError: cannot assign attribute on a non-namespace object");
   ns[name] = value;
@@ -500,7 +741,7 @@ export function range(a, b, c) {
 }
 // dict(mapping, **kw) or dict(pairs, **kw): a list of key-value pairs gives a dict of them, with
 // non-string keys kept (as a Map, like a dict literal with such keys).
-export function dict(...a) {
+function dictRest(a) {
   // Keys read as text; a dict with a key from the conversation, or made from one, is one too.
   const given = a.map(x => x instanceof Map ? [...x.entries()] : x);
   const fromData = given.some(x => isDataDict(x) || (isList(x) && x.some(e => isList(e) && isData(e[0]))));
@@ -511,7 +752,19 @@ export function dict(...a) {
   if (isMap(made)) return dataDict(made);
   // (A Map's keys from a dict of the conversation, given as keywords, are data.)
   const named = given.at(-1);
-  return isDataDict(named) && made instanceof Map ? new Map([...made.entries()].map(([k, x]) => [isStr(k) && k in named ? new Data([[k, true]]) : k, x])) : made;
+  return isDataDict(named) && made instanceof Map ? new Map([...made.entries()].map(([k, x]) => [isStr(k) && k in named ? mkData([[k, true]], k) : k, x])) : made;
+}
+export function dict(...a) {
+  if (a.length === 2) {
+    const src = a[0], k = a[1];
+    if (isPlainObject(src) && !(src instanceof Data) && isPlainObject(k) && !(k instanceof Data) && k.__kw === true) {
+      const o = (src instanceof DataDict || k instanceof DataDict) ? new DataDict() : {};
+      Object.assign(o, src, k);
+      delete o.__kw;
+      return o;
+    }
+  }
+  return dictRest(a);
 }
 function dictOf(...a) {
   const [p, k] = split(a);
@@ -551,9 +804,27 @@ const TESTS = {
   lower: v => str(v) === str(v).toLowerCase(), upper: v => str(v) === str(v).toUpperCase(),
   truthy: v => t(v), falsy: v => !t(v),
 };
+function testRest(name, val, args) {
+  return TESTS[name](val, ...args.map(plain));
+}
 export function test(name, v, ...args) {
+  const val = v instanceof Data ? (v._text !== undefined ? v._text : textOf(v)) : v;
+  if (args.length === 0) {
+    if (name === "string") return typeof val === "string";
+    if (name === "mapping") return isPlainObject(val);
+    if (name === "iterable") return typeof val === "string" || Array.isArray(val) || isPlainObject(val) || val === undefined;
+    if (name === "defined") return val !== undefined;
+    if (name === "undefined") return val === undefined;
+    if (name === "none") return val === null;
+    if (name in TESTS) return TESTS[name](val);
+    fail("TemplateAssertionError: No test named '" + name + "'");
+  }
   if (!(name in TESTS)) fail("TemplateAssertionError: No test named '" + name + "'");
-  return TESTS[name](v instanceof Data ? v.text : v, ...args.map(plain));
+  if (args.length === 1) {
+    const a0 = args[0];
+    return TESTS[name](val, a0 instanceof Data ? (a0._text !== undefined ? a0._text : textOf(a0)) : a0);
+  }
+  return testRest(name, val, args);
 }
 // The test or the truthiness a `select`-like filter applies.
 const pred = args => args.length ? v => test(args[0], v, ...args.slice(1)) : v => t(v);
@@ -597,25 +868,59 @@ const FILTERS = {
 // Filters on values that hold data: those that pass items through (`PASS`) keep them; those that
 // make text from text keep origins where `TEXT` does; any other that makes text from data gives
 // data.
-const PASS = ["first", "last", "select", "reject", "selectattr", "rejectattr", "map", "sort", "unique", "batch", "default", "d",
-  "attr", "sum", "min", "max", "safe", "length", "count"];
+const PASS = {
+  first: true, last: true, select: true, reject: true, selectattr: true, rejectattr: true, map: true, sort: true,
+  unique: true, batch: true, default: true, d: true, attr: true, sum: true, min: true, max: true, safe: true,
+  length: true, count: true,
+};
 const DATA_FILTERS = {
   trim: (v, c) => stripText(str(v), c, true, true), upper: v => caseText(str(v), x => x.toUpperCase()), lower: v => caseText(str(v), x => x.toLowerCase()),
   replace: (v, a, b, n) => replaceText(str(v), str(a), str(b), n), string: v => str(v), pprint: v => str(v),
   join: (v, ...a) => { const [p, k] = split(a); const sep = p[0] ?? k.d ?? "", at = p[1] ?? k.attribute; return joinText(sep, iter(v).map(x => str(at === undefined ? x : getter(plain(at))(x)))); },
-  list: v => isData(v) ? iter(v) : [...iter(v)], reverse: v => isData(v) ? marked(FILTERS.reverse(v.text), v) : FILTERS.reverse(v),
+  list: v => isData(v) ? iter(v) : [...iter(v)], reverse: v => isData(v) ? marked(FILTERS.reverse(textOf(v)), v) : FILTERS.reverse(v),
   items: v => isMap(v) ? DICT.items(v)() : FILTERS.items(v),
   dictsort: v => Object.entries(v).sort((a, b) => order(a[0].toLowerCase(), b[0].toLowerCase())).map(([k, x]) => [keyOf(v, k), x]),
 };
 // Whether a filter's value or argument holds data (a container is looked through).
-const holdsData = x => isData(x) || ((isList(x) || isMap(x) || x instanceof Map) && hasData(x));
-export function filter(name, v, ...args) {
-  if (!(name in FILTERS)) fail("TemplateAssertionError: No filter named '" + name + "'");
-  if (PASS.includes(name)) return FILTERS[name](v, ...args);
+const holdsData = x => x instanceof Data || ((Array.isArray(x) || isPlainObject(x) || x instanceof Map) && hasData(x));
+function filterRest(name, v, args) {
+  if (name in PASS) return FILTERS[name](v, ...args);
   if (!holdsData(v) && !args.some(holdsData)) return FILTERS[name](v, ...args);
   if (name in DATA_FILTERS) return DATA_FILTERS[name](v, ...args);
   const r = FILTERS[name](plainDeep(v), ...args.map(plainDeep));
-  return isList(r) ? r.map(x => marked(x, v, ...args)) : marked(r, v, ...args);
+  if (!Array.isArray(r)) return marked(r, v, ...args);
+  const out = [];
+  for (let i = 0; i < r.length; i++) out.push(marked(r[i], v, ...args));
+  return out;
+}
+export function filter(name, v, ...args) {
+  if (name === "length" || name === "count") return len(v);
+  const argc = args.length;
+  if (name === "join" && argc <= 1) {
+    const sep = argc === 0 ? "" : args[0];
+    if (typeof sep === "string" || sep instanceof Data) return joinValues(sep, iter(v));
+  }
+  if (!(name in FILTERS)) fail("TemplateAssertionError: No filter named '" + name + "'");
+  if (argc === 0) {
+    if (name in PASS || !holdsData(v)) return FILTERS[name](v);
+    if (name in DATA_FILTERS) return DATA_FILTERS[name](v);
+    const r = FILTERS[name](plainDeep(v));
+    if (!Array.isArray(r)) return marked(r, v);
+    const out = [];
+    for (let i = 0; i < r.length; i++) out.push(marked(r[i], v));
+    return out;
+  }
+  if (argc === 1) {
+    const a0 = args[0];
+    if (name in PASS || (!holdsData(v) && !holdsData(a0))) return FILTERS[name](v, a0);
+    if (name in DATA_FILTERS) return DATA_FILTERS[name](v, a0);
+    const r = FILTERS[name](plainDeep(v), plainDeep(a0));
+    if (!Array.isArray(r)) return marked(r, v, a0);
+    const out = [];
+    for (let i = 0; i < r.length; i++) out.push(marked(r[i], v, a0));
+    return out;
+  }
+  return filterRest(name, v, args);
 }
 
 // A call's positional and keyword arguments.
@@ -648,5 +953,5 @@ export function deep_sort(v) {
 export const J = {
   kw, t, str, eq, lt, le, gt, ge, has, add, sub, mul, div, floordiv, mod, pow, neg, concat, iter, len, slice, attr, item, call,
   namespace, setattr, loop, cycler, joiner, range, dict, raise_exception, strftime_now, test, filter, args, unpack, pairs, deep_sort,
-  join, obj, plainDeep, marked, data, piecesOfText,
+  join, obj, plainDeep, marked, data, piecesOfText, textOf,
 };

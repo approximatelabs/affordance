@@ -1,0 +1,363 @@
+//! Register bytecode compiler and iterative VM for synchronous TSX functions and lambdas.
+//!
+//! Compiles synchronous functions/lambdas into compact register instructions with O(1) lexical
+//! local slots (plain registers for non-captured locals, `VarCell` slots for closure-captured
+//! locals), inline IIFE lowering, reusable contiguous register windows, and iterative VM-to-VM
+//! calls without Rust stack recursion or per-call `Vec<Value>` allocations.
+//!
+//! Functions that use `async`/`await`, `try`/`catch`/`finally`, JSX markup, `class`, `switch`,
+//! labeled statements, `this`/`super`, or props destructuring return `None` from `compile_*` and
+//! continue using the general suspension-capable VM (`bytecode.rs` + `vm.rs`). Both VMs
+//! interoperate seamlessly in either call direction.
+
+use crate::ast::*;
+use crate::value::Value;
+use std::rc::Rc;
+
+/// JavaScript `typeof` tag for fused type checks (`typeof x === "string"`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsType {
+    Undefined,
+    Boolean,
+    Number,
+    String,
+    Function,
+    Object,
+}
+
+impl JsType {
+    pub(crate) fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "undefined" => Some(Self::Undefined),
+            "boolean" => Some(Self::Boolean),
+            "number" => Some(Self::Number),
+            "string" => Some(Self::String),
+            "function" => Some(Self::Function),
+            "object" => Some(Self::Object),
+            _ => None,
+        }
+    }
+}
+
+/// Exact equivalent of `crate::jsvalue::type_of(v) == ty` without allocating or comparing strings.
+#[inline]
+pub(crate) fn value_is_type(v: &Value, ty: JsType) -> bool {
+    match ty {
+        JsType::Undefined => matches!(v, Value::Undef),
+        JsType::Boolean => matches!(v, Value::Bool(_)),
+        JsType::Number => matches!(v, Value::Int(_) | Value::BigInt(_) | Value::Float(_)),
+        JsType::String => matches!(v, Value::Str(_)),
+        JsType::Function => match v {
+            Value::Native(n) => !n.is_namespace(),
+            Value::Method(_)
+            | Value::Lambda(..)
+            | Value::Func(_)
+            | Value::Setter(_)
+            | Value::Bound(_)
+            | Value::Class(_) => true,
+            _ => false,
+        },
+        JsType::Object => match v {
+            Value::Native(n) => n.is_namespace(),
+            Value::None
+            | Value::List(_)
+            | Value::Map(_)
+            | Value::Coll(_)
+            | Value::Regex(_)
+            | Value::Frag(_)
+            | Value::Token(..)
+            | Value::Promise(_) => true,
+            _ => false,
+        },
+    }
+}
+
+/// Ultra-hot native builtins dispatched inline from an IC slot with zero `Vec` allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastNative {
+    IsPlainObject,
+    IsArray,
+    ObjectKeys,
+    ObjectValues,
+    ObjectAssign,
+}
+
+impl FastNative {
+    #[inline]
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "isPlainObject" => Some(Self::IsPlainObject),
+            "Array.isArray" => Some(Self::IsArray),
+            "Object.keys" => Some(Self::ObjectKeys),
+            "Object.values" => Some(Self::ObjectValues),
+            "Object.assign" => Some(Self::ObjectAssign),
+            _ => None,
+        }
+    }
+    pub(crate) fn as_name(self) -> &'static str {
+        match self {
+            Self::IsPlainObject => "isPlainObject",
+            Self::IsArray => "Array.isArray",
+            Self::ObjectKeys => "Object.keys",
+            Self::ObjectValues => "Object.values",
+            Self::ObjectAssign => "Object.assign",
+        }
+    }
+}
+
+/// One per-site inline cache entry for a `(Chunk, Module)` pair within a run.
+#[derive(Clone, Default)]
+pub(crate) enum IcEntry {
+    #[default]
+    Empty,
+    /// Frozen non-local value (`LoadGlobal`).
+    Val(Value),
+    /// Pre-resolved compiled non-`this` function for direct `CallGlobal` / `CallModMethod`.
+    CompiledFunc {
+        chunk: Rc<Chunk>,
+        module: Rc<crate::modules::Instance>,
+        ic_id: usize,
+        recv: Option<Value>,
+    },
+    /// Pre-resolved `Value::Func` (non-`this`) for `LoadModProp` (skips `recv` clone).
+    ModFunc { func: Value, recv: Option<Value> },
+    /// Pre-resolved ultra-hot native builtin (`Array.isArray`, `isPlainObject`, `Object.keys`, `Object.values`).
+    FastNative(FastNative),
+    /// Frozen `(recv, prop)` fallback pair.
+    ModPair(Value, Value),
+}
+
+/// Per-run dense inline-cache arena shared by all `regvm` frames in one `Interp`.
+#[derive(Default)]
+pub(crate) struct IcStore {
+    pub(crate) arena: Vec<Vec<IcEntry>>,
+    pub(crate) map: ahash::AHashMap<(u64, u64), usize>,
+}
+
+impl Clone for IcStore {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl IcStore {
+    #[inline]
+    pub(crate) fn get_or_alloc(&mut self, chunk_id: u64, scope_id: u64, num_ic: u16) -> usize {
+        if num_ic == 0 {
+            return usize::MAX;
+        }
+        let key = (chunk_id, scope_id);
+        if let Some(&id) = self.map.get(&key) {
+            return id;
+        }
+        let id = self.arena.len();
+        self.arena.push(vec![IcEntry::Empty; num_ic as usize]);
+        self.map.insert(key, id);
+        id
+    }
+}
+
+/// Where a lexical local variable lives inside a VM frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalSlot {
+    /// Non-captured local: lives directly in `reg_stack[base + reg]`.
+    Reg(u16),
+    /// Closure-captured local: lives in `frame.cells[cell]`.
+    Cell(u16),
+}
+
+/// Compact register instruction executed by `Interp::run_regvm`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RegOp {
+    // ---- Loads & moves ----
+    LoadConst(u16, u16),
+    LoadFreshRegex(u16, u16),
+    LoadInt(u16, i32),
+    LoadBool(u16, bool),
+    LoadUndef(u16),
+    LoadNull(u16),
+    LoadTdz(u16),
+    Move(u16, u16),
+    CheckTdz(u16, u16),
+    LoadCell(u16, u16, u16),
+    StoreCell(u16, u16, u16),
+    InitCell(u16, u16),
+    InitCellTdz(u16),
+    ForkCell(u16),
+    LoadGlobal(u16, u16, u16),
+    LoadModProp(u16, u16, u16, u16, u16),
+    PrepModMethod(u16, u16, u16, u16, u16),
+    StoreGlobal(u16, u16),
+    TypeOfGlobal(u16, u16),
+
+    // ---- Arithmetic, comparisons & unary ----
+    Add(u16, u16, u16),
+    Sub(u16, u16, u16),
+    Mul(u16, u16, u16),
+    Div(u16, u16, u16),
+    Mod(u16, u16, u16),
+    StrictEq(u16, u16, u16),
+    StrictNe(u16, u16, u16),
+    Lt(u16, u16, u16),
+    Le(u16, u16, u16),
+    Gt(u16, u16, u16),
+    Ge(u16, u16, u16),
+    InstanceOf(u16, u16, u16),
+    In(u16, u16, u16),
+    Bin(u16, BinOp, u16, u16),
+    Not(u16, u16),
+    Neg(u16, u16),
+    Truthy(u16, u16),
+    TypeOf(u16, u16),
+    IsType(u16, u16, JsType),
+    ToString(u16, u16),
+    Unary(u16, UnaryOp, u16),
+    IncReg(u16, u16, i8, bool),
+
+    // ---- Properties, indexing & literals ----
+    GetAttr(u16, u16, u16),
+    GetAttrTokCheck(u16, u16, u16),
+    SetAttr(u16, u16, u16),
+    GetIndex(u16, u16, u16),
+    GetIndexConst(u16, u16, u16),
+    SetIndex(u16, u16, u16),
+    RestLen(u16),
+    RestGet(u16, u16),
+    RestGetConst(u16, u16),
+    RestToList(u16),
+    CallRest(u16, u16),
+    TailCallRest(u16),
+    OptCheck(u16, u32),
+    MakeList(u16, u16, u16),
+    MakeListSpread(u16, u16),
+    MakeMap(u16, u16, u16),
+    MakeMapSpread(u16, u16),
+    Template(u16, u16, u16),
+    MakeClosure(u16, u16, u16),
+
+    // ---- Calls & mutations ----
+    Call(u16, u16, u16, u16),
+    CallGlobal(u16, u16, u16, u16, u16),
+    CallGlobalSpread(u16, u16, u16),
+    CallModMethod(u16, u16, u16, u16, u16, u16),
+    CallModProp(u16, u16, u16, u16, u16, u16),
+    CallMethod(u16, u16, u16, u16, u16),
+    CallWithRecv(u16, u16, u16, u16, u16),
+    CallSpread(u16, u16, u16),
+    CallMethodSpread(u16, u16, u16, u16),
+    CallWithRecvSpread(u16, u16, u16, u16),
+    OptCall(u16, u16, u16, u16, u32),
+    OptCallMethod(u16, u16, u16, u16, u16, u32),
+    New(u16, u16, u16, u16),
+    NewSpread(u16, u16, u16),
+    ListPushReg(u16, u16, u16, u16),
+    ListPushCell(u16, u16, u16, u16),
+    PrepListPush(u16, u16),
+    ListPushOrCall(u16, u16, u16, u16, u16),
+    MutateVal(u16, u16, u16, u16, u16),
+    MutateValSpread(u16, u16, u16, u16),
+
+    // ---- Iteration & destructuring ----
+    Keys(u16, u16),
+    IterInit(u16, u16),
+    IterNext(u16, u16, u32),
+    IterEnd(u16),
+    ToArray(u16, u16),
+    SpreadSnap(u16, u16),
+    SliceFrom(u16, u16, u16),
+    ObjectRest(u16, u16, u16, u16),
+    RequireObj(u16),
+
+    // ---- Control flow ----
+    Jump(u32),
+    JumpBack(u32),
+    JumpIfFalsy(u16, u32),
+    JumpIfTruthy(u16, u32),
+    JumpIfPresent(u16, u32),
+    JumpIfUndef(u16, u32),
+    JumpIfNotUndef(u16, u32),
+    JumpIfNull(u16, u32),
+    JumpIfNotNull(u16, u32),
+    JumpIfType(u16, JsType, u32),
+    JumpIfNotType(u16, JsType, u32),
+    JumpIfStrictEq(u16, u16, u32),
+    JumpIfStrictNe(u16, u16, u32),
+    JumpIfLt(u16, u16, u32),
+    JumpIfNotLt(u16, u16, u32),
+    JumpIfInstanceOf(u16, u16, u32),
+    JumpIfNotInstanceOf(u16, u16, u32),
+    JumpIfInstanceOfGlobal(u16, u16, u16, u32),
+    JumpIfNotInstanceOfGlobal(u16, u16, u16, u32),
+    Return(u16),
+    Throw(u16),
+}
+
+#[derive(Debug)]
+pub(crate) struct CaptureSpec {
+    pub slots: Vec<(Sym, LocalSlot)>,
+    pub outer_names: Vec<Sym>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SpreadPlan {
+    pub start: u16,
+    pub flags: Vec<bool>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MapSpreadPlan {
+    pub start: u16,
+    /// True = spread entry (1 register), false = key+value pair (2 registers).
+    pub is_spread: Vec<bool>,
+}
+
+/// Compiled register bytecode for one synchronous function or lambda.
+#[derive(Debug)]
+pub(crate) struct Chunk {
+    /// Monotonic id used as an IC key (immune to allocator address reuse after `loadModule` drops).
+    pub id: u64,
+    pub ops: Vec<RegOp>,
+    pub consts: Vec<Value>,
+    pub syms: Vec<Sym>,
+    pub lambdas: Vec<Rc<Lambda>>,
+    pub captures: Vec<CaptureSpec>,
+    pub spreads: Vec<SpreadPlan>,
+    pub map_spreads: Vec<MapSpreadPlan>,
+    pub param_slots: Vec<LocalSlot>,
+    pub rest_param: Option<LocalSlot>,
+    pub this_slot: Option<LocalSlot>,
+    pub num_regs: u16,
+    pub num_cells: u16,
+    pub num_iters: u16,
+    pub num_ic: u16,
+    /// True when every parameter is a plain non-captured register with no defaults and no `...rest`.
+    pub simple_params: bool,
+    /// True when `...rest` stays as a virtual `(rest_start, rest_len)` window on `reg_stack`.
+    pub virtual_rest: bool,
+    /// True when `simple_params && num_cells == 0 && num_iters == 0 && !matches!(this_slot, Some(LocalSlot::Cell(_)))`.
+    pub fast_frame: bool,
+    pub name: Option<Sym>,
+    pub file: Option<Sym>,
+    pub start_line: u32,
+    /// Cold `(pc, line)` source-line table consulted only on error unwind or slow fallbacks.
+    pub line_table: Vec<(u32, u32)>,
+}
+
+impl Chunk {
+    #[inline]
+    pub(crate) fn line_at(&self, pc: usize) -> u32 {
+        let target = pc as u32;
+        let idx = self.line_table.partition_point(|(p, _)| *p <= target);
+        if idx > 0 {
+            self.line_table[idx - 1].1
+        } else {
+            self.start_line
+        }
+    }
+}
+
+mod compile;
+mod exec;
+
+pub(crate) use compile::{compile_func, compile_lambda};
+pub(crate) use exec::VmFramePool;

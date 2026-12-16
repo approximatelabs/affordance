@@ -1,7 +1,11 @@
 //! Dependencies of a prepared document on its immutable render context.
 use crate::value::Value;
 use serde_json::Value as J;
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct Reads {
@@ -38,7 +42,15 @@ struct Active {
     root: usize,
     reads: Reads,
 }
-thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
+thread_local! {
+    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+    static IS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn active() -> bool {
+    IS_ACTIVE.with(Cell::get)
+}
 
 pub(crate) fn capture<T>(root: &Value, run: impl FnOnce() -> Result<T, String>) -> Result<(T, Reads), String> {
     let root = match root {
@@ -55,10 +67,14 @@ pub(crate) fn capture<T>(root: &Value, run: impl FnOnce() -> Result<T, String>) 
             reads: Reads::default(),
         })
     });
+    IS_ACTIVE.with(|b| b.set(true));
     struct Reset(Option<Active>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            ACTIVE.with(|slot| *slot.borrow_mut() = self.0.take());
+            let prev = self.0.take();
+            let was_active = prev.is_some();
+            ACTIVE.with(|slot| *slot.borrow_mut() = prev);
+            IS_ACTIVE.with(|b| b.set(was_active));
         }
     }
     let reset = Reset(previous);
@@ -68,6 +84,9 @@ pub(crate) fn capture<T>(root: &Value, run: impl FnOnce() -> Result<T, String>) 
     result.map(|value| (value, reads))
 }
 pub(crate) fn field(value: &Value, key: &str) {
+    if !IS_ACTIVE.with(Cell::get) {
+        return;
+    }
     let Value::Map(map) = value else { return };
     ACTIVE.with(|slot| {
         if let Some(active) = slot.borrow_mut().as_mut()
@@ -79,6 +98,9 @@ pub(crate) fn field(value: &Value, key: &str) {
     });
 }
 pub(crate) fn escape(value: &Value) {
+    if !IS_ACTIVE.with(Cell::get) {
+        return;
+    }
     let Value::Map(map) = value else { return };
     ACTIVE.with(|slot| {
         if let Some(active) = slot.borrow_mut().as_mut()

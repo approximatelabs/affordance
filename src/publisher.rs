@@ -389,11 +389,14 @@ struct Patterns {
 
 impl Patterns {
     fn new(tokens: Vec<(u32, &tokenizers::AddedToken)>) -> Option<Patterns> {
-        let ac = aho_corasick::AhoCorasick::builder()
+        let mut builder = aho_corasick::AhoCorasick::builder();
+        builder
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-            .start_kind(aho_corasick::StartKind::Both)
-            .build(tokens.iter().map(|(_, t)| t.content.as_str()))
-            .ok()?;
+            .start_kind(aho_corasick::StartKind::Both);
+        if tokens.len() <= 2048 {
+            builder.kind(Some(aho_corasick::AhoCorasickKind::DFA));
+        }
+        let ac = builder.build(tokens.iter().map(|(_, t)| t.content.as_str())).ok()?;
         let tokens = tokens
             .into_iter()
             .map(|(id, t)| (id, t.single_word))
@@ -445,11 +448,34 @@ impl Controls {
                         k > 0 && end <= own[k - 1].end
                     }))
         };
+        // When every pass contains only control tokens and `own` is given, no match outside an
+        // `own` range can ever be accepted or affect a later pass, so scan only `own` ranges.
+        let own_only = own.filter(|_| self.passes.iter().all(|p| p.words.is_none()));
         // Each pass finds tokens in the stretches the passes before it left.
         let mut found: Vec<(usize, usize, u32)> = vec![];
         for pass in &self.passes {
             let (mut more, mut from) = (vec![], 0usize);
             for &(at, len, _) in found.iter().chain([&(text.len(), 0, 0)]) {
+                if let Some(own) = own_only {
+                    let mut ri = own.partition_point(|r| r.end <= from);
+                    while ri < own.len() && own[ri].start < at {
+                        let seg_end = own[ri].end.min(at);
+                        let mut pos = from.max(own[ri].start);
+                        while pos < seg_end
+                            && let Some(m) = pass.all.find(text, pos..seg_end, false)
+                        {
+                            if allowed(m) {
+                                more.push((m.0, m.1 - m.0, m.2));
+                                pos = m.1;
+                            } else {
+                                pos = m.0 + text[m.0..].chars().next().map_or(1, char::len_utf8);
+                            }
+                        }
+                        ri += 1;
+                    }
+                    from = at + len;
+                    continue;
+                }
                 let mut pos = from;
                 while let Some(m) = pass.all.find(text, pos..at, false) {
                     // (A rejected match falls back to the longest allowed one at its place.)
@@ -484,11 +510,12 @@ impl Controls {
     /// The control tokens the tokenizer reads in `text` (`own`: as `matches`), at their offsets in
     /// code points, with their text.
     pub(crate) fn in_text(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<(usize, String)> {
+        let count_chars = |s: &str| if s.is_ascii() { s.len() } else { s.chars().count() };
         let (mut byte, mut at, mut out) = (0usize, 0usize, vec![]);
         for (start, len, id) in self.matches(text, own) {
-            at += text[byte..start].chars().count();
+            at += count_chars(&text[byte..start]);
             out.push((at, self.names[&id].clone()));
-            at += text[start..start + len].chars().count();
+            at += count_chars(&text[start..start + len]);
             byte = start + len;
         }
         out
