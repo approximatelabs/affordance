@@ -1000,7 +1000,7 @@ function probed(Format, given_options, tools, turn, stop) {
   const user = {role: "user", content: "x"};
   const given = tools.length ? tools : null;
   let prompt, full;
-  const asText = w => typeof w === "string" ? w : w.text;
+  const asText = w => typeof w === "string" ? w : J.piecesOfText(w) ? J.textOf(w) : w.text;
   try { prompt = asText(Format({...options, messages: [user], tools: given, add_generation_prompt: true})); } catch (e) { return null; }
   // A turn with calls has no text. Formats differ on whether that is null or "", and one that
   // prints the wrong one as text ("None") is given the other: the shorter writing is kept.

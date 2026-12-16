@@ -140,6 +140,12 @@ const DERIVED: u8 = 4;
 const CHECKED: u8 = 8;
 /// A deeply frozen subtree whose large strings are already on disk (`Blobs::lower_value`).
 const LOWERED: u8 = 16;
+/// A deeply frozen container proven not to lie on any cycle and reaching no mutable node, so the
+/// cycle collector never needs to revisit it or keep it in `WRITTEN`.
+const ACYCLIC: u8 = 32;
+/// Already present in the cycle collector's `WRITTEN` candidate list, so repeated writes do not
+/// push duplicate `Weak` pointers before the next sweep.
+const NOTED: u8 = 64;
 
 impl<T: Contents> Obj<T> {
     /// A new, unfrozen object holding `data`.
@@ -244,6 +250,23 @@ impl<T: Contents> Obj<T> {
         if self.is_deep() {
             self.flags.set(self.flags.get() | LOWERED)
         }
+    }
+    pub(crate) fn is_acyclic(&self) -> bool {
+        self.flags.get() & (ACYCLIC | DEEP) == ACYCLIC | DEEP
+    }
+    pub(crate) fn mark_acyclic(&self) {
+        if self.is_deep() {
+            self.flags.set(self.flags.get() | ACYCLIC)
+        }
+    }
+    pub(crate) fn is_noted(&self) -> bool {
+        self.flags.get() & NOTED != 0
+    }
+    pub(crate) fn mark_noted(&self) {
+        self.flags.set(self.flags.get() | NOTED)
+    }
+    pub(crate) fn clear_noted(&self) {
+        self.flags.set(self.flags.get() & !NOTED)
     }
     /// The contents, taken when this is the only reference (an in-place fast path), else cloned.
     pub fn into_data(self: Rc<Self>) -> T
@@ -689,30 +712,44 @@ pub fn freeze(v: &Value) {
     if work.is_empty() {
         return;
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = ahash::AHashSet::new();
     while let Some(node) = work.pop() {
         if !seen.insert(node.id()) || node.already_frozen() {
             continue;
         }
-        let children = node.children().expect("freezing a value while it is mutably borrowed");
+        node.for_each_child(|child| {
+            if !child.already_frozen() {
+                work.push(child);
+            }
+        })
+        .expect("freezing a value while it is mutably borrowed");
         node.freeze();
-        work.extend(children.into_iter().filter(|n| !n.already_frozen()));
     }
 }
 
 /// `freeze`, marking every object it freezes as derived: what a cache step made. Objects already
 /// frozen (state the step only passed through) are not marked.
 pub fn freeze_derived(v: &Value) {
-    let mut work = crate::heap::Node::of(v).into_iter().collect::<Vec<_>>();
-    let mut seen = std::collections::HashSet::new();
+    let mut work = crate::heap::Node::of(v)
+        .into_iter()
+        .filter(|n| !n.already_frozen())
+        .collect::<Vec<_>>();
+    if work.is_empty() {
+        return;
+    }
+    let mut seen = ahash::AHashSet::new();
     while let Some(node) = work.pop() {
         if !seen.insert(node.id()) || node.already_frozen() {
             continue;
         }
-        let children = node.children().expect("freezing a value while it is mutably borrowed");
+        node.for_each_child(|child| {
+            if !child.already_frozen() {
+                work.push(child);
+            }
+        })
+        .expect("freezing a value while it is mutably borrowed");
         node.freeze();
         node.mark_derived();
-        work.extend(children);
     }
 }
 

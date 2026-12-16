@@ -15,12 +15,12 @@ const fail = msg => { throw new TypeError(msg); };
 // text is a string, or a `Data` when any of it is data (`join`), which the chat app writes with the
 // template's control tokens as tokens and the data as text. Without safe text nothing is data, and
 // each helper takes its plain path (an `instanceof` check).
-class Data {
-  constructor(pieces, text) {
-    this.pieces = pieces;
-    this._text = text;
-  }
-  get text() { return textOf(this); }
+class Data {}
+function mkData(pieces, text) {
+  const d = new Data();
+  d.pieces = pieces;
+  d._text = text;
+  return d;
 }
 export function textOf(v) {
   if (!(v instanceof Data)) return v;
@@ -68,7 +68,7 @@ function pieces(list) {
     }
   }
   if (curStr !== null) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
-  return new Data(out);
+  return mkData(out);
 }
 const piecesOf = v => v instanceof Data ? v.pieces : [[v, false]];
 // Text, with its origin dropped (to compare, count, look up).
@@ -105,20 +105,20 @@ function plainDeep(v) {
   return v;
 }
 // `text` (a result of an operation) as data when any of `from` holds data.
-const marked = (text, ...from) => typeof text === "string" && from.some(hasData) ? new Data([[text, true]], text) : text;
+const marked = (text, ...from) => typeof text === "string" && from.some(hasData) ? mkData([[text, true]], text) : text;
 // A dict's keys, as data when the dict is from the conversation.
-const keyOf = (d, k) => d instanceof DataDict ? new Data([[k, true]], k) : k;
+const keyOf = (d, k) => d instanceof DataDict ? mkData([[k, true]], k) : k;
 const keysOf = d => {
   const ks = Object.keys(d);
   if (!(d instanceof DataDict)) return ks;
   const out = [];
-  for (let i = 0; i < ks.length; i++) out.push(new Data([[ks[i], true]], ks[i]));
+  for (let i = 0; i < ks.length; i++) out.push(mkData([[ks[i], true]], ks[i]));
   return out;
 };
 // The conversation's value as data: what the chat app gives a format in a safe program. With
 // `ownKeys` its dicts' keys are the app's (a tool's parameter names and schema words).
 export function data(v, ownKeys = false) {
-  if (typeof v === "string") return new Data([[v, true]], v);
+  if (typeof v === "string") return mkData([[v, true]], v);
   if (Array.isArray(v)) {
     const out = [];
     for (let i = 0; i < v.length; i++) out.push(data(v[i], ownKeys));
@@ -172,7 +172,7 @@ function mergePieceRuns(items) {
     }
   }
   if (curD !== -1) out.push([curParts !== null ? curParts.join("") : curStr, curD]);
-  return new Data(out);
+  return mkData(out);
 }
 // The format's text: a string, or a `Data` when any of it is data.
 export function join(out) {
@@ -302,7 +302,7 @@ export function add(a, b) {
   if ((typeof a === "number" || typeof a === "boolean") && (typeof b === "number" || typeof b === "boolean")) return Number(a) + Number(b);
   return fail("TypeError: unsupported operand type(s) for +");
 }
-const num = v => { if (v instanceof Data) v = v.text; return isNum(v) || isBool(v) ? Number(v) : fail("TypeError: unsupported operand type(s)"); };
+const num = v => { if (v instanceof Data) v = textOf(v); return isNum(v) || isBool(v) ? Number(v) : fail("TypeError: unsupported operand type(s)"); };
 export const sub = (a, b) => num(def(a)) - num(def(b));
 export function mul(a, b) {
   def(a); def(b);
@@ -364,13 +364,13 @@ export function iter(v) {
   if (v === undefined) return [];
   if (isList(v)) return v;
   if (isStr(v)) return [...v];
-  if (v instanceof Data) return [...v.text].map(c => new Data([[c, true]]));
+  if (v instanceof Data) return [...textOf(v)].map(c => mkData([[c, true]], c));
   if (isMap(v)) return keysOf(v);
   if (v instanceof Map) return [...v.keys()];
   return fail("TypeError: object is not iterable");
 }
 export function len(v) {
-  if (v instanceof Data) v = v.text;
+  if (v instanceof Data) v = textOf(v);
   if (v === undefined) return 0;
   if (isStr(v)) return [...v].length;
   if (isList(v)) return v.length;
@@ -384,8 +384,9 @@ export function slice(v, a, b, c) {
   def(v);
   if (v instanceof Data) {
     // A plain slice keeps each character's origin (strings already index by code point).
-    if (c !== undefined && c !== null && c !== 1) return marked(slice(v.text, a, b, c), v);
-    const n = v.text.length;
+    const s = textOf(v);
+    if (c !== undefined && c !== null && c !== 1) return marked(slice(s, a, b, c), v);
+    const n = s.length;
     const lo = a === undefined || a === null ? 0 : Math.min(Math.max(idx(a, n), 0), n);
     const hi = b === undefined || b === null ? n : Math.min(Math.max(idx(b, n), 0), n);
     return lo < hi ? cut(v, lo, hi) : "";
@@ -490,7 +491,7 @@ function replaceText(v, a, b, n) {
     if (j < 0) break;
     out.push(cut(v, at, j));
     // (An insertion, where `from` is empty, is data beside data.)
-    out.push(hasData(cut(v, from === "" ? Math.max(j - 1, 0) : j, j + Math.max(from.length, 1))) ? new Data([[plain(b), true]]) : b);
+    out.push(hasData(cut(v, from === "" ? Math.max(j - 1, 0) : j, j + Math.max(from.length, 1))) ? mkData([[plain(b), true]]) : b);
     at = j + from.length;
     done++;
     if (from === "") { if (at < s.length) out.push(cut(v, at, at + 1)); at++; }
@@ -616,12 +617,12 @@ const splitText = name => v => (...a) => {
   if (!isData(v)) return STR[name](v)(...given);
   const [p, k] = split(given);
   const sep = p[0] ?? k.sep;
-  return piecesAt(v, STR[name](v.text)(...given), sep === undefined || sep === null ? undefined : sep);
+  return piecesAt(v, STR[name](textOf(v))(...given), sep === undefined || sep === null ? undefined : sep);
 };
 const TEXT = {
   split: splitText("split"), rsplit: splitText("rsplit"),
-  partition: v => sep => isData(v) ? piecesAt(v, STR.partition(v.text)(plain(sep)), "") : STR.partition(v)(plain(sep)),
-  splitlines: v => () => isData(v) ? piecesAt(v, STR["splitlines"](v.text)()) : STR["splitlines"](v)(),
+  partition: v => sep => isData(v) ? piecesAt(v, STR.partition(textOf(v))(plain(sep)), "") : STR.partition(v)(plain(sep)),
+  splitlines: v => () => isData(v) ? piecesAt(v, STR["splitlines"](textOf(v))()) : STR["splitlines"](v)(),
   strip: v => c => stripText(v, c, true, true), lstrip: v => c => stripText(v, c, true, false), rstrip: v => c => stripText(v, c, false, true),
   join: v => xs => STR.join(v)(xs), replace: v => (a, b, n) => replaceText(v, a, b, n),
   upper: v => () => caseText(v, x => x.toUpperCase()), lower: v => () => caseText(v, x => x.toLowerCase()),
@@ -741,7 +742,7 @@ function dictRest(a) {
   if (isMap(made)) return dataDict(made);
   // (A Map's keys from a dict of the conversation, given as keywords, are data.)
   const named = given.at(-1);
-  return isDataDict(named) && made instanceof Map ? new Map([...made.entries()].map(([k, x]) => [isStr(k) && k in named ? new Data([[k, true]]) : k, x])) : made;
+  return isDataDict(named) && made instanceof Map ? new Map([...made.entries()].map(([k, x]) => [isStr(k) && k in named ? mkData([[k, true]], k) : k, x])) : made;
 }
 export function dict(...a) {
   if (a.length === 2) {
@@ -868,7 +869,7 @@ const DATA_FILTERS = {
   trim: (v, c) => stripText(str(v), c, true, true), upper: v => caseText(str(v), x => x.toUpperCase()), lower: v => caseText(str(v), x => x.toLowerCase()),
   replace: (v, a, b, n) => replaceText(str(v), str(a), str(b), n), string: v => str(v), pprint: v => str(v),
   join: (v, ...a) => { const [p, k] = split(a); const sep = p[0] ?? k.d ?? "", at = p[1] ?? k.attribute; return joinText(sep, iter(v).map(x => str(at === undefined ? x : getter(plain(at))(x)))); },
-  list: v => isData(v) ? iter(v) : [...iter(v)], reverse: v => isData(v) ? marked(FILTERS.reverse(v.text), v) : FILTERS.reverse(v),
+  list: v => isData(v) ? iter(v) : [...iter(v)], reverse: v => isData(v) ? marked(FILTERS.reverse(textOf(v)), v) : FILTERS.reverse(v),
   items: v => isMap(v) ? DICT.items(v)() : FILTERS.items(v),
   dictsort: v => Object.entries(v).sort((a, b) => order(a[0].toLowerCase(), b[0].toLowerCase())).map(([k, x]) => [keyOf(v, k), x]),
 };
