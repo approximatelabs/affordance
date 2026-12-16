@@ -174,6 +174,11 @@ fn renders_free_their_closures_and_closures_behave_as_in_javascript() {
             "export async function Main(){const a=[];const p=Promise.reject(a);a.push(p);try{await p;}catch(e){}return 'ok';}",
             "ok",
         ),
+        (
+            "frozen-pending-promise-cycle",
+            "export async function Main(){const a=[];const p=Promise.all([a]);Object.freeze(p);a.push(p);await p;return 'ok';}",
+            "ok",
+        ),
         // Loaded code owns its lexical environment, including genuine constant/class cycles.
         (
             "source-functions",

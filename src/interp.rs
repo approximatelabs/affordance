@@ -300,10 +300,10 @@ pub struct Interp<'p> {
     pub(crate) reg_stack: Vec<Value>,
     /// Reusable `Vec<VmFrame>` pool for re-entrant `regvm` calls.
     pub(crate) vm_frame_pool: crate::regvm::VmFramePool,
-    /// Per-run frozen module lookup cache `(module_ptr, sym_ptr) -> Value` for `regvm`.
-    pub(crate) mod_cache: ahash::AHashMap<(usize, usize), Value>,
-    /// Per-run frozen module property cache `(module_ptr, mod_sym_ptr, prop_sym_ptr) -> (recv, prop)`.
-    pub(crate) mod_prop_cache: ahash::AHashMap<(usize, usize, usize), (Value, Value)>,
+    /// Per-run frozen module lookup cache `(module_id, sym) -> Value` for `regvm`.
+    pub(crate) mod_cache: ahash::AHashMap<(u64, Sym), Value>,
+    /// Per-run frozen module property cache `(module_id, mod_sym, prop_sym) -> (recv, prop)`.
+    pub(crate) mod_prop_cache: ahash::AHashMap<(u64, Sym, Sym), (Value, Value)>,
     /// Per-run dense per-chunk inline caches for `regvm`.
     pub(crate) ic_store: crate::regvm::IcStore,
     pub(crate) realm: Option<crate::microtasks::Realm>,

@@ -163,6 +163,7 @@ impl Interp<'_> {
         fi: usize,
         base: usize,
         callee_reg: u16,
+        tail_hops: &mut usize,
         profiling: bool,
     ) -> RResult<bool> {
         let callee = std::mem::replace(&mut self.reg_stack[base + callee_reg as usize], Value::Undef);
@@ -172,7 +173,12 @@ impl Interp<'_> {
             && frames[fi].extra.is_none()
             && rs + rl <= frames[fi - 1].base + frames[fi - 1].chunk.num_regs as usize
         {
+            if self.depth + *tail_hops >= 400 {
+                return Err("RangeError: Maximum call stack size exceeded (recursion deeper than 400 calls)".into());
+            }
+            *tail_hops += 1;
             let popped = frames.pop().unwrap();
+            self.depth -= 1;
             let end = (popped.base + popped.chunk.num_regs as usize).min(self.reg_stack.len());
             for slot in &mut self.reg_stack[popped.base..end] {
                 set_reg(slot, Value::Undef);
@@ -1509,7 +1515,7 @@ impl Interp<'_> {
             }
         }
         // Check per-run module cache first.
-        let key = (Rc::as_ptr(&self.scope) as usize, Rc::as_ptr(sym) as *const u8 as usize);
+        let key = (self.scope.id, sym.clone());
         let lv = if self.initializing == 0
             && let Some(cached) = self.mod_cache.get(&key)
         {
@@ -1562,10 +1568,7 @@ impl Interp<'_> {
             Some((start, argc)) => self.reg_stack[start..start + argc].to_vec(),
             None => arg_vec.unwrap_or_default(),
         };
-        let saved_depth = self.depth;
-        self.depth += frames.len();
         let res = self.builtin(sym, args);
-        self.depth = saved_depth;
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
     }
@@ -1652,8 +1655,7 @@ impl Interp<'_> {
         if let Some((chunk, module, env, this_val)) = resolved {
             if chunk.fast_frame && !profiling {
                 let callee_ic = if self.initializing == 0 && chunk.num_ic > 0 {
-                    self.ic_store
-                        .get_or_alloc(Rc::as_ptr(&chunk) as usize, Rc::as_ptr(&module) as usize, chunk.num_ic)
+                    self.ic_store.get_or_alloc(chunk.id, module.id, chunk.num_ic)
                 } else {
                     usize::MAX
                 };
@@ -1679,14 +1681,11 @@ impl Interp<'_> {
         // General fallback (builtins, intrinsic methods, async/JSX/class/bound functions).
         self.sync_frame(&frames[fi]);
         let args = self.reg_stack[arg_start..arg_start + argc].to_vec();
-        let saved_depth = self.depth;
-        self.depth += frames.len();
         let res = if let Some(recv) = receiver {
             self.call_with_receiver(&callee, recv, args)
         } else {
             self.call_value(&callee, args)
         };
-        self.depth = saved_depth;
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
     }
@@ -1784,14 +1783,11 @@ impl Interp<'_> {
             _ => {}
         }
         self.sync_frame(&frames[fi]);
-        let saved_depth = self.depth;
-        self.depth += frames.len();
         let res = if let Some(recv) = receiver {
             self.call_with_receiver(&callee, recv, args)
         } else {
             self.call_value(&callee, args)
         };
-        self.depth = saved_depth;
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
     }

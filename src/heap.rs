@@ -304,7 +304,7 @@ impl Node {
             Self::Collection(v) => !v.is_deep(),
             Self::Cell(v) => !v.frozen.get(),
             Self::Module(v) => !v.frozen.get(),
-            Self::Promise(v) => !v.frozen.get(),
+            Self::Promise(v) => !v.frozen.get() || v.state.try_borrow().map_or(true, |s| s.value().is_none()),
             _ => false,
         }
     }

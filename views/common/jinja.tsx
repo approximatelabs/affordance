@@ -26,10 +26,16 @@ export function textOf(v) {
   if (!(v instanceof Data)) return v;
   if (v._text !== undefined) return v._text;
   const ps = v.pieces;
-  if (ps.length === 1) return (v._text = ps[0][0]);
-  const parts = [];
-  for (let i = 0; i < ps.length; i++) parts.push(ps[i][0]);
-  return (v._text = parts.join(""));
+  let s;
+  if (ps.length === 1) {
+    s = ps[0][0];
+  } else {
+    const parts = [];
+    for (let i = 0; i < ps.length; i++) parts.push(ps[i][0]);
+    s = parts.join("");
+  }
+  if (!Object.isFrozen(v)) v._text = s;
+  return s;
 }
 const isData = v => v instanceof Data;
 // A dict from the conversation: a plain dict to the template, whose keys are data.

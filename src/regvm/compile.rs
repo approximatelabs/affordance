@@ -172,22 +172,9 @@ fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) -> bool {
     }
 }
 
-/// True when `e` cannot mutate any object property or binding when evaluated.
-fn is_pure_arg(e: &Expr) -> bool {
-    match e {
-        Expr::Lit(_) | Expr::Var(_) => true,
-        Expr::Not(a) | Expr::Neg(a) | Expr::Truthy(a) | Expr::Unary(_, a) | Expr::Typeof(a) | Expr::Spread(a) => {
-            is_pure_arg(a)
-        }
-        Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Nullish(a, b) => is_pure_arg(a) && is_pure_arg(b),
-        Expr::Cond(c, a, b) => is_pure_arg(c) && is_pure_arg(a) && is_pure_arg(b),
-        Expr::List(xs) => xs.iter().all(is_pure_arg),
-        _ => false,
-    }
-}
-
 /// Detect `((v) => body)(arg)` (emitted by `jinja2tsx.py` for every Python `and`/`or`):
-/// a single plain positional parameter, expression body, non-async, no `this`/`super`/`self_name`.
+/// a single plain positional parameter, expression body, non-async, no `this`/`super`/`self_name`,
+/// and `v` is not captured by any nested closure inside `body`.
 fn inlineable_iife<'a>(callee: &'a Expr, args: &[Expr]) -> Option<(&'a Sym, &'a Expr)> {
     if args.len() != 1 || matches!(args[0], Expr::Spread(_)) {
         return None;
@@ -205,6 +192,10 @@ fn inlineable_iife<'a>(callee: &'a Expr, args: &[Expr]) -> Option<(&'a Sym, &'a 
         return None;
     }
     let LambdaBody::Expr(body) = &l.body else { return None };
+    let mut inner_caps = HashSet::new();
+    if !collect_captures_expr(body, &mut inner_caps) || inner_caps.contains(&l.params[0].name) {
+        return None;
+    }
     Some((&l.params[0].name, body))
 }
 
@@ -677,6 +668,23 @@ impl Compiler {
     /// Dragon-Book conditional jump codegen: emit control-flow jumps for `expr` that branch to
     /// the returned jump-patch list when `expr` evaluates to `jump_on_true`, falling through
     /// otherwise.
+    /// True when `e` cannot throw, mutate any object property or binding, or invoke user code
+    /// (`valueOf`/`toString`/getters) when evaluated.
+    fn is_pure_arg(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Lit(_) => true,
+            Expr::Var(name) => self.lookup_local(name).is_some_and(|(_, tdz)| !tdz) || self.is_virtual_rest_var(name),
+            Expr::Not(a) | Expr::Truthy(a) | Expr::Typeof(a) => self.is_pure_arg(a),
+            Expr::Bin(BinOp::StrictEq | BinOp::StrictNe, a, b)
+            | Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Nullish(a, b) => self.is_pure_arg(a) && self.is_pure_arg(b),
+            Expr::Cond(c, a, b) => self.is_pure_arg(c) && self.is_pure_arg(a) && self.is_pure_arg(b),
+            Expr::List(xs) => xs.iter().all(|x| !matches!(x, Expr::Spread(_)) && self.is_pure_arg(x)),
+            _ => false,
+        }
+    }
+
     fn emit_cond_jump(&mut self, expr: &Expr, jump_on_true: bool) -> Vec<usize> {
         match expr {
             Expr::Not(inner) => self.emit_cond_jump(inner, !jump_on_true),
@@ -751,7 +759,7 @@ impl Compiler {
                             self.next_reg = saved;
                             return vec![at];
                         }
-                        let ra = self.eval_in_reg(a, is_pure_arg(b));
+                        let ra = self.eval_in_reg(a, self.is_pure_arg(b));
                         let rb = self.eval_in_reg(b, true);
                         let at = self.ops.len();
                         self.ops.push(if want_eq {
@@ -763,7 +771,7 @@ impl Compiler {
                         return vec![at];
                     }
                     BinOp::Lt => {
-                        let ra = self.eval_in_reg(a, is_pure_arg(b));
+                        let ra = self.eval_in_reg(a, self.is_pure_arg(b));
                         let rb = self.eval_in_reg(b, true);
                         let at = self.ops.len();
                         self.ops.push(if jump_on_true {
@@ -791,7 +799,7 @@ impl Compiler {
                             self.next_reg = saved;
                             return vec![at];
                         }
-                        let ra = self.eval_in_reg(a, is_pure_arg(b));
+                        let ra = self.eval_in_reg(a, self.is_pure_arg(b));
                         let rb = self.eval_in_reg(b, true);
                         let at = self.ops.len();
                         self.ops.push(if jump_on_true {
@@ -908,7 +916,11 @@ impl Compiler {
                             self.ops.push(RegOp::Move(r, tmp));
                         }
                     }
-                    LocalSlot::Cell(c) => self.ops.push(RegOp::InitCell(c, tmp)),
+                    LocalSlot::Cell(c) => {
+                        // Fresh VarCell per declaration so loop iterations do not share one cell.
+                        self.ops.push(RegOp::ForkCell(c));
+                        self.ops.push(RegOp::InitCell(c, tmp));
+                    }
                 }
             }
             Stmt::Init(name, expr) => {
@@ -1194,7 +1206,12 @@ impl Compiler {
                             self.ops.push(RegOp::Move(r, val));
                         }
                     }
-                    LocalSlot::Cell(c) => self.ops.push(RegOp::InitCell(c, val)),
+                    LocalSlot::Cell(c) => {
+                        if !init {
+                            self.ops.push(RegOp::ForkCell(c));
+                        }
+                        self.ops.push(RegOp::InitCell(c, val));
+                    }
                 }
             }
             Pattern::Array(items, rest) => {
@@ -1679,7 +1696,7 @@ impl Compiler {
                     self.next_reg = saved;
                     return;
                 }
-                let obj = self.eval_in_reg(base, is_pure_arg(idx));
+                let obj = self.eval_in_reg(base, self.is_pure_arg(idx));
                 let key = self.eval_in_reg(idx, true);
                 self.ops.push(RegOp::GetIndex(dst, obj, key));
                 self.next_reg = saved;
@@ -1763,7 +1780,7 @@ impl Compiler {
                     self.next_reg = saved;
                     return;
                 }
-                let ra = self.eval_in_reg(a, is_pure_arg(b));
+                let ra = self.eval_in_reg(a, self.is_pure_arg(b));
                 let rb = self.eval_in_reg(b, true);
                 self.emit_bin(dst, *op, ra, rb);
                 self.next_reg = saved;
@@ -1937,7 +1954,7 @@ impl Compiler {
             Expr::Method(base, method, args) => {
                 let saved = self.next_reg;
                 let sym = self.sym(method);
-                let pure = args.iter().all(is_pure_arg);
+                let pure = args.iter().all(|a| self.is_pure_arg(a));
                 // Non-local `M.prop(args...)` (such as `J.attr(...)`, `Array.isArray(...)`,
                 // `Object.keys(...)`): resolve `(M, M.prop)` via `mod_prop_cache`.
                 if let Expr::Var(mod_name) = base.as_ref()
@@ -2072,7 +2089,7 @@ impl Compiler {
             }
             Expr::Mutate(t, name, args) => {
                 let saved = self.next_reg;
-                let pure_args = args.iter().all(is_pure_arg);
+                let pure_args = args.iter().all(|a| self.is_pure_arg(a));
                 // Ultra-hot fast path: `out.push(...)` on a local list variable with pure args.
                 if &**name == "push"
                     && pure_args
@@ -2310,7 +2327,9 @@ impl Compiler {
             && self.next_cell == 0
             && self.next_iter == 0
             && !matches!(this_slot, Some(LocalSlot::Cell(_)));
+        static NEXT_CHUNK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Some(Rc::new(Chunk {
+            id: NEXT_CHUNK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ops: self.ops,
             consts: self.consts,
             syms: self.syms,

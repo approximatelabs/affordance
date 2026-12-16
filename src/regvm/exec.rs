@@ -145,7 +145,7 @@ fn read_map_prop(recv: &Value, m: &Rc<crate::value::Object>, key: &str, observin
         }
         Some(e) => match m.read().get(key) {
             Some(v) => Some(clone_val(v)),
-            None if e.class.simple_props && e.hidden.borrow().is_empty() => {
+            None if e.class.simple_props && key != "constructor" && e.hidden.borrow().is_empty() => {
                 Some(crate::intrinsic::member(recv, key).unwrap_or(Value::Undef))
             }
             None => None,
@@ -191,9 +191,7 @@ impl Interp<'_> {
             }
             _ => return None,
         };
-        let ic_id = self
-            .ic_store
-            .get_or_alloc(Rc::as_ptr(&chunk) as usize, Rc::as_ptr(&module) as usize, chunk.num_ic);
+        let ic_id = self.ic_store.get_or_alloc(chunk.id, module.id, chunk.num_ic);
         Some(IcEntry::CompiledFunc {
             chunk,
             module,
@@ -234,8 +232,8 @@ impl Interp<'_> {
                 }
             }
         }
-        // Fast path: frozen module binding cached by (module_ptr, sym_ptr).
-        let key = (Rc::as_ptr(&self.scope) as usize, Rc::as_ptr(sym) as *const u8 as usize);
+        // Fast path: frozen module binding cached by (module_id, sym).
+        let key = (self.scope.id, sym.clone());
         if self.initializing == 0
             && let Some(cached) = self.mod_cache.get(&key)
         {
@@ -279,11 +277,7 @@ impl Interp<'_> {
                 }
             }
         }
-        let key = (
-            Rc::as_ptr(&self.scope) as usize,
-            Rc::as_ptr(mod_sym) as *const u8 as usize,
-            Rc::as_ptr(prop_sym) as *const u8 as usize,
-        );
+        let key = (self.scope.id, mod_sym.clone(), prop_sym.clone());
         if self.initializing == 0
             && let Some((recv, prop)) = self.mod_prop_cache.get(&key)
         {
@@ -388,22 +382,41 @@ impl Interp<'_> {
     }
 
     #[inline]
-    fn regvm_instanceof(&mut self, frames: &[VmFrame], fi: usize, base: usize, a: u16, b: u16) -> RResult<bool> {
+    #[allow(clippy::too_many_arguments)]
+    fn regvm_instanceof(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        pc: usize,
+        a: u16,
+        b: u16,
+    ) -> RResult<bool> {
         match (&self.reg_stack[base + a as usize], &self.reg_stack[base + b as usize]) {
             (Value::Map(m), Value::Class(c)) => Ok(m.class().is_some_and(|k| k.is_a(c))),
             (_, Value::Class(_)) => Ok(false),
-            _ => self.regvm_instanceof_slow(frames, fi, base, a, b),
+            _ => self.regvm_instanceof_slow(frames, fi, base, pc, a, b),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn regvm_instanceof_slow(&mut self, frames: &[VmFrame], fi: usize, base: usize, a: u16, b: u16) -> RResult<bool> {
+    #[allow(clippy::too_many_arguments)]
+    fn regvm_instanceof_slow(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        pc: usize,
+        a: u16,
+        b: u16,
+    ) -> RResult<bool> {
         match (&self.reg_stack[base + a as usize], &self.reg_stack[base + b as usize]) {
             (Value::Coll(c), Value::Native(n)) if &**n == "Map" => Ok(!c.read().set),
             (Value::Coll(c), Value::Native(n)) if &**n == "Set" => Ok(c.read().set),
             (_, Value::Native(n)) if matches!(&**n, "Map" | "Set") => Ok(false),
             _ => {
+                frames[fi].pc = pc;
                 self.sync_frame(&frames[fi]);
                 let va = self.reg_stack[base + a as usize].clone();
                 let vb = self.reg_stack[base + b as usize].clone();
@@ -413,11 +426,13 @@ impl Interp<'_> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn regvm_instanceof_global(
         &mut self,
-        frames: &[VmFrame],
+        frames: &mut [VmFrame],
         fi: usize,
         base: usize,
+        pc: usize,
         a: u16,
         sym: u16,
         ic: u16,
@@ -437,7 +452,7 @@ impl Interp<'_> {
                 _ => {}
             }
         }
-        self.regvm_instanceof_global_slow(frames, fi, base, a, sym, ic, observing)
+        self.regvm_instanceof_global_slow(frames, fi, base, pc, a, sym, ic, observing)
     }
 
     #[cold]
@@ -445,14 +460,16 @@ impl Interp<'_> {
     #[allow(clippy::too_many_arguments)]
     fn regvm_instanceof_global_slow(
         &mut self,
-        frames: &[VmFrame],
+        frames: &mut [VmFrame],
         fi: usize,
         base: usize,
+        pc: usize,
         a: u16,
         sym: u16,
         ic: u16,
         observing: bool,
     ) -> RResult<bool> {
+        frames[fi].pc = pc;
         let ic_id = frames[fi].ic_id;
         self.sync_scope(&frames[fi].module);
         let sym_ref = &frames[fi].chunk.syms[sym as usize];
@@ -525,9 +542,10 @@ impl Interp<'_> {
         callee_ic: usize,
     ) -> RResult<()> {
         self.spend()?;
-        if self.depth + frames.len() >= 400 {
+        if self.depth >= 400 {
             return Err("RangeError: Maximum call stack size exceeded (recursion deeper than 400 calls)".into());
         }
+        self.depth += 1;
         let needed = new_base + chunk.num_regs as usize;
         if self.reg_stack.len() < needed {
             self.reg_stack.resize(needed, Value::Undef);
@@ -599,9 +617,10 @@ impl Interp<'_> {
         profiling: bool,
     ) -> RResult<()> {
         self.spend()?;
-        if self.depth + frames.len() >= 400 {
+        if self.depth >= 400 {
             return Err("RangeError: Maximum call stack size exceeded (recursion deeper than 400 calls)".into());
         }
+        self.depth += 1;
         let np = chunk.param_slots.len();
         let mut frame_base = new_base;
         let mut rest_start: u32 = 0;
@@ -758,8 +777,7 @@ impl Interp<'_> {
         let ic_id = if let Some(id) = cached_ic_id {
             id
         } else if self.initializing == 0 && chunk.num_ic > 0 {
-            self.ic_store
-                .get_or_alloc(Rc::as_ptr(&chunk) as usize, Rc::as_ptr(&module) as usize, chunk.num_ic)
+            self.ic_store.get_or_alloc(chunk.id, module.id, chunk.num_ic)
         } else {
             usize::MAX
         };
@@ -919,6 +937,7 @@ impl Interp<'_> {
     }
 
     fn regvm_loop(&mut self, frames: &mut Vec<VmFrame>, profiling: bool, observing: bool) -> RResult<Value> {
+        let mut tail_hops: usize = 0;
         'frame: loop {
             let fi = frames.len() - 1;
             let base = frames[fi].base;
@@ -996,9 +1015,8 @@ impl Interp<'_> {
                         self.exec_init_cell(frames, fi, base, cell, src);
                     }
                     RegOp::InitCellTdz(cell) => {
-                        *frames[fi].extra.as_ref().unwrap().cells[cell as usize]
-                            .value
-                            .borrow_mut() = crate::interp::uninitialized();
+                        frames[fi].extra.as_mut().unwrap().cells[cell as usize] =
+                            Rc::new(VarCell::new(self.run, crate::interp::uninitialized()));
                     }
                     RegOp::ForkCell(cell) => {
                         self.exec_fork_cell(frames, fi, cell);
@@ -1208,7 +1226,7 @@ impl Interp<'_> {
                         set_reg(&mut self.reg_stack[base + dst as usize], res);
                     }
                     RegOp::InstanceOf(dst, a, b) => {
-                        let res = try_op!(self.regvm_instanceof(frames, fi, base, a, b));
+                        let res = try_op!(self.regvm_instanceof(frames, fi, base, pc, a, b));
                         set_reg(&mut self.reg_stack[base + dst as usize], Value::Bool(res));
                     }
                     RegOp::In(dst, key, obj) => {
@@ -1470,7 +1488,7 @@ impl Interp<'_> {
                     }
                     RegOp::TailCallRest(callee_reg) => {
                         frames[fi].pc = pc;
-                        if self.exec_tail_call_rest(frames, fi, base, callee_reg, profiling)? {
+                        if self.exec_tail_call_rest(frames, fi, base, callee_reg, &mut tail_hops, profiling)? {
                             continue 'frame;
                         }
                     }
@@ -1999,22 +2017,22 @@ impl Interp<'_> {
                         }
                     }
                     RegOp::JumpIfInstanceOf(a, b, target) => {
-                        if try_op!(self.regvm_instanceof(frames, fi, base, a, b)) {
+                        if try_op!(self.regvm_instanceof(frames, fi, base, pc, a, b)) {
                             pc = target as usize;
                         }
                     }
                     RegOp::JumpIfNotInstanceOf(a, b, target) => {
-                        if !try_op!(self.regvm_instanceof(frames, fi, base, a, b)) {
+                        if !try_op!(self.regvm_instanceof(frames, fi, base, pc, a, b)) {
                             pc = target as usize;
                         }
                     }
                     RegOp::JumpIfInstanceOfGlobal(a, sym, ic, target) => {
-                        if try_op!(self.regvm_instanceof_global(frames, fi, base, a, sym, ic, observing)) {
+                        if try_op!(self.regvm_instanceof_global(frames, fi, base, pc, a, sym, ic, observing)) {
                             pc = target as usize;
                         }
                     }
                     RegOp::JumpIfNotInstanceOfGlobal(a, sym, ic, target) => {
-                        if !try_op!(self.regvm_instanceof_global(frames, fi, base, a, sym, ic, observing)) {
+                        if !try_op!(self.regvm_instanceof_global(frames, fi, base, pc, a, sym, ic, observing)) {
                             pc = target as usize;
                         }
                     }
@@ -2027,6 +2045,8 @@ impl Interp<'_> {
                     RegOp::Return(r) => {
                         let mut val = std::mem::replace(&mut self.reg_stack[base + r as usize], Value::Undef);
                         let popped = frames.pop().unwrap();
+                        self.depth -= 1;
+                        tail_hops = 0;
                         if let Some(ex) = popped.extra {
                             if let Some(obj) = ex.ctor_this
                                 && !matches!(val, Value::Map(_) | Value::List(_) | Value::Coll(_))

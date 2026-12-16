@@ -131,7 +131,7 @@ pub(crate) enum IcEntry {
 #[derive(Default)]
 pub(crate) struct IcStore {
     pub(crate) arena: Vec<Vec<IcEntry>>,
-    pub(crate) map: ahash::AHashMap<(usize, usize), usize>,
+    pub(crate) map: ahash::AHashMap<(u64, u64), usize>,
 }
 
 impl Clone for IcStore {
@@ -142,11 +142,11 @@ impl Clone for IcStore {
 
 impl IcStore {
     #[inline]
-    pub(crate) fn get_or_alloc(&mut self, chunk_ptr: usize, scope_ptr: usize, num_ic: u16) -> usize {
+    pub(crate) fn get_or_alloc(&mut self, chunk_id: u64, scope_id: u64, num_ic: u16) -> usize {
         if num_ic == 0 {
             return usize::MAX;
         }
-        let key = (chunk_ptr, scope_ptr);
+        let key = (chunk_id, scope_id);
         if let Some(&id) = self.map.get(&key) {
             return id;
         }
@@ -314,6 +314,8 @@ pub(crate) struct MapSpreadPlan {
 /// Compiled register bytecode for one synchronous function or lambda.
 #[derive(Debug)]
 pub(crate) struct Chunk {
+    /// Monotonic id used as an IC key (immune to allocator address reuse after `loadModule` drops).
+    pub id: u64,
     pub ops: Vec<RegOp>,
     pub consts: Vec<Value>,
     pub syms: Vec<Sym>,
