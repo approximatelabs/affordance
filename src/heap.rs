@@ -547,9 +547,13 @@ fn mark_frozen_acyclic(nodes: &[Node], edges: &[Vec<usize>], live: &[bool]) {
     let n = nodes.len();
     // Skip work if no live deep-frozen container is present.
     if !nodes.iter().enumerate().any(|(i, node)| {
-        live[i] && matches!(node, Node::Arr(v) if v.is_deep())
-            || (live[i] && matches!(node, Node::Object(v) if v.is_deep()))
-            || (live[i] && matches!(node, Node::Collection(v) if v.is_deep()))
+        live[i]
+            && match node {
+                Node::Arr(v) => v.is_deep(),
+                Node::Object(v) => v.is_deep(),
+                Node::Collection(v) => v.is_deep(),
+                _ => false,
+            }
     }) {
         return;
     }
