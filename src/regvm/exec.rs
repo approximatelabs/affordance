@@ -153,6 +153,21 @@ fn read_map_prop(recv: &Value, m: &Rc<crate::value::Object>, key: &str, observin
     }
 }
 
+/// True when writing `key` on unfrozen `m` can update `m.data` directly without triggering
+/// prototype setters, read-only getter errors, or hidden-property shadowing.
+#[inline]
+fn can_direct_set(m: &Rc<crate::value::Object>, key: &str) -> bool {
+    match m.ext() {
+        None => true,
+        Some(e) => {
+            ((e.class.simple_props
+                || (e.class.parent.is_none() && e.class.setters.is_empty() && !e.class.getters.contains_key(key)))
+                && e.hidden.borrow().is_empty())
+                || m.read().contains_key(key)
+        }
+    }
+}
+
 impl Interp<'_> {
     /// Build an `IcEntry::CompiledFunc` for a compiled `Func` or zero-capture `Lambda`.
     fn compiled_func_ic(&mut self, callee: &Value, allow_this: bool, obs_recv: Option<Value>) -> Option<IcEntry> {
@@ -1307,14 +1322,8 @@ impl Interp<'_> {
                         let sym_ref = &syms[sym as usize];
                         let fast_done = if let Value::Map(m) = &self.reg_stack[base + obj as usize]
                             && !m.is_frozen()
-                            && match m.ext() {
-                                None => true,
-                                Some(e) => {
-                                    ((e.class.simple_props || (e.class.parent.is_none() && e.class.setters.is_empty()))
-                                        && e.hidden.borrow().is_empty())
-                                        || m.read().contains_key(&**sym_ref)
-                                }
-                            } {
+                            && can_direct_set(m, sym_ref)
+                        {
                             let v = clone_val(&self.reg_stack[base + val as usize]);
                             crate::value::note_write(&self.reg_stack[base + obj as usize], &v);
                             let mut w = try_op!(m.write());
@@ -1376,16 +1385,7 @@ impl Interp<'_> {
                             &self.reg_stack[base + key as usize],
                         ) {
                             (Value::Map(m), Value::Str(k)) if !m.is_frozen() => {
-                                let can_direct = match m.ext() {
-                                    None => true,
-                                    Some(e) => {
-                                        ((e.class.simple_props
-                                            || (e.class.parent.is_none() && e.class.setters.is_empty()))
-                                            && e.hidden.borrow().is_empty())
-                                            || m.read().contains_key(&**k)
-                                    }
-                                };
-                                if can_direct {
+                                if can_direct_set(m, k) {
                                     let v = clone_val(&self.reg_stack[base + val as usize]);
                                     crate::value::note_write(&self.reg_stack[base + obj as usize], &v);
                                     let mut w = try_op!(m.write());
