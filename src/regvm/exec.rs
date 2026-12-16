@@ -91,7 +91,44 @@ impl VmFramePool {
     }
 }
 
+#[inline]
+fn env_has(env: Option<&Rc<Env>>, sym: &Sym) -> bool {
+    env.is_some_and(|e| e.locals.iter().any(|(n, _)| n == sym))
+}
+
 impl Interp<'_> {
+    /// Build an `IcEntry::CompiledFunc` for a compiled `Func` or zero-capture `Lambda`.
+    fn compiled_func_ic(&mut self, callee: &Value, allow_this: bool, obs_recv: Option<Value>) -> Option<IcEntry> {
+        let (chunk, module) = match callee {
+            Value::Func(f) if !f.is_async && f.props.is_none() && (allow_this || !f.uses_this) => (
+                f.reg.get_or_init(|| compile_func(f)).as_ref()?.clone(),
+                f.module.clone(),
+            ),
+            Value::Lambda(l, env)
+                if env.locals.is_empty()
+                    && !l.is_async
+                    && l.props.is_none()
+                    && (allow_this || !l.uses_this)
+                    && !l.uses_super
+                    && l.self_name.is_none() =>
+            {
+                (
+                    l.reg.get_or_init(|| compile_lambda(l)).as_ref()?.clone(),
+                    env.module.clone(),
+                )
+            }
+            _ => return None,
+        };
+        let ic_id = self
+            .ic_store
+            .get_or_alloc(Rc::as_ptr(&chunk) as usize, Rc::as_ptr(&module) as usize, chunk.num_ic);
+        Some(IcEntry::CompiledFunc {
+            chunk,
+            module,
+            ic_id,
+            recv: obs_recv,
+        })
+    }
     #[inline]
     fn sync_scope(&mut self, module: &Rc<crate::modules::Instance>) {
         if !Rc::ptr_eq(&self.scope, module) {
@@ -302,7 +339,7 @@ impl Interp<'_> {
         let sym_ref = &frames[fi].chunk.syms[sym as usize];
         let env_ref = frames[fi].env.as_ref();
         let rhs = self.regvm_load_global(sym_ref, env_ref, observing)?;
-        if ic_id != usize::MAX && self.initializing == 0 && !matches!(rhs, Value::Undef) {
+        if ic_id != usize::MAX && self.initializing == 0 && !matches!(rhs, Value::Undef) && !env_has(env_ref, sym_ref) {
             self.ic_store.arena[ic_id][ic as usize] = IcEntry::Val(rhs.clone());
         }
         match (&self.reg_stack[base + a as usize], &rhs) {
@@ -577,7 +614,7 @@ impl Interp<'_> {
         };
         let ic_id = if let Some(id) = cached_ic_id {
             id
-        } else if self.initializing == 0 && chunk.num_ic > 0 && env.as_ref().is_none_or(|e| e.locals.is_empty()) {
+        } else if self.initializing == 0 && chunk.num_ic > 0 {
             self.ic_store
                 .get_or_alloc(Rc::as_ptr(&chunk) as usize, Rc::as_ptr(&module) as usize, chunk.num_ic)
         } else {
@@ -962,12 +999,7 @@ impl Interp<'_> {
                             } else if let Some(e) = m.ext() {
                                 if e.hidden.borrow().contains_key(&**k) {
                                     Some(true)
-                                } else if e.class.parent.is_none()
-                                    && e.class.methods.is_empty()
-                                    && e.class.getters.is_empty()
-                                    && e.class.setters.is_empty()
-                                    && e.class.error.is_none()
-                                {
+                                } else if e.class.simple_props {
                                     Some(crate::intrinsic::OBJECT.contains(&&**k))
                                 } else {
                                     None
@@ -1042,16 +1074,23 @@ impl Interp<'_> {
                     let fast = match &self.reg_stack[base + obj as usize] {
                         Value::Map(m) => {
                             let recv = &self.reg_stack[base + obj as usize];
-                            if m.ext().is_none() {
-                                if observing {
-                                    crate::observe::field(recv, sym_ref);
+                            match m.ext() {
+                                None => {
+                                    if observing {
+                                        crate::observe::field(recv, sym_ref);
+                                    }
+                                    Some(match m.read().get(&**sym_ref) {
+                                        Some(v) => v.clone(),
+                                        None => crate::intrinsic::member(recv, sym_ref).unwrap_or(Value::Undef),
+                                    })
                                 }
-                                Some(match m.read().get(&**sym_ref) {
-                                    Some(v) => v.clone(),
-                                    None => crate::intrinsic::member(recv, sym_ref).unwrap_or(Value::Undef),
-                                })
-                            } else {
-                                m.read().get(&**sym_ref).cloned()
+                                Some(e) => match m.read().get(&**sym_ref) {
+                                    Some(v) => Some(v.clone()),
+                                    None if e.class.simple_props && e.hidden.borrow().is_empty() => {
+                                        Some(crate::intrinsic::member(recv, sym_ref).unwrap_or(Value::Undef))
+                                    }
+                                    None => None,
+                                },
                             }
                         }
                         Value::List(l) if &**sym_ref == "length" => Some(Value::Int(l.read().len() as i64)),
@@ -1071,8 +1110,13 @@ impl Interp<'_> {
                     let sym_ref = &frames[fi].chunk.syms[sym as usize];
                     let fast_done = if let Value::Map(m) = &self.reg_stack[base + obj as usize]
                         && !m.is_frozen()
-                        && (m.ext().is_none() || m.read().contains_key(&**sym_ref))
-                    {
+                        && match m.ext() {
+                            None => true,
+                            Some(e) => {
+                                (e.class.simple_props && e.hidden.borrow().is_empty())
+                                    || m.read().contains_key(&**sym_ref)
+                            }
+                        } {
                         let v = self.reg_stack[base + val as usize].clone();
                         crate::value::note_write(&self.reg_stack[base + obj as usize], &v);
                         let mut w = m.write()?;
@@ -1104,16 +1148,23 @@ impl Interp<'_> {
                         }
                         (Value::Map(m), Value::Str(k)) => {
                             let recv = &self.reg_stack[base + obj as usize];
-                            if m.ext().is_none() {
-                                if observing {
-                                    crate::observe::field(recv, k);
+                            match m.ext() {
+                                None => {
+                                    if observing {
+                                        crate::observe::field(recv, k);
+                                    }
+                                    Some(match m.read().get(&**k) {
+                                        Some(v) => v.clone(),
+                                        None => crate::intrinsic::member(recv, k).unwrap_or(Value::Undef),
+                                    })
                                 }
-                                Some(match m.read().get(&**k) {
-                                    Some(v) => v.clone(),
-                                    None => crate::intrinsic::member(recv, k).unwrap_or(Value::Undef),
-                                })
-                            } else {
-                                m.read().get(&**k).cloned()
+                                Some(e) => match m.read().get(&**k) {
+                                    Some(v) => Some(v.clone()),
+                                    None if e.class.simple_props && e.hidden.borrow().is_empty() => {
+                                        Some(crate::intrinsic::member(recv, k).unwrap_or(Value::Undef))
+                                    }
+                                    None => None,
+                                },
                             }
                         }
                         _ => None,
@@ -1144,10 +1195,9 @@ impl Interp<'_> {
                             let can_direct = match m.ext() {
                                 None => true,
                                 Some(e) => {
-                                    m.read().contains_key(&**k)
-                                        || (e.class.parent.is_none()
-                                            && e.class.setters.is_empty()
-                                            && e.hidden.borrow().is_empty())
+                                    ((e.class.simple_props || (e.class.parent.is_none() && e.class.setters.is_empty()))
+                                        && e.hidden.borrow().is_empty())
+                                        || m.read().contains_key(&**k)
                                 }
                             };
                             if can_direct {
@@ -2352,7 +2402,7 @@ impl Interp<'_> {
         let sym_ref = &frames[fi].chunk.syms[sym as usize];
         let env_ref = frames[fi].env.as_ref();
         let v = self.regvm_load_global(sym_ref, env_ref, observing)?;
-        if ic_id != usize::MAX && self.initializing == 0 && !matches!(v, Value::Undef) {
+        if ic_id != usize::MAX && self.initializing == 0 && !matches!(v, Value::Undef) && !env_has(env_ref, sym_ref) {
             self.ic_store.arena[ic_id][ic as usize] = IcEntry::Val(v.clone());
         }
         self.reg_stack[base + dst as usize] = v;
@@ -2382,10 +2432,13 @@ impl Interp<'_> {
         let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observing)?;
         let cacheable = ic_id != usize::MAX
             && self.initializing == 0
+            && !env_has(env_ref, m_ref)
             && (matches!(&recv, Value::Native(_))
                 || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
         if cacheable {
-            if matches!(&callee, Value::Func(f) if !f.uses_this) {
+            let no_this = matches!(&callee, Value::Func(f) if !f.uses_this)
+                || matches!(&callee, Value::Lambda(l, env) if env.locals.is_empty() && !l.uses_this && !l.uses_super);
+            if no_this {
                 let obs_recv = if matches!(&recv, Value::Map(_)) {
                     Some(recv)
                 } else {
@@ -2435,40 +2488,29 @@ impl Interp<'_> {
         }
         let cacheable = ic_id != usize::MAX
             && self.initializing == 0
+            && !env_has(env_ref, m_ref)
             && (matches!(&recv, Value::Native(_))
                 || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
         if cacheable {
-            let entry = match &callee {
-                Value::Func(f) if !f.is_async && f.props.is_none() && !f.uses_this => {
-                    if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
-                        let callee_ic = self.ic_store.get_or_alloc(
-                            Rc::as_ptr(chunk) as usize,
-                            Rc::as_ptr(&f.module) as usize,
-                            chunk.num_ic,
-                        );
-                        let obs_recv = if matches!(&recv, Value::Map(_)) {
-                            Some(recv.clone())
-                        } else {
-                            None
-                        };
-                        IcEntry::CompiledFunc {
-                            chunk: chunk.clone(),
-                            module: f.module.clone(),
-                            ic_id: callee_ic,
-                            recv: obs_recv,
-                        }
-                    } else {
-                        IcEntry::ModPair(recv.clone(), callee.clone())
-                    }
-                }
-                Value::Native(n) if n.owner.is_none() => match &**n {
+            let obs_recv = if matches!(&recv, Value::Map(_)) {
+                Some(recv.clone())
+            } else {
+                None
+            };
+            let entry = if let Some(compiled) = self.compiled_func_ic(&callee, false, obs_recv) {
+                compiled
+            } else if let Value::Native(n) = &callee
+                && n.owner.is_none()
+            {
+                match &**n {
                     "Array.isArray" => IcEntry::FastNative(FastNative::IsArray),
                     "Object.keys" => IcEntry::FastNative(FastNative::ObjectKeys),
                     "Object.values" => IcEntry::FastNative(FastNative::ObjectValues),
                     "isPlainObject" => IcEntry::FastNative(FastNative::IsPlainObject),
                     _ => IcEntry::ModPair(recv.clone(), callee.clone()),
-                },
-                _ => IcEntry::ModPair(recv.clone(), callee.clone()),
+                }
+            } else {
+                IcEntry::ModPair(recv.clone(), callee.clone())
             };
             self.ic_store.arena[ic_id][ic as usize] = entry;
         }
@@ -2520,9 +2562,21 @@ impl Interp<'_> {
     ) -> RResult<()> {
         let plan = &frames[fi].chunk.spreads[plan_idx as usize];
         let start = base + plan.start as usize;
-        let flags = plan.flags.clone();
-        let mut v = Vec::with_capacity(flags.len());
-        for (i, is_spread) in flags.into_iter().enumerate() {
+        let flags = &plan.flags;
+        let mut cap = 0usize;
+        for (i, &is_spread) in flags.iter().enumerate() {
+            if is_spread {
+                if let Value::List(l) = &self.reg_stack[start + i] {
+                    cap += l.read().len();
+                } else {
+                    cap += 1;
+                }
+            } else {
+                cap += 1;
+            }
+        }
+        let mut v = Vec::with_capacity(cap);
+        for (i, &is_spread) in flags.iter().enumerate() {
             let item = std::mem::replace(&mut self.reg_stack[start + i], Value::Undef);
             if is_spread {
                 match item {
@@ -2553,7 +2607,7 @@ impl Interp<'_> {
     #[inline(never)]
     fn exec_make_map(&mut self, base: usize, dst: u16, start: u16, pairs: u16) -> RResult<()> {
         let s = base + start as usize;
-        let mut m = Map::default();
+        let mut m = Map::with_capacity_and_hasher(pairs as usize, Default::default());
         for i in 0..pairs as usize {
             let k = std::mem::replace(&mut self.reg_stack[s + i * 2], Value::Undef);
             let k: Rc<str> = match k {
@@ -2578,12 +2632,25 @@ impl Interp<'_> {
         plan_idx: u16,
     ) -> RResult<()> {
         let plan = &frames[fi].chunk.map_spreads[plan_idx as usize];
-        let mut r = base + plan.start as usize;
-        let is_spread = plan.is_spread.clone();
-        let mut m = Map::default();
-        for sp in is_spread {
+        let start = base + plan.start as usize;
+        let mut cap = 0usize;
+        let mut scan = start;
+        for &sp in &plan.is_spread {
             if sp {
-                let val = self.reg_stack[r].clone();
+                if let Value::Map(o) = &self.reg_stack[scan] {
+                    cap += o.read().len();
+                }
+                scan += 1;
+            } else {
+                cap += 1;
+                scan += 2;
+            }
+        }
+        let mut r = start;
+        let mut m = Map::with_capacity_and_hasher(cap, Default::default());
+        for &sp in &plan.is_spread {
+            if sp {
+                let val = std::mem::replace(&mut self.reg_stack[r], Value::Undef);
                 r += 1;
                 match val {
                     Value::Map(o) => {
@@ -2607,8 +2674,8 @@ impl Interp<'_> {
                     }
                 }
             } else {
-                let k = self.reg_stack[r].clone();
-                let v = self.reg_stack[r + 1].clone();
+                let k = std::mem::replace(&mut self.reg_stack[r], Value::Undef);
+                let v = std::mem::replace(&mut self.reg_stack[r + 1], Value::Undef);
                 r += 2;
                 let k: Rc<str> = match k {
                     Value::Str(st) => st.to_rc(),
@@ -2723,9 +2790,21 @@ impl Interp<'_> {
     fn collect_spread_args(&mut self, frames: &[VmFrame], fi: usize, plan_idx: u16) -> RResult<Vec<Value>> {
         let plan = &frames[fi].chunk.spreads[plan_idx as usize];
         let start = frames[fi].base + plan.start as usize;
-        let flags = plan.flags.clone();
-        let mut args = Vec::with_capacity(flags.len());
-        for (i, is_spread) in flags.into_iter().enumerate() {
+        let flags = &plan.flags;
+        let mut cap = 0usize;
+        for (i, &is_spread) in flags.iter().enumerate() {
+            if is_spread {
+                if let Value::List(l) = &self.reg_stack[start + i] {
+                    cap += l.read().len();
+                } else {
+                    cap += 1;
+                }
+            } else {
+                cap += 1;
+            }
+        }
+        let mut args = Vec::with_capacity(cap);
+        for (i, &is_spread) in flags.iter().enumerate() {
             let item = std::mem::replace(&mut self.reg_stack[start + i], Value::Undef);
             if is_spread {
                 match item {
@@ -2815,28 +2894,12 @@ impl Interp<'_> {
         let callable = lv.is_callable() || matches!(&lv, Value::Map(m) if m.read().contains_key("__parent"));
         if callable {
             if let Some((ic_id, ic)) = ic_slot {
-                let entry = match &lv {
-                    Value::Func(f) if !f.is_async && f.props.is_none() => {
-                        if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
-                            let callee_ic = self.ic_store.get_or_alloc(
-                                Rc::as_ptr(chunk) as usize,
-                                Rc::as_ptr(&f.module) as usize,
-                                chunk.num_ic,
-                            );
-                            IcEntry::CompiledFunc {
-                                chunk: chunk.clone(),
-                                module: f.module.clone(),
-                                ic_id: callee_ic,
-                                recv: None,
-                            }
-                        } else {
-                            IcEntry::Val(lv.clone())
-                        }
-                    }
-                    Value::Native(n) if n.owner.is_none() && &**n == "isPlainObject" => {
-                        IcEntry::FastNative(FastNative::IsPlainObject)
-                    }
-                    _ => IcEntry::Val(lv.clone()),
+                let entry = if let Some(compiled) = self.compiled_func_ic(&lv, true, None) {
+                    compiled
+                } else if matches!(&lv, Value::Native(n) if n.owner.is_none() && &**n == "isPlainObject") {
+                    IcEntry::FastNative(FastNative::IsPlainObject)
+                } else {
+                    IcEntry::Val(lv.clone())
                 };
                 self.ic_store.arena[ic_id][ic] = entry;
             }

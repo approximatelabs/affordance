@@ -4126,6 +4126,7 @@ pub(crate) fn error_class(kind: &str) -> Rc<crate::value::Class> {
             statics: Rc::new(crate::value::Obj::frozen(Map::default())),
             static_getters: Map::default(),
             static_setters: Map::default(),
+            simple_props: false,
         });
         c.borrow_mut().insert(kind.to_string(), x.clone());
         x
@@ -4268,6 +4269,7 @@ impl Interp<'_> {
                 }
             }
         }
+        let simple_props = parent.is_none() && methods.is_empty() && getters.is_empty() && setters.is_empty();
         let class = Rc::new(Class {
             definition,
             name: def.name.clone().unwrap_or_else(|| Rc::from("")),
@@ -4284,6 +4286,7 @@ impl Interp<'_> {
             static_methods,
             static_getters,
             static_setters,
+            simple_props,
         });
         for (key, initializer, private) in static_fields {
             let value = if let Some(f) = initializer {

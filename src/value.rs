@@ -32,7 +32,7 @@ pub struct Obj<T: Contents> {
 pub struct Ext {
     pub(crate) class: Rc<Class>,
     pub(crate) private: std::cell::RefCell<PrivateMap>,
-    pub(crate) brands: std::cell::RefCell<std::collections::HashSet<ClassBrand>>,
+    pub(crate) brands: std::cell::RefCell<ahash::AHashSet<ClassBrand>>,
     pub(crate) hidden: std::cell::RefCell<Map>,
 }
 
@@ -83,6 +83,9 @@ pub struct Class {
     pub(crate) statics: Rc<Object>,
     pub(crate) static_getters: Map,
     pub(crate) static_setters: Map,
+    /// True when instances have no prototype chain, error kind, methods, getters, or setters, so
+    /// property reads, writes, and `in` checks behave like plain objects (when `ext.hidden` is empty).
+    pub(crate) simple_props: bool,
 }
 
 impl Class {
@@ -112,15 +115,22 @@ impl Class {
         self.parent.as_ref().and_then(|p| p.error_kind())
     }
     /// `x instanceof C`: `C` is this class or one of its ancestors.
+    #[inline]
     pub(crate) fn is_a(self: &Rc<Self>, c: &Rc<Class>) -> bool {
-        let mut k = Some(self.clone());
-        while let Some(x) = k {
-            if x.brand() == c.brand() {
+        if Rc::ptr_eq(self, c) {
+            return true;
+        }
+        let target = c.brand();
+        let mut cur = self;
+        loop {
+            if cur.brand() == target {
                 return true;
             }
-            k = x.parent.clone();
+            match &cur.parent {
+                Some(p) => cur = p,
+                None => return false,
+            }
         }
-        false
     }
 }
 

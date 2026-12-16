@@ -210,7 +210,7 @@ fn install(
 #[derive(Debug)]
 pub struct Instance {
     pub(crate) types: Rc<HashMap<String, crate::tsx::TsType>>,
-    pub(crate) bindings: std::cell::RefCell<HashMap<Sym, Cell>>,
+    pub(crate) bindings: std::cell::RefCell<ahash::AHashMap<Sym, Cell>>,
     pub(crate) frozen: std::cell::Cell<bool>,
 }
 #[derive(Debug)]
