@@ -1011,6 +1011,37 @@ impl Interp<'_> {
                             frames, fi, base, callee_dst, recv_dst, mod_sym, prop_sym, ic, observing,
                         ));
                     }
+                    RegOp::PrepModMethod(callee_dst, recv_dst, mod_sym, prop_sym, ic) => {
+                        if ic_id != usize::MAX && self.initializing == 0 {
+                            match &self.ic_store.arena[ic_id][ic as usize] {
+                                IcEntry::CompiledFunc { recv, .. } => {
+                                    if observing
+                                        && let Some(r) = recv
+                                        && matches!(r, Value::Map(_))
+                                    {
+                                        crate::observe::escape(r);
+                                        crate::observe::field(r, &syms[prop_sym as usize]);
+                                    }
+                                    continue;
+                                }
+                                IcEntry::FastNative(_) => continue,
+                                IcEntry::ModPair(recv, prop) => {
+                                    if observing && matches!(recv, Value::Map(_)) {
+                                        crate::observe::escape(recv);
+                                        crate::observe::field(recv, &syms[prop_sym as usize]);
+                                    }
+                                    set_reg(&mut self.reg_stack[base + recv_dst as usize], clone_val(recv));
+                                    set_reg(&mut self.reg_stack[base + callee_dst as usize], clone_val(prop));
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_prep_mod_method_miss(
+                            frames, fi, base, callee_dst, recv_dst, mod_sym, prop_sym, ic, observing,
+                        ));
+                    }
                     RegOp::StoreGlobal(sym, src) => {
                         frames[fi].pc = pc;
                         try_op!(self.exec_store_global(frames, fi, base, sym, src));
@@ -1519,6 +1550,48 @@ impl Interp<'_> {
                         frames[fi].pc = pc;
                         try_op!(self.exec_list_push_cell(frames, fi, base, dst, cell_idx, arg_base, argc));
                     }
+                    RegOp::PrepListPush(callee_dst, recv_reg) => {
+                        if matches!(self.reg_stack[base + recv_reg as usize], Value::List(_)) {
+                            set_reg(&mut self.reg_stack[base + callee_dst as usize], Value::Undef);
+                        } else {
+                            frames[fi].pc = pc;
+                            try_op!(self.exec_prep_list_push_miss(frames, fi, base, callee_dst, recv_reg, profiling));
+                            if frames.len() - 1 != fi {
+                                continue 'frame;
+                            }
+                        }
+                    }
+                    RegOp::ListPushOrCall(dst, callee_reg, recv_reg, arg_base, argc) => {
+                        let l_idx = base + recv_reg as usize;
+                        if matches!(self.reg_stack[base + callee_reg as usize], Value::Undef)
+                            && let Value::List(l) = &self.reg_stack[l_idx]
+                        {
+                            let l = l.clone();
+                            let a_start = base + arg_base as usize;
+                            let count = argc as usize;
+                            let new_len = {
+                                let mut w = try_op!(l.write());
+                                if count > 1 {
+                                    try_op!(crate::jsvalue::bulk_array(w.len() + count));
+                                }
+                                for i in 0..count {
+                                    let v = std::mem::replace(&mut self.reg_stack[a_start + i], Value::Undef);
+                                    crate::value::note_write(&self.reg_stack[l_idx], &v);
+                                    w.push(v);
+                                }
+                                w.len()
+                            };
+                            set_reg(&mut self.reg_stack[base + dst as usize], Value::Int(new_len as i64));
+                        } else {
+                            frames[fi].pc = pc;
+                            self.exec_call_with_recv(
+                                frames, fi, base, dst, callee_reg, recv_reg, arg_base, argc, profiling,
+                            )?;
+                            if frames.len() - 1 != fi {
+                                continue 'frame;
+                            }
+                        }
+                    }
 
                     // ---- Calls (with dense IC, direct VM-to-VM push & ultra-hot builtin inline paths) ----
                     RegOp::CallGlobal(dst, sym, arg_base, argc, ic) => {
@@ -1555,6 +1628,13 @@ impl Interp<'_> {
                                     if self.exec_fast_native(nat, base, dst, a_start, ac) {
                                         continue;
                                     }
+                                    frames[fi].pc = pc;
+                                    let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
+                                    self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)?;
+                                    if frames.len() - 1 != fi {
+                                        continue 'frame;
+                                    }
+                                    continue;
                                 }
                                 IcEntry::Val(lv) => {
                                     frames[fi].pc = pc;
@@ -1647,6 +1727,13 @@ impl Interp<'_> {
                                     if self.exec_fast_native(nat, base, dst, a_start, ac) {
                                         continue;
                                     }
+                                    frames[fi].pc = pc;
+                                    let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
+                                    self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)?;
+                                    if frames.len() - 1 != fi {
+                                        continue 'frame;
+                                    }
+                                    continue;
                                 }
                                 IcEntry::ModPair(recv, callee) => {
                                     if observing && matches!(recv, Value::Map(_)) {
@@ -1677,6 +1764,59 @@ impl Interp<'_> {
                         frames[fi].pc = pc;
                         self.exec_call_mod_method_miss(
                             frames, fi, base, dst, mod_sym, prop_sym, a_start, ac, ic, profiling, observing,
+                        )?;
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
+                    }
+                    RegOp::CallModProp(dst, callee_reg, recv_reg, arg_base, argc, ic) => {
+                        let a_start = base + arg_base as usize;
+                        let ac = argc as usize;
+                        if ic_id != usize::MAX && self.initializing == 0 {
+                            match &self.ic_store.arena[ic_id][ic as usize] {
+                                IcEntry::CompiledFunc {
+                                    chunk: callee_chunk,
+                                    module,
+                                    ic_id: callee_ic,
+                                    ..
+                                } => {
+                                    frames[fi].pc = pc;
+                                    let callee_chunk = callee_chunk.clone();
+                                    let module = module.clone();
+                                    let callee_ic = *callee_ic;
+                                    let new_base = base + chunk.num_regs as usize;
+                                    self.push_ic_compiled(
+                                        frames,
+                                        callee_chunk,
+                                        module,
+                                        dst,
+                                        new_base,
+                                        a_start,
+                                        ac,
+                                        callee_ic,
+                                        profiling,
+                                    )?;
+                                    continue 'frame;
+                                }
+                                IcEntry::FastNative(nat) => {
+                                    let nat = *nat;
+                                    if self.exec_fast_native(nat, base, dst, a_start, ac) {
+                                        continue;
+                                    }
+                                    frames[fi].pc = pc;
+                                    let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
+                                    self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)?;
+                                    if frames.len() - 1 != fi {
+                                        continue 'frame;
+                                    }
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        frames[fi].pc = pc;
+                        self.exec_call_with_recv(
+                            frames, fi, base, dst, callee_reg, recv_reg, arg_base, argc, profiling,
                         )?;
                         if frames.len() - 1 != fi {
                             continue 'frame;
@@ -2953,6 +3093,82 @@ impl Interp<'_> {
 
     #[cold]
     #[inline(never)]
+    fn exec_prep_list_push_miss(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        callee_dst: u16,
+        recv_reg: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        let obj_val = self.reg_stack[base + recv_reg as usize].clone();
+        self.sync_frame(&frames[fi]);
+        let v = self.get_prop(&obj_val, "push")?;
+        let _ = profiling;
+        set_reg(&mut self.reg_stack[base + callee_dst as usize], v);
+        Ok(())
+    }
+
+    fn mod_method_ic_entry(&mut self, recv: &Value, callee: &Value) -> IcEntry {
+        let obs_recv = if matches!(recv, Value::Map(_)) {
+            Some(recv.clone())
+        } else {
+            None
+        };
+        if let Some(compiled) = self.compiled_func_ic(callee, false, obs_recv) {
+            compiled
+        } else if let Value::Native(n) = callee
+            && n.owner.is_none()
+            && let Some(nat) = FastNative::from_name(n)
+        {
+            IcEntry::FastNative(nat)
+        } else {
+            IcEntry::ModPair(recv.clone(), callee.clone())
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_prep_mod_method_miss(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        callee_dst: u16,
+        recv_dst: u16,
+        mod_sym: u16,
+        prop_sym: u16,
+        ic: u16,
+        observing: bool,
+    ) -> RResult<()> {
+        let ic_id = frames[fi].ic_id;
+        self.sync_frame(&frames[fi]);
+        let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
+        let p_ref = &frames[fi].chunk.syms[prop_sym as usize];
+        let env_ref = frames[fi].env.as_ref();
+        let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observing)?;
+        let cacheable = ic_id != usize::MAX
+            && self.initializing == 0
+            && !env_has(env_ref, m_ref)
+            && (matches!(&recv, Value::Native(_))
+                || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
+        if cacheable && callee.is_callable() {
+            let entry = self.mod_method_ic_entry(&recv, &callee);
+            let skip_regs = matches!(entry, IcEntry::CompiledFunc { .. } | IcEntry::FastNative(_));
+            self.ic_store.arena[ic_id][ic as usize] = entry;
+            if skip_regs {
+                return Ok(());
+            }
+        }
+        set_reg(&mut self.reg_stack[base + recv_dst as usize], recv);
+        set_reg(&mut self.reg_stack[base + callee_dst as usize], callee);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn exec_call_mod_method_miss(
         &mut self,
@@ -2984,21 +3200,7 @@ impl Interp<'_> {
             && (matches!(&recv, Value::Native(_))
                 || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
         if cacheable {
-            let obs_recv = if matches!(&recv, Value::Map(_)) {
-                Some(recv.clone())
-            } else {
-                None
-            };
-            let entry = if let Some(compiled) = self.compiled_func_ic(&callee, false, obs_recv) {
-                compiled
-            } else if let Value::Native(n) = &callee
-                && n.owner.is_none()
-                && let Some(nat) = FastNative::from_name(n)
-            {
-                IcEntry::FastNative(nat)
-            } else {
-                IcEntry::ModPair(recv.clone(), callee.clone())
-            };
+            let entry = self.mod_method_ic_entry(&recv, &callee);
             self.ic_store.arena[ic_id][ic as usize] = entry;
         }
         self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling)

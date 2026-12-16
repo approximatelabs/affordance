@@ -1959,15 +1959,20 @@ impl Compiler {
                                 .push(RegOp::CallModMethod(dst, mod_sym, sym, arg_base, len, ic));
                         }
                     } else {
+                        let has_spread = args.iter().any(|a| matches!(a, Expr::Spread(_)));
                         let obj = self.alloc_reg();
                         let callee = self.alloc_reg();
                         let ic = self.alloc_ic();
-                        self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym, ic));
-                        let (arg_base, len, spread) = self.emit_args(args);
-                        if let Some(plan) = spread {
-                            self.ops.push(RegOp::CallWithRecvSpread(dst, callee, obj, plan));
+                        if has_spread {
+                            self.ops.push(RegOp::LoadModProp(callee, obj, mod_sym, sym, ic));
+                            let (arg_base, _, spread) = self.emit_args(args);
+                            let _ = arg_base;
+                            self.ops
+                                .push(RegOp::CallWithRecvSpread(dst, callee, obj, spread.unwrap()));
                         } else {
-                            self.ops.push(RegOp::CallWithRecv(dst, callee, obj, arg_base, len));
+                            self.ops.push(RegOp::PrepModMethod(callee, obj, mod_sym, sym, ic));
+                            let (arg_base, len, _) = self.emit_args(args);
+                            self.ops.push(RegOp::CallModProp(dst, callee, obj, arg_base, len, ic));
                         }
                     }
                     self.next_reg = saved;
@@ -2098,6 +2103,11 @@ impl Compiler {
                         } else {
                             self.ops.push(RegOp::CallMethod(dst, recv, sym, base, len));
                         }
+                    } else if &**name == "push" && !args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                        let callee = self.alloc_reg();
+                        self.ops.push(RegOp::PrepListPush(callee, recv));
+                        let (base, len, _) = self.emit_args(args);
+                        self.ops.push(RegOp::ListPushOrCall(dst, callee, recv, base, len));
                     } else {
                         let callee = self.alloc_reg();
                         self.ops.push(RegOp::GetAttr(callee, recv, sym));

@@ -94,6 +94,15 @@ impl FastNative {
             _ => None,
         }
     }
+    pub(crate) fn as_name(self) -> &'static str {
+        match self {
+            Self::IsPlainObject => "isPlainObject",
+            Self::IsArray => "Array.isArray",
+            Self::ObjectKeys => "Object.keys",
+            Self::ObjectValues => "Object.values",
+            Self::ObjectAssign => "Object.assign",
+        }
+    }
 }
 
 /// One per-site inline cache entry for a `(Chunk, Module)` pair within a run.
@@ -177,6 +186,7 @@ pub(crate) enum RegOp {
     ForkCell(u16),
     LoadGlobal(u16, u16, u16),
     LoadModProp(u16, u16, u16, u16, u16),
+    PrepModMethod(u16, u16, u16, u16, u16),
     StoreGlobal(u16, u16),
     TypeOfGlobal(u16, u16),
 
@@ -230,6 +240,7 @@ pub(crate) enum RegOp {
     CallGlobal(u16, u16, u16, u16, u16),
     CallGlobalSpread(u16, u16, u16),
     CallModMethod(u16, u16, u16, u16, u16, u16),
+    CallModProp(u16, u16, u16, u16, u16, u16),
     CallMethod(u16, u16, u16, u16, u16),
     CallWithRecv(u16, u16, u16, u16, u16),
     CallSpread(u16, u16, u16),
@@ -241,6 +252,8 @@ pub(crate) enum RegOp {
     NewSpread(u16, u16, u16),
     ListPushReg(u16, u16, u16, u16),
     ListPushCell(u16, u16, u16, u16),
+    PrepListPush(u16, u16),
+    ListPushOrCall(u16, u16, u16, u16, u16),
     MutateVal(u16, u16, u16, u16, u16),
     MutateValSpread(u16, u16, u16, u16),
 
