@@ -42,11 +42,14 @@ export function responder(client, id) {
       send({status, headers: {"content-type": "application/json", ...headers}, body: JSON.stringify(body)}),
     text: (body, status = 200, headers = {}) =>
       send({status, headers: {"content-type": "text/plain; charset=utf-8", ...headers}, body}),
+    bytes: (body_base64, status = 200, headers = {}) =>
+      send({status, headers: {"content-type": "application/octet-stream", ...headers}, body_base64}),
     stream: async (status = 200, headers = {}) => {
       await send({status, headers, stream: true});
       streaming = true;
       return {
         write: async (chunk) => await client.call({respond: id, chunk}),
+        writeBase64: async (chunk_base64) => await client.call({respond: id, chunk_base64}),
         // The `pipe` option of a model call: its pieces, framed, are written to this response.
         pipe: (frames) => ({machine: "client", call: {respond: id}, ...frames}),
         end: async () => { streaming = false; return await client.call({respond: id, end: true}); },

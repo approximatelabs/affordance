@@ -332,17 +332,21 @@ impl Interp<'_> {
             signal: None,
         };
         let request = match name {
-            // `harness.send(to, payload, {event})`: the event the receiver gets (default `message`).
+            // `harness.send(to, payload, {event?, priority?, coalesce?})`: the event the receiver
+            // gets (default `message`), optional `"immediate"` priority and coalesce key.
             "send" => {
                 let mut r =
                     serde_json::json!({"to": a0.to_wire(), "payload": args.get(1).unwrap_or(&Value::None).to_wire()});
-                if let Some(e) = args
-                    .get(2)
-                    .map(Value::to_wire)
-                    .and_then(|o| o.get("event").cloned())
-                    .filter(|e| e.is_string())
-                {
-                    r["event"] = e;
+                if let Some(opts) = args.get(2).map(Value::to_wire) {
+                    if let Some(e) = opts.get("event").filter(|e| e.is_string()) {
+                        r["event"] = e.clone();
+                    }
+                    if let Some(p) = opts.get("priority").filter(|p| !p.is_null()) {
+                        r["priority"] = p.clone();
+                    }
+                    if let Some(c) = opts.get("coalesce").filter(|c| !c.is_null()) {
+                        r["coalesce"] = c.clone();
+                    }
                 }
                 host("send", r)
             }

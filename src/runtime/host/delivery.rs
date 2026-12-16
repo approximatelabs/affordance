@@ -84,6 +84,14 @@ impl Ack {
             let _ = tx.send(Err(CLOSING.into()));
         }
     }
+    /// A coalesced event was replaced by a newer one before it was journaled.
+    pub(super) fn superseded(mut self) {
+        if let Some(Reply::Posted(tx)) = self.reply.take() {
+            let _ = tx.send(Err("superseded by a newer coalesced event".into()));
+            return;
+        }
+        self.complete(false);
+    }
 }
 impl Drop for Ack {
     /// A delivery dropped unsettled (its target gone, or the run ending with it still queued) was
@@ -136,6 +144,17 @@ pub(super) fn send(shared: &Arc<Shared>, sender: &str, incarnation: u64, task: u
             "send: event {event:?} is reserved (mount:* are a <Mount>'s callbacks)"
         ));
     }
+    let urgent = match &args["priority"] {
+        J::Null => false,
+        J::String(s) if s == "normal" => false,
+        J::String(s) if s == "immediate" => true,
+        _ => return Err("send: priority must be \"normal\" or \"immediate\"".into()),
+    };
+    let coalesce = match &args["coalesce"] {
+        J::Null => None,
+        J::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => return Err("send: coalesce must be a non-empty string".into()),
+    };
     if targets.is_empty() {
         answer(
             shared,
@@ -192,8 +211,10 @@ pub(super) fn send(shared: &Arc<Shared>, sender: &str, incarnation: u64, task: u
                 InputKind::Event {
                     name: event.into(),
                     payload: payload.clone(),
-                    ack: Some(ack),
+                    ack: Some(Box::new(ack)),
                     id: Some(id.clone()),
+                    urgent,
+                    coalesce: coalesce.clone(),
                 },
             );
         }
@@ -207,12 +228,15 @@ pub(super) const CLOSING: &str =
 
 /// An embedder's post: delivered to `target` as the event `event`, answered on `reply` once its
 /// journal line is committed, or with why it was not.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn post(
     shared: &Arc<Shared>,
     target: &str,
     event: String,
     payload: J,
     key: Option<String>,
+    urgent: bool,
+    coalesce: Option<String>,
     reply: Sender<Result<(), String>>,
 ) {
     if event.starts_with("mount:") {
@@ -236,10 +260,12 @@ pub(super) fn post(
         InputKind::Event {
             name: event,
             payload,
-            ack: Some(ack),
+            ack: Some(Box::new(ack)),
             // Its own namespace: a send's id starts with its sender's name, which never starts with
             // `.`, so a post's key never matches a message from another instance.
             id: key.map(|key| format!(".post:{key}")),
+            urgent,
+            coalesce,
         },
     );
 }

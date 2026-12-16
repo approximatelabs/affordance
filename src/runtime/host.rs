@@ -247,8 +247,10 @@ enum InputKind {
     Event {
         name: String,
         payload: J,
-        ack: Option<delivery::Ack>,
+        ack: Option<Box<delivery::Ack>>,
         id: Option<String>,
+        urgent: bool,
+        coalesce: Option<String>,
     },
     /// Start a child instance. Only recovery of its parent may restore the current incarnation.
     Mount {
@@ -608,12 +610,25 @@ pub struct Control {
     status: Arc<Mutex<J>>,
 }
 
+/// Delivery options for [`Control::post_with`].
+#[derive(Debug, Clone, Default)]
+pub struct PostOptions {
+    /// Deduplication key: a repeated post with the same key is taken once.
+    pub key: Option<String>,
+    /// Jump ahead of non-urgent queued inputs on the target worker.
+    pub urgent: bool,
+    /// Replace any older undelivered event queued for the same target with this key.
+    pub coalesce: Option<String>,
+}
+
 enum Op {
     Post {
         target: String,
         event: String,
         payload: J,
         key: Option<String>,
+        urgent: bool,
+        coalesce: Option<String>,
         reply: Sender<Result<(), String>>,
     },
     Close(Duration),
@@ -638,12 +653,28 @@ impl Control {
     /// `postMessage` does. With a `key`, a post the instance has already taken (posted again after
     /// a lost answer, or after a restore) is journaled but not taken a second time.
     pub fn post(&self, target: &str, event: &str, payload: J, key: Option<&str>) -> Delivery {
+        self.post_with(
+            target,
+            event,
+            payload,
+            PostOptions {
+                key: key.map(str::to_owned),
+                ..PostOptions::default()
+            },
+        )
+    }
+
+    /// Deliver `payload` to instance `target` as the event `event` with priority and coalescing
+    /// options (`PostOptions`).
+    pub fn post_with(&self, target: &str, event: &str, payload: J, options: PostOptions) -> Delivery {
         let (reply, answer) = channel();
         let op = Op::Post {
             target: target.into(),
             event: event.into(),
             payload,
-            key: key.map(str::to_owned),
+            key: options.key,
+            urgent: options.urgent,
+            coalesce: options.coalesce,
             reply: reply.clone(),
         };
         if self.ops.send(op).is_err() {
@@ -1055,7 +1086,14 @@ impl Runtime {
         }
         let mut committing = Committing(durable.clone(), false);
         if let (Some(dir), Some(cut)) = (&self.cfg.dir, cut) {
-            durable.start(dir, cut, unsynced.clone(), Arc::downgrade(&shared), self.cfg.syncfs)?;
+            durable.start(
+                dir,
+                cut,
+                unsynced.clone(),
+                Arc::downgrade(&shared),
+                self.cfg.syncfs,
+                self.cfg.fsync,
+            )?;
             // Instances whose start no commit named start anew: their old files go aside now, at
             // once, not one by one as each starts.
             if let Some(layout) = shared.store.layout() {
@@ -1120,11 +1158,12 @@ impl Runtime {
         // Run until every agent stopped, a batch has nothing left to do, `max_wall` passes, a
         // worker is lost, or the embedder closes the run. Every end goes through closing: the
         // clock stops, no new call starts, and calls still running get the close's time to finish.
-        let (control, ops) = match self.control.take() {
+        let (control, mut ops) = match self.control.take() {
             Some((control, ops)) => (Some(control), Some(ops)),
             None => (None, None),
         };
         let mut last_status = Instant::now() - Duration::from_secs(1);
+        let mut was_booted = false;
         let mut last_trim = Instant::now();
         let status_writer = StatusWriter::start(self.cfg.dir.clone(), durable.clone());
         // Closing: when running calls are cancelled, and why the run ends. A later close may bring
@@ -1141,8 +1180,26 @@ impl Runtime {
             }
         };
         let ended = loop {
-            std::thread::sleep(Duration::from_millis(5));
-            while let Some(op) = ops.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            let mut next_op = None;
+            if let Some(rx) = &ops {
+                match rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(op) => next_op = Some(op),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        ops = None;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut ops_drained = 0usize;
+            while ops_drained < 256
+                && let Some(op) = next_op
+                    .take()
+                    .or_else(|| ops.as_ref().and_then(|rx| rx.try_recv().ok()))
+            {
+                ops_drained += 1;
                 match op {
                     Op::Post { reply, .. } if closing.is_some() => {
                         let _ = reply.send(Err(delivery::CLOSING.into()));
@@ -1152,8 +1209,10 @@ impl Runtime {
                         event,
                         payload,
                         key,
+                        urgent,
+                        coalesce,
                         reply,
-                    } => delivery::post(&shared, &target, event, payload, key, reply),
+                    } => delivery::post(&shared, &target, event, payload, key, urgent, coalesce, reply),
                     Op::Close(timeout) => close(&mut closing, timeout, Ended::Closed),
                     Op::ModelLimit(limit) => {
                         if shared.model_gate.set_limit(limit) {
@@ -1168,8 +1227,9 @@ impl Runtime {
             }
             // A failed boot never counts as booted: the run ends as a lost worker, not as stopped.
             let booted = shared.released.load(Ordering::SeqCst) && !shared.boot_failed.load(Ordering::SeqCst);
-            if last_status.elapsed() >= Duration::from_millis(100) {
+            if last_status.elapsed() >= Duration::from_millis(100) || (booted && !was_booted) {
                 last_status = Instant::now();
+                was_booted = booted;
                 let state = match (&closing, booted) {
                     (Some(_), _) => "closing",
                     (None, false) => "starting",
@@ -2209,11 +2269,71 @@ fn fail_boot(shared: &Shared) {
     shared.released.store(true, Ordering::SeqCst);
 }
 
+fn is_urgent(msg: &Msg) -> bool {
+    matches!(msg, Msg::Input(_, InputKind::Event { urgent: true, .. }, _))
+}
+
+/// Insert `msg` into `queue`, applying pre-delivery coalescing and urgent ordering.
+/// When an older undelivered event with the same `(target, coalesce)` key is replaced,
+/// its acknowledgement is settled as superseded and the in-flight/queued counters stay exact.
+fn enqueue(queue: &mut VecDeque<Msg>, msg: Msg, shared: &Shared, queued_worker: Option<usize>) {
+    if let Msg::Input(
+        ref id,
+        InputKind::Event {
+            urgent, ref coalesce, ..
+        },
+        _,
+    ) = msg
+    {
+        if let Some(key) = coalesce
+            && let Some(pos) = queue.iter().position(|existing| {
+                matches!(
+                    existing,
+                    Msg::Input(qid, InputKind::Event { coalesce: Some(qkey), .. }, _)
+                        if qid == id && qkey == key
+                )
+            })
+        {
+            if let Some(Msg::Input(_, InputKind::Event { ack: Some(ack), .. }, _)) = queue.remove(pos) {
+                ack.superseded();
+            }
+            shared.inflight.fetch_sub(1, Ordering::SeqCst);
+            if let Some(w) = queued_worker {
+                shared.gauges[w].queued.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        if urgent {
+            let mut at = 0;
+            for (i, existing) in queue.iter().enumerate() {
+                if is_urgent(existing)
+                    || matches!(existing, Msg::Shutdown)
+                    || matches!(
+                        existing,
+                        Msg::Input(qid, InputKind::Mount { .. } | InputKind::Unmount, _) if qid == id
+                    )
+                {
+                    at = i + 1;
+                }
+            }
+            queue.insert(at, msg);
+            return;
+        }
+    }
+    queue.push_back(msg);
+}
+
+fn drain_rx(pending: &mut VecDeque<Msg>, rx: &Receiver<Msg>, shared: &Shared, w: usize) {
+    for _ in 0..1024 {
+        let Ok(message) = rx.try_recv() else { break };
+        enqueue(pending, message, shared, Some(w));
+    }
+}
+
 /// Queue work for this worker: it counts as in flight until the worker has fed it, so the
 /// coordinator never sees an idle runtime with work still queued here.
 fn push_local(shared: &Shared, local: &mut VecDeque<Msg>, item: (String, InputKind)) {
     shared.inflight.fetch_add(1, Ordering::SeqCst);
-    local.push_back(Msg::Input(item.0, item.1, Instant::now()));
+    enqueue(local, Msg::Input(item.0, item.1, Instant::now()), shared, None);
 }
 
 fn worker(
@@ -2351,9 +2471,13 @@ fn worker(
         timers = Timers::default();
     }
     loop {
+        // Pull any ready channel messages first so urgent interrupts jump ahead of queued work
+        // and coalesced frames collapse before an older frame is taken.
+        drain_rx(&mut pending, &rx, &shared, w);
         // Give each source a turn: local completions cannot starve timers or control.
         let mut progressed = false;
-        if let Some(Msg::Input(id, kind, queued)) = local.pop_front() {
+        let urgent_pending = pending.front().is_some_and(is_urgent);
+        if !urgent_pending && let Some(Msg::Input(id, kind, queued)) = local.pop_front() {
             let inputs = batching::collect(&mut local, &id, kind, shared.cfg.input_batch);
             let count = inputs.len() as i64;
             take_turn(
@@ -2371,7 +2495,7 @@ fn worker(
             progressed = true;
         }
         let now = shared.clock_ms();
-        if let Some(id) = timers.pop_due(now) {
+        if !urgent_pending && let Some(id) = timers.pop_due(now) {
             // A timer's turn is measured as any input's: the worker's gauge and `long_input`.
             take_turn(
                 &shared,
@@ -2386,7 +2510,7 @@ fn worker(
             );
             progressed = true;
         }
-        let wait = if progressed {
+        let wait = if progressed || !local.is_empty() {
             0
         } else {
             timers.next_at().map_or(50, |at| (at - now).max(1) as u64).min(50)
@@ -2398,8 +2522,8 @@ fn worker(
         if pending.is_empty() {
             match rx.recv_timeout(Duration::from_millis(wait)) {
                 Ok(message) => {
-                    pending.push_back(message);
-                    batching::fill(&mut pending, &rx, shared.cfg.input_batch);
+                    enqueue(&mut pending, message, &shared, Some(w));
+                    drain_rx(&mut pending, &rx, &shared, w);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -2690,13 +2814,22 @@ fn feed(
     // A message the sender waits on: acknowledged once journaled here, refused if this instance
     // is gone or failed.
     let (ack, kind) = match kind {
-        InputKind::Event { name, payload, id, ack } => (
+        InputKind::Event {
+            name,
+            payload,
+            id,
+            ack,
+            urgent,
+            coalesce,
+        } => (
             ack,
             InputKind::Event {
                 name,
                 payload,
                 id,
                 ack: None,
+                urgent,
+                coalesce,
             },
         ),
         other => (None, other),
@@ -2776,7 +2909,7 @@ fn feed(
         }
     };
     let journaled = apply(shared, w, &view, &enc, slot, input, timers, local);
-    settle(shared, w, slot, ack, journaled, timers, local);
+    settle(shared, w, slot, ack.map(|a| *a), journaled, timers, local);
 }
 
 /// Answer a delivery's sender once its event is journaled here: a `send` at once (its answer is
@@ -3187,6 +3320,8 @@ fn dispatch_now(
                             payload: json!({"$args": args}),
                             ack: None,
                             id: None,
+                            urgent: false,
+                            coalesce: None,
                         },
                     ),
                 );

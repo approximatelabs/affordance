@@ -66,6 +66,7 @@ mod modules;
 mod page;
 mod pause_latency;
 mod promises;
+mod realtime_primitives;
 mod regex_async;
 mod reliability;
 mod reply_coverage;

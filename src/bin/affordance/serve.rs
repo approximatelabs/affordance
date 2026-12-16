@@ -88,7 +88,45 @@ impl Executor for Client {
                 if args["end"].as_bool() == Some(true) {
                     // Dropping the sender ends the body (after a write in progress).
                     Ok(())
-                } else if let Some(chunk) = args.get("chunk") {
+                } else if args.get("chunk").is_some() || args.get("chunk_base64").is_some() {
+                    if args.get("chunk").is_some() && args.get("chunk_base64").is_some() {
+                        waiting.insert(
+                            id.to_string(),
+                            Served {
+                                pending: Pending::Streaming(tx),
+                                until,
+                            },
+                        );
+                        return Err(format!("request {id}: specify chunk or chunk_base64, not both"));
+                    }
+                    let bytes = match args.get("chunk_base64") {
+                        Some(v) => {
+                            let Some(s) = v.as_str() else {
+                                waiting.insert(
+                                    id.to_string(),
+                                    Served {
+                                        pending: Pending::Streaming(tx),
+                                        until,
+                                    },
+                                );
+                                return Err(format!("request {id}: chunk_base64 must be a base64 string"));
+                            };
+                            match affordance::media::decode_base64_or_data_url(s) {
+                                Ok(raw) => Bytes::from(raw),
+                                Err(e) => {
+                                    waiting.insert(
+                                        id.to_string(),
+                                        Served {
+                                            pending: Pending::Streaming(tx),
+                                            until,
+                                        },
+                                    );
+                                    return Err(format!("request {id}: chunk_base64: {e}"));
+                                }
+                            }
+                        }
+                        None => Bytes::from(text(args.get("chunk").unwrap())),
+                    };
                     // The response stays listed while this chunk waits for room, so another
                     // handler's chunk for it queues behind this one.
                     waiting.insert(
@@ -99,7 +137,6 @@ impl Executor for Client {
                         },
                     );
                     drop(waiting);
-                    let bytes = Bytes::from(text(chunk));
                     // A client that has stopped reading does not hold this thread: after
                     // CHUNK_WAIT with no room, the response is closed as if the client had left.
                     let sent = self.io.block_on(async {
@@ -130,7 +167,10 @@ impl Executor for Client {
                 }
             }
             Pending::Waiting(head) => {
-                if args.get("chunk").is_some() || args["end"].as_bool() == Some(true) {
+                if args.get("chunk").is_some()
+                    || args.get("chunk_base64").is_some()
+                    || args["end"].as_bool() == Some(true)
+                {
                     waiting.insert(
                         id.to_string(),
                         Served {
@@ -169,8 +209,42 @@ impl Executor for Client {
                         }
                     }
                 } else {
-                    let body = args.get("body").map(text).unwrap_or_default();
-                    match response(args, Full::new(Bytes::from(body)).boxed()) {
+                    if args.get("body").is_some() && args.get("body_base64").is_some() {
+                        waiting.insert(
+                            id.to_string(),
+                            Served {
+                                pending: Pending::Waiting(head),
+                                until,
+                            },
+                        );
+                        return Err(format!("request {id}: specify body or body_base64, not both"));
+                    }
+                    let body_bytes = match args.get("body_base64") {
+                        Some(v) => {
+                            let decoded = v
+                                .as_str()
+                                .ok_or_else(|| "body_base64 must be a base64 string".to_string())
+                                .and_then(|s| {
+                                    affordance::media::decode_base64_or_data_url(s)
+                                        .map_err(|e| format!("body_base64: {e}"))
+                                });
+                            match decoded {
+                                Ok(raw) => Bytes::from(raw),
+                                Err(e) => {
+                                    waiting.insert(
+                                        id.to_string(),
+                                        Served {
+                                            pending: Pending::Waiting(head),
+                                            until,
+                                        },
+                                    );
+                                    return Err(format!("request {id}: {e}"));
+                                }
+                            }
+                        }
+                        None => Bytes::from(args.get("body").map(text).unwrap_or_default()),
+                    };
+                    match response(args, Full::new(body_bytes).boxed()) {
                         Ok(response) => head.send(response).map_err(|_| "the client went away".to_string()),
                         Err(e) => {
                             waiting.insert(
@@ -219,15 +293,14 @@ fn response(args: &J, body: Body) -> Result<Response<Body>, String> {
         out = out.header(name, value);
     }
     if !typed {
-        let json = args.get("body").is_some_and(|b| !b.is_string());
-        out = out.header(
-            "content-type",
-            if json {
-                "application/json"
-            } else {
-                "text/plain; charset=utf-8"
-            },
-        );
+        let content_type = if args.get("body_base64").is_some() {
+            "application/octet-stream"
+        } else if args.get("body").is_some_and(|b| !b.is_string()) {
+            "application/json"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        out = out.header("content-type", content_type);
     }
     out.body(body).map_err(|e| e.to_string())
 }
@@ -342,8 +415,9 @@ impl Shared {
             }
             Err(e) => return error(400, format!("body: {e}")),
         };
-        let Ok(body) = String::from_utf8(body.to_vec()) else {
-            return error(400, "the body must be UTF-8 text");
+        let (body, body_base64) = match String::from_utf8(body.to_vec()) {
+            Ok(text) => (text, None),
+            Err(e) => (String::new(), Some(affordance::media::base64_encode(e.as_bytes()))),
         };
         let mut headers = Map::new();
         for (k, v) in &parts.headers {
@@ -363,8 +437,11 @@ impl Shared {
                 until,
             },
         );
-        let request = json!({"id": id, "method": parts.method.as_str(), "path": parts.uri.path(),
+        let mut request = json!({"id": id, "method": parts.method.as_str(), "path": parts.uri.path(),
             "query": parts.uri.query().unwrap_or(""), "headers": headers, "body": body});
+        if let Some(b64) = body_base64 {
+            request["body_base64"] = J::String(b64);
+        }
         // Not delivered (the run is closing): 503, and the client may try again.
         let delivery = self.control.post(&self.target, "request", request, None);
         let mut delivered = Some(tokio::task::spawn_blocking(move || delivery.wait()));

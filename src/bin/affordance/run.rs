@@ -5,7 +5,9 @@
 #[cfg(feature = "http")]
 use affordance::connectors::http::{Http, HttpConfig};
 use affordance::emit::Encoder;
-use affordance::runtime::{CommandMachine, Exec, Executor, InstanceSpec, Model, Runtime, RuntimeConfig, Target};
+use affordance::runtime::{
+    CommandMachine, Exec, Executor, InstanceSpec, Model, PersistentCommandMachine, Runtime, RuntimeConfig, Target,
+};
 use serde_json::{Value as J, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -168,7 +170,13 @@ fn fill(v: &J, n: usize) -> J {
 }
 
 /// A machine binding from the config: `{kind: local | ssh | docker | bwrap | command | http, ...}`.
-fn machine(role: &str, spec: &J) -> Result<Arc<dyn Executor>, String> {
+/// Persistent command machines are also returned so the caller can attach push-event delivery
+/// (`Control`) and start them once the runtime is ready.
+fn machine(
+    role: &str,
+    spec: &J,
+    persistent_machines: &mut Vec<(Arc<PersistentCommandMachine>, Option<String>)>,
+) -> Result<Arc<dyn Executor>, String> {
     let s = |k: &str| spec[k].as_str().map(str::to_owned);
     let target = match spec["kind"].as_str() {
         #[cfg(feature = "http")]
@@ -195,6 +203,23 @@ fn machine(role: &str, spec: &J) -> Result<Arc<dyn Executor>, String> {
                 .collect::<Result<_, _>>()?;
             if argv.is_empty() {
                 return Err(format!("machine {role}: argv is empty"));
+            }
+            if spec["persistent"].as_bool().unwrap_or(false) {
+                let mut m = PersistentCommandMachine::new(argv);
+                if let Some(n) = spec["max_reply_bytes"].as_u64() {
+                    m.max_reply = n as usize;
+                }
+                let target = match &spec["events_target"] {
+                    J::Null => None,
+                    J::String(s) if !s.is_empty() => Some(s.clone()),
+                    _ => return Err(format!("machine {role}: events_target must be a non-empty instance id")),
+                };
+                let m = Arc::new(m);
+                persistent_machines.push((m.clone(), target));
+                return Ok(m);
+            }
+            if !spec["persistent"].is_null() && !spec["persistent"].is_boolean() {
+                return Err(format!("machine {role}: persistent must be a boolean"));
             }
             let mut m = CommandMachine::new(argv);
             if let Some(n) = spec["max_reply_bytes"].as_u64() {
@@ -324,6 +349,9 @@ pub fn run(
     if cfg.get("syncfs").is_some_and(|v| !v.is_boolean()) {
         return Err("syncfs must be a boolean".into());
     }
+    if cfg.get("fsync").is_some_and(|v| !v.is_boolean()) {
+        return Err("fsync must be a boolean".into());
+    }
     for key in ["app", "models", "machines", "env"] {
         if cfg.get(key).is_some_and(|v| !v.is_object()) {
             return Err(format!("{key} must be an object"));
@@ -379,6 +407,7 @@ pub fn run(
         return Err("input_batch must be an integer from 1 to 64".into());
     }
     rc.syncfs = cfg["syncfs"].as_bool().unwrap_or(true);
+    rc.fsync = cfg["fsync"].as_bool().unwrap_or(true);
     // 0 turns long-input records off.
     if let Some(ms) = cfg["long_input_ms"].as_u64() {
         rc.long_input_ms = (ms > 0).then_some(ms);
@@ -467,6 +496,7 @@ pub fn run(
     for (name, enc, client) in named_models {
         rt.bind_model(&name, enc, client);
     }
+    let mut persistent_machines = vec![];
     for (role, spec) in cfg["machines"].as_object().into_iter().flatten() {
         // A pool: {"vm-{n:04}": {..., "count": 1024}} binds roles vm-0000 .. vm-1023, `{n}` (the
         // member's number, never an instance's name) filled in each member's role and fields.
@@ -475,24 +505,30 @@ pub fn run(
             one.as_object_mut().unwrap().remove("count");
             for n in 0..count as usize {
                 let r = pool_role(role, n);
-                rt.bind_machine(&r, machine(&r, &fill_all(&one, n))?);
+                rt.bind_machine(&r, machine(&r, &fill_all(&one, n), &mut persistent_machines)?);
             }
             continue;
         }
-        rt.bind_machine(role, machine(role, spec)?);
+        rt.bind_machine(role, machine(role, spec, &mut persistent_machines)?);
     }
     affordance::runtime::host::tune_allocator(cfg["workers"].as_u64().unwrap_or(WORKERS) as usize);
     prepare(&mut rt)?;
     let control = rt.control();
+    let default_target = rt.specs().first().map(|s| s.id.clone()).unwrap_or_default();
     crate::control::close_on_signals(control.clone());
     let socket = match control_socket {
-        Some(path) => {
-            let target = rt.specs().first().map(|s| s.id.clone()).unwrap_or_default();
-            Some(crate::control::listen(path, control, target)?)
-        }
+        Some(path) => Some(crate::control::listen(path, control.clone(), default_target.clone())?),
         None => None,
     };
+    for (pm, target) in &persistent_machines {
+        pm.set_push(
+            control.clone(),
+            target.clone().unwrap_or_else(|| default_target.clone()),
+        );
+        pm.start()?;
+    }
     let report = rt.run();
+    drop(persistent_machines);
     if let (Some(socket), Ok(report)) = (&socket, &report) {
         *socket.ended.lock().unwrap() = json!(report.ended);
     }

@@ -49,9 +49,11 @@ are removed by Fetch. URL credentials are rejected. The permission covers the en
 not just the base path. CONNECT, TRACE, TRACK and app-controlled routing/framing headers are
 blocked. The host rechecks these limits, regardless of the TSX facade.
 
-Requests currently support `method`, `headers`, `body`, `redirect` and `signal` (an
-`AbortSignal`: aborting it cancels the request, which rejects with `AbortError`). Bodies are text;
-string conversion and the default `text/plain;charset=UTF-8` content type follow Fetch.
+Requests support `method`, `headers`, `body`, `bodyBase64`, `responseEncoding`, `redirect` and `signal` (an
+`AbortSignal`: aborting it cancels the request, which rejects with `AbortError`). Text `body`
+values follow Fetch string conversion and default to `text/plain;charset=UTF-8`. Binary `bodyBase64`
+values accept bare base64 or a `data:<type>;base64,...` URL, default to `application/octet-stream`,
+and are checked against `max_request_bytes` after decoding. `body` and `bodyBase64` are mutually exclusive.
 GET and HEAD cannot carry a body. Headers accept a record, pairs or a Headers instance.
 Unsupported options fail explicitly before I/O.
 
@@ -63,7 +65,10 @@ addresses), and idle connections are pooled for 4 seconds, shared by every execu
 process. There is no cookie jar and no automatic retry. Cancellation drops the active request,
 which closes its connection. Defaults are 30 seconds and 8 MiB per body, in
 addition to the runtime's outer `call_timeout_s` limit. Oversized bodies reject rather than
-silently truncate. The current transport accepts UTF-8 response bodies.
+silently truncate. By default (`responseEncoding: "utf8"`), response bodies must be valid UTF-8.
+Pass `responseEncoding: "base64"` or `"data_url"` to fetch binary responses (JPEG frames, WAV audio)
+and read them with `response.base64()` or `response.dataUrl()`. Large encoded payloads spill to the
+runtime blob store automatically and replay deterministically.
 
 ## Response and Headers
 

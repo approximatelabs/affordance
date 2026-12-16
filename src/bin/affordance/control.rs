@@ -13,7 +13,7 @@
 //!
 //! A socket client that disconnects leaves the run as it is: several may connect, one after
 //! another or at once. The socket is the user's alone (mode 0600) and is removed when the run ends.
-use affordance::runtime::Control;
+use affordance::runtime::{Control, PostOptions};
 use serde_json::{Value as J, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -44,9 +44,35 @@ pub fn handle(control: &Control, command: &J, default_target: &str, out: &Sink, 
                 answer(Err("event needs a name".into()));
                 return Some(());
             };
+            let urgent = match command.get("priority") {
+                None | Some(J::Null) => false,
+                Some(J::String(s)) if s == "normal" => false,
+                Some(J::String(s)) if s == "immediate" => true,
+                _ => {
+                    answer(Err("event priority must be \"normal\" or \"immediate\"".into()));
+                    return Some(());
+                }
+            };
+            let coalesce = match command.get("coalesce") {
+                None | Some(J::Null) => None,
+                Some(J::String(s)) if !s.is_empty() => Some(s.clone()),
+                _ => {
+                    answer(Err("event coalesce must be a non-empty string".into()));
+                    return Some(());
+                }
+            };
             let target = command["target"].as_str().unwrap_or(default_target);
             let payload = command.get("payload").cloned().unwrap_or(json!({}));
-            let delivery = control.post(target, name, payload, command["key"].as_str());
+            let delivery = control.post_with(
+                target,
+                name,
+                payload,
+                PostOptions {
+                    key: command["key"].as_str().map(str::to_owned),
+                    urgent,
+                    coalesce,
+                },
+            );
             // Answered once committed, without holding up the next request.
             std::thread::spawn(move || answer(delivery.wait().map(|()| J::Null)));
         }

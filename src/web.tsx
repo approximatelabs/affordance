@@ -149,6 +149,26 @@ class NetworkResponse extends Response {
   get headers() { return this.#networkHeaders; }
   get url() { return this.#raw.url || ""; }
   get type() { return "basic"; }
+  async base64() {
+    if (this.#nullBody) return "";
+    const text = await this.text();
+    if (this.#raw.body_base64 !== undefined) return this.#raw.body_base64;
+    if (text.startsWith("data:")) {
+      const marker = text.indexOf(";base64,");
+      if (marker >= 0) return text.slice(marker + 8);
+    }
+    throw new TypeError("Response was not fetched with binary responseEncoding");
+  }
+  async dataUrl() {
+    if (this.#nullBody) return "";
+    const text = await this.text();
+    if (text.startsWith("data:") && text.includes(";base64,")) return text;
+    if (this.#raw.body_base64 !== undefined) {
+      const ct = (this.#networkHeaders.get("content-type") || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+      return "data:" + ct + ";base64," + this.#raw.body_base64;
+    }
+    throw new TypeError("Response was not fetched with binary responseEncoding");
+  }
   clone() {
     if (this.bodyUsed) throw new TypeError("Body has already been consumed");
     return new NetworkResponse(this.#raw, this.#nullBody);
@@ -195,7 +215,9 @@ async function fetchBound(role, input, init = {}) {
   if (init === null) init = {};
   if (typeof init !== "object" && typeof init !== "function") throw new TypeError("Invalid fetch options");
   for (const key of Object.keys(init)) {
-    if (!["method", "headers", "body", "redirect", "signal"].includes(key)) throw new TypeError("Unsupported fetch option: " + key);
+    if (!["method", "headers", "body", "bodyBase64", "responseEncoding", "redirect", "signal"].includes(key)) {
+      throw new TypeError("Unsupported fetch option: " + key);
+    }
   }
   const url = String(input).split("#")[0];
   let method = init.method === undefined ? "GET" : String(init.method);
@@ -204,15 +226,24 @@ async function fetchBound(role, input, init = {}) {
   if (["CONNECT", "TRACE", "TRACK"].includes(upper)) throw new TypeError("Forbidden HTTP method");
   if (["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(upper)) method = upper;
   const body = init.body == null ? null : String(init.body);
-  if (body !== null && ["GET", "HEAD"].includes(method)) throw new TypeError("GET and HEAD cannot have a body");
+  const bodyBase64 = init.bodyBase64 == null ? null : String(init.bodyBase64);
+  if (body !== null && bodyBase64 !== null) throw new TypeError("Specify body or bodyBase64, not both");
+  if ((body !== null || bodyBase64 !== null) && ["GET", "HEAD"].includes(method)) throw new TypeError("GET and HEAD cannot have a body");
+  const responseEncoding = init.responseEncoding === undefined ? undefined : String(init.responseEncoding);
+  if (responseEncoding !== undefined && !["utf8", "base64", "data_url"].includes(responseEncoding)) {
+    throw new TypeError("Invalid responseEncoding");
+  }
   const redirect = init.redirect === undefined ? "follow" : String(init.redirect);
   if (!["follow", "error", "manual"].includes(redirect)) throw new TypeError("Invalid redirect mode");
   const headers = new Headers(init.headers);
   if (body !== null && !headers.has("content-type")) headers.set("content-type", "text/plain;charset=UTF-8");
+  if (bodyBase64 !== null && !headers.has("content-type")) headers.set("content-type", "application/octet-stream");
   const record = {};
   headers.forEach((value, name) => { record[name] = value; });
   const request = {path: url, method, headers: record};
   if (body !== null) request.body = body;
+  if (bodyBase64 !== null) request.body_base64 = bodyBase64;
+  if (responseEncoding !== undefined) request.response_encoding = responseEncoding;
   let raw;
   try { raw = await harness.machine.get(role).call(request, {signal: init.signal}); }
   catch (error) {
