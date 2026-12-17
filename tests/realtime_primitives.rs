@@ -881,7 +881,14 @@ export default function Main() {
 
     let control = rt.control();
     let driver = std::thread::spawn(move || {
-        while control.status()["state"] != "running" {
+        while {
+            let st = control.status();
+            let insts = st["instances"].as_array();
+            st["state"] != "running"
+                || !insts.is_some_and(|arr| {
+                    arr.iter().any(|i| i["id"] == "root/slow_brain") && arr.iter().any(|i| i["id"] == "root/motor")
+                })
+        } {
             std::thread::sleep(Duration::from_millis(2));
         }
         // 1. Send initial frame (obs_seq = 1) -> Slow Brain begins slow plan ("Ctrl+Z").
