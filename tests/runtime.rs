@@ -1390,10 +1390,23 @@ fn a_docker_machine_is_one_container_per_agent() {
         eprintln!("no docker daemon: skipped");
         return;
     }
+    let image = if std::process::Command::new("docker")
+        .args(["image", "inspect", "ubuntu:24.04"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        "ubuntu:24.04"
+    } else {
+        // GitHub Actions runners hit anonymous Docker Hub pull limits on `ubuntu:24.04`;
+        // AWS Public ECR serves the official library image without Docker Hub login.
+        "public.ecr.aws/docker/library/ubuntu:24.04"
+    };
     let name = format!("aff-test-{}", std::process::id());
     let m = Exec {
         target: Target::Docker {
-            image: "ubuntu:24.04".into(),
+            image: image.into(),
             name: name.clone(),
         },
         default_timeout_s: 60,
