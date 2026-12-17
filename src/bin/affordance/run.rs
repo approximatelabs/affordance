@@ -6,7 +6,8 @@
 use affordance::connectors::http::{Http, HttpConfig};
 use affordance::emit::Encoder;
 use affordance::runtime::{
-    CommandMachine, Exec, Executor, InstanceSpec, Model, PersistentCommandMachine, Runtime, RuntimeConfig, Target,
+    CommandMachine, CompactConfig, Exec, Executor, InstanceSpec, Model, Persistence, PersistentCommandMachine, Runtime,
+    RuntimeConfig, Target,
 };
 use serde_json::{Value as J, json};
 use std::collections::BTreeMap;
@@ -337,6 +338,7 @@ pub fn run(
         "model_inflight",
         "restore_concurrency",
         "spill_bytes",
+        "max_trace_bytes",
         "call_timeout_s",
     ] {
         if cfg.get(key).is_some_and(|v| !v.is_u64()) {
@@ -418,6 +420,22 @@ pub fn run(
     rc.restore_concurrency = cfg["restore_concurrency"].as_u64().map(|n| n as usize);
     if let Some(n) = cfg["spill_bytes"].as_u64() {
         rc.spill_bytes = n as usize;
+    }
+    if let Some(p) = cfg.get("persistence") {
+        let s = p
+            .as_str()
+            .ok_or("persistence must be \"full\", \"compact\", or \"ephemeral\"")?;
+        rc.persistence = Persistence::parse(s)?;
+    }
+    if let Some(c) = cfg.get("compact") {
+        let parsed: CompactConfig = serde_json::from_value(c.clone()).map_err(|e| format!("compact: {e}"))?;
+        if parsed.every_inputs == 0 || parsed.max_journal_bytes == 0 {
+            return Err("compact: every_inputs and max_journal_bytes must be positive integers".into());
+        }
+        rc.compact = parsed;
+    }
+    if let Some(n) = cfg["max_trace_bytes"].as_u64() {
+        rc.max_trace_bytes = (n > 0).then_some(n);
     }
     rc.strict_replay = cfg["replay"].as_str() == Some("strict");
     rc.call_timeout = Duration::from_secs(cfg["call_timeout_s"].as_u64().unwrap_or(3600));
@@ -546,7 +564,7 @@ pub fn run(
         "capture_errors": report.capture_errors,
         "token_mismatches": report.token_mismatches,
         "render_stats": {"evaluations": report.instances.iter().map(|a| a.render_stats.evaluations).sum::<u64>(), "reused": report.instances.iter().map(|a| a.render_stats.reused).sum::<u64>()},
-        "per_instance": report.instances.iter().map(|a| json!({"id": a.id, "worker":a.worker, "turns": a.metrics.turns, "stopped": a.stopped, "error": a.error})).collect::<Vec<_>>(),
+        "per_instance": report.instances.iter().map(|a| json!({"id": a.id, "worker":a.worker, "turns": a.metrics.turns, "persistence": a.persistence.as_str(), "compacted_before_input": a.compacted_before_input, "replay_mode": a.replay_mode, "stopped": a.stopped, "error": a.error})).collect::<Vec<_>>(),
     })).unwrap();
     if summary_on_stdout {
         println!("{summary}");

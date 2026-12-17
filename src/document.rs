@@ -40,11 +40,11 @@ struct ComponentCall {
     props: Vec<(Sym, Value)>,
 }
 #[derive(Clone, Copy)]
-pub(super) struct DocumentMark {
-    path: usize,
+pub(crate) struct DocumentMark {
+    pub(crate) path: usize,
     ancestry: usize,
     siblings: usize,
-    identity_edits: usize,
+    pub(crate) identity_edits: usize,
     hooks: usize,
     handlers: usize,
     effects: usize,
@@ -53,10 +53,43 @@ pub(super) struct DocumentMark {
     mounts: usize,
     seen: usize,
 }
-pub(super) struct Element {
+pub(crate) struct Element {
     closes: usize,
     component: Option<ComponentCall>,
-    pub(super) mark: DocumentMark,
+    pub(crate) mark: DocumentMark,
+}
+
+/// Detached document-stack slice belonging to a suspended async activation with open JSX elements.
+pub(crate) struct SuspendedDoc {
+    base_path: usize,
+    base_ancestry: usize,
+    base_siblings: usize,
+    base_hooks: usize,
+    path: Vec<String>,
+    ancestry: Vec<(Sym, Rc<Vec<(Sym, Value)>>)>,
+    siblings: Vec<Siblings>,
+    hooks: Vec<usize>,
+}
+
+pub(crate) struct Ui {
+    path: Vec<String>,
+    siblings: Vec<Siblings>,
+    hooks: Vec<usize>,
+    seen: Map,
+    memo: HashMap<(usize, String), usize>,
+    updates: Map,
+}
+
+pub(crate) struct MountPending {
+    key: String,
+    child_name: Sym,
+    app: Sym,
+    entry: Sym,
+    model: Option<serde_json::Value>,
+    machines: Vec<serde_json::Value>,
+    persistence: Option<String>,
+    hidden: usize,
+    pub(crate) mark: DocumentMark,
 }
 
 /// The token box a computed style makes (its cap, overflow, marker; `pad` and `scroll` resolved
@@ -127,7 +160,7 @@ impl<'p> Interp<'p> {
 
     // ---------------- markup ----------------
 
-    pub(super) fn document_mark(&self) -> DocumentMark {
+    pub(crate) fn document_mark(&self) -> DocumentMark {
         DocumentMark {
             path: self.path.len(),
             ancestry: self.ancestry.len(),
@@ -148,7 +181,7 @@ impl<'p> Interp<'p> {
         self.sibling_counts.truncate(mark.siblings);
         self.hook_counts.truncate(mark.hooks);
     }
-    pub(super) fn abort_document(&mut self, mark: DocumentMark) {
+    pub(crate) fn abort_document(&mut self, mark: DocumentMark) {
         self.leave_document(mark);
         self.sibling_counts.last_mut().unwrap().rollback(mark.identity_edits);
         self.handlers.truncate(mark.handlers);
@@ -158,10 +191,54 @@ impl<'p> Interp<'p> {
         self.mount_decls.truncate(mark.mounts);
         self.ui_seen.truncate(mark.seen);
     }
-    pub(super) fn abort_elements(&mut self, mut marks: Vec<DocumentMark>) {
-        marks.sort_by_key(|mark| std::cmp::Reverse(mark.path));
+    pub(crate) fn abort_elements(&mut self, mut marks: Vec<DocumentMark>) {
+        marks.sort_by_key(|mark| std::cmp::Reverse((mark.path, mark.identity_edits)));
         for mark in marks {
             self.abort_document(mark);
+        }
+    }
+    /// Detach the document-stack frames pushed since `base` when an async activation suspends
+    /// inside an open JSX element, so concurrent tasks run against a clean document stack.
+    pub(crate) fn suspend_document(&mut self, base: DocumentMark) -> SuspendedDoc {
+        SuspendedDoc {
+            base_path: base.path,
+            base_ancestry: base.ancestry,
+            base_siblings: base.siblings,
+            base_hooks: base.hooks,
+            path: self.path.split_off(base.path.min(self.path.len())),
+            ancestry: self.ancestry.split_off(base.ancestry.min(self.ancestry.len())),
+            siblings: self
+                .sibling_counts
+                .split_off(base.siblings.min(self.sibling_counts.len())),
+            hooks: self.hook_counts.split_off(base.hooks.min(self.hook_counts.len())),
+        }
+    }
+    /// Re-attach a suspended activation's document-stack slice and rebase its open element marks
+    /// against the current document state.
+    pub(crate) fn resume_document(&mut self, doc: SuspendedDoc, marks: &mut [&mut DocumentMark]) {
+        let cur = self.document_mark();
+        self.path.extend(doc.path);
+        self.ancestry.extend(doc.ancestry);
+        self.sibling_counts.extend(doc.siblings);
+        self.hook_counts.extend(doc.hooks);
+        for mark in marks {
+            let rel_path = mark.path.saturating_sub(doc.base_path);
+            let rel_ancestry = mark.ancestry.saturating_sub(doc.base_ancestry);
+            let rel_siblings = mark.siblings.saturating_sub(doc.base_siblings);
+            let rel_hooks = mark.hooks.saturating_sub(doc.base_hooks);
+            if rel_siblings == 0 {
+                mark.identity_edits = mark.identity_edits.min(cur.identity_edits);
+            }
+            mark.path = cur.path + rel_path;
+            mark.ancestry = cur.ancestry + rel_ancestry;
+            mark.siblings = cur.siblings + rel_siblings;
+            mark.hooks = cur.hooks + rel_hooks;
+            mark.handlers = cur.handlers;
+            mark.effects = cur.effects;
+            mark.events = cur.events;
+            mark.callbacks = cur.callbacks;
+            mark.mounts = cur.mounts;
+            mark.seen = cur.seen;
         }
     }
     /// Shared computed-style lowering. Native boxes and component wrappers use the same box.
@@ -233,423 +310,484 @@ impl<'p> Interp<'p> {
         Ok(1)
     }
 
-    fn attr_vals(&mut self, attrs: &[Attr]) -> RResult<Vec<(Sym, Value)>> {
-        let mut v: Vec<(Sym, Value)> = Vec::with_capacity(attrs.len());
-        // As in JSX, a later attribute of the same name (spread or written) wins.
-        let set = |v: &mut Vec<(Sym, Value)>, name: Sym, val: Value| match v.iter_mut().find(|(n, _)| *n == name) {
-            Some(slot) => slot.1 = val,
-            None => v.push((name, val)),
+    pub(crate) fn take_ui(&mut self) -> Ui {
+        Ui {
+            path: std::mem::take(&mut self.path),
+            siblings: std::mem::take(&mut self.sibling_counts),
+            hooks: std::mem::take(&mut self.hook_counts),
+            seen: std::mem::take(&mut self.ui_seen),
+            memo: std::mem::take(&mut self.memo_counts),
+            updates: std::mem::take(&mut self.ui_updates),
+        }
+    }
+
+    pub(crate) fn put_ui(&mut self, ui: Ui) {
+        self.path = ui.path;
+        self.sibling_counts = ui.siblings;
+        self.hook_counts = ui.hooks;
+        self.ui_seen = ui.seen;
+        self.memo_counts = ui.memo;
+        self.ui_updates = ui.updates;
+    }
+
+    pub(crate) fn emit_child_val(v: &Value, out: &mut dyn Out) -> RResult<()> {
+        match v {
+            Value::List(l) => {
+                for x in l.read().iter() {
+                    out.segment();
+                    emit_child(x, out)?;
+                }
+                Ok(())
+            }
+            v => emit_child(v, out),
+        }
+    }
+
+    pub(crate) fn emit_dyn_special(&self, v: &Value, out: &mut dyn Out) -> RResult<()> {
+        let s = v.as_str().ok_or("<sp t={..}> needs a string")?;
+        match self.specials.get(s) {
+            Some(Value::Int(i)) => {
+                out.tok(*i as u32);
+                Ok(())
+            }
+            _ => err(format!("{:?} is not a special token of this tokenizer", s)),
+        }
+    }
+
+    pub(crate) fn emit_tok_id(v: &Value, out: &mut dyn Out) -> RResult<()> {
+        match v {
+            Value::Int(i) => {
+                out.tok(*i as u32);
+                Ok(())
+            }
+            _ => err("<tok id> needs an int"),
+        }
+    }
+
+    pub(crate) fn element_open_call(
+        &mut self,
+        name: &Sym,
+        f: Value,
+        attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<Option<Element>> {
+        let mark = self.document_mark();
+        let res = self.element_open_call_inner(name, f, attrs, out, mark);
+        if res.is_err() {
+            self.abort_document(mark);
+        }
+        res
+    }
+
+    fn element_open_call_inner(
+        &mut self,
+        name: &Sym,
+        f: Value,
+        attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+        mark: DocumentMark,
+    ) -> RResult<Option<Element>> {
+        let style = crate::style::compute(&self.prog.styles, name, &attrs, false, &self.ancestry)?;
+        self.enter_element(name, &attrs)?;
+        if style.hidden {
+            out.open(Rc::new(SpanSpec {
+                label: Rc::from(""),
+                kind: SpanKind::Hidden,
+                meta: serde_json::Value::Null,
+            }));
+        }
+        let closes = usize::from(style.hidden) + self.open_style_box(name, &attrs, &style, false, out)?;
+        Ok(Some(Element {
+            closes,
+            component: Some(ComponentCall {
+                function: f,
+                props: attrs,
+            }),
+            mark,
+        }))
+    }
+
+    pub(crate) fn mount_open(
+        &mut self,
+        attrs: Vec<(Sym, Value)>,
+        child_name: Option<Sym>,
+        child_fn: Option<Value>,
+        child_has_children: bool,
+        out: &mut dyn Out,
+    ) -> RResult<MountPending> {
+        let mark = self.document_mark();
+        let res = self.mount_open_inner(attrs, child_name, child_fn, child_has_children, out, mark);
+        if res.is_err() {
+            self.abort_document(mark);
+        }
+        res
+    }
+
+    fn mount_open_inner(
+        &mut self,
+        attrs: Vec<(Sym, Value)>,
+        child_name: Option<Sym>,
+        child_fn: Option<Value>,
+        child_has_children: bool,
+        out: &mut dyn Out,
+        mark: DocumentMark,
+    ) -> RResult<MountPending> {
+        let tag: Sym = Rc::from("mount");
+        if self.initializing > 0
+            && attrs.iter().any(|(name, value)| {
+                name.len() > 2
+                    && name.starts_with("on")
+                    && name.as_bytes()[2].is_ascii_uppercase()
+                    && value.is_callable()
+            })
+        {
+            return err("interactive JSX belongs in component functions, not module initializers");
+        }
+        let style = crate::style::compute(&self.prog.styles, &tag, &attrs, true, &self.ancestry)?;
+        self.enter_element(&tag, &attrs)?;
+        if style.hidden {
+            out.open(Rc::new(SpanSpec {
+                label: Rc::from(""),
+                kind: SpanKind::Hidden,
+                meta: serde_json::Value::Null,
+            }));
+        }
+        let hidden = usize::from(style.hidden);
+        if self.initializing > 0 {
+            return err("mounts belong in component functions, not module initializers");
+        }
+        let get = |k: &str| attrs.iter().find(|(n, _)| &**n == k).map(|(_, v)| v.clone());
+        let key = get("key")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .ok_or("<Mount> needs key (a string naming the child)")?;
+        let Some(name) = child_name else {
+            return err(format!(
+                "<Mount key={key:?}> takes exactly one component element: <Mount ...><App .../></Mount>"
+            ));
         };
-        for a in attrs {
-            let val = match &a.value {
-                AttrVal::Str(s) => Value::Str(s.into()),
-                AttrVal::Expr(e) => self.eval(e)?,
-                AttrVal::Bare => Value::Bool(true),
-                AttrVal::Spread(e) => {
-                    match self.eval(e)? {
-                        Value::Map(m) => {
-                            for (k, x) in m.read().iter() {
-                                set(&mut v, k.clone(), x.clone());
-                            }
-                        }
-                        Value::None | Value::Undef => {}
-                        other => {
-                            return err(format!(
-                                "TypeError: {{...x}} in an element needs an object, got {}",
-                                crate::jsvalue::type_of(&other)
-                            ));
-                        }
-                    }
-                    continue;
-                }
-            };
-            set(&mut v, a.name.clone(), val);
+        if child_has_children {
+            return err(format!(
+                "<Mount key={key:?}>: <{name}> runs as its own instance, so it takes no children (pass data as props)"
+            ));
         }
-        Ok(v)
+        let f = match child_fn {
+            Some(Value::Func(f)) => f,
+            _ => {
+                return err(format!(
+                    "<Mount key={key:?}>: unknown component <{name}> (import its file)"
+                ));
+            }
+        };
+        if !std::path::Path::new(f.loc.file.as_ref()).is_absolute() {
+            return err("<Mount> needs a file-backed entry; render source-loaded components directly");
+        }
+        let machines: Vec<serde_json::Value> = match (get("machine"), get("machines")) {
+            (Some(Value::Str(m)), _) => vec![serde_json::json!(&*m)],
+            (_, Some(Value::List(l))) => l.read().iter().map(|v| v.to_json()).collect(),
+            _ => vec![],
+        };
+        let persistence = match get("persistence") {
+            None | Some(Value::Undef | Value::None) => None,
+            Some(Value::Str(p)) if matches!(&*p, "full" | "compact" | "ephemeral") => Some(p.to_string()),
+            Some(other) => {
+                return err(format!(
+                    "<Mount key={key:?}>: persistence must be \"full\", \"compact\", or \"ephemeral\", got {}",
+                    crate::jsvalue::to_string(&other)
+                ));
+            }
+        };
+        Ok(MountPending {
+            key,
+            child_name: name,
+            app: f.loc.file.clone(),
+            entry: f.name.clone(),
+            model: get("model").map(|v| v.to_json()),
+            machines,
+            persistence,
+            hidden,
+            mark,
+        })
     }
 
-    pub(super) fn nodes(&mut self, nodes: &[Node], out: &mut dyn Out) -> RResult<Flow> {
-        let base = self.scopes.len();
-        let mark = self.document_mark();
-        let r = self.nodes_inner(nodes, out);
-        self.scopes.truncate(base);
-        if r.is_err() {
+    pub(crate) fn mount_close(
+        &mut self,
+        pending: MountPending,
+        cattrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<()> {
+        let mark = pending.mark;
+        let res = self.mount_close_inner(pending, cattrs, out);
+        if res.is_err() {
             self.abort_document(mark);
         }
-        r
+        res
     }
 
-    fn nodes_inner(&mut self, nodes: &[Node], out: &mut dyn Out) -> RResult<Flow> {
-        for n in nodes {
-            match n {
-                Node::Text(t) => out.text_rc(t),
-                Node::Child(e) => match self.eval(e)? {
-                    // Each element of an array child is one item (for drop-start/drop-end boxes).
-                    Value::List(l) => {
-                        for x in l.read().iter() {
-                            out.segment();
-                            emit_child(x, out)?;
-                        }
-                    }
-                    v => emit_child(&v, out)?,
-                },
-                Node::Call { children, .. } | Node::Builtin { children, .. } => {
-                    let Some(element) = self.element_open(n, out)? else {
-                        continue;
-                    };
-                    if element.component.is_some() {
-                        let child = if children.is_empty() {
-                            None
-                        } else {
-                            let mut cap = Capture::default();
-                            self.nodes(children, &mut cap)?;
-                            Some(Value::Frag(Rc::new(cap.items)))
-                        };
-                        self.element_close(element, child, out)?;
-                    } else {
-                        self.nodes(children, out)?;
-                        self.element_close(element, None, out)?;
-                    }
-                }
-                Node::Special { text, id } => match id.get() {
-                    Some(i) => out.tok(i),
-                    None => return err(format!("special token {:?} not bound", text)),
-                },
-                Node::DynSpecial(e) => {
-                    let v = self.eval(e)?;
-                    let s = v.as_str().ok_or("<sp t={..}> needs a string")?;
-                    match self.specials.get(s).cloned() {
-                        Some(Value::Int(i)) => out.tok(i as u32),
-                        _ => {
-                            return err(format!("{:?} is not a special token of this tokenizer", s));
-                        }
-                    }
-                }
-                Node::TokId(e) => match self.eval(e)? {
-                    Value::Int(i) => out.tok(i as u32),
-                    _ => return err("<tok id> needs an int"),
-                },
+    fn mount_close_inner(
+        &mut self,
+        pending: MountPending,
+        cattrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<()> {
+        let mut props = serde_json::Map::new();
+        let mut callbacks = vec![];
+        for (n, v) in cattrs {
+            if n.len() > 2 && n.starts_with("on") && n.as_bytes()[2].is_ascii_uppercase() && v.is_callable() {
+                let handler = self.handlers.len();
+                self.handlers.push(v);
+                let label = format!("mount:{}:{n}", pending.key);
+                self.callback_decls.push(Rc::new(SpanSpec {
+                    label: Rc::from(label.as_str()),
+                    kind: SpanKind::Affordance,
+                    meta: serde_json::json!({"name": label, "target": label, "params": [], "required_params": [], "object_param": false, "handler": handler, "props": {}}),
+                }));
+                callbacks.push(n.to_string());
+            } else if let Some(kind) = not_json(&v) {
+                return err(format!(
+                    "<Mount key={:?}>: prop {n} of <{}> is {kind}; props cross to the child instance as JSON, and only onX functions (callbacks) are allowed",
+                    pending.key, pending.child_name
+                ));
+            } else {
+                props.insert(n.to_string(), v.to_wire());
             }
         }
-        Ok(Flow::Normal)
+        let meta = serde_json::json!({
+            "key": pending.key,
+            "app": &*pending.app,
+            "entry": &*pending.entry,
+            "props": props,
+            "model": pending.model,
+            "machines": pending.machines,
+            "callbacks": callbacks,
+            "persistence": pending.persistence,
+        });
+        self.mount_decls.push(meta.clone());
+        out.open(Rc::new(SpanSpec {
+            label: Rc::from("mount"),
+            kind: SpanKind::Label,
+            meta,
+        }));
+        out.close()?;
+        for _ in 0..pending.hidden {
+            out.close()?;
+        }
+        self.leave_document(pending.mark);
+        Ok(())
     }
 
-    /// Open an element before evaluating children. Both direct rendering and suspended
-    /// markup use this path, including visibility, attributes and affordance registration.
-    pub(super) fn element_open(&mut self, node: &Node, out: &mut dyn Out) -> RResult<Option<Element>> {
+    pub(crate) fn element_open_builtin(
+        &mut self,
+        tag: &Sym,
+        attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<Option<Element>> {
         let mark = self.document_mark();
-        let result = self.element_open_inner(node, out, mark);
-        if result.is_err() {
+        let res = self.element_open_builtin_inner(tag, attrs, out, mark);
+        if res.is_err() {
             self.abort_document(mark);
         }
-        result
+        res
     }
-    fn element_open_inner(&mut self, node: &Node, out: &mut dyn Out, mark: DocumentMark) -> RResult<Option<Element>> {
-        match node {
-            Node::Call { name, attrs, .. } => {
-                let mut path = name.split('.');
-                let mut f = self.lookup(path.next().unwrap());
-                for property in path {
-                    f = self.get_prop(&f, property)?;
+
+    fn element_open_builtin_inner(
+        &mut self,
+        tag: &Sym,
+        mut attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+        mark: DocumentMark,
+    ) -> RResult<Option<Element>> {
+        if self.initializing > 0
+            && attrs.iter().any(|(name, value)| {
+                name.len() > 2
+                    && name.starts_with("on")
+                    && name.as_bytes()[2].is_ascii_uppercase()
+                    && value.is_callable()
+            })
+        {
+            return err("interactive JSX belongs in component functions, not module initializers");
+        }
+        let style = crate::style::compute(&self.prog.styles, tag, &attrs, true, &self.ancestry)?;
+        self.enter_element(tag, &attrs)?;
+        if style.hidden {
+            out.open(Rc::new(SpanSpec {
+                label: Rc::from(""),
+                kind: SpanKind::Hidden,
+                meta: serde_json::Value::Null,
+            }));
+        }
+        let hidden = usize::from(style.hidden);
+        // TSX: onX={handler} props become affordances "x" on this element's tokens; the
+        // Destructured fields give parameter names, not JSON primitive types.
+        let mut actions: Vec<(String, Value)> = vec![];
+        attrs.retain(|(n, v)| {
+            if n.len() > 2 && n.starts_with("on") && n.as_bytes()[2].is_ascii_uppercase() && v.is_callable() {
+                if &**n != "onScroll" || !style.scrolls() {
+                    actions.push((n[2..].to_lowercase(), v.clone()));
                 }
-                if !f.is_callable() {
-                    return err(format!(
-                        "unknown component <{}>: expected a function, got {}",
-                        name,
-                        f.type_name()
-                    ));
-                }
-                let attrs = self.attr_vals(attrs)?;
-                let style = crate::style::compute(&self.prog.styles, name, &attrs, false, &self.ancestry)?;
-                self.enter_element(name, &attrs)?;
-                if style.hidden {
-                    out.open(Rc::new(SpanSpec {
-                        label: Rc::from(""),
-                        kind: SpanKind::Hidden,
-                        meta: serde_json::Value::Null,
-                    }));
-                }
-                let closes = usize::from(style.hidden) + self.open_style_box(name, &attrs, &style, false, out)?;
-                Ok(Some(Element {
-                    closes,
-                    component: Some(ComponentCall {
-                        function: f,
-                        props: attrs,
-                    }),
-                    mark,
-                }))
+                &**n == "onScroll" && style.scrolls()
+            } else {
+                true
             }
-            Node::Builtin { tag, attrs, children } => {
-                let mut attrs = self.attr_vals(attrs)?;
-                if self.initializing > 0
-                    && attrs.iter().any(|(name, value)| {
-                        name.len() > 2
-                            && name.starts_with("on")
-                            && name.as_bytes()[2].is_ascii_uppercase()
-                            && value.is_callable()
-                    })
-                {
-                    return err("interactive JSX belongs in component functions, not module initializers");
-                }
-                let style = crate::style::compute(&self.prog.styles, tag, &attrs, true, &self.ancestry)?;
-                self.enter_element(tag, &attrs)?;
-                if style.hidden {
-                    out.open(Rc::new(SpanSpec {
-                        label: Rc::from(""),
-                        kind: SpanKind::Hidden,
-                        meta: serde_json::Value::Null,
-                    }));
-                }
-                let hidden = usize::from(style.hidden);
-                // <Mount key app props model machine(s) onX...>: a child instance. Zero tokens: a
-                // `mount` span declares it; each onX callback is a harness callback
-                // `mount:<key>:onX` the child invokes as props.onX(...).
-                if &**tag == "mount" {
-                    if self.initializing > 0 {
-                        return err("mounts belong in component functions, not module initializers");
-                    }
-                    let get = |k: &str| attrs.iter().find(|(n, _)| &**n == k).map(|(_, v)| v.clone());
-                    let key = get("key")
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .ok_or("<Mount> needs key (a string naming the child)")?;
-                    // The child: exactly one component element, recorded (not rendered here).
-                    let mut elements = children
-                        .iter()
-                        .filter(|c| !matches!(c, Node::Text(t) if t.trim().is_empty()));
-                    let (name, cattrs, cchildren) = match (elements.next(), elements.next()) {
-                        (Some(Node::Call { name, attrs, children }), None) => (name, attrs, children),
-                        _ => {
-                            return err(format!(
-                                "<Mount key={key:?}> takes exactly one component element: <Mount ...><App .../></Mount>"
-                            ));
-                        }
-                    };
-                    if cchildren
-                        .iter()
-                        .any(|c| !matches!(c, Node::Text(t) if t.trim().is_empty()))
-                    {
-                        return err(format!(
-                            "<Mount key={key:?}>: <{name}> runs as its own instance, so it takes no children (pass data as props)"
-                        ));
-                    }
-                    let f = self
-                        .module_function(name)
-                        .ok_or_else(|| format!("<Mount key={key:?}>: unknown component <{name}> (import its file)"))?;
-                    if !std::path::Path::new(f.loc.file.as_ref()).is_absolute() {
-                        return err("<Mount> needs a file-backed entry; render source-loaded components directly");
-                    }
-                    let machines: Vec<serde_json::Value> = match (get("machine"), get("machines")) {
-                        (Some(Value::Str(m)), _) => vec![serde_json::json!(&*m)],
-                        (_, Some(Value::List(l))) => l.read().iter().map(|v| v.to_json()).collect(),
-                        _ => vec![],
-                    };
-                    // Props cross the instance boundary as JSON; a function prop named onX is a
-                    // callback: calling it in the child is an event here, which runs it.
-                    let mut props = serde_json::Map::new();
-                    let mut callbacks = vec![];
-                    for (n, v) in self.attr_vals(cattrs)? {
-                        if n.len() > 2 && n.starts_with("on") && n.as_bytes()[2].is_ascii_uppercase() && v.is_callable()
-                        {
-                            let handler = self.handlers.len();
-                            self.handlers.push(v);
-                            let label = format!("mount:{key}:{n}");
-                            self.callback_decls.push(Rc::new(SpanSpec { label: Rc::from(label.as_str()), kind: SpanKind::Affordance,
-                                    meta: serde_json::json!({"name": label, "target": label, "params": [], "required_params": [], "object_param": false, "handler": handler, "props": {}}) }));
-                            callbacks.push(n.to_string());
-                        } else if let Some(kind) = not_json(&v) {
-                            return err(format!(
-                                "<Mount key={key:?}>: prop {n} of <{name}> is {kind}; props cross to the child instance as JSON, and only onX functions (callbacks) are allowed"
-                            ));
-                        } else {
-                            props.insert(n.to_string(), v.to_wire());
-                        }
-                    }
-                    let meta = serde_json::json!({"key": key, "app": &*f.loc.file, "entry": &*f.name, "props": props, "model": get("model").map(|v| v.to_json()), "machines": machines, "callbacks": callbacks});
-                    self.mount_decls.push(meta.clone());
-                    out.open(Rc::new(SpanSpec {
-                        label: Rc::from("mount"),
-                        kind: SpanKind::Label,
-                        meta,
-                    }));
-                    out.close()?;
-                    for _ in 0..hidden {
-                        out.close()?;
-                    }
-                    self.leave_document(mark);
-                    return Ok(None);
-                }
-                // TSX: onX={handler} props become affordances "x" on this element's tokens; the
-                // Destructured fields give parameter names, not JSON primitive types.
-                let mut actions: Vec<(String, Value)> = vec![];
-                attrs.retain(|(n, v)| {
-                    if n.len() > 2 && n.starts_with("on") && n.as_bytes()[2].is_ascii_uppercase() && v.is_callable() {
-                        if &**n != "onScroll" || !style.scrolls() {
-                            actions.push((n[2..].to_lowercase(), v.clone()));
-                        }
-                        &**n == "onScroll" && style.scrolls()
-                    } else {
-                        true
-                    }
-                });
-                if !actions.is_empty() && !matches!(&**tag, "box" | "span" | "aff") {
-                    return err(format!(
-                        "on* actions are supported on <box>, <span>, <aff>, not <{}>",
-                        tag
-                    ));
-                }
-                let mut n_actions = 0;
-                if !actions.is_empty() {
-                    let target = attrs
-                        .iter()
-                        .find(|(n, _)| &**n == "label")
-                        .map(|(_, v)| crate::jsvalue::to_string(v))
-                        .unwrap_or_default();
-                    // scalar props travel with the affordance (harness callbacks read after=, every=, event=)
-                    let props: serde_json::Map<String, serde_json::Value> = attrs
-                        .iter()
-                        .filter(|(n, v)| {
-                            matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_))
-                                || (&**n == "default" && matches!(v, Value::Map(_)))
-                        })
-                        .map(|(n, v)| (n.to_string(), v.to_json()))
-                        .collect();
-                    for (name, h) in &actions {
-                        // An arrow or a declared function (`onRun={lookup}`): its parameters name the arguments.
-                        let (pprops, pparams) = match h {
-                            Value::Lambda(l, _) => (l.props.as_ref(), &l.params[..]),
-                            Value::Func(f) => (f.props.as_ref(), &f.params[..]),
-                            _ => (None, &[][..]),
-                        };
-                        let params: Vec<serde_json::Value> = match pprops {
-                            Some(pp) => pp.iter().map(|p| serde_json::Value::from(p.name.to_string())).collect(),
-                            None => pparams
-                                .iter()
-                                .map(|p| serde_json::Value::from(p.name.to_string()))
-                                .collect(),
-                        };
-                        let required: Vec<serde_json::Value> = pprops
-                            .into_iter()
-                            .flatten()
-                            .filter(|p| p.default.is_none())
-                            .map(|p| serde_json::Value::from(p.name.to_string()))
-                            .collect();
-                        let object_param = pprops.is_none() && !pparams.is_empty();
-                        let handler = self.handlers.len();
-                        self.handlers.push(h.clone());
-                        let mut meta = serde_json::json!({"name": name, "target": target, "params": params, "required_params": required, "object_param": object_param, "handler": handler, "props": props});
-                        if let Some((_, schema)) = attrs.iter().find(|(n, _)| &**n == "args_schema") {
-                            if !matches!(schema, Value::Map(_)) {
-                                return err("args_schema must be a JSON schema object");
-                            }
-                            meta["args_schema"] = schema.to_json();
-                        }
-                        let spec = Rc::new(SpanSpec {
-                            label: Rc::from(name.as_str()),
-                            kind: SpanKind::Affordance,
-                            meta,
-                        });
-                        if crate::is_harness_callback(name) {
-                            self.callback_decls.push(spec);
-                        } else {
-                            out.open(spec);
-                            n_actions += 1;
-                        }
-                    }
-                }
-                // A protocol turn a template writes, and the run of history turns:
-                // transparent label spans (no encoding
-                // boundary) that sheets select, cap and drop; props travel as meta. The label
-                // is outside the element's style box, so a drop box's items are the element's
-                // own children: `history { max-tokens: 80win; overflow: drop-start }` drops turns.
-                if matches!(&**tag, "turn" | "history") {
-                    let mut meta: serde_json::Map<String, serde_json::Value> = attrs
-                        .iter()
-                        .filter(|(_, v)| !v.is_callable() && !matches!(v, Value::Frag(_) | Value::Promise(_)))
-                        .map(|(n, v)| (n.to_string(), v.to_json()))
-                        .collect();
-                    // Under positional result rules, layout counts this history's results.
-                    if &**tag == "history" && self.prog.styles.iter().any(|r| r.sel.nth_last.is_some()) {
-                        meta.insert("graded".into(), true.into());
-                    }
-                    out.open(Rc::new(SpanSpec {
-                        label: Rc::from(&**tag),
-                        kind: SpanKind::Label,
-                        meta: if meta.is_empty() {
-                            serde_json::Value::Null
-                        } else {
-                            serde_json::Value::Object(meta)
-                        },
-                    }));
-                    let styled = self.open_style_box(tag, &attrs, &style, false, out)?;
-                    return Ok(Some(Element {
-                        closes: 1 + hidden + styled + n_actions,
-                        component: None,
-                        mark,
-                    }));
-                }
-                let get = |k: &str| attrs.iter().find(|(n, _)| &**n == k).map(|(_, v)| v.clone());
-                // A picture or a clip laid out by its model's size rule: `max-tokens` is the
-                // size it is given, not a box that clips its placeholders.
-                let sized = matches!(&**tag, "img" | "audio" | "video") && style.tok_size.is_none();
-                let styled = if sized {
-                    0
-                } else {
-                    self.open_style_box(tag, &attrs, &style, &**tag == "box", out)?
+        });
+        if !actions.is_empty() && !matches!(&**tag, "box" | "span" | "aff") {
+            return err(format!(
+                "on* actions are supported on <box>, <span>, <aff>, not <{}>",
+                tag
+            ));
+        }
+        let mut n_actions = 0;
+        if !actions.is_empty() {
+            let target = attrs
+                .iter()
+                .find(|(n, _)| &**n == "label")
+                .map(|(_, v)| crate::jsvalue::to_string(v))
+                .unwrap_or_default();
+            // scalar props travel with the affordance (harness callbacks read after=, every=, event=)
+            let props: serde_json::Map<String, serde_json::Value> = attrs
+                .iter()
+                .filter(|(n, v)| {
+                    matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_))
+                        || (&**n == "default" && matches!(v, Value::Map(_)))
+                })
+                .map(|(n, v)| (n.to_string(), v.to_json()))
+                .collect();
+            for (name, h) in &actions {
+                // An arrow or a declared function (`onRun={lookup}`): its parameters name the arguments.
+                let (pprops, pparams) = match h {
+                    Value::Lambda(l, _) => (l.props.as_ref(), &l.params[..]),
+                    Value::Func(f) => (f.props.as_ref(), &f.params[..]),
+                    _ => (None, &[][..]),
                 };
-                let label: Rc<str> = get("label")
-                    .or_else(|| get("name"))
-                    .map(|v| Rc::from(crate::jsvalue::to_string(&v)))
-                    .unwrap_or_else(|| Rc::from(""));
-                let spec = match &**tag {
-                    "text" => {
-                        // <text>..</text>: plain grouping, no span
-                        return Ok(Some(Element {
-                            closes: hidden + styled + n_actions,
-                            component: None,
-                            mark,
-                        }));
+                let params: Vec<serde_json::Value> = match pprops {
+                    Some(pp) => pp.iter().map(|p| serde_json::Value::from(p.name.to_string())).collect(),
+                    None => pparams
+                        .iter()
+                        .map(|p| serde_json::Value::from(p.name.to_string()))
+                        .collect(),
+                };
+                let required: Vec<serde_json::Value> = pprops
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p.default.is_none())
+                    .map(|p| serde_json::Value::from(p.name.to_string()))
+                    .collect();
+                let object_param = pprops.is_none() && !pparams.is_empty();
+                let handler = self.handlers.len();
+                self.handlers.push(h.clone());
+                let mut meta = serde_json::json!({"name": name, "target": target, "params": params, "required_params": required, "object_param": object_param, "handler": handler, "props": props});
+                if let Some((_, schema)) = attrs.iter().find(|(n, _)| &**n == "args_schema") {
+                    if !matches!(schema, Value::Map(_)) {
+                        return err("args_schema must be a JSON schema object");
                     }
-                    // <img tok_size=N t="<|image_pad|>" src=.../>: N placeholder tokens, and the
-                    // image the model request sends for them. <audio> and <video> are the same
-                    // for a clip: the placeholder is the model's, the source says what it is.
-                    "img" | "audio" | "video" => {
-                        let t = get("t").ok_or_else(|| format!("<{tag}> needs t= (placeholder token)"))?;
-                        let id = self.special_id(t.as_str().unwrap_or(""))?;
-                        let src = get("src").and_then(|v| v.as_str().map(String::from));
-                        let mut meta = serde_json::json!({"img": true});
-                        if &**tag != "img" {
-                            meta["media"] = serde_json::json!(&**tag);
-                        }
-                        let cap = style.max_tokens.and_then(|size| match size {
-                            crate::emit::Size::Tokens(n) => Some(n),
-                            crate::emit::Size::Window(share) => self
-                                .window
-                                .map(|w| (w.tokens() as u64 * share as u64 / 10_000) as usize),
-                        });
-                        // The tokens it takes. The author may state them (`tok_size`: that many
-                        // placeholders, the file as it is). Otherwise the model's size rule for
-                        // this kind of file gives them, at the size the style allows: the rule
-                        // the element is given (`metrics`), or the tokenizer's (`Encoder.media`).
-                        // With no rule, or a file the rule cannot measure, the element is not
-                        // laid out at a guess: `Err` says why, and its alt text stands in.
-                        // A video laid out by its frames is not a run of one token: its ids.
-                        let mut video_ids: Option<Vec<u32>> = None;
-                        // A bug in a size rule or its tokens (not a file that is missing or too big
-                        // for its max-tokens) fails the render: alt text would hide it.
-                        let mut broken: Option<String> = None;
-                        let placed: Result<usize, String> = if let Some(n) = style.tok_size {
-                            Ok(n)
-                        } else {
-                            let rule = match get("metrics").filter(|m| !matches!(m, Value::Undef | Value::None)) {
-                                Some(given) => Some(crate::media::Metrics::parse(&given.to_json())?),
-                                None => self.encoder.and_then(|enc| enc.media.of(tag)),
-                            };
-                            let what = match &**tag {
-                                "img" => "a picture",
-                                "audio" => "a sound clip",
-                                _ => "a video",
-                            };
-                            match (rule, src.as_deref()) {
+                    meta["args_schema"] = schema.to_json();
+                }
+                let spec = Rc::new(SpanSpec {
+                    label: Rc::from(name.as_str()),
+                    kind: SpanKind::Affordance,
+                    meta,
+                });
+                if crate::is_harness_callback(name) {
+                    self.callback_decls.push(spec);
+                } else {
+                    out.open(spec);
+                    n_actions += 1;
+                }
+            }
+        }
+        // A protocol turn a template writes, and the run of history turns:
+        // transparent label spans (no encoding
+        // boundary) that sheets select, cap and drop; props travel as meta. The label
+        // is outside the element's style box, so a drop box's items are the element's
+        // own children: `history { max-tokens: 80win; overflow: drop-start }` drops turns.
+        if matches!(&**tag, "turn" | "history") {
+            let mut meta: serde_json::Map<String, serde_json::Value> = attrs
+                .iter()
+                .filter(|(_, v)| !v.is_callable() && !matches!(v, Value::Frag(_) | Value::Promise(_)))
+                .map(|(n, v)| (n.to_string(), v.to_json()))
+                .collect();
+            // Under positional result rules, layout counts this history's results.
+            if &**tag == "history" && self.prog.styles.iter().any(|r| r.sel.nth_last.is_some()) {
+                meta.insert("graded".into(), true.into());
+            }
+            out.open(Rc::new(SpanSpec {
+                label: Rc::from(&**tag),
+                kind: SpanKind::Label,
+                meta: if meta.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::Object(meta)
+                },
+            }));
+            let styled = self.open_style_box(tag, &attrs, &style, false, out)?;
+            return Ok(Some(Element {
+                closes: 1 + hidden + styled + n_actions,
+                component: None,
+                mark,
+            }));
+        }
+        let get = |k: &str| attrs.iter().find(|(n, _)| &**n == k).map(|(_, v)| v.clone());
+        // A picture or a clip laid out by its model's size rule: `max-tokens` is the
+        // size it is given, not a box that clips its placeholders.
+        let sized = matches!(&**tag, "img" | "audio" | "video") && style.tok_size.is_none();
+        let styled = if sized {
+            0
+        } else {
+            self.open_style_box(tag, &attrs, &style, &**tag == "box", out)?
+        };
+        let label: Rc<str> = get("label")
+            .or_else(|| get("name"))
+            .map(|v| Rc::from(crate::jsvalue::to_string(&v)))
+            .unwrap_or_else(|| Rc::from(""));
+        let spec = match &**tag {
+            "text" => {
+                // <text>..</text>: plain grouping, no span
+                return Ok(Some(Element {
+                    closes: hidden + styled + n_actions,
+                    component: None,
+                    mark,
+                }));
+            }
+            // <img tok_size=N t="<|image_pad|>" src=.../>: N placeholder tokens, and the
+            // image the model request sends for them. <audio> and <video> are the same
+            // for a clip: the placeholder is the model's, the source says what it is.
+            "img" | "audio" | "video" => {
+                let t = get("t").ok_or_else(|| format!("<{tag}> needs t= (placeholder token)"))?;
+                let id = self.special_id(t.as_str().unwrap_or(""))?;
+                let src = get("src").and_then(|v| v.as_str().map(String::from));
+                let mut meta = serde_json::json!({"img": true});
+                if &**tag != "img" {
+                    meta["media"] = serde_json::json!(&**tag);
+                }
+                let cap = style.max_tokens.and_then(|size| match size {
+                    crate::emit::Size::Tokens(n) => Some(n),
+                    crate::emit::Size::Window(share) => self
+                        .window
+                        .map(|w| (w.tokens() as u64 * share as u64 / 10_000) as usize),
+                });
+                // The tokens it takes. The author may state them (`tok_size`: that many
+                // placeholders, the file as it is). Otherwise the model's size rule for
+                // this kind of file gives them, at the size the style allows: the rule
+                // the element is given (`metrics`), or the tokenizer's (`Encoder.media`).
+                // With no rule, or a file the rule cannot measure, the element is not
+                // laid out at a guess: `Err` says why, and its alt text stands in.
+                // A video laid out by its frames is not a run of one token: its ids.
+                let mut video_ids: Option<Vec<u32>> = None;
+                // A bug in a size rule or its tokens (not a file that is missing or too big
+                // for its max-tokens) fails the render: alt text would hide it.
+                let mut broken: Option<String> = None;
+                let placed: Result<usize, String> = if let Some(n) = style.tok_size {
+                    Ok(n)
+                } else {
+                    let rule = match get("metrics").filter(|m| !matches!(m, Value::Undef | Value::None)) {
+                        Some(given) => Some(crate::media::Metrics::parse(&given.to_json())?),
+                        None => self.encoder.and_then(|enc| enc.media.of(tag)),
+                    };
+                    let what = match &**tag {
+                        "img" => "a picture",
+                        "audio" => "a sound clip",
+                        _ => "a video",
+                    };
+                    match (rule, src.as_deref()) {
                                 (None, _) => Err(format!("this model's tokenizer has no size rule for {what}")),
                                 (_, None) => Err(format!("<{tag}> has no src")),
                                 (
@@ -791,115 +929,112 @@ impl<'p> Interp<'p> {
                                 }
                                 (Some(_), Some(_)) => Err(format!("this model's size rule is not one for {what}")),
                             }
-                        };
-                        if let Some(why) = broken {
-                            return err(format!("<{tag}>: {why}"));
+                };
+                if let Some(why) = broken {
+                    return err(format!("<{tag}>: {why}"));
+                }
+                match placed {
+                    Ok(n) => {
+                        let ids = video_ids.unwrap_or_else(|| vec![id; n]);
+                        meta["tok_size"] = serde_json::json!(ids.len());
+                        // The token a server that expands the file itself is sent.
+                        meta["placeholder"] = serde_json::json!(id);
+                        if let Some(src) = src {
+                            meta["src"] = serde_json::Value::String(src);
                         }
-                        match placed {
-                            Ok(n) => {
-                                let ids = video_ids.unwrap_or_else(|| vec![id; n]);
-                                meta["tok_size"] = serde_json::json!(ids.len());
-                                // The token a server that expands the file itself is sent.
-                                meta["placeholder"] = serde_json::json!(id);
-                                if let Some(src) = src {
-                                    meta["src"] = serde_json::Value::String(src);
-                                }
-                                out.open(Rc::new(SpanSpec {
-                                    label,
-                                    kind: SpanKind::Label,
-                                    meta,
-                                }));
-                                for id in ids {
-                                    out.tok(id);
-                                }
-                                out.close()?;
-                            }
-                            // Not shown: its alt text stands in, as on a page, and the span says
-                            // why (a run reports it). Its file is not sent.
-                            Err(why) => {
-                                let alt = get("alt")
-                                    .and_then(|v| v.as_str().map(String::from))
-                                    .unwrap_or_else(|| {
-                                        match &**tag {
-                                            "img" => "[picture not shown]",
-                                            "audio" => "[sound clip not played]",
-                                            _ => "[video not shown]",
-                                        }
-                                        .to_string()
-                                    });
-                                out.open(Rc::new(SpanSpec {
-                                    label,
-                                    kind: SpanKind::Label,
-                                    meta: serde_json::json!({"not_shown": why, "media": &**tag}),
-                                }));
-                                out.text(&alt);
-                                out.close()?;
-                            }
-                        }
-                        for _ in 0..hidden + styled + n_actions {
-                            out.close()?;
-                        }
-                        self.leave_document(mark);
-                        return Ok(None);
-                    }
-                    // Props other than label/name travel as meta (a template adapter's `protocol` span).
-                    "span" => {
-                        let extra: serde_json::Map<String, serde_json::Value> = attrs
-                            .iter()
-                            .filter(|(n, v)| {
-                                !matches!(&**n, "label" | "name")
-                                    && !v.is_callable()
-                                    && !matches!(v, Value::Frag(_) | Value::Promise(_))
-                            })
-                            .map(|(n, v)| (n.to_string(), v.to_json()))
-                            .collect();
-                        SpanSpec {
+                        out.open(Rc::new(SpanSpec {
                             label,
                             kind: SpanKind::Label,
-                            meta: if extra.is_empty() {
-                                serde_json::Value::Null
-                            } else {
-                                serde_json::Value::Object(extra)
-                            },
-                        }
-                    }
-                    "aff" => {
-                        let mut meta = serde_json::Map::new();
-                        for (k, v) in &attrs {
-                            // Keys the runtime writes (a handler's index, an image, a scroll's layout).
-                            if matches!(&**k, "handler" | "img" | "scroll_max" | "projected_tool") {
-                                return err(format!(
-                                    "<aff {k}=>: `{k}` is set by the runtime, not by an attribute (a handler is an on* prop)"
-                                ));
-                            }
-                            meta.insert(k.to_string(), v.to_json());
-                        }
-                        SpanSpec {
-                            label,
-                            kind: SpanKind::Affordance,
-                            meta: serde_json::Value::Object(meta),
-                        }
-                    }
-                    "box" => {
-                        return Ok(Some(Element {
-                            closes: hidden + styled + n_actions,
-                            component: None,
-                            mark,
+                            meta,
                         }));
+                        for id in ids {
+                            out.tok(id);
+                        }
+                        out.close()?;
                     }
-                    other => return err(format!("unknown builtin <{}>", other)),
-                };
-                out.open(Rc::new(spec));
-                Ok(Some(Element {
-                    closes: 1 + hidden + styled + n_actions,
+                    // Not shown: its alt text stands in, as on a page, and the span says
+                    // why (a run reports it). Its file is not sent.
+                    Err(why) => {
+                        let alt = get("alt")
+                            .and_then(|v| v.as_str().map(String::from))
+                            .unwrap_or_else(|| {
+                                match &**tag {
+                                    "img" => "[picture not shown]",
+                                    "audio" => "[sound clip not played]",
+                                    _ => "[video not shown]",
+                                }
+                                .to_string()
+                            });
+                        out.open(Rc::new(SpanSpec {
+                            label,
+                            kind: SpanKind::Label,
+                            meta: serde_json::json!({"not_shown": why, "media": &**tag}),
+                        }));
+                        out.text(&alt);
+                        out.close()?;
+                    }
+                }
+                for _ in 0..hidden + styled + n_actions {
+                    out.close()?;
+                }
+                self.leave_document(mark);
+                return Ok(None);
+            }
+            // Props other than label/name travel as meta (a template adapter's `protocol` span).
+            "span" => {
+                let extra: serde_json::Map<String, serde_json::Value> = attrs
+                    .iter()
+                    .filter(|(n, v)| {
+                        !matches!(&**n, "label" | "name")
+                            && !v.is_callable()
+                            && !matches!(v, Value::Frag(_) | Value::Promise(_))
+                    })
+                    .map(|(n, v)| (n.to_string(), v.to_json()))
+                    .collect();
+                SpanSpec {
+                    label,
+                    kind: SpanKind::Label,
+                    meta: if extra.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::Object(extra)
+                    },
+                }
+            }
+            "aff" => {
+                let mut meta = serde_json::Map::new();
+                for (k, v) in &attrs {
+                    // Keys the runtime writes (a handler's index, an image, a scroll's layout).
+                    if matches!(&**k, "handler" | "img" | "scroll_max" | "projected_tool") {
+                        return err(format!(
+                            "<aff {k}=>: `{k}` is set by the runtime, not by an attribute (a handler is an on* prop)"
+                        ));
+                    }
+                    meta.insert(k.to_string(), v.to_json());
+                }
+                SpanSpec {
+                    label,
+                    kind: SpanKind::Affordance,
+                    meta: serde_json::Value::Object(meta),
+                }
+            }
+            "box" => {
+                return Ok(Some(Element {
+                    closes: hidden + styled + n_actions,
                     component: None,
                     mark,
-                }))
+                }));
             }
-            _ => unreachable!("element header"),
-        }
+            other => return err(format!("unknown builtin <{}>", other)),
+        };
+        out.open(Rc::new(spec));
+        Ok(Some(Element {
+            closes: 1 + hidden + styled + n_actions,
+            component: None,
+            mark,
+        }))
     }
-    pub(super) fn element_close(
+    pub(crate) fn element_close(
         &mut self,
         element: Element,
         children: Option<Value>,

@@ -415,7 +415,7 @@ impl Interp<'_> {
                 && l.props.is_none()
                 && !l.uses_super
                 && l.self_name.is_none()
-                && let Some(chunk) = l.reg.get_or_init(|| compile_lambda(&l))
+                && let Ok(chunk) = l.reg.get_or_init(|| compile_lambda(&l))
             {
                 let chunk = chunk.clone();
                 let module = env.module.clone();
@@ -431,9 +431,10 @@ impl Interp<'_> {
                     new_base,
                     Some((0, 0, true)),
                     None,
-                    Some(recv),
-                    None,
-                    None,
+                    FrameInit {
+                        this_val: Some(recv),
+                        ..FrameInit::default()
+                    },
                     profiling,
                 );
             }
@@ -521,7 +522,7 @@ impl Interp<'_> {
                 && l.props.is_none()
                 && !l.uses_super
                 && l.self_name.is_none()
-                && let Some(chunk) = l.reg.get_or_init(|| compile_lambda(&l))
+                && let Ok(chunk) = l.reg.get_or_init(|| compile_lambda(&l))
             {
                 let chunk = chunk.clone();
                 let module = env.module.clone();
@@ -537,9 +538,10 @@ impl Interp<'_> {
                     new_base,
                     Some((0, 0, true)),
                     None,
-                    Some(recv),
-                    None,
-                    None,
+                    FrameInit {
+                        this_val: Some(recv),
+                        ..FrameInit::default()
+                    },
                     profiling,
                 );
             }
@@ -763,46 +765,6 @@ impl Interp<'_> {
         self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_opt_call_method(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        base: usize,
-        dst: u16,
-        obj_reg: u16,
-        sym: u16,
-        arg_base: u16,
-        argc: u16,
-        short_pc: u32,
-        profiling: bool,
-    ) -> RResult<()> {
-        self.sync_frame(&frames[fi]);
-        let method_name = frames[fi].chunk.syms[sym as usize].clone();
-        let recv = self.reg_stack[base + obj_reg as usize].clone();
-        let callee = self.get_prop(&recv, &method_name)?;
-        if matches!(callee, Value::None | Value::Undef) {
-            frames[fi].pc = short_pc as usize;
-            Ok(())
-        } else {
-            if !callee.is_callable() {
-                return Err(crate::interp::not_a_function_msg(&recv, &method_name));
-            }
-            self.regvm_dispatch_call(
-                frames,
-                fi,
-                dst,
-                callee,
-                Some(recv),
-                base + arg_base as usize,
-                argc as usize,
-                profiling,
-            )
-        }
-    }
-
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn exec_new(
@@ -833,25 +795,30 @@ impl Interp<'_> {
                 Some(Value::Lambda(l, env))
                     if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() =>
                 {
-                    if let Some(chunk) = l.reg.get_or_init(|| compile_lambda(l)) {
-                        let chunk = chunk.clone();
-                        let module = env.module.clone();
-                        let env = env.clone();
-                        let new_base = base + frames[fi].chunk.num_regs as usize;
-                        return self.push_vm_frame(
-                            frames,
-                            chunk,
-                            module,
-                            Some(env),
-                            dst,
-                            new_base,
-                            Some((a_start, ac, true)),
-                            None,
-                            Some(obj.clone()),
-                            Some(obj),
-                            None,
-                            profiling,
-                        );
+                    match l.reg.get_or_init(|| compile_lambda(l)) {
+                        Ok(chunk) => {
+                            let chunk = chunk.clone();
+                            let module = env.module.clone();
+                            let env = env.clone();
+                            let new_base = base + frames[fi].chunk.num_regs as usize;
+                            return self.push_vm_frame(
+                                frames,
+                                chunk,
+                                module,
+                                Some(env),
+                                dst,
+                                new_base,
+                                Some((a_start, ac, true)),
+                                None,
+                                FrameInit {
+                                    this_val: Some(obj.clone()),
+                                    ctor_this: Some(obj),
+                                    ..FrameInit::default()
+                                },
+                                profiling,
+                            );
+                        }
+                        Err(msg) => return Err(msg.clone()),
                     }
                 }
                 _ => {}
@@ -1351,18 +1318,8 @@ impl Interp<'_> {
         Ok(())
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(super) fn exec_make_closure(
-        &mut self,
-        frames: &[VmFrame],
-        fi: usize,
-        base: usize,
-        dst: u16,
-        lam_idx: u16,
-        cap_idx: u16,
-    ) {
-        let lambda = frames[fi].chunk.lambdas[lam_idx as usize].clone();
+    #[inline]
+    fn build_capture_env(&self, frames: &[VmFrame], fi: usize, cap_idx: u16) -> Rc<Env> {
         let spec = &frames[fi].chunk.captures[cap_idx as usize];
         let mut locals = Vec::with_capacity(spec.slots.len() + spec.outer_names.len());
         for (name, slot) in &spec.slots {
@@ -1383,14 +1340,395 @@ impl Interp<'_> {
                 }
             }
         }
-        let closure = Value::Lambda(
-            lambda,
-            Rc::new(Env {
-                locals,
-                module: frames[fi].module.clone(),
-            }),
-        );
-        self.reg_stack[base + dst as usize] = closure;
+        Rc::new(Env {
+            locals,
+            module: frames[fi].module.clone(),
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_make_closure(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        lam_idx: u16,
+        cap_idx: u16,
+    ) {
+        let lambda = frames[fi].chunk.lambdas[lam_idx as usize].clone();
+        let env = self.build_capture_env(frames, fi, cap_idx);
+        self.reg_stack[base + dst as usize] = Value::Lambda(lambda, env);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_make_class(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        class_idx: u16,
+        cap_idx: u16,
+        parent_reg: u16,
+        is_top_level: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let def = frames[fi].chunk.classes[class_idx as usize].clone();
+        let parent_val = if parent_reg == u16::MAX {
+            None
+        } else {
+            Some(self.reg_stack[base + parent_reg as usize].clone())
+        };
+        let env = self.build_capture_env(frames, fi, cap_idx);
+        let class_val = self.build_class(&def, is_top_level.then(|| def.clone()), parent_val, |_it, l| {
+            let locals = l
+                .captures
+                .iter()
+                .filter_map(|name| {
+                    env.locals
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, c)| (name.clone(), c.clone()))
+                })
+                .collect();
+            Ok(Value::Lambda(
+                l.clone(),
+                Rc::new(Env {
+                    locals,
+                    module: env.module.clone(),
+                }),
+            ))
+        })?;
+        self.reg_stack[base + dst as usize] = class_val;
+        Ok(())
+    }
+
+    fn frame_special_val(&self, frames: &[VmFrame], fi: usize, slot: Option<LocalSlot>, name: &str) -> Option<Value> {
+        if let Some(s) = slot {
+            return Some(match s {
+                LocalSlot::Reg(r) => self.reg_stack[frames[fi].base + r as usize].clone(),
+                LocalSlot::Cell(c) => frames[fi].extra.as_ref().unwrap().cells[c as usize]
+                    .value
+                    .borrow()
+                    .clone(),
+            });
+        }
+        frames[fi].env.as_ref().and_then(|env| {
+            env.locals
+                .iter()
+                .rev()
+                .find(|(n, _)| &**n == name)
+                .map(|(_, c)| c.value.borrow().clone())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_get_private(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        obj_reg: u16,
+        sym: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[sym as usize].clone();
+        let ctx = self.frame_special_val(frames, fi, frames[fi].chunk.priv_slot, "\0private.context");
+        let owner = self.private_owner_from_val(ctx.as_ref(), &name)?;
+        let recv = self.reg_stack[base + obj_reg as usize].clone();
+        let v = self.get_private(&recv, &owner, &name)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], v);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_set_private(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        obj_reg: u16,
+        sym: u16,
+        val_reg: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[sym as usize].clone();
+        let ctx = self.frame_special_val(frames, fi, frames[fi].chunk.priv_slot, "\0private.context");
+        let owner = self.private_owner_from_val(ctx.as_ref(), &name)?;
+        let recv = self.reg_stack[base + obj_reg as usize].clone();
+        let val = self.reg_stack[base + val_reg as usize].clone();
+        self.set_private(&recv, &owner, &name, val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_call_private_method(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        obj_reg: u16,
+        sym: u16,
+        arg_base: u16,
+        argc: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[sym as usize].clone();
+        let ctx = self.frame_special_val(frames, fi, frames[fi].chunk.priv_slot, "\0private.context");
+        let owner = self.private_owner_from_val(ctx.as_ref(), &name)?;
+        let recv = self.reg_stack[base + obj_reg as usize].clone();
+        let callee = self.get_private(&recv, &owner, &name)?;
+        self.regvm_dispatch_call(
+            frames,
+            fi,
+            dst,
+            callee,
+            Some(recv),
+            base + arg_base as usize,
+            argc as usize,
+            profiling,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_call_private_method_spread(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        obj_reg: u16,
+        sym: u16,
+        plan_idx: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[sym as usize].clone();
+        let ctx = self.frame_special_val(frames, fi, frames[fi].chunk.priv_slot, "\0private.context");
+        let owner = self.private_owner_from_val(ctx.as_ref(), &name)?;
+        let recv = self.reg_stack[base + obj_reg as usize].clone();
+        let callee = self.get_private(&recv, &owner, &name)?;
+        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_super_call(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        arg_base: u16,
+        argc: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let sup = self
+            .frame_special_val(frames, fi, frames[fi].chunk.super_slot, "super")
+            .unwrap_or(Value::Undef);
+        let this = self
+            .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
+            .unwrap_or(Value::Undef);
+        let a_start = base + arg_base as usize;
+        let args = self.reg_stack[a_start..a_start + argc as usize].to_vec();
+        let res = self.super_call_with(sup, this, args)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], res);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_super_call_spread(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        plan_idx: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let sup = self
+            .frame_special_val(frames, fi, frames[fi].chunk.super_slot, "super")
+            .unwrap_or(Value::Undef);
+        let this = self
+            .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
+            .unwrap_or(Value::Undef);
+        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        let res = self.super_call_with(sup, this, args)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], res);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_super_get(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        sym: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[sym as usize].clone();
+        let sup = self
+            .frame_special_val(frames, fi, frames[fi].chunk.super_slot, "super")
+            .unwrap_or(Value::Undef);
+        let this = self
+            .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
+            .unwrap_or(Value::Undef);
+        let (f, _) = self.super_reference_with(sup, this, &name)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], f);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_super_method(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        sym: u16,
+        arg_base: u16,
+        argc: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[sym as usize].clone();
+        let sup = self
+            .frame_special_val(frames, fi, frames[fi].chunk.super_slot, "super")
+            .unwrap_or(Value::Undef);
+        let this = self
+            .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
+            .unwrap_or(Value::Undef);
+        let (f, recv) = self.super_reference_with(sup, this, &name)?;
+        self.regvm_dispatch_call(
+            frames,
+            fi,
+            dst,
+            f,
+            Some(recv),
+            base + arg_base as usize,
+            argc as usize,
+            profiling,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_super_method_spread(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        _base: usize,
+        dst: u16,
+        sym: u16,
+        plan_idx: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[sym as usize].clone();
+        let sup = self
+            .frame_special_val(frames, fi, frames[fi].chunk.super_slot, "super")
+            .unwrap_or(Value::Undef);
+        let this = self
+            .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
+            .unwrap_or(Value::Undef);
+        let (f, recv) = self.super_reference_with(sup, this, &name)?;
+        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        self.regvm_dispatch_call_vec(frames, fi, dst, f, Some(recv), args, profiling)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_array_fill(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        ctor_reg: u16,
+        cnt_reg: u16,
+        arg_base: u16,
+        argc: u16,
+        is_new: bool,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let ctor = self.reg_stack[base + ctor_reg as usize].clone();
+        let count = self.reg_stack[base + cnt_reg as usize].clone();
+        let a_start = base + arg_base as usize;
+        let ac = argc as usize;
+        if matches!(&ctor, Value::Native(n) if &**n == "Array") {
+            let mut pos = Vec::with_capacity(1 + ac);
+            pos.push(count);
+            pos.extend_from_slice(&self.reg_stack[a_start..a_start + ac]);
+            let res = self.builtin("__arrayFill", pos)?;
+            set_reg(&mut self.reg_stack[base + dst as usize], res);
+            return Ok(());
+        }
+        let recv = if is_new {
+            self.construct_value(&ctor, vec![count])?
+        } else {
+            self.call_value(&ctor, vec![count])?
+        };
+        let callee = self.get_prop(&recv, "fill")?;
+        self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_array_fill_spread(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        ctor_reg: u16,
+        cnt_reg: u16,
+        plan_idx: u16,
+        is_new: bool,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let ctor = self.reg_stack[base + ctor_reg as usize].clone();
+        let count = self.reg_stack[base + cnt_reg as usize].clone();
+        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        if matches!(&ctor, Value::Native(n) if &**n == "Array") {
+            let mut pos = Vec::with_capacity(1 + args.len());
+            pos.push(count);
+            pos.extend(args);
+            let res = self.builtin("__arrayFill", pos)?;
+            set_reg(&mut self.reg_stack[base + dst as usize], res);
+            return Ok(());
+        }
+        let recv = if is_new {
+            self.construct_value(&ctor, vec![count])?
+        } else {
+            self.call_value(&ctor, vec![count])?
+        };
+        let callee = self.get_prop(&recv, "fill")?;
+        self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1415,6 +1753,64 @@ impl Interp<'_> {
         };
         self.reg_stack[base + dst as usize] = Value::list(items);
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_map_spread_snap(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        src: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let mut m = Map::default();
+        match &self.reg_stack[base + src as usize] {
+            Value::Map(o) => {
+                for (k, v) in o.read().iter() {
+                    crate::jsvalue::obj_insert(&mut m, k.clone(), v.clone());
+                }
+            }
+            v @ (Value::List(_) | Value::Str(_)) => {
+                for (i, x) in crate::interp::iterate(v)?.into_iter().enumerate() {
+                    crate::jsvalue::obj_insert(&mut m, Rc::from(i.to_string()), x);
+                }
+            }
+            Value::None | Value::Undef | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BigInt(_) => {
+                self.reg_stack[base + dst as usize] = Value::Undef;
+                return Ok(());
+            }
+            other => {
+                return Err(format!("cannot spread a {} into an object", other.type_name()));
+            }
+        }
+        self.reg_stack[base + dst as usize] = Value::map(m);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_jsx_spread_snap(&mut self, base: usize, dst: u16, src: u16) -> RResult<()> {
+        match &self.reg_stack[base + src as usize] {
+            Value::Map(m) => {
+                let mut copy = Map::default();
+                for (k, x) in m.read().iter() {
+                    crate::jsvalue::obj_insert(&mut copy, k.clone(), x.clone());
+                }
+                self.reg_stack[base + dst as usize] = Value::map(copy);
+                Ok(())
+            }
+            Value::None | Value::Undef => {
+                self.reg_stack[base + dst as usize] = Value::Undef;
+                Ok(())
+            }
+            other => Err(format!(
+                "TypeError: {{...x}} in an element needs an object, got {}",
+                crate::jsvalue::type_of(other)
+            )),
+        }
     }
 
     #[cold]
@@ -1568,7 +1964,12 @@ impl Interp<'_> {
             Some((start, argc)) => self.reg_stack[start..start + argc].to_vec(),
             None => arg_vec.unwrap_or_default(),
         };
-        let res = self.builtin(sym, args);
+        let res = if &**sym == "memoScan" {
+            let site = ((frames[fi].chunk.id as usize).wrapping_mul(1_000_003)) ^ frames[fi].pc;
+            self.memo_scan(site, args)
+        } else {
+            self.builtin(sym, args)
+        };
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
     }
@@ -1613,46 +2014,65 @@ impl Interp<'_> {
         }
         // Direct VM-to-VM call for compiled Func / Lambda / Method / Bound (zero Rust recursion, zero Vec!).
         let new_base = frames[fi].base + frames[fi].chunk.num_regs as usize;
-        let resolved: Option<(Rc<Chunk>, Rc<crate::modules::Instance>, Option<Rc<Env>>, Option<Value>)> = match callee {
-            Value::Func(ref f) if !f.is_async && f.props.is_none() => f
-                .reg
-                .get_or_init(|| compile_func(f))
-                .as_ref()
-                .map(|c| (c.clone(), f.module.clone(), None, receiver.clone())),
-            Value::Lambda(ref l, ref env)
-                if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() =>
-            {
-                l.reg
-                    .get_or_init(|| compile_lambda(l))
-                    .as_ref()
-                    .map(|c| (c.clone(), env.module.clone(), Some(env.clone()), receiver.clone()))
-            }
+        let resolved: Option<(Rc<Chunk>, Rc<crate::modules::Instance>, Option<Rc<Env>>, FrameInit)> = match callee {
+            Value::Func(ref f) if !f.is_async => Some((
+                f.reg.get_or_init(|| compile_func(f)).clone()?,
+                f.module.clone(),
+                None,
+                FrameInit {
+                    this_val: receiver.clone(),
+                    ..FrameInit::default()
+                },
+            )),
+            Value::Lambda(ref l, ref env) if !l.is_async => Some((
+                l.reg.get_or_init(|| compile_lambda(l)).clone()?,
+                env.module.clone(),
+                Some(env.clone()),
+                FrameInit {
+                    this_val: receiver.clone(),
+                    self_val: l.self_name.is_some().then(|| callee.clone()),
+                    ..FrameInit::default()
+                },
+            )),
             Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
-                Value::Func(f) if !f.is_async && f.props.is_none() => f
-                    .reg
-                    .get_or_init(|| compile_func(f))
-                    .as_ref()
-                    .map(|c| (c.clone(), f.module.clone(), None, Some(b.1.clone()))),
-                Value::Lambda(l, env) if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() => {
-                    l.reg
-                        .get_or_init(|| compile_lambda(l))
-                        .as_ref()
-                        .map(|c| (c.clone(), env.module.clone(), Some(env.clone()), Some(b.1.clone())))
-                }
+                Value::Func(f) if !f.is_async => Some((
+                    f.reg.get_or_init(|| compile_func(f)).clone()?,
+                    f.module.clone(),
+                    None,
+                    FrameInit {
+                        this_val: Some(b.1.clone()),
+                        ..FrameInit::default()
+                    },
+                )),
+                Value::Lambda(l, env) if !l.is_async => Some((
+                    l.reg.get_or_init(|| compile_lambda(l)).clone()?,
+                    env.module.clone(),
+                    Some(env.clone()),
+                    FrameInit {
+                        this_val: Some(b.1.clone()),
+                        self_val: l.self_name.is_some().then(|| b.0.clone()),
+                        ..FrameInit::default()
+                    },
+                )),
                 _ => None,
             },
-            Value::Method(ref m) if m.home.private_members.is_empty() => match &m.function {
-                Value::Lambda(l, env) if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() => {
-                    l.reg
-                        .get_or_init(|| compile_lambda(l))
-                        .as_ref()
-                        .map(|c| (c.clone(), env.module.clone(), Some(env.clone()), receiver.clone()))
-                }
+            Value::Method(ref m) => match &m.function {
+                Value::Lambda(l, env) if !l.is_async => Some((
+                    l.reg.get_or_init(|| compile_lambda(l)).clone()?,
+                    env.module.clone(),
+                    Some(env.clone()),
+                    FrameInit {
+                        this_val: receiver.clone(),
+                        home: Some(m.home.clone()),
+                        self_val: l.self_name.is_some().then(|| m.function.clone()),
+                        ..FrameInit::default()
+                    },
+                )),
                 _ => None,
             },
             _ => None,
         };
-        if let Some((chunk, module, env, this_val)) = resolved {
+        if let Some((chunk, module, env, init)) = resolved {
             if chunk.fast_frame && !profiling {
                 let callee_ic = if self.initializing == 0 && chunk.num_ic > 0 {
                     self.ic_store.get_or_alloc(chunk.id, module.id, chunk.num_ic)
@@ -1660,7 +2080,17 @@ impl Interp<'_> {
                     usize::MAX
                 };
                 return self.push_fast_frame(
-                    frames, chunk, module, env, dst, new_base, arg_start, argc, move_args, this_val, callee_ic,
+                    frames,
+                    chunk,
+                    module,
+                    env,
+                    dst,
+                    new_base,
+                    arg_start,
+                    argc,
+                    move_args,
+                    init.this_val,
+                    callee_ic,
                 );
             }
             return self.push_vm_frame(
@@ -1672,9 +2102,7 @@ impl Interp<'_> {
                 new_base,
                 Some((arg_start, argc, move_args)),
                 None,
-                this_val,
-                None,
-                None,
+                init,
                 profiling,
             );
         }
@@ -1703,80 +2131,103 @@ impl Interp<'_> {
     ) -> RResult<()> {
         let new_base = frames[fi].base + frames[fi].chunk.num_regs as usize;
         match callee {
-            Value::Func(ref f) if !f.is_async && f.props.is_none() => {
-                if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
+            Value::Func(ref f) if !f.is_async => {
+                let chunk = f.reg.get_or_init(|| compile_func(f)).clone()?;
+                return self.push_vm_frame(
+                    frames,
+                    chunk,
+                    f.module.clone(),
+                    None,
+                    dst,
+                    new_base,
+                    None,
+                    Some(args),
+                    FrameInit {
+                        this_val: receiver,
+                        ..FrameInit::default()
+                    },
+                    profiling,
+                );
+            }
+            Value::Lambda(ref l, ref env) if !l.is_async => {
+                let chunk = l.reg.get_or_init(|| compile_lambda(l)).clone()?;
+                return self.push_vm_frame(
+                    frames,
+                    chunk,
+                    env.module.clone(),
+                    Some(env.clone()),
+                    dst,
+                    new_base,
+                    None,
+                    Some(args),
+                    FrameInit {
+                        this_val: receiver,
+                        self_val: l.self_name.is_some().then(|| callee.clone()),
+                        ..FrameInit::default()
+                    },
+                    profiling,
+                );
+            }
+            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
+                Value::Func(f) if !f.is_async => {
+                    let chunk = f.reg.get_or_init(|| compile_func(f)).clone()?;
                     return self.push_vm_frame(
                         frames,
-                        chunk.clone(),
+                        chunk,
                         f.module.clone(),
                         None,
                         dst,
                         new_base,
                         None,
                         Some(args),
-                        receiver,
-                        None,
-                        None,
+                        FrameInit {
+                            this_val: Some(b.1.clone()),
+                            ..FrameInit::default()
+                        },
                         profiling,
                     );
                 }
-            }
-            Value::Lambda(ref l, ref env)
-                if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() =>
-            {
-                if let Some(chunk) = l.reg.get_or_init(|| compile_lambda(l)) {
+                Value::Lambda(l, env) if !l.is_async => {
+                    let chunk = l.reg.get_or_init(|| compile_lambda(l)).clone()?;
                     return self.push_vm_frame(
                         frames,
-                        chunk.clone(),
+                        chunk,
                         env.module.clone(),
                         Some(env.clone()),
                         dst,
                         new_base,
                         None,
                         Some(args),
-                        receiver,
-                        None,
-                        None,
+                        FrameInit {
+                            this_val: Some(b.1.clone()),
+                            self_val: l.self_name.is_some().then(|| b.0.clone()),
+                            ..FrameInit::default()
+                        },
                         profiling,
                     );
                 }
-            }
-            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
-                Value::Func(f) if !f.is_async && f.props.is_none() => {
-                    if let Some(chunk) = f.reg.get_or_init(|| compile_func(f)) {
-                        return self.push_vm_frame(
-                            frames,
-                            chunk.clone(),
-                            f.module.clone(),
-                            None,
-                            dst,
-                            new_base,
-                            None,
-                            Some(args),
-                            Some(b.1.clone()),
-                            None,
-                            None,
-                            profiling,
-                        );
-                    }
-                }
-                Value::Lambda(l, env) if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() => {
-                    if let Some(chunk) = l.reg.get_or_init(|| compile_lambda(l)) {
-                        return self.push_vm_frame(
-                            frames,
-                            chunk.clone(),
-                            env.module.clone(),
-                            Some(env.clone()),
-                            dst,
-                            new_base,
-                            None,
-                            Some(args),
-                            Some(b.1.clone()),
-                            None,
-                            None,
-                            profiling,
-                        );
-                    }
+                _ => {}
+            },
+            Value::Method(ref m) => match &m.function {
+                Value::Lambda(l, env) if !l.is_async => {
+                    let chunk = l.reg.get_or_init(|| compile_lambda(l)).clone()?;
+                    return self.push_vm_frame(
+                        frames,
+                        chunk,
+                        env.module.clone(),
+                        Some(env.clone()),
+                        dst,
+                        new_base,
+                        None,
+                        Some(args),
+                        FrameInit {
+                            this_val: receiver,
+                            home: Some(m.home.clone()),
+                            self_val: l.self_name.is_some().then(|| m.function.clone()),
+                            ..FrameInit::default()
+                        },
+                        profiling,
+                    );
                 }
                 _ => {}
             },
@@ -1790,5 +2241,416 @@ impl Interp<'_> {
         };
         self.reg_stack[frames[fi].base + dst as usize] = res?;
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_call_harness_inner(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        sym: u16,
+        args: Vec<Value>,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let method = frames[fi].chunk.syms[sym as usize].clone();
+        let shadowed = frames[fi]
+            .env
+            .as_ref()
+            .is_some_and(|e| e.locals.iter().any(|(n, _)| &**n == "harness"))
+            || self.scope.contains("harness");
+        if shadowed {
+            let h_sym: Sym = Rc::from("harness");
+            let mut recv = self.regvm_load_global(&h_sym, frames[fi].env.as_ref(), crate::observe::active())?;
+            let mname = if let Some((ns, m)) = method.split_once('.') {
+                recv = self.get_prop(&recv, ns)?;
+                m
+            } else {
+                &*method
+            };
+            let callee = self.get_prop(&recv, mname)?;
+            if !callee.is_callable() {
+                return Err(crate::interp::not_a_function_msg(&recv, mname));
+            }
+            return self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling);
+        }
+        let res = if &*method == "machine.get" {
+            let role = args
+                .first()
+                .and_then(Value::as_str)
+                .ok_or("harness.machine.get expects a machine role")?;
+            let mut m = Map::default();
+            m.insert(Rc::from("__machine"), Value::str(role));
+            Value::map(m)
+        } else if &*method == "machine.call" {
+            self.machine_call(Value::str(""), args)?
+        } else {
+            self.harness_method(&method, args)?
+        };
+        set_reg(&mut self.reg_stack[base + dst as usize], res);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_call_harness(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        sym: u16,
+        arg_base: u16,
+        argc: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        let a_start = base + arg_base as usize;
+        let args = self.reg_stack[a_start..a_start + argc as usize].to_vec();
+        self.exec_call_harness_inner(frames, fi, base, dst, sym, args, profiling)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_call_harness_spread(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        fi: usize,
+        base: usize,
+        dst: u16,
+        sym: u16,
+        plan_idx: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        self.exec_call_harness_inner(frames, fi, base, dst, sym, args, profiling)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_frag_push_static(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        slot: u16,
+        static_idx: u16,
+    ) -> RResult<()> {
+        use crate::emit::Out;
+        let frame = &mut frames[fi];
+        let cap = &mut frame.extra.as_mut().unwrap().frags[slot as usize].as_mut().unwrap().cap;
+        for node in &frame.chunk.static_nodes[static_idx as usize] {
+            match node {
+                StaticNode::Text(t) => cap.text_rc(t),
+                StaticNode::Special { text, id } => match id {
+                    Some(i) => cap.tok(*i),
+                    None => return Err(format!("special token {:?} not bound", text)),
+                },
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_frag_push_child(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        slot: u16,
+        val_reg: u16,
+    ) -> RResult<()> {
+        let cap = &mut frames[fi].extra.as_mut().unwrap().frags[slot as usize]
+            .as_mut()
+            .unwrap()
+            .cap;
+        Interp::emit_child_val(&self.reg_stack[base + val_reg as usize], cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_frag_push_val(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        slot: u16,
+        val_reg: u16,
+    ) -> RResult<()> {
+        let cap = &mut frames[fi].extra.as_mut().unwrap().frags[slot as usize]
+            .as_mut()
+            .unwrap()
+            .cap;
+        crate::interp::emit_child(&self.reg_stack[base + val_reg as usize], cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_frag_push_dyn_special(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        slot: u16,
+        val_reg: u16,
+    ) -> RResult<()> {
+        let v = self.reg_stack[base + val_reg as usize].clone();
+        let cap = &mut frames[fi].extra.as_mut().unwrap().frags[slot as usize]
+            .as_mut()
+            .unwrap()
+            .cap;
+        self.emit_dyn_special(&v, cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_frag_push_tok_id(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        slot: u16,
+        val_reg: u16,
+    ) -> RResult<()> {
+        let cap = &mut frames[fi].extra.as_mut().unwrap().frags[slot as usize]
+            .as_mut()
+            .unwrap()
+            .cap;
+        Interp::emit_tok_id(&self.reg_stack[base + val_reg as usize], cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_resolve_component(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        name_sym: u16,
+        base_reg: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[name_sym as usize].clone();
+        let mut path = name.split('.');
+        let first = path.next().unwrap();
+        let mut f = if base_reg != u16::MAX {
+            self.reg_stack[base + base_reg as usize].clone()
+        } else if let Some(v) = frames[fi].env.as_ref().and_then(|e| {
+            e.locals
+                .iter()
+                .rev()
+                .find(|(n, _)| &**n == first)
+                .map(|(_, c)| c.value.borrow().clone())
+        }) {
+            v
+        } else {
+            self.lookup_raw(first)
+        };
+        for prop in path {
+            f = self.get_prop(&f, prop)?;
+        }
+        if !f.is_callable() {
+            return Err(format!(
+                "unknown component <{}>: expected a function, got {}",
+                name,
+                f.type_name()
+            ));
+        }
+        set_reg(&mut self.reg_stack[base + dst as usize], f);
+        Ok(())
+    }
+
+    fn build_attr_vals(&self, frames: &[VmFrame], fi: usize, base: usize, plan_idx: u16) -> RResult<Vec<(Sym, Value)>> {
+        let plan = &frames[fi].chunk.attr_plans[plan_idx as usize];
+        let mut v: Vec<(Sym, Value)> = Vec::with_capacity(plan.items.len());
+        let set = |v: &mut Vec<(Sym, Value)>, name: Sym, val: Value| match v.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => slot.1 = val,
+            None => v.push((name, val)),
+        };
+        let mut reg_i = 0usize;
+        for item in &plan.items {
+            match item {
+                AttrItem::Str(name, s) => set(&mut v, name.clone(), Value::Str(s.clone().into())),
+                AttrItem::Bare(name) => set(&mut v, name.clone(), Value::Bool(true)),
+                AttrItem::Reg(name) => {
+                    let val = self.reg_stack[base + plan.start as usize + reg_i].clone();
+                    reg_i += 1;
+                    set(&mut v, name.clone(), val);
+                }
+                AttrItem::Spread => {
+                    let val = &self.reg_stack[base + plan.start as usize + reg_i];
+                    reg_i += 1;
+                    match val {
+                        Value::Map(m) => {
+                            for (k, x) in m.read().iter() {
+                                set(&mut v, k.clone(), x.clone());
+                            }
+                        }
+                        Value::None | Value::Undef => {}
+                        other => {
+                            return Err(format!(
+                                "TypeError: {{...x}} in an element needs an object, got {}",
+                                crate::jsvalue::type_of(other)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_elem_open_call(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        elem_slot: u16,
+        frag_slot: u16,
+        name_sym: u16,
+        callee_reg: u16,
+        plan_idx: u16,
+    ) -> RResult<bool> {
+        self.sync_frame(&frames[fi]);
+        let name = frames[fi].chunk.syms[name_sym as usize].clone();
+        let callee = std::mem::replace(&mut self.reg_stack[base + callee_reg as usize], Value::Undef);
+        let attrs = self.build_attr_vals(frames, fi, base, plan_idx)?;
+        let ex = frames[fi].extra.as_mut().unwrap();
+        let cap = &mut ex.frags[frag_slot as usize].as_mut().unwrap().cap;
+        let el = self.element_open_call(&name, callee, attrs, cap)?;
+        match el {
+            Some(e) => {
+                ex.elems[elem_slot as usize] = Some(ElemSlot::Elem(e));
+                Ok(false)
+            }
+            None => Ok(true),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_elem_open_builtin(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        elem_slot: u16,
+        frag_slot: u16,
+        tag_sym: u16,
+        plan_idx: u16,
+    ) -> RResult<bool> {
+        self.sync_frame(&frames[fi]);
+        let tag = frames[fi].chunk.syms[tag_sym as usize].clone();
+        let attrs = self.build_attr_vals(frames, fi, base, plan_idx)?;
+        let ex = frames[fi].extra.as_mut().unwrap();
+        let cap = &mut ex.frags[frag_slot as usize].as_mut().unwrap().cap;
+        let el = self.element_open_builtin(&tag, attrs, cap)?;
+        match el {
+            Some(e) => {
+                ex.elems[elem_slot as usize] = Some(ElemSlot::Elem(e));
+                Ok(false)
+            }
+            None => Ok(true),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_elem_close(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        elem_slot: u16,
+        frag_slot: u16,
+        child_reg: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let child = if child_reg == u16::MAX {
+            None
+        } else {
+            Some(std::mem::replace(
+                &mut self.reg_stack[base + child_reg as usize],
+                Value::Undef,
+            ))
+        };
+        let ex = frames[fi].extra.as_mut().unwrap();
+        let Some(ElemSlot::Elem(el)) = ex.elems[elem_slot as usize].take() else {
+            return Ok(());
+        };
+        let cap = &mut ex.frags[frag_slot as usize].as_mut().unwrap().cap;
+        self.element_close(el, child, cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_mount_open(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        elem_slot: u16,
+        frag_slot: u16,
+        plan_idx: u16,
+        spec_idx: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let attrs = self.build_attr_vals(frames, fi, base, plan_idx)?;
+        let (child_name, child_has_children, child_fn) = {
+            let spec = &frames[fi].chunk.mount_specs[spec_idx as usize];
+            let child_fn = spec.child_name.as_ref().map(|cname| {
+                if spec.child_local_reg != u16::MAX {
+                    self.reg_stack[base + spec.child_local_reg as usize].clone()
+                } else if let Some(v) = frames[fi].env.as_ref().and_then(|e| {
+                    e.locals
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n == cname)
+                        .map(|(_, c)| c.value.borrow().clone())
+                }) {
+                    v
+                } else {
+                    self.lookup_raw(cname)
+                }
+            });
+            (spec.child_name.clone(), spec.child_has_children, child_fn)
+        };
+        let ex = frames[fi].extra.as_mut().unwrap();
+        let cap = &mut ex.frags[frag_slot as usize].as_mut().unwrap().cap;
+        let pending = self.mount_open(attrs, child_name, child_fn, child_has_children, cap)?;
+        ex.elems[elem_slot as usize] = Some(ElemSlot::Mount(pending));
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_mount_close(
+        &mut self,
+        frames: &mut [VmFrame],
+        fi: usize,
+        base: usize,
+        elem_slot: u16,
+        frag_slot: u16,
+        plan_idx: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let cattrs = self.build_attr_vals(frames, fi, base, plan_idx)?;
+        let ex = frames[fi].extra.as_mut().unwrap();
+        let Some(ElemSlot::Mount(pending)) = ex.elems[elem_slot as usize].take() else {
+            return Ok(());
+        };
+        let cap = &mut ex.frags[frag_slot as usize].as_mut().unwrap().cap;
+        self.mount_close(pending, cattrs, cap)
     }
 }

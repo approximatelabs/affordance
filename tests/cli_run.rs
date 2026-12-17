@@ -117,7 +117,11 @@ fn run_finds_its_file_and_explains_what_it_will_not_do() {
     std::fs::write(dir.join("affordance.yaml"), "app: {view: x.tsx}\n").unwrap();
     // A directory that holds an earlier run (its record).
     std::fs::create_dir_all(dir.join(".affordance")).unwrap();
-    std::fs::write(dir.join(".affordance/run.json"), "{\"contract\":9}").unwrap();
+    std::fs::write(
+        dir.join(".affordance/run.json"),
+        format!("{{\"contract\":{}}}", affordance::runtime::host::CONTRACT_VERSION),
+    )
+    .unwrap();
     let rerun = stderr(&affordance(&dir, &["run"]));
     assert!(rerun.contains("--restore") && rerun.contains("--fresh"), "{rerun}");
     let _ = std::fs::remove_dir_all(&dir);

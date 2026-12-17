@@ -35,6 +35,9 @@ pub const TOP: &[Field] = &[
     f("model_inflight"),
     f("restore_concurrency"),
     f("spill_bytes"),
+    f("persistence"),
+    f("compact"),
+    f("max_trace_bytes"),
     f("replay"),
     f("call_timeout_s"),
     f("max_wall_s"),
@@ -64,7 +67,12 @@ pub const INSTANCE: &[Field] = &[
     f("entry"),
     f("model"),
     f("dedicated_worker"),
+    f("persistence"),
+    f("compact"),
 ];
+
+/// `compact` compaction thresholds.
+pub const COMPACT: &[Field] = &[f("every_inputs"), f("max_journal_bytes")];
 
 /// The paths in `app` and in a model binding.
 pub const APP_PATHS: &[&str] = &["view", "tokenizer"];
@@ -129,11 +137,17 @@ pub fn check(value: &J, fields: &[Field], also: &[&str], what: &str) -> Result<(
 /// Every level of a deployment names only fields that exist. Run by `config` and by `run`.
 pub fn validate(config: &J) -> Result<(), String> {
     check(config, TOP, &[], "deployment")?;
+    if !config["compact"].is_null() {
+        check(&config["compact"], COMPACT, &[], "compact")?;
+    }
     match &config["instances"] {
         J::Null => {}
         J::Array(list) => {
             for (n, instance) in list.iter().enumerate() {
                 check(instance, INSTANCE, &[], &format!("instance {n}"))?;
+                if !instance["compact"].is_null() {
+                    check(&instance["compact"], COMPACT, &[], &format!("instance {n}.compact"))?;
+                }
             }
         }
         _ => return Err("instances must be a list of instances".into()),

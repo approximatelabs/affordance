@@ -1,14 +1,9 @@
-//! Register bytecode compiler and iterative VM for synchronous TSX functions and lambdas.
+//! Register bytecode compiler and iterative VM for TSX functions, lambdas, and initializers.
 //!
-//! Compiles synchronous functions/lambdas into compact register instructions with O(1) lexical
-//! local slots (plain registers for non-captured locals, `VarCell` slots for closure-captured
-//! locals), inline IIFE lowering, reusable contiguous register windows, and iterative VM-to-VM
-//! calls without Rust stack recursion or per-call `Vec<Value>` allocations.
-//!
-//! Functions that use `async`/`await`, `try`/`catch`/`finally`, JSX markup, `class`, `switch`,
-//! labeled statements, `this`/`super`, or props destructuring return `None` from `compile_*` and
-//! continue using the general suspension-capable VM (`bytecode.rs` + `vm.rs`). Both VMs
-//! interoperate seamlessly in either call direction.
+//! Compiles every function, lambda, and module initializer into compact register instructions with
+//! O(1) lexical local slots (plain registers for non-captured locals, `VarCell` slots for
+//! closure-captured locals), inline IIFE lowering, reusable contiguous register windows,
+//! iterative VM-to-VM calls, and single-frame `async`/`await` suspension.
 
 use crate::ast::*;
 use crate::value::Value;
@@ -234,6 +229,37 @@ pub(crate) enum RegOp {
     MakeMapSpread(u16, u16),
     Template(u16, u16, u16),
     MakeClosure(u16, u16, u16),
+    MakeClass(u16, u16, u16, u16, bool),
+
+    // ---- Props, harness & JSX markup ----
+    RequirePropObj(u16, u16),
+    GetPropDestr(u16, u16, u16),
+    CallHarness(u16, u16, u16, u16),
+    CallHarnessSpread(u16, u16, u16),
+    FragNew(u16),
+    FragPushStatic(u16, u16),
+    FragPushChild(u16, u16),
+    FragPushVal(u16, u16),
+    FragPushDynSpecial(u16, u16),
+    FragPushTokId(u16, u16),
+    FragFinish(u16, u16),
+    ResolveComponent(u16, u16, u16),
+    ElemOpenCall(u16, u16, u16, u16, u16, u32),
+    ElemOpenBuiltin(u16, u16, u16, u16, u32),
+    ElemClose(u16, u16, u16),
+    MountOpen(u16, u16, u16, u16),
+    MountClose(u16, u16, u16),
+
+    // ---- Private members & super ----
+    GetPrivate(u16, u16, u16),
+    SetPrivate(u16, u16, u16),
+    CallPrivateMethod(u16, u16, u16, u16, u16),
+    CallPrivateMethodSpread(u16, u16, u16, u16),
+    SuperCall(u16, u16, u16),
+    SuperCallSpread(u16, u16),
+    SuperGet(u16, u16),
+    SuperMethod(u16, u16, u16, u16),
+    SuperMethodSpread(u16, u16, u16),
 
     // ---- Calls & mutations ----
     Call(u16, u16, u16, u16),
@@ -247,7 +273,11 @@ pub(crate) enum RegOp {
     CallMethodSpread(u16, u16, u16, u16),
     CallWithRecvSpread(u16, u16, u16, u16),
     OptCall(u16, u16, u16, u16, u32),
-    OptCallMethod(u16, u16, u16, u16, u16, u32),
+    OptCallSpread(u16, u16, u16, u32),
+    OptCallWithRecv(u16, u16, u16, u16, u16, u32),
+    OptCallWithRecvSpread(u16, u16, u16, u16, u32),
+    ArrayFill(u16, u16, u16, u16, u16, bool),
+    ArrayFillSpread(u16, u16, u16, u16, bool),
     New(u16, u16, u16, u16),
     NewSpread(u16, u16, u16),
     ListPushReg(u16, u16, u16, u16),
@@ -264,6 +294,8 @@ pub(crate) enum RegOp {
     IterEnd(u16),
     ToArray(u16, u16),
     SpreadSnap(u16, u16),
+    MapSpreadSnap(u16, u16),
+    JsxSpreadSnap(u16, u16),
     SliceFrom(u16, u16, u16),
     ObjectRest(u16, u16, u16, u16),
     RequireObj(u16),
@@ -290,6 +322,56 @@ pub(crate) enum RegOp {
     JumpIfNotInstanceOfGlobal(u16, u16, u16, u32),
     Return(u16),
     Throw(u16),
+    Rethrow(u16, u16),
+    Await(u16, u16),
+    RuntimeError(u16),
+}
+
+/// Exception handler range in `Chunk::handlers` (ordered inner-to-outer).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TryHandler {
+    pub start_pc: u32,
+    pub end_pc: u32,
+    pub handler_pc: u32,
+    /// Register receiving the caught JS value (`catch`) or pending thrown value (`finally`).
+    pub val_reg: u16,
+    /// For `finally`: register receiving the original error string (`Value::Str`).
+    pub text_reg: u16,
+    /// For `finally`: register set to `Value::Int(2)` (Throw completion tag).
+    pub kind_reg: u16,
+    pub is_finally: bool,
+    /// Active `for-of` iterator count at handler entry; unwind closes `iters[iter_base..]`.
+    pub iter_base: u16,
+    /// Active fragment/element counts at handler entry; unwind aborts `frags[frag_base..]` and `elems[elem_base..]`.
+    pub frag_base: u16,
+    pub elem_base: u16,
+}
+
+#[derive(Debug)]
+pub(crate) enum AttrItem {
+    Str(Sym, Rc<str>),
+    Bare(Sym),
+    Reg(Sym),
+    Spread,
+}
+
+#[derive(Debug)]
+pub(crate) struct AttrPlan {
+    pub start: u16,
+    pub items: Vec<AttrItem>,
+}
+
+#[derive(Debug)]
+pub(crate) enum StaticNode {
+    Text(Rc<str>),
+    Special { text: Rc<str>, id: Option<u32> },
+}
+
+#[derive(Debug)]
+pub(crate) struct MountSpec {
+    pub child_name: Option<Sym>,
+    pub child_has_children: bool,
+    pub child_local_reg: u16,
 }
 
 #[derive(Debug)]
@@ -311,7 +393,7 @@ pub(crate) struct MapSpreadPlan {
     pub is_spread: Vec<bool>,
 }
 
-/// Compiled register bytecode for one synchronous function or lambda.
+/// Compiled register bytecode for a function, lambda, or expression.
 #[derive(Debug)]
 pub(crate) struct Chunk {
     /// Monotonic id used as an IC key (immune to allocator address reuse after `loadModule` drops).
@@ -320,21 +402,31 @@ pub(crate) struct Chunk {
     pub consts: Vec<Value>,
     pub syms: Vec<Sym>,
     pub lambdas: Vec<Rc<Lambda>>,
+    pub classes: Vec<Rc<ClassDef>>,
     pub captures: Vec<CaptureSpec>,
     pub spreads: Vec<SpreadPlan>,
     pub map_spreads: Vec<MapSpreadPlan>,
+    pub attr_plans: Vec<AttrPlan>,
+    pub static_nodes: Vec<Vec<StaticNode>>,
+    pub mount_specs: Vec<MountSpec>,
+    pub handlers: Vec<TryHandler>,
     pub param_slots: Vec<LocalSlot>,
     pub rest_param: Option<LocalSlot>,
     pub this_slot: Option<LocalSlot>,
+    pub super_slot: Option<LocalSlot>,
+    pub self_slot: Option<LocalSlot>,
+    pub priv_slot: Option<LocalSlot>,
     pub num_regs: u16,
     pub num_cells: u16,
     pub num_iters: u16,
+    pub num_frags: u16,
+    pub num_elems: u16,
     pub num_ic: u16,
     /// True when every parameter is a plain non-captured register with no defaults and no `...rest`.
     pub simple_params: bool,
     /// True when `...rest` stays as a virtual `(rest_start, rest_len)` window on `reg_stack`.
     pub virtual_rest: bool,
-    /// True when `simple_params && num_cells == 0 && num_iters == 0 && !matches!(this_slot, Some(LocalSlot::Cell(_)))`.
+    /// True when `simple_params && num_cells == 0 && num_iters == 0 && !is_async && ...`.
     pub fast_frame: bool,
     pub name: Option<Sym>,
     pub file: Option<Sym>,
@@ -359,5 +451,5 @@ impl Chunk {
 mod compile;
 mod exec;
 
-pub(crate) use compile::{compile_func, compile_lambda};
-pub(crate) use exec::VmFramePool;
+pub(crate) use compile::{compile_expr, compile_func, compile_lambda};
+pub(crate) use exec::{Activation, VmFramePool};

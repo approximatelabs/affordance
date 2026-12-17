@@ -168,7 +168,7 @@ tool call is never run.
 | `dispatch(output, {calls?})` | `[{name, id, result, error?, ...meta}]` | instance: runs a page output's calls (or those at the indices in `calls`) on the view the model saw; each call runs once, and a later dispatch of it gives its result again. `log.dispatch(out, {order, stop_on_error})` runs them one after another by default. |
 | `harness.send(to, payload, {event?})` | `{to, delivered}` | runtime: event `message` (or `event`) to instance `to`, with `payload.from` set by the runtime. |
 | `harness.wait({ms?, events?})` | `{woke: "timeout"}` or `{woke: "event", event, payload}` | instance: parks the handler (no model calls) until `ms` passes or an event in `events` arrives. |
-| `harness.store.put/get/search/list(args)` | `{key}`; `{text, total}`; `{hits}`; `{keys}` | runtime: per-instance storage (persisted with `dir`). |
+| `harness.store.put/get/delete/search/list(args)` | `{key}`; `{text, total}`; `{key, deleted}`; `{hits}`; `{keys}` | runtime: per-instance storage (persisted with `dir` for durable instances, in memory for `ephemeral`). |
 
 ## Machines
 
@@ -297,12 +297,34 @@ to run it.
     from when its first input was queued: `long_input` with `queued_ms`, `turn_ms`, and the
     `render_ms`, `layout_ms` and `other_ms` (handlers and the journal write) it spent, as a
     browser reports a long task;
-  - `store.jsonl`;
-  - optional `checkpoint.json` (a verified recovery image; full journal retained);
-  - `<dir>/blobs/<sha256>`: large strings (below);
-  - `<dir>/commit.jsonl`: the journals' commits (below);
+  - `store.jsonl` (or `store.<gen>.jsonl` after compaction);
+  - optional `checkpoint.json` (in `full` mode: a verified recovery cache with full journal
+    retained; in `compact` mode: `checkpoint.<gen>.json`, authoritative for inputs before
+    `compacted_before_input`);
+  - `<dir>/blobs/<sha256>`: large strings (below), reclaimed by startup and online mark-and-sweep
+    GC after compaction;
+  - `<dir>/commit.jsonl`: the journals' and stores' committed `(incarnation, generation, bytes)` cuts;
+  - `trace.jsonl` rotates to `trace.1.jsonl` once it reaches `max_trace_bytes` (default 16 MiB;
+    `0` disables rotation);
   - `<dir>/runtime.lock`: locked by the one runtime that owns the directory. A second runtime
     over it (`--restore` or a fresh run) fails before it recovers anything; a crash releases it.
+- **Persistence modes for long-running and streaming instances.** Set `persistence` at the
+  deployment level or per instance (`full`, `compact`, or `ephemeral`), or narrow it on child
+  mounts with `<Mount persistence="ephemeral">`:
+  - `full` (default) keeps the complete append-only journal and replays from input 0 (or from the
+    gen-0 advisory checkpoint cache, reported as `replay_mode: "checkpoint_cache"`).
+  - `compact` rolls `checkpoint.<gen>.json`, `journal.<gen>.jsonl`, and live-only
+    `store.<gen>.jsonl` every `compact.every_inputs` inputs (default 256) or
+    `compact.max_journal_bytes` bytes (default 4 MiB), syncs the rotation in `commit.jsonl` even
+    when `fsync: false`, unlinks the old generation, and sweeps orphaned blobs. Restore requires
+    the active checkpoint and refuses to fall back to input 0 if the app, tokenizer, or model
+    changed, while allowing secret rotation and operational limit changes (`env`, `max_turns`,
+    `max_new`, `max_prompt`, `machines`, `retry`).
+  - `ephemeral` runs in memory with zero journal, trace, store, or blob disk writes, suitable for
+    high-rate stream ingesters mounted under a durable `compact` parent that records sparse
+    keyframes. Delivery acknowledgements are volatile (in-memory only), blob references from
+    durable parents or peers are expanded before delivery, and on parent restore an `ephemeral`
+    child remounts fresh before parked parent commands run.
 - **Large strings live on disk.** With `dir`, a string of at least `spill_bytes` (default 64 KiB)
   is written once to `<dir>/blobs/<sha256>` and travels through state, journal,
   store and commands as a short reference. The app sees an ordinary string: the language reads

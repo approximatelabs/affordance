@@ -81,7 +81,7 @@ struct Join {
     remaining: usize,
 }
 enum Job {
-    Body(Box<crate::interp::vm::Activation>),
+    Body(Box<crate::regvm::Activation>),
     Reaction {
         source: Rc<Promise>,
         target: Rc<Promise>,
@@ -137,7 +137,7 @@ pub(crate) struct Group {
     pub root: Rc<Promise>,
     pub hosts: HashMap<usize, Rc<Promise>>,
     next_host: usize,
-    pub ui: Option<crate::interp::vm::Ui>,
+    pub ui: Option<crate::interp::document::Ui>,
 }
 #[derive(Default)]
 pub(crate) struct Queue {
@@ -211,7 +211,7 @@ impl Queue {
             self.ready.push_back(id);
         }
     }
-    pub(crate) fn wait_body(&mut self, task: Task, body: crate::interp::vm::Activation) {
+    pub(crate) fn wait_body(&mut self, task: Task, body: crate::regvm::Activation) {
         self.put(task, Job::Body(Box::new(body)), true);
     }
     pub(crate) fn has_jobs(&self, task: Task) -> bool {

@@ -12,10 +12,10 @@
 //!   redacted in traces; apps may read them (like a page reading its cookies).
 //! - With `dir`, each agent has `instance.json`, `journal.jsonl` (its inputs: the agent can be
 //!   rebuilt from it), `trace.jsonl` (renders, model calls, effects, timings) and `store.jsonl`.
-use super::blobs::Blobs;
+use super::blobs::{Blobs, GcStats};
 use super::cancel::CancelToken;
 use super::exec::{CallContext, Client, Executor};
-use super::instance::{Command, Input, Instance, InstanceConfig, Metrics};
+use super::instance::{Command, Input, Instance, InstanceConfig, Metrics, Persistence};
 use super::model::{GenRequest, Model};
 use super::store::Store;
 use crate::View;
@@ -33,22 +33,59 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 mod alloc;
 mod batching;
+mod compaction;
 mod config;
 mod delivery;
-mod durable;
+pub(crate) mod durable;
+mod gc;
 mod model_gate;
 mod pipe;
 mod status;
 use alloc::*;
 pub use alloc::{pad_heaps, tune_allocator};
-pub use config::{InstanceSpec, Observed, Observer, RuntimeConfig};
+use compaction::TraceWriter;
+pub use config::{CompactConfig, InstanceSpec, Observed, Observer, RuntimeConfig};
 use durable::{Durable, Journal, Ready};
+use gc::{BlobGc, BlobRootGather};
 use model_gate::*;
 use pipe::Pipe;
 use status::*;
 
+/// How an instance started or restored its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayMode {
+    /// Started fresh with no prior journal.
+    #[default]
+    Fresh,
+    /// Replayed from `t=0` over the full journal.
+    FullT0,
+    /// Restored from a gen-0 advisory checkpoint cache in `full` mode (with optional journal tail).
+    CheckpointCache,
+    /// Restored from an authoritative compacted checkpoint and its generation journal tail.
+    CheckpointTail,
+    /// Started in `ephemeral` mode (no journal or disk state).
+    EphemeralNone,
+    /// Failed to start or restore.
+    Failed,
+}
+
+impl ReplayMode {
+    /// Stable snake_case string name used in traces, status, and reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplayMode::Fresh => "fresh",
+            ReplayMode::FullT0 => "full_t0",
+            ReplayMode::CheckpointCache => "checkpoint_cache",
+            ReplayMode::CheckpointTail => "checkpoint_tail",
+            ReplayMode::EphemeralNone => "ephemeral_none",
+            ReplayMode::Failed => "failed",
+        }
+    }
+}
+
 /// The harness contract version a journal is written against (`spec/HARNESS.md`).
-pub const CONTRACT_VERSION: u32 = 9;
+pub const CONTRACT_VERSION: u32 = 10;
 static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
 fn fresh_incarnation() -> u64 {
@@ -74,6 +111,12 @@ pub struct InstanceReport {
     pub state: J,
     /// Inputs in its journal.
     pub journal_len: usize,
+    /// Persistence mode (`full`, `compact`, or `ephemeral`).
+    pub persistence: Persistence,
+    /// Inputs folded into the active compacted checkpoint (0 unless compacted).
+    pub compacted_before_input: usize,
+    /// How this instance started or restored (`fresh`, `full_t0`, `checkpoint_tail`, `ephemeral_none`).
+    pub replay_mode: String,
     /// Why it failed, if it did.
     pub error: Option<String>,
 }
@@ -121,6 +164,8 @@ enum Msg {
     Inspect(Arc<Gather>, Vec<String>),
     /// A journal commit: these instances' held effects may be released.
     Durable(Vec<String>),
+    /// Collect live blob hashes held by this worker's instances and queues for online GC.
+    CollectBlobRoots(Arc<BlobRootGather>),
     Shutdown,
 }
 
@@ -260,8 +305,13 @@ enum InputKind {
         model: Option<String>,
         machines: Vec<String>,
         restore: bool,
+        /// True for children reconstructed during boot so ephemeral children also mount before
+        /// parked parent commands are released.
+        boot: bool,
         /// Which mount of its key this is (`Command::Mount::mount`).
         mount: u64,
+        /// Requested persistence mode (monotonically bounded by the parent's persistence).
+        persistence: Persistence,
     },
     /// Stop an instance and its descendants (their journals stay).
     Unmount,
@@ -334,6 +384,10 @@ struct Status {
     failed: bool,
     phase: &'static str,
     retrying: Option<(u32, &'static str)>,
+    persistence: Persistence,
+    compacted_before_input: usize,
+    compaction_blocked: Option<&'static str>,
+    replay_mode: ReplayMode,
 }
 
 /// What a worker is doing, read by the run's status while it runs: a turn that stalls shows here
@@ -380,6 +434,16 @@ struct Shared {
     tsx_profile: Mutex<HashMap<String, crate::profile::FunctionProfile>>,
     /// Instances whose start the recovered commit log names (`Cut::registered`): restored.
     registered: HashSet<String>,
+    /// Active journal generation per restored instance from `Cut::journals`.
+    generations: HashMap<String, u64>,
+    /// Active store generation per restored instance from `Cut::stores`.
+    store_generations: HashMap<String, u64>,
+    /// Active pool jobs and the blob epoch recorded before each job started, pinning any blobs
+    /// they may create until their completion message is posted to a worker.
+    active_jobs: Mutex<BTreeMap<u64, u64>>,
+    next_job_id: AtomicU64,
+    /// Coordinates online blob GC passes and owns background sweep threads.
+    gc: BlobGc,
     /// Live work, by (agent, incarnation, task): one record a call (`Live`), listed when the call
     /// is issued and removed when it is answered (`done`). "Nothing is live" is this map empty.
     cancels: Mutex<HashMap<(String, u64, u64), Live>>,
@@ -554,6 +618,20 @@ impl Shared {
     fn done(&self, agent: &str, incarnation: u64, task: u64) {
         lock(&self.cancels).remove(&(agent.to_string(), incarnation, task));
     }
+    /// Record an active pool job's blob epoch before submitting work so online GC will not sweep
+    /// blobs written by the job before its completion message reaches the target worker.
+    fn begin_blob_job(&self) -> Option<u64> {
+        let blobs = self.store.blobs()?;
+        let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let epoch = blobs.current_epoch();
+        lock(&self.active_jobs).insert(id, epoch);
+        Some(id)
+    }
+    fn end_blob_job(&self, id: Option<u64>) {
+        if let Some(id) = id {
+            lock(&self.active_jobs).remove(&id);
+        }
+    }
     fn post(&self, worker: usize, msg: Msg) {
         self.inflight.fetch_add(1, Ordering::SeqCst);
         self.answer(worker, msg);
@@ -633,6 +711,7 @@ enum Op {
     },
     Close(Duration),
     ModelLimit(usize),
+    GcBlobs(Sender<Result<GcStats, String>>),
 }
 
 /// A post's answer: `wait` returns once the event's journal line is committed (`Ok`), or with why
@@ -695,6 +774,17 @@ impl Control {
     /// goes on).
     pub fn set_model_limit(&self, limit: usize) {
         let _ = self.ops.send(Op::ModelLimit(limit));
+    }
+
+    /// Run an online mark-and-sweep garbage collection pass over the run's blob store and return
+    /// how many blobs were kept, removed, and freed.
+    pub fn gc_blobs(&self) -> Result<GcStats, String> {
+        let (tx, rx) = channel();
+        if self.ops.send(Op::GcBlobs(tx)).is_err() {
+            return Err("the run has ended".into());
+        }
+        rx.recv()
+            .unwrap_or_else(|_| Err("the run ended before blob gc finished".into()))
     }
 
     /// The run's status: `state` (`starting`, `running`, `closing`, `closed`), `clock_ms`, each
@@ -816,6 +906,8 @@ impl Runtime {
                 old.inspect = spec.inspect;
                 old.inspectable = spec.inspectable;
                 old.rank = spec.rank;
+                old.persistence = spec.persistence;
+                old.compact = spec.compact;
             } else {
                 self.add_instance(spec)?;
             }
@@ -863,13 +955,22 @@ impl Runtime {
                     continue;
                 }
             };
+            let active_gen = rt
+                .cut
+                .as_ref()
+                .and_then(|c| c.journals.get(&spec.id))
+                .map_or(0, |&(_, g, _)| g);
+            let journal_path = path.join(durable::journal_filename(active_gen));
             // Every committed agent's start and last clock bound the logical clock from below.
             if rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id)) {
                 let start = std::fs::read(path.join("instance.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice::<J>(&b).ok())
                     .and_then(|v| v["start_ms"].as_i64());
-                let last = journal_last_clock(&path.join("journal.jsonl")).ok().flatten();
+                let last = journal_last_clock(&journal_path)
+                    .ok()
+                    .flatten()
+                    .or_else(|| super::checkpoint::read_clock_ms(&path, active_gen));
                 // Its journal's last clock, or with none yet its start: an input comes after the
                 // start, so a start later than the journal is damage. A time later than the
                 // present is damage too: the logical clock never runs ahead of the wall clock.
@@ -888,11 +989,12 @@ impl Runtime {
                     spec.id
                 ));
             }
-            let file = path.join("journal.jsonl");
-            let last_clock = journal_last_clock(&file).unwrap_or_else(|e| {
-                eprintln!("{}: journal clock unreadable: {e}", spec.id);
-                None
-            });
+            let last_clock = journal_last_clock(&journal_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}: journal clock unreadable: {e}", spec.id);
+                    None
+                })
+                .or_else(|| super::checkpoint::read_clock_ms(&path, active_gen));
             // Restored if its start was committed (a committed journal that is missing is then
             // damage, which fails its restore). Otherwise nothing it did left the process and
             // its record may not be what it was started with: it is not restored, and a
@@ -1046,6 +1148,17 @@ impl Runtime {
                 .as_ref()
                 .map(|c| c.registered.iter().cloned().collect())
                 .unwrap_or_default(),
+            generations: cut
+                .as_ref()
+                .map(|c| c.journals.iter().map(|(id, &(_, g, _))| (id.clone(), g)).collect())
+                .unwrap_or_default(),
+            store_generations: cut
+                .as_ref()
+                .map(|c| c.stores.iter().map(|(id, &(_, g, _))| (id.clone(), g)).collect())
+                .unwrap_or_default(),
+            active_jobs: Mutex::new(BTreeMap::new()),
+            next_job_id: AtomicU64::new(1),
+            gc: BlobGc::default(),
             cancels: Mutex::new(HashMap::new()),
             // One lane a rank of every binding, each binding's lanes after the previous one's
             // (`lane_of`): two bindings never share a lane.
@@ -1104,6 +1217,21 @@ impl Runtime {
                     eprintln!(
                         "affordance: {gone} instances whose start was never committed start anew (their files are under retired/)"
                     );
+                }
+            }
+            // Sweep blobs orphaned by a previous compaction or crash before workers start,
+            // only when compaction is active or prior compacted generations exist so `full`
+            // deployments pay zero boot-time scan cost.
+            let needs_startup_gc = self.cfg.persistence == Persistence::Compact
+                || self.specs.iter().any(|s| s.persistence == Some(Persistence::Compact))
+                || shared.generations.values().any(|&g| g > 0)
+                || shared.store_generations.values().any(|&g| g > 0);
+            if needs_startup_gc && let Some(blobs) = shared.store.blobs() {
+                let mut roots = BTreeSet::new();
+                if let Err(e) = gc::collect_disk_blob_roots(dir, &mut roots) {
+                    eprintln!("affordance: startup blob GC skipped: {e}");
+                } else if let Err(e) = blobs.sweep(&roots, u64::MAX) {
+                    eprintln!("affordance: startup blob GC sweep failed: {e}");
                 }
             }
         }
@@ -1219,6 +1347,13 @@ impl Runtime {
                             pump_model(&shared);
                         }
                     }
+                    Op::GcBlobs(reply) => {
+                        if closing.is_some() {
+                            let _ = reply.send(Err(delivery::CLOSING.into()));
+                        } else {
+                            gc::start_blob_gc(&shared, Some(reply));
+                        }
+                    }
                 }
             }
             if last_trim.elapsed() >= Duration::from_secs(10) {
@@ -1325,7 +1460,10 @@ impl Runtime {
             }
         }
         agents.extend(std::mem::take(&mut *lock(&shared.retired)).into_values());
-        // Every worker has stopped: no line is written after this commit, which closes the log.
+        // Every worker has stopped: join any in-flight blob GC sweep before closing the commit
+        // log and releasing `runtime.lock` (`_owner`).
+        shared.gc.shutdown_and_join();
+        // No line is written after this commit, which closes the log.
         committing.1 = true;
         drop(committing);
         if let Some(error) = durable.failed() {
@@ -1360,7 +1498,8 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
     // (an outage is retried for as long as it lasts).
     let statuses: Vec<(String, Status)> = lock(&shared.status).iter().map(|(id, s)| (id.clone(), *s)).collect();
     let agents: Vec<J> = statuses.iter().map(|(id,s)| json!({"id":id,"state":if s.failed {"failed"} else if s.stopped {"stopped"} else if s.last_activity_ms == 0 {"starting"} else if s.retrying.is_some() {"retrying"} else {s.phase}, "healthy":!s.failed && !s.stopped && s.last_activity_ms > 0,
-        "retrying":s.retrying.map(|(failures, error)| json!({"failures":failures,"error":error})),"turns":s.turns,"generated_tokens":s.generated_tokens,"handler_errors":s.handler_errors,"last_activity_ms":s.last_activity_ms,"outstanding":s.outstanding})).collect();
+        "retrying":s.retrying.map(|(failures, error)| json!({"failures":failures,"error":error})),"turns":s.turns,"generated_tokens":s.generated_tokens,"handler_errors":s.handler_errors,"last_activity_ms":s.last_activity_ms,"outstanding":s.outstanding,
+        "persistence":s.persistence.as_str(),"compacted_before_input":s.compacted_before_input,"compaction_blocked":s.compaction_blocked,"replay_mode":s.replay_mode.as_str()})).collect();
     let (model_active, model_queued) = shared.model_gate.counts();
     // Each worker now: how long its current turn has run (0: waiting for input), which instance it
     // is for, the inputs queued behind it, how long the latest turn waited to start, and its turns
@@ -1424,11 +1563,27 @@ fn write_unsynced(path: &std::path::Path, bytes: &[u8]) -> Result<std::fs::File,
     write().map_err(|e| format!("{}: {e}", path.display()))
 }
 pub(super) fn atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_bytes_mode(path, bytes, None)
+}
+pub(super) fn atomic_bytes_mode(path: &std::path::Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let temp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(m);
+    }
+    let mut file = opts.open(&temp).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(m))
+            .map_err(|e| e.to_string())?;
+    }
     file.write_all(bytes).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     std::fs::rename(temp, path).map_err(|e| e.to_string())?;
@@ -1480,13 +1635,16 @@ const MIN_SECRET: usize = 4;
 
 struct Slot {
     incarnation: u64,
+    persistence: Persistence,
+    compacted_before_input: usize,
+    replay_mode: ReplayMode,
     agent: Instance,
     spec: InstanceSpec,
     app: PathBuf,
     secrets: Vec<(String, String)>,
     journal: Option<Journal>,
     checkpoint: Option<super::checkpoint::Checkpoint>,
-    trace: Option<std::fs::File>,
+    trace: Option<TraceWriter>,
     error: Option<String>,
     /// The commit epoch of this instance's latest input: its effects wait for it.
     epoch: u64,
@@ -1659,74 +1817,81 @@ fn lost(shared: &Shared, w: usize, id: &str, error: String) {
             stopped: None,
             state: J::Null,
             journal_len: 0,
+            persistence: Persistence::Full,
+            compacted_before_input: 0,
+            replay_mode: ReplayMode::Failed.as_str().into(),
             error: Some(error),
         },
     );
 }
 
-/// What a recovery image was computed under: what the agent computes and how its journal
-/// replays. Only that: an operational setting (workers, thread pools, `model_inflight`,
-/// `restore_concurrency`, timeouts, machines' commands, where the app is installed) changes
-/// none of it, and an image kept across a change of one saves its agent a full replay.
-fn checkpoint_identity(shared: &Shared, cfg: &InstanceConfig, view: &View, enc: &Encoder) -> String {
-    // Which model answers and how prompts are laid out (`replay_identity`), not how it is
-    // reached: moving a server or changing a timeout keeps images.
-    let model = cfg
-        .model
-        .as_ref()
-        .and_then(|name| shared.models.get(name))
-        .and_then(|(_, m)| m.replay_identity());
-    // The app is its files' contents and their paths relative to the root view (`source_hash`),
-    // and which of them is the root: its name, not its absolute path. A deploy that installs
-    // the same files in a new release directory moved every image's root path, and each agent
-    // of four 256-agent fleets replayed its whole journal on restore (347 s).
-    let root = std::path::Path::new(&*view.prog.root)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned());
-    super::model_config::fingerprint(json!({"contract":CONTRACT_VERSION,"app":view.source_hash,"root":root,
-        "entry":&*view.prog.entry,"tokenizer":enc.identity,"model":model,"config":cfg,
-        "strict":shared.cfg.strict_replay,"spill_bytes":shared.cfg.spill_bytes}))
-}
-
 /// Rebuild an agent from its recovery image and the journal after it, or from the whole journal.
-/// Returns where the journal stands, and the image's input count (`saved`) if one was used.
+/// For compacted instances (`gen > 0` or a compacted checkpoint), the active checkpoint is
+/// authoritative and a `t=0` fallback is refused explicitly.
+#[allow(clippy::too_many_arguments)]
 fn restore_instance(
     shared: &Shared,
     cfg: InstanceConfig,
     view: &View,
     enc: &Encoder,
     dir: &std::path::Path,
+    generation: u64,
+    persistence: Persistence,
     allow_cache: bool,
-) -> Result<(Instance, Vec<Command>, super::checkpoint::Seed), String> {
-    let key = checkpoint_identity(shared, &cfg, view, enc);
+) -> Result<(Instance, Vec<Command>, super::checkpoint::Seed, ReplayMode), String> {
+    if generation > 0 && persistence == Persistence::Full {
+        return Err(format!(
+            "cannot restore compacted instance (generation {generation}) in full persistence mode: history before generation {generation} was compacted"
+        ));
+    }
+    let key = compaction::identity_for(shared, &cfg, view, enc, persistence, generation);
     let setup = |a: &mut Instance| {
+        a.persistence = persistence;
         if let Some(b) = shared.store.blobs() {
             a.set_blobs(b.clone());
         }
         a.strict_replay = shared.cfg.strict_replay;
     };
     let mut cached = None;
-    if allow_cache {
+    let mut load_error = None;
+    if allow_cache || generation > 0 {
         let attempt = timed(1, || {
-            super::checkpoint::load(dir, &key, shared.store.blobs().map(AsRef::as_ref))
+            super::checkpoint::load(dir, generation, &key, shared.store.blobs().map(AsRef::as_ref))
         })
         .and_then(|saved| {
             saved
                 .map(|saved| {
                     let inputs = saved.image.inputs();
+                    let compacted = saved.compacted;
+                    let base_inputs = saved.base_inputs;
                     timed(2, || saved.image.restore(cfg.clone(), view, setup))
-                        .map(|a| (a, saved.offset, inputs, saved.refs))
+                        .map(|a| (a, saved.offset, inputs, saved.refs, compacted, base_inputs))
                 })
                 .transpose()
         });
         match attempt {
             Ok(image) => cached = image,
-            Err(e) => eprintln!("{}: checkpoint ignored: {e}", cfg.id),
+            Err(e) => {
+                if generation > 0 {
+                    return Err(format!(
+                        "compacted instance cannot fall back to full t=0 replay (generation {generation}): {e}"
+                    ));
+                }
+                eprintln!("{}: checkpoint ignored: {e}", cfg.id);
+                load_error = Some(e);
+            }
         }
     }
-    let offset = cached.as_ref().map_or(0, |(_, offset, _, _)| *offset);
+    if generation > 0 && cached.is_none() {
+        return Err(format!(
+            "compacted instance is missing its authoritative {} (generation {generation}): cannot fall back to full t=0 replay{}",
+            super::checkpoint::checkpoint_filename(generation),
+            load_error.map_or(String::new(), |e| format!(" ({e})"))
+        ));
+    }
+    let offset = cached.as_ref().map_or(0, |(_, offset, _, _, _, _)| *offset);
     let mut refs = std::collections::BTreeSet::new();
-    let path = dir.join("journal.jsonl");
+    let path = dir.join(durable::journal_filename(generation));
     // Validate the history this restore reads: from the image's offset (the image's own blobs
     // were checked when it loaded), or all of it for a full replay. An image does not excuse an
     // incomplete journal; a full replay, when one happens, still reads every record.
@@ -1746,7 +1911,7 @@ fn restore_instance(
     let journal = super::jsonl::JsonLines::<Input>::open_at(&path, "journal", offset)?
         .into_iter()
         .flatten();
-    if let Some((mut agent, _, from, mut seen)) = cached {
+    if let Some((mut agent, _, from, mut seen, compacted, base_inputs)) = cached {
         let mut boundary = None;
         let replay = (|| -> Result<(), String> {
             // An image taken at a step boundary: the rest of its input's effects pass first.
@@ -1764,14 +1929,24 @@ fn restore_instance(
             Ok(())
         })();
         if let Err(error) = replay {
+            if compacted || generation > 0 {
+                return Err(format!(
+                    "compacted instance suffix replay failed after input {base_inputs} (generation {generation}): {error}"
+                ));
+            }
             eprintln!("{}: checkpoint suffix failed ({error}); retrying full replay", cfg.id);
             drop(agent);
-            return restore_instance(shared, cfg, view, enc, dir, false);
+            return restore_instance(shared, cfg, view, enc, dir, generation, persistence, false);
         }
         let bytes = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
         let commands = agent.outstanding();
         let replayed = agent.journal_len() - from;
-        agent.trace_checkpoint_restore(from, replayed);
+        let replay_mode = if compacted || generation > 0 {
+            ReplayMode::CheckpointTail
+        } else {
+            ReplayMode::CheckpointCache
+        };
+        agent.trace_checkpoint_restore_mode(from, replayed, replay_mode.as_str(), base_inputs);
         seen.extend(refs);
         Ok((
             agent,
@@ -1781,7 +1956,9 @@ fn restore_instance(
                 bytes,
                 boundary,
                 refs: seen,
+                compacted_before_input: base_inputs,
             },
+            replay_mode,
         ))
     } else {
         // The validation pass above read every record; a record that cannot be read now (an
@@ -1827,7 +2004,9 @@ fn restore_instance(
                 bytes,
                 boundary,
                 refs,
+                compacted_before_input: 0,
             },
+            ReplayMode::FullT0,
         ))
     }
 }
@@ -1914,6 +2093,10 @@ fn start_instance(
     local: &mut VecDeque<Msg>,
 ) -> Result<(), String> {
     let incarnation = fresh_incarnation();
+    let persistence = spec.persistence.unwrap_or(shared.cfg.persistence);
+    let ephemeral = persistence == Persistence::Ephemeral;
+    let compact_cfg = spec.compact.unwrap_or(shared.cfg.compact);
+    let restored = restored && !ephemeral;
     let secrets: Vec<(String, String)> = env
         .iter()
         .filter(|(k, _)| shared.cfg.secrets.contains(*k))
@@ -1923,9 +2106,14 @@ fn start_instance(
         .machines
         .clone()
         .unwrap_or_else(|| shared.machines.keys().cloned().collect());
+    let props = if ephemeral && let Some(blobs) = shared.store.blobs() {
+        blobs.expand(&spec.props)?
+    } else {
+        spec.props.clone()
+    };
     let mut cfg = InstanceConfig {
         id: spec.id.clone(),
-        props: spec.props.clone(),
+        props,
         env,
         max_new: spec.max_new,
         max_turns: spec.max_turns,
@@ -1960,9 +2148,18 @@ fn start_instance(
      -> Result<(), String> {
         eprintln!("{}: {e}", spec.id);
         let id = spec.id.clone();
+        let mut agent = Instance::new(cfg)?;
+        agent.persistence = persistence;
         let mut slot = Slot {
             incarnation,
-            agent: Instance::new(cfg)?,
+            persistence,
+            compacted_before_input: 0,
+            replay_mode: if ephemeral {
+                ReplayMode::EphemeralNone
+            } else {
+                ReplayMode::Failed
+            },
+            agent,
             spec,
             app,
             secrets: vec![],
@@ -1980,10 +2177,11 @@ fn start_instance(
     };
     // A lost root fails at every start; a lost child when its restored parent mounts it again
     // (`Mount` with `restore`), not when a parent mounts a new one under its key.
-    if let Some(why) = shared
-        .damaged
-        .get(&spec.id)
-        .filter(|_| restored || (shared.lost.contains(&spec.id) && !spec.id.contains('/')))
+    if !ephemeral
+        && let Some(why) = shared
+            .damaged
+            .get(&spec.id)
+            .filter(|_| restored || (shared.lost.contains(&spec.id) && !spec.id.contains('/')))
     {
         return fail(slots, cfg, spec, app, why.clone());
     }
@@ -2002,23 +2200,41 @@ fn start_instance(
         Err(e) => return fail(slots, cfg, spec, app, e),
     };
     let (mut journal_file, mut trace_file) = (None, None);
+    let active_gen = if restored {
+        shared.generations.get(&spec.id).copied().unwrap_or(0)
+    } else {
+        0
+    };
+    let active_store_gen = if restored {
+        shared.store_generations.get(&spec.id).copied().unwrap_or(active_gen)
+    } else {
+        0
+    };
     if !restored {
         shared.store.forget_tree(&spec.id);
     }
+    if ephemeral {
+        shared.store.mark_ephemeral(&spec.id);
+    }
     // The instance's own directory (`layout.rs`): found by its name, never made from it. A fresh
-    // mount over an instance retires the old one's files (and its children's).
-    let inst: Option<PathBuf> = match shared.store.layout() {
-        Some(layout) => {
-            if !restored && layout.has_tree(&spec.id) {
-                // The tree's newest files (a child started since the last commit) are registered
-                // by path, and the commit syncs them by that path: they are committed before they
-                // move.
-                shared.durable.wait(shared.durable.written())?;
-                layout.retire_tree(&spec.id)?;
+    // mount over an instance retires the old one's files (and its children's). Ephemeral instances
+    // keep no directory, journal, store file, or blobs on disk.
+    let inst: Option<PathBuf> = if ephemeral {
+        None
+    } else {
+        match shared.store.layout() {
+            Some(layout) => {
+                if !restored && layout.has_tree(&spec.id) {
+                    // The tree's newest files (a child started since the last commit) are registered
+                    // by path, and the commit syncs them by that path: they are committed before they
+                    // move.
+                    shared.durable.wait(shared.durable.written())?;
+                    layout.retire_tree(&spec.id)?;
+                }
+                Some(layout.dir_or_new(&spec.id)?)
             }
-            Some(layout.dir_or_new(&spec.id)?)
+            None => None,
         }
-        None => None,
     };
     if let Some(d) = &inst {
         let mut stored = spec.clone();
@@ -2105,21 +2321,23 @@ fn start_instance(
         } else if before.as_ref() != Some(&clean) {
             atomic_value(&record, &clean)?;
         }
-        let open = |name: &str| {
+        let open = |name: String| {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(d.join(name))
                 .map_err(|e| e.to_string())
         };
-        journal_file = Some(open("journal.jsonl")?);
-        trace_file = Some(open("trace.jsonl")?);
-        if let Err(e) = timed(0, || shared.store.load(&spec.id)) {
+        journal_file = Some(open(durable::journal_filename(active_gen))?);
+        trace_file = Some(TraceWriter::open(d.join("trace.jsonl"), shared.cfg.max_trace_bytes)?);
+        if let Err(e) = timed(0, || shared.store.load_gen(&spec.id, active_store_gen)) {
             return fail(slots, cfg, spec, app, format!("store recovery failed: {e}"));
         }
     }
+    let allow_checkpoint = secrets.is_empty() || persistence == Persistence::Compact;
+    let secure_perms = !secrets.is_empty() && persistence == Persistence::Compact;
     let dir = inst.clone().filter(|_| restored);
-    let (agent, commands, error, restored_from) = match &dir {
+    let (agent, commands, error, restored_from, replay_mode) = match &dir {
         Some(d) => {
             let start = std::fs::read(d.join("instance.json"))
                 .ok()
@@ -2136,35 +2354,69 @@ fn start_instance(
             // in progress.
             let restored = {
                 let _turn = shared.restoring.take();
-                let restored = contained(|| restore_instance(shared, replay_cfg, &view, &enc, d, secrets.is_empty()));
+                let restored = contained(|| {
+                    restore_instance(
+                        shared,
+                        replay_cfg,
+                        &view,
+                        &enc,
+                        d,
+                        active_gen,
+                        persistence,
+                        allow_checkpoint,
+                    )
+                });
                 trim_heap();
                 restored
             };
             match restored {
-                Ok((a, cmds, seed)) => (a, cmds, None, Some(seed)),
+                Ok((a, cmds, seed, mode)) => (a, cmds, None, Some(seed), mode),
                 Err(e) => {
                     eprintln!("{}: restore failed: {e}", spec.id);
-                    (Instance::new(cfg)?, vec![], Some(format!("restore failed: {e}")), None)
+                    let mut a = Instance::new(cfg)?;
+                    a.persistence = persistence;
+                    (
+                        a,
+                        vec![],
+                        Some(format!("restore failed: {e}")),
+                        None,
+                        ReplayMode::Failed,
+                    )
                 }
             }
         }
         None => {
             let mut a = Instance::new(cfg)?;
-            if let Some(b) = shared.store.blobs() {
+            a.persistence = persistence;
+            if !ephemeral && let Some(b) = shared.store.blobs() {
                 a.set_blobs(b.clone());
             }
+            let mode = if ephemeral {
+                ReplayMode::EphemeralNone
+            } else {
+                ReplayMode::Fresh
+            };
             match contained(|| a.start(&view, &enc)) {
-                Ok(c) => (a, c, None, None),
-                Err(e) => (a, vec![], Some(e), None),
+                Ok(c) => (a, c, None, None, mode),
+                Err(e) => (a, vec![], Some(e), None, mode),
             }
         }
     };
+    let compacted_before_input = restored_from.as_ref().map_or(0, |s| s.compacted_before_input);
     let checkpoint = inst
         .as_ref()
-        .filter(|_| secrets.is_empty() && error.is_none())
+        .filter(|_| allow_checkpoint && error.is_none())
         .and_then(|d| {
-            let key = checkpoint_identity(shared, &agent.cfg, &view, &enc);
-            match super::checkpoint::Checkpoint::new(d, key, restored_from) {
+            let key = compaction::identity_for(shared, &agent.cfg, &view, &enc, persistence, active_gen);
+            match super::checkpoint::Checkpoint::new(
+                d,
+                active_gen,
+                key,
+                persistence,
+                compact_cfg,
+                secure_perms,
+                restored_from,
+            ) {
                 Ok(cache) => Some(cache),
                 Err(e) => {
                     eprintln!("{}: checkpoint cache unavailable: {e}", spec.id);
@@ -2188,7 +2440,7 @@ fn start_instance(
         incarnation
     };
     let journal = match journal_file {
-        Some(file) => Some(Journal::new(file, &id, incarnation)?),
+        Some(file) => Some(Journal::new_gen(file, &id, incarnation, active_gen)?),
         None => None,
     };
     if let (Some(journal), Some(d), false) = (&journal, &inst, restored) {
@@ -2200,6 +2452,9 @@ fn start_instance(
         id.clone(),
         Slot {
             incarnation,
+            persistence,
+            compacted_before_input,
+            replay_mode,
             agent,
             spec,
             app,
@@ -2231,7 +2486,7 @@ fn start_instance(
     }
     // A restored instance's children were mounted by its replay: start them too. They are queued
     // (in flight) before this instance's status says idle, so the runtime cannot look finished
-    // in between and stop without them.
+    // in between and stop without them. Ephemeral children always mount fresh (`restore: false`).
     for (key, d) in children {
         let machines = d["machines"]
             .as_array()
@@ -2239,6 +2494,10 @@ fn start_instance(
             .flatten()
             .filter_map(|m| m.as_str().map(str::to_owned))
             .collect();
+        let child_persistence = d["persistence"]
+            .as_str()
+            .and_then(|s| Persistence::parse(s).ok())
+            .unwrap_or(persistence);
         push_local(
             shared,
             local,
@@ -2250,14 +2509,20 @@ fn start_instance(
                     props: d["props"].clone(),
                     model: d["model"].as_str().map(str::to_owned),
                     machines,
-                    restore: true,
+                    restore: child_persistence != Persistence::Ephemeral,
+                    boot: true,
                     mount: d["mount"].as_u64().unwrap_or(0),
+                    persistence: child_persistence,
                 },
             ),
         );
     }
     flush(shared, slot, timers);
-    save_checkpoint(shared, slot, &view, slot.agent.stopped().is_some());
+    if slot.persistence == Persistence::Compact {
+        compaction::maybe_compact(shared, slot, &view, slot.agent.stopped().is_some());
+    } else {
+        save_checkpoint(shared, slot, &view, slot.agent.stopped().is_some());
+    }
     Ok(())
 }
 
@@ -2428,7 +2693,7 @@ fn worker(
             later.push_back(msg);
             continue;
         };
-        if !matches!(kind, InputKind::Mount { restore: true, .. }) {
+        if !matches!(kind, InputKind::Mount { boot: true, .. }) {
             later.push_back(Msg::Input(id, kind, queued));
             continue;
         }
@@ -2559,6 +2824,10 @@ fn worker(
                 }
                 shared.inflight.fetch_sub(1, Ordering::SeqCst);
             }
+            Some(Msg::CollectBlobRoots(gather)) => {
+                gc::collect_worker_blob_roots(&shared, &slots, &local, &pending, &gather);
+                shared.inflight.fetch_sub(1, Ordering::SeqCst);
+            }
             Some(Msg::Shutdown) => break,
             None => {}
         }
@@ -2589,15 +2858,21 @@ fn worker(
     let mut snapshots = vec![];
     for slot in slots.values_mut() {
         let entry = slot.spec.entry.as_deref().unwrap_or(&shared.cfg.entry);
-        if let Ok((view, _)) = views.get(&shared, &slot.app, entry, slot.agent.cfg.model.as_deref())
-            && let Some(image) = due_image(slot, &view)
-        {
-            images.push((slot.spec.id.clone(), image));
+        if let Ok((view, _)) = views.get(&shared, &slot.app, entry, slot.agent.cfg.model.as_deref()) {
+            if slot.persistence == Persistence::Compact {
+                // Compact instances never overwrite their authoritative `checkpoint.<G>.json` in
+                // place; clean shutdown rotates to a fresh generation with full sync instead.
+                compaction::maybe_compact(&shared, slot, &view, true);
+            } else if let Some(image) = due_image(slot, &view) {
+                images.push((slot.spec.id.clone(), image));
+            }
         }
         // A lost instance's placeholder never ran: the snapshot the instance left is kept, for
         // whoever repairs it. (A fresh child mounted later under its name writes its own.)
         let placeholder = shared.lost.contains(&slot.spec.id) && slot.error.is_some() && slot.journal.is_none();
-        if let Some(dir) = shared.instance_dir(&slot.spec.id).filter(|_| !placeholder) {
+        if slot.persistence != Persistence::Ephemeral
+            && let Some(dir) = shared.instance_dir(&slot.spec.id).filter(|_| !placeholder)
+        {
             // Secrets redacted, as in the trace: a snapshot is diagnostics, read by people.
             let value = redact(
                 json!({"state": shared.expand_snapshot(&slot.agent.state()), "metrics": slot.agent.metrics, "clock_ms": slot.agent.clock_ms(), "error": slot.error}),
@@ -2629,8 +2904,8 @@ fn worker(
     }
     let snapshots_written = together(&snapshots, |(path, bytes)| atomic_bytes(path, bytes));
     // The traces last: a failed image is a line in one.
-    let traces: Vec<&std::fs::File> = slots.values().filter_map(|slot| slot.trace.as_ref()).collect();
-    let traces_synced = together(&traces, |file| file.sync_all().map_err(|e| e.to_string()));
+    let traces: Vec<&TraceWriter> = slots.values().filter_map(|slot| slot.trace.as_ref()).collect();
+    let traces_synced = together(&traces, |writer| writer.sync_all());
     traces_synced
         .into_iter()
         .chain(snapshots_written)
@@ -2652,6 +2927,9 @@ fn report_of(shared: &Shared, s: &Slot) -> InstanceReport {
             J::Null
         },
         journal_len: s.agent.journal_len(),
+        persistence: s.persistence,
+        compacted_before_input: s.compacted_before_input,
+        replay_mode: s.replay_mode.as_str().to_owned(),
         error: s.error.clone(),
     }
 }
@@ -2684,13 +2962,21 @@ fn feed(
             model,
             machines,
             restore,
+            boot: _,
             mount,
+            persistence,
         } => {
             let Some((parent, _)) = id.rsplit_once('/') else { return };
             let Some(p) = slots.get(parent) else { return };
             if slots.contains_key(id) {
                 return;
             }
+            let child_persistence = if persistence.rank() > p.persistence.rank() {
+                p.persistence
+            } else {
+                persistence
+            };
+            let restore = restore && child_persistence != Persistence::Ephemeral;
             // Its start was committed and its record is gone: started anew it would repeat what
             // it did. It is reported failed, its files left as they are (`Cut::lost`).
             if restore
@@ -2722,6 +3008,8 @@ fn feed(
             spec.max_prompt = p.spec.max_prompt;
             spec.capabilities = p.spec.capabilities.clone();
             spec.inspectable = p.spec.inspectable;
+            spec.persistence = Some(child_persistence);
+            spec.compact = p.spec.compact;
             let env = p.agent.cfg.env.clone();
             // Restored if its start was committed (`Cut::registered`); a committed journal that is
             // missing is then damage, which fails its restore rather than starting it anew.
@@ -2785,13 +3073,19 @@ fn feed(
                 timers.forget(&k);
                 let entry = slot.spec.entry.as_deref().unwrap_or(&shared.cfg.entry);
                 if let Ok((view, _)) = views.get(shared, &slot.app, entry, slot.agent.cfg.model.as_deref()) {
-                    save_checkpoint(shared, &mut slot, &view, true);
+                    if slot.persistence == Persistence::Compact {
+                        compaction::maybe_compact(shared, &mut slot, &view, true);
+                    } else {
+                        save_checkpoint(shared, &mut slot, &view, true);
+                    }
                 }
                 let entries = slot.agent.take_trace();
                 for e in entries {
                     trace(&mut slot, e);
                 }
-                if let Some(dir) = shared.instance_dir(&k) {
+                if slot.persistence != Persistence::Ephemeral
+                    && let Some(dir) = shared.instance_dir(&k)
+                {
                     let _ = atomic_value(
                         &dir.join("snapshot.json"),
                         &redact(
@@ -2931,6 +3225,42 @@ fn settle(
     }
 }
 
+/// Prepare an input for `slot`: durable instances lower large strings into `blobs/` before
+/// journaling, while ephemeral instances expand any incoming blob references from durable
+/// parents or peers so they receive plain strings without creating disk state.
+fn prepare_input(shared: &Shared, slot: &Slot, input: &mut Input) -> Result<(), String> {
+    if slot.persistence == Persistence::Ephemeral {
+        expand_input_for_ephemeral(shared, input)
+    } else {
+        slot.agent.lower_input(input)
+    }
+}
+
+fn expand_input_for_ephemeral(shared: &Shared, input: &mut Input) -> Result<(), String> {
+    let Some(blobs) = shared.store.blobs() else {
+        return Ok(());
+    };
+    match input {
+        Input::Batch { inputs } => {
+            for member in inputs {
+                expand_input_for_ephemeral(shared, member)?;
+            }
+        }
+        Input::Event { payload, .. } => {
+            *payload = blobs.expand(payload)?;
+        }
+        Input::Props { props, .. } => {
+            *props = blobs.expand(props)?;
+        }
+        Input::Result { outcome, .. } => match outcome {
+            Outcome::Ok(v) => *v = blobs.expand(v)?,
+            Outcome::Error(e) => *e = blobs.text(e)?.into_owned(),
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Journal `input`, then apply it. Returns whether it was journaled (durable).
 fn apply(
@@ -2943,8 +3273,8 @@ fn apply(
     timers: &mut Timers,
     local: &mut VecDeque<Msg>,
 ) -> bool {
-    // Large strings are on disk before the journal line that refers to them is written.
-    if let Err(e) = slot.agent.lower_input(&mut input) {
+    // Large strings are lowered on disk for durable instances or expanded for ephemeral ones.
+    if let Err(e) = prepare_input(shared, slot, &mut input) {
         slot.error = Some(format!("blob storage failed: {e}"));
         flush(shared, slot, timers);
         return false;
@@ -2983,7 +3313,12 @@ fn apply(
     if let Some(cache) = &mut slot.checkpoint {
         cache.handled(&slot.agent);
     }
-    save_checkpoint(shared, slot, view, !was_stopped && slot.agent.stopped().is_some());
+    let just_stopped = !was_stopped && slot.agent.stopped().is_some();
+    if slot.persistence == Persistence::Compact {
+        compaction::maybe_compact(shared, slot, view, just_stopped);
+    } else {
+        save_checkpoint(shared, slot, view, just_stopped);
+    }
     true
 }
 
@@ -3154,7 +3489,7 @@ fn trace(slot: &mut Slot, mut entry: J) {
     }
     if let Some(f) = slot.trace.as_mut() {
         let line = serde_json::to_string(&redact(entry, &slot.secrets)).unwrap();
-        let _ = writeln!(f, "{line}");
+        f.write_line(&line);
     }
 }
 
@@ -3186,6 +3521,10 @@ fn flush(shared: &Shared, slot: &mut Slot, timers: &mut Timers) {
             failed: slot.error.is_some(),
             phase,
             retrying,
+            persistence: slot.persistence,
+            compacted_before_input: slot.compacted_before_input,
+            compaction_blocked: slot.checkpoint.as_ref().and_then(|c| c.blocked_reason()),
+            replay_mode: slot.replay_mode,
         },
     );
 }
@@ -3206,7 +3545,10 @@ fn dispatch(
         Command::Call { name, .. } => name.starts_with("machine:"),
         // A fresh mount over an old instance retires it, which no recovery undoes: the worker
         // waits for the commit of the input that mounts it (rare, and in order with the tree).
-        Command::Mount { key, .. } if shared.instance_dir(&format!("{}/{key}", slot.spec.id)).is_some() => {
+        Command::Mount { key, persistence, .. }
+            if *persistence != Persistence::Ephemeral
+                && shared.instance_dir(&format!("{}/{key}", slot.spec.id)).is_some() =>
+        {
             if let Err(error) = shared.durable.wait(slot.epoch) {
                 slot.error = Some(error);
                 return flush(shared, slot, timers);
@@ -3289,6 +3631,7 @@ fn dispatch_now(
             model,
             machines,
             mount,
+            persistence,
         } => push_local(
             shared,
             local,
@@ -3301,7 +3644,9 @@ fn dispatch_now(
                     model,
                     machines,
                     restore: false,
+                    boot: false,
                     mount,
+                    persistence,
                 },
             ),
         ),
@@ -3604,19 +3949,22 @@ fn dispatch_call(
         }
         "inspect" => dispatch_inspect(shared, w, slot, task, &args, local),
         n if n.starts_with("store.") => {
-            let before = (n == "store.put").then(|| shared.store.file_len(&id)).flatten();
+            let mutates = n == "store.put" || n == "store.delete";
+            let before = mutates.then(|| shared.store.file_len_gen(&id)).flatten();
             // Identified by the call (the incarnation's task), which a restore issues again
-            // with the same id: a put made again returns the key it already got.
+            // with the same id: a put or delete made again returns its recorded outcome.
             let request = format!("{incarnation}:{task}");
             let outcome = shared.store.call_for(&id, n, &args, Some(&request));
-            // A put's record is committed with the journals: synced and recorded in the
-            // cut before any line that learns its key, and cut back with them.
-            if let Some((path, was)) = before
-                && let Some((_, len)) = shared.store.file_len(&id)
+            // A put or delete record is committed with the journals: synced and recorded in the
+            // cut before any line that learns its result, and cut back with them.
+            if let Some((path, generation, was)) = before
+                && let Some((_, _, len)) = shared.store.file_len_gen(&id)
                 && len != was
             {
                 let writer = shared.store.writer(&id);
-                shared.durable.stored(&id, incarnation, &path, writer, len, was == 0);
+                shared
+                    .durable
+                    .stored(&id, incarnation, generation, &path, writer, len, was == 0);
             }
             reply(local, outcome.map_or_else(Outcome::Error, Outcome::Ok))
         }
@@ -3740,6 +4088,7 @@ fn dispatch_machine_call(
             ),
         );
     };
+    let ephemeral = slot.persistence == Persistence::Ephemeral;
     let ctx = CallContext {
         client: Client {
             id: shared.instance_key(&id),
@@ -3748,7 +4097,7 @@ fn dispatch_machine_call(
         call: task,
         env: slot.agent.cfg.env.clone(),
         cancel: shared.token(&id, incarnation, task),
-        blobs: shared.store.blobs().cloned(),
+        blobs: if ephemeral { None } else { shared.store.blobs().cloned() },
         // A command's output as it is written, for live views.
         output: shared.cfg.observer.clone().map(|f| {
             let agent = id.clone();
@@ -3763,12 +4112,21 @@ fn dispatch_machine_call(
         return;
     }
     let limit = shared.cfg.call_timeout;
+    let blob_job = if ephemeral { None } else { shared.begin_blob_job() };
+    struct BlobJobGuard(Arc<Shared>, Option<u64>);
+    impl Drop for BlobJobGuard {
+        fn drop(&mut self) {
+            self.0.end_blob_job(self.1.take());
+        }
+    }
+    let blob_guard = BlobJobGuard(shared.clone(), blob_job);
     shared.inflight.fetch_add(1, Ordering::SeqCst);
     let job_shared = shared.clone();
     shared.exec_pool.submit(Box::new(move || {
+        let _blob_guard = blob_guard;
         let (agent, token) = (ctx.client.name.clone(), ctx.cancel.clone());
         // Executors get text, never references; a large result goes to disk here,
-        // on the executor's thread, before it is queued for the agent.
+        // on the executor's thread, before it is queued for the agent (skipped for ephemeral).
         let blobs = job_shared.store.blobs().cloned();
         let outcome = match blobs.as_ref().map_or_else(|| Ok(args.clone()), |b| b.expand(&args)) {
             Ok(args) => super::exec::with_deadline(move || exec.call(&ctx, &args), limit, &token),
@@ -3782,7 +4140,7 @@ fn dispatch_machine_call(
             job_shared.inflight.fetch_sub(1, Ordering::SeqCst);
             return;
         }
-        let outcome = match (outcome, &blobs) {
+        let outcome = match (outcome, (!ephemeral).then_some(blobs).flatten()) {
             (Ok(mut v), Some(b)) => b.lower(&mut v).map(|_| v),
             (other, _) => other,
         }

@@ -1590,7 +1590,7 @@ export default function Main({replace}){const [g,setG]=useState(0,'g');
                 .map(|line| {
                     let mut v: J = serde_json::from_str(line).unwrap();
                     if v["journals"].get("p/kid").is_some() {
-                        v["journals"]["p/kid"] = json!([old.0, len]);
+                        v["journals"]["p/kid"] = json!([old.0, 0, len]);
                     }
                     if v["stores"].get("p/kid").is_some() {
                         v["stores"].as_object_mut().unwrap().remove("p/kid");
@@ -1706,7 +1706,11 @@ fn a_run_set_aside_keeps_its_retired_instances() {
     )
     .unwrap();
     std::fs::create_dir_all(run.join("retired/20260101T000000.000Z/instances")).unwrap();
-    std::fs::write(run.join("run.json"), r#"{"contract":9}"#).unwrap();
+    std::fs::write(
+        run.join("run.json"),
+        format!("{{\"contract\":{}}}", affordance::runtime::host::CONTRACT_VERSION),
+    )
+    .unwrap();
     affordance::runtime::layout::set_aside(&run).unwrap();
     let saved: Vec<_> = std::fs::read_dir(run.join("retired"))
         .unwrap()

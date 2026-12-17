@@ -36,7 +36,6 @@
 
 mod adapter;
 mod ast;
-mod bytecode;
 pub mod chat_render;
 pub mod connectors;
 pub mod console;
