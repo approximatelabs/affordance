@@ -792,13 +792,13 @@ impl<'p> Interp<'p> {
                 self.run_async(|it, entry| it.call_value_with(f, args, Call::Body(Some(entry))))
             }
             Value::Lambda(l, env) => {
-                let Some(chunk) = l.reg.get_or_init(|| crate::regvm::compile_lambda(l)) else {
-                    return err("RangeError: function exceeds bytecode compiler limit");
+                let chunk = match l.reg.get_or_init(|| crate::regvm::compile_lambda(l)) {
+                    Ok(chunk) => chunk.clone(),
+                    Err(msg) => return err(msg.clone()),
                 };
                 let this = self.pending_this.take();
                 let home = self.pending_super.take();
                 let self_val = l.self_name.is_some().then(|| f.clone());
-                let chunk = chunk.clone();
                 let module = env.module.clone();
                 let env = Some(env.clone());
                 if let Call::Body(Some(entry)) = mode
@@ -976,17 +976,18 @@ impl<'p> Interp<'p> {
         pos: Vec<Value>,
         entry: Option<Rc<crate::effects::Promise>>,
     ) -> RResult<Value> {
-        let Some(chunk) = f.reg.get_or_init(|| crate::regvm::compile_func(f)) else {
-            return err("RangeError: function exceeds bytecode compiler limit");
+        let chunk = match f.reg.get_or_init(|| crate::regvm::compile_func(f)) {
+            Ok(chunk) => chunk.clone(),
+            Err(msg) => return err(msg.clone()),
         };
         let this = self.pending_this.take();
         let home = self.pending_super.take();
         if let Some(entry) = entry
             && f.is_async
         {
-            return self.start_regvm_activation(chunk.clone(), f.module.clone(), pos, None, this, home, None, entry);
+            return self.start_regvm_activation(chunk, f.module.clone(), pos, None, this, home, None, entry);
         }
-        self.run_regvm_ex(chunk.clone(), f.module.clone(), pos, None, this, home, None)
+        self.run_regvm_ex(chunk, f.module.clone(), pos, None, this, home, None)
     }
 
     /// One step of the run's fuel.

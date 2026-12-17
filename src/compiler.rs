@@ -29,8 +29,8 @@ impl<'p> Interp<'p> {
         let old_memo = self.memo.take();
         self.initializing += 1;
         let result = match crate::regvm::compile_expr(expression, true) {
-            Some(chunk) => self.run_regvm(chunk, instance.clone(), vec![], None, None),
-            None => err("RangeError: module initializer exceeds bytecode compiler limit"),
+            Ok(chunk) => self.run_regvm(chunk, instance.clone(), vec![], None, None),
+            Err(msg) => err(msg),
         };
         self.initializing -= 1;
         self.scope = old_scope;

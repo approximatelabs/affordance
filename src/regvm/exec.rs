@@ -83,6 +83,7 @@ pub(crate) struct Activation {
     frame: VmFrame,
     regs: Vec<Value>,
     run: u64,
+    suspended_doc: Option<crate::interp::document::SuspendedDoc>,
     pub result: Rc<crate::effects::Promise>,
     pub waiting: Option<(Rc<crate::effects::Promise>, u16)>,
 }
@@ -208,7 +209,7 @@ impl Interp<'_> {
     fn compiled_func_ic(&mut self, callee: &Value, allow_this: bool, obs_recv: Option<Value>) -> Option<IcEntry> {
         let (chunk, module) = match callee {
             Value::Func(f) if !f.is_async && (allow_this || !f.uses_this) => (
-                f.reg.get_or_init(|| compile_func(f)).as_ref()?.clone(),
+                f.reg.get_or_init(|| compile_func(f)).as_ref().ok()?.clone(),
                 f.module.clone(),
             ),
             Value::Lambda(l, env)
@@ -219,7 +220,7 @@ impl Interp<'_> {
                     && l.self_name.is_none() =>
             {
                 (
-                    l.reg.get_or_init(|| compile_lambda(l)).as_ref()?.clone(),
+                    l.reg.get_or_init(|| compile_lambda(l)).as_ref().ok()?.clone(),
                     env.module.clone(),
                 )
             }
@@ -1064,6 +1065,26 @@ impl Interp<'_> {
             usize::MAX
         };
 
+        let cur_mark = self.document_mark();
+        if let Some(doc) = activation.suspended_doc.take()
+            && let Some(ex) = activation.frame.extra.as_mut()
+        {
+            let mut marks: Vec<&mut crate::interp::document::DocumentMark> = ex
+                .elems
+                .iter_mut()
+                .flatten()
+                .map(|slot| match slot {
+                    ElemSlot::Elem(e) => &mut e.mark,
+                    ElemSlot::Mount(m) => &mut m.mark,
+                })
+                .collect();
+            self.resume_document(doc, &mut marks);
+        }
+        if let Some(ex) = activation.frame.extra.as_mut() {
+            for frag in ex.frags.iter_mut().flatten() {
+                frag.mark = cur_mark;
+            }
+        }
         let mut frames = self.vm_frame_pool.take();
         frames.push(activation.frame);
 
@@ -1111,11 +1132,26 @@ impl Interp<'_> {
                 self.reg_stack.truncate(entry_base);
                 self.vm_frame_pool.put(frames);
                 frame.base = 0;
+                let suspended_doc = frame
+                    .extra
+                    .as_ref()
+                    .and_then(|ex| {
+                        ex.elems
+                            .iter()
+                            .flatten()
+                            .map(|slot| match slot {
+                                ElemSlot::Elem(e) => e.mark,
+                                ElemSlot::Mount(m) => m.mark,
+                            })
+                            .min_by_key(|m| (m.path, m.identity_edits))
+                    })
+                    .map(|base_mark| self.suspend_document(base_mark));
                 let source = realm.borrow_mut().promise(self.task, val);
                 let activation = Activation {
                     frame,
                     regs,
                     run: self.run,
+                    suspended_doc,
                     result,
                     waiting: Some((source, dst)),
                 };
@@ -2478,20 +2514,6 @@ impl Interp<'_> {
                             }
                         }
                     }
-                    RegOp::OptCallMethod(dst, obj_reg, sym, arg_base, argc, short_pc) => {
-                        frames[fi].pc = pc;
-                        try_op!(self.exec_opt_call_method(
-                            frames, fi, base, dst, obj_reg, sym, arg_base, argc, short_pc, profiling,
-                        ));
-                        continue 'frame;
-                    }
-                    RegOp::OptCallMethodSpread(dst, obj_reg, sym, plan_idx, short_pc) => {
-                        frames[fi].pc = pc;
-                        try_op!(self.exec_opt_call_method_spread(
-                            frames, fi, base, dst, obj_reg, sym, plan_idx, short_pc, profiling,
-                        ));
-                        continue 'frame;
-                    }
                     RegOp::ArrayFill(dst, ctor_reg, cnt_reg, arg_base, argc, is_new) => {
                         frames[fi].pc = pc;
                         try_op!(self.exec_array_fill(
@@ -2559,6 +2581,9 @@ impl Interp<'_> {
                         frames[fi].pc = pc;
                         try_op!(self.exec_map_spread_snap(frames, fi, base, dst, src));
                     }
+                    RegOp::JsxSpreadSnap(dst, src) => {
+                        try_op!(self.exec_jsx_spread_snap(base, dst, src));
+                    }
                     RegOp::SliceFrom(dst, list_reg, start) => {
                         self.exec_slice_from(base, dst, list_reg, start);
                     }
@@ -2576,8 +2601,8 @@ impl Interp<'_> {
                         pc = target as usize;
                     }
                     RegOp::JumpBack(target) => {
-                        // Weight fused register ops ~2x so loop fuel budgeting matches `vm.rs` even
-                        // after branch fusion and line-table outlining.
+                        // Weight fused register ops ~2x so loop fuel budgeting matches un-fused
+                        // step counts even after branch fusion and line-table outlining.
                         let cost = (op_pc.saturating_sub(target as usize) * 2 + 2) as u64;
                         try_op!(self.spend_n(cost));
                         pc = target as usize;

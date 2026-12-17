@@ -59,6 +59,18 @@ pub(crate) struct Element {
     pub(crate) mark: DocumentMark,
 }
 
+/// Detached document-stack slice belonging to a suspended async activation with open JSX elements.
+pub(crate) struct SuspendedDoc {
+    base_path: usize,
+    base_ancestry: usize,
+    base_siblings: usize,
+    base_hooks: usize,
+    path: Vec<String>,
+    ancestry: Vec<(Sym, Rc<Vec<(Sym, Value)>>)>,
+    siblings: Vec<Siblings>,
+    hooks: Vec<usize>,
+}
+
 pub(crate) struct Ui {
     path: Vec<String>,
     siblings: Vec<Siblings>,
@@ -182,6 +194,50 @@ impl<'p> Interp<'p> {
         marks.sort_by_key(|mark| std::cmp::Reverse((mark.path, mark.identity_edits)));
         for mark in marks {
             self.abort_document(mark);
+        }
+    }
+    /// Detach the document-stack frames pushed since `base` when an async activation suspends
+    /// inside an open JSX element, so concurrent tasks run against a clean document stack.
+    pub(crate) fn suspend_document(&mut self, base: DocumentMark) -> SuspendedDoc {
+        SuspendedDoc {
+            base_path: base.path,
+            base_ancestry: base.ancestry,
+            base_siblings: base.siblings,
+            base_hooks: base.hooks,
+            path: self.path.split_off(base.path.min(self.path.len())),
+            ancestry: self.ancestry.split_off(base.ancestry.min(self.ancestry.len())),
+            siblings: self
+                .sibling_counts
+                .split_off(base.siblings.min(self.sibling_counts.len())),
+            hooks: self.hook_counts.split_off(base.hooks.min(self.hook_counts.len())),
+        }
+    }
+    /// Re-attach a suspended activation's document-stack slice and rebase its open element marks
+    /// against the current document state.
+    pub(crate) fn resume_document(&mut self, doc: SuspendedDoc, marks: &mut [&mut DocumentMark]) {
+        let cur = self.document_mark();
+        self.path.extend(doc.path);
+        self.ancestry.extend(doc.ancestry);
+        self.sibling_counts.extend(doc.siblings);
+        self.hook_counts.extend(doc.hooks);
+        for mark in marks {
+            let rel_path = mark.path.saturating_sub(doc.base_path);
+            let rel_ancestry = mark.ancestry.saturating_sub(doc.base_ancestry);
+            let rel_siblings = mark.siblings.saturating_sub(doc.base_siblings);
+            let rel_hooks = mark.hooks.saturating_sub(doc.base_hooks);
+            if rel_siblings == 0 {
+                mark.identity_edits = mark.identity_edits.min(cur.identity_edits);
+            }
+            mark.path = cur.path + rel_path;
+            mark.ancestry = cur.ancestry + rel_ancestry;
+            mark.siblings = cur.siblings + rel_siblings;
+            mark.hooks = cur.hooks + rel_hooks;
+            mark.handlers = cur.handlers;
+            mark.effects = cur.effects;
+            mark.events = cur.events;
+            mark.callbacks = cur.callbacks;
+            mark.mounts = cur.mounts;
+            mark.seen = cur.seen;
         }
     }
     /// Shared computed-style lowering. Native boxes and component wrappers use the same box.

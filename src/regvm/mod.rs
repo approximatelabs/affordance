@@ -276,8 +276,6 @@ pub(crate) enum RegOp {
     OptCallSpread(u16, u16, u16, u32),
     OptCallWithRecv(u16, u16, u16, u16, u16, u32),
     OptCallWithRecvSpread(u16, u16, u16, u16, u32),
-    OptCallMethod(u16, u16, u16, u16, u16, u32),
-    OptCallMethodSpread(u16, u16, u16, u16, u32),
     ArrayFill(u16, u16, u16, u16, u16, bool),
     ArrayFillSpread(u16, u16, u16, u16, bool),
     New(u16, u16, u16, u16),
@@ -297,6 +295,7 @@ pub(crate) enum RegOp {
     ToArray(u16, u16),
     SpreadSnap(u16, u16),
     MapSpreadSnap(u16, u16),
+    JsxSpreadSnap(u16, u16),
     SliceFrom(u16, u16, u16),
     ObjectRest(u16, u16, u16, u16),
     RequireObj(u16),
@@ -394,7 +393,7 @@ pub(crate) struct MapSpreadPlan {
     pub is_spread: Vec<bool>,
 }
 
-/// Compiled register bytecode for one synchronous function or lambda.
+/// Compiled register bytecode for a function, lambda, or expression.
 #[derive(Debug)]
 pub(crate) struct Chunk {
     /// Monotonic id used as an IC key (immune to allocator address reuse after `loadModule` drops).

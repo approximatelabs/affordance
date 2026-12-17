@@ -68,6 +68,7 @@ mod pause_latency;
 mod promises;
 mod realtime_primitives;
 mod regex_async;
+mod regvm_migration;
 mod reliability;
 mod reply_coverage;
 mod resume_image;
