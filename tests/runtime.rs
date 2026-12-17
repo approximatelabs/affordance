@@ -1390,19 +1390,37 @@ fn a_docker_machine_is_one_container_per_agent() {
         eprintln!("no docker daemon: skipped");
         return;
     }
-    let image = if std::process::Command::new("docker")
-        .args(["image", "inspect", "ubuntu:24.04"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        "ubuntu:24.04"
-    } else {
-        // GitHub Actions runners hit anonymous Docker Hub pull limits on `ubuntu:24.04`;
-        // AWS Public ECR serves the official library image without Docker Hub login.
-        "public.ecr.aws/docker/library/ubuntu:24.04"
+    let has_image = |img: &str| {
+        std::process::Command::new("docker")
+            .args(["image", "inspect", img])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     };
+    // GitHub Actions runners hit anonymous pull limits on Docker Hub and ECR; try local cache
+    // first, then rate-limit-free mirrors (Azure MCR, GCR mirror, Public ECR, Docker Hub).
+    let candidates = [
+        "ubuntu:24.04",
+        "mcr.microsoft.com/mirror/docker/library/ubuntu:24.04",
+        "mirror.gcr.io/library/ubuntu:24.04",
+        "public.ecr.aws/docker/library/ubuntu:24.04",
+    ];
+    let image = candidates
+        .iter()
+        .copied()
+        .find(|img| has_image(img))
+        .or_else(|| {
+            candidates.iter().skip(1).copied().find(|img| {
+                std::process::Command::new("docker")
+                    .args(["pull", img])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+        })
+        .unwrap_or("ubuntu:24.04");
     let name = format!("aff-test-{}", std::process::id());
     let m = Exec {
         target: Target::Docker {
