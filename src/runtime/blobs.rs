@@ -15,8 +15,7 @@ use memmap2::Mmap;
 use serde_json::Value as J;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -172,16 +171,57 @@ pub fn sync_path(path: &Path) -> std::io::Result<()> {
     sync().map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BlobState {
+    /// One or more puts are publishing this hash (active writers, latest epoch).
+    Writing(usize, u64),
+    /// The blob file is published on disk (last touched epoch).
+    Ready(u64),
+}
+
+/// Summary of one mark-and-sweep pass over the blob directory.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GcStats {
+    pub kept: usize,
+    pub removed: usize,
+    pub freed_bytes: u64,
+}
+
 #[derive(Debug)]
 /// Where the runtime keeps large strings: on disk, by content hash, so journals and state hold references instead of the bytes.
 pub struct Blobs {
     dir: PathBuf,
     min_bytes: usize,
     unsynced: Option<Arc<Unsynced>>,
-    /// Blobs whose files this process wrote or checked: a later put of the same text trusts them.
-    known: Mutex<HashSet<String>>,
+    /// Blobs whose files this process wrote or checked, with their last-touched epoch so GC does
+    /// not unlink a blob while a put or in-flight job still relies on it.
+    known: Mutex<HashMap<String, BlobState>>,
+    /// Monotonic counter bumped on every put (including cache hits) to fence online GC.
+    put_epoch: AtomicU64,
     /// This store, among every one the process opens (two may use one directory in turn).
     id: u64,
+}
+
+struct WriteGuard<'a> {
+    blobs: &'a Blobs,
+    hash: String,
+    active: bool,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut known = self.blobs.known.lock().unwrap();
+        if let Some(BlobState::Writing(n, ep)) = known.get(&self.hash).copied() {
+            if n <= 1 {
+                known.remove(&self.hash);
+            } else {
+                known.insert(self.hash.clone(), BlobState::Writing(n - 1, ep));
+            }
+        }
+    }
 }
 
 static TMP: AtomicU64 = AtomicU64::new(0);
@@ -214,6 +254,44 @@ fn parse(s: &str) -> Option<(&str, usize, usize)> {
         .then_some((hash, bytes, chars))
 }
 
+/// The 64-character hex sha256 of a well-formed blob reference string.
+pub(crate) fn ref_hash(s: &str) -> Option<&str> {
+    parse(s).map(|(hash, _, _)| hash)
+}
+
+/// Extract every blob sha256 referenced inside a serialized JSON text.
+pub(crate) fn extract_hashes_from_json(json_text: &str, out: &mut BTreeSet<String>) {
+    let needle = "\\u0000blob:";
+    let mut i = 0;
+    while let Some(found) = json_text[i..].find(needle) {
+        let at = i + found;
+        i = at + needle.len();
+        if at == 0 || !opens_string(json_text.as_bytes(), at - 1) {
+            continue;
+        }
+        let Some(end) = json_text[i..].find('"') else {
+            break;
+        };
+        let rest = &json_text[i..i + end];
+        let mut parts = rest.split(':');
+        let (Some(hash), Some(bytes), Some(chars), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && bytes.parse::<usize>().is_ok()
+            && chars.parse::<usize>().is_ok()
+        {
+            out.insert(hash.to_owned());
+        }
+    }
+}
+
+fn opens_string(bytes: &[u8], quote: usize) -> bool {
+    bytes[quote] == b'"' && bytes[..quote].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0
+}
+
 impl Blobs {
     /// A blob store in `dir` for strings of at least `min_bytes`.
     pub fn new(dir: PathBuf, min_bytes: usize) -> Result<Blobs, String> {
@@ -222,9 +300,100 @@ impl Blobs {
             dir,
             min_bytes: min_bytes.max(1),
             unsynced: None,
-            known: Mutex::new(HashSet::new()),
+            known: Mutex::new(HashMap::new()),
+            put_epoch: AtomicU64::new(0),
             id: STORES.fetch_add(1, Ordering::Relaxed),
         })
+    }
+
+    /// Current monotonic put epoch; any blob touched at or after this epoch is protected from GC
+    /// passes whose `safe_before_epoch` is at most this value.
+    pub fn current_epoch(&self) -> u64 {
+        self.put_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Remove every blob file in `dir` that is neither in `live_hashes` nor touched at or after
+    /// `safe_before_epoch` (nor currently being published). Synchronizes `known` eviction with
+    /// file removal so a concurrent put cannot trust an unlinked entry.
+    pub fn sweep(&self, live_hashes: &BTreeSet<String>, safe_before_epoch: u64) -> Result<GcStats, String> {
+        let mut stats = GcStats::default();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
+            Err(e) => return Err(format!("{}: {e}", self.dir.display())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", self.dir.display()))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let path = entry.path();
+            let mut known = self.known.lock().unwrap();
+            if live_hashes.contains(&name) {
+                stats.kept += 1;
+                continue;
+            }
+            match known.get(&name).copied() {
+                Some(BlobState::Writing(_, _)) => {
+                    stats.kept += 1;
+                    continue;
+                }
+                Some(BlobState::Ready(ep)) if ep >= safe_before_epoch => {
+                    stats.kept += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            known.remove(&name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    stats.removed += 1;
+                    stats.freed_bytes = stats.freed_bytes.saturating_add(size);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("gc {}: {e}", path.display())),
+            }
+        }
+        Ok(stats)
+    }
+
+    fn begin_put(&self, hash: &str) -> Option<WriteGuard<'_>> {
+        let mut known = self.known.lock().unwrap();
+        let epoch = self.put_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        match known.get_mut(hash) {
+            Some(BlobState::Ready(ep)) => {
+                *ep = epoch;
+                None
+            }
+            Some(BlobState::Writing(n, ep)) => {
+                *n += 1;
+                *ep = epoch;
+                Some(WriteGuard {
+                    blobs: self,
+                    hash: hash.to_owned(),
+                    active: true,
+                })
+            }
+            None => {
+                known.insert(hash.to_owned(), BlobState::Writing(1, epoch));
+                Some(WriteGuard {
+                    blobs: self,
+                    hash: hash.to_owned(),
+                    active: true,
+                })
+            }
+        }
+    }
+
+    fn finish_put(&self, mut guard: WriteGuard<'_>) {
+        let mut known = self.known.lock().unwrap();
+        let epoch = self.put_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        known.insert(guard.hash.clone(), BlobState::Ready(epoch));
+        guard.active = false;
     }
 
     /// Leave syncing to whoever drains `unsynced` (the runtime's journal commit).
@@ -329,16 +498,18 @@ impl Blobs {
         let hash: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
         let chars = text.chars().count();
         let path = self.dir.join(&hash);
-        if self.known.lock().unwrap().contains(&hash) {
-            let _ = std::fs::remove_file(tmp);
-        } else if self.holds(&path, bytes) {
-            let _ = std::fs::remove_file(tmp);
-            self.placed(&path).map_err(err)?;
+        if let Some(guard) = self.begin_put(&hash) {
+            if self.holds(&path, bytes) {
+                let _ = std::fs::remove_file(tmp);
+                self.placed(&path).map_err(err)?;
+            } else {
+                let writer = file.try_clone().map_err(err)?;
+                self.publish(tmp, &path, writer, bytes).map_err(err)?;
+            }
+            self.finish_put(guard);
         } else {
-            let writer = file.try_clone().map_err(err)?;
-            self.publish(tmp, &path, writer, bytes).map_err(err)?;
+            let _ = std::fs::remove_file(tmp);
         }
-        self.known.lock().unwrap().insert(hash.clone());
         Ok(Some(format!("{PREFIX}{hash}:{len}:{chars}")))
     }
 
@@ -349,7 +520,7 @@ impl Blobs {
             .map(|b| format!("{b:02x}"))
             .collect();
         let path = self.dir.join(&hash);
-        if !self.known.lock().unwrap().contains(&hash) {
+        if let Some(guard) = self.begin_put(&hash) {
             let err = |e: std::io::Error| format!("blob {}: {e}", path.display());
             if self.holds(&path, text.as_bytes()) {
                 self.placed(&path).map_err(err)?;
@@ -365,7 +536,7 @@ impl Blobs {
                     err(e)
                 })?;
             }
-            self.known.lock().unwrap().insert(hash.clone());
+            self.finish_put(guard);
         }
         Ok(format!("{PREFIX}{hash}:{}:{}", text.len(), text.chars().count()))
     }

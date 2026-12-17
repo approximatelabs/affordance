@@ -39,6 +39,7 @@ mod control;
 mod courier;
 mod decision;
 mod effects;
+mod ephemeral_compaction;
 mod features;
 mod fetch;
 mod first_agent;

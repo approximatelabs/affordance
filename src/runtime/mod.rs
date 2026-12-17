@@ -10,7 +10,7 @@ pub mod blobs;
 pub mod cancel;
 pub mod instance;
 
-pub use instance::{Command, GenOptions, Input, Instance, InstanceConfig, Metrics};
+pub use instance::{Command, GenOptions, Input, Instance, InstanceConfig, Metrics, Persistence};
 pub mod exec;
 pub mod host;
 pub mod http;
@@ -20,11 +20,12 @@ pub mod model;
 mod model_config;
 pub mod store;
 
+pub use blobs::GcStats;
 pub use cancel::CancelToken;
 pub use exec::{CallContext, Client, CommandMachine, Exec, Executor, Output, PersistentCommandMachine, Target};
 pub use host::{
-    Control, Delivery, Ended, InstanceReport, InstanceSpec, Observed, Observer, PostOptions, Report, Runtime,
-    RuntimeConfig,
+    CompactConfig, Control, Delivery, Ended, InstanceReport, InstanceSpec, Observed, Observer, PostOptions, Report,
+    Runtime, RuntimeConfig,
 };
 pub use model::{
     Api, Chat, Completions, Credentials, Delta, FnModel, GenReply, GenRequest, LimitField, Model, Sessions, Sglang,

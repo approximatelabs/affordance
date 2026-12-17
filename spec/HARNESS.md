@@ -11,11 +11,10 @@ Sections marked *not built* describe what it does not do yet.
 For ownership, document/computation boundaries and failure guarantees, see
 [CONTRACTS.md](CONTRACTS.md).
 
-Contract version: **9** (`CONTRACT_VERSION`, pinned in every journal). Version 9 carries an
-event's delivery id on the journaled event (`id`), not in its payload (`_msg`), and every model
-failure has its kind; version 8 pinned a model binding by which model answers (kind, model,
-provider options, template, context), not how it is reached (docs/MODEL_BINDINGS.md).
-A journal of another version requires that version's binary to restore.
+Contract version: **10** (`CONTRACT_VERSION`, pinned in every journal). Version 10 records
+compaction generation numbers in `commit.jsonl` (`[incarnation, generation, bytes]`) and
+checkpoints, and supports per-instance `persistence` (`full`, `compact`, `ephemeral`) and
+`harness.store.delete`. A journal of another version requires that version's binary to restore.
 
 ## 1. Objects
 
@@ -83,16 +82,18 @@ Callbacks are queued notifications. Their recovery boundary is the parent's jour
 or forced shutdown can lose a notification not yet journaled there. Use an acknowledged
 `harness.send` when the sender needs confirmation of durable delivery.
 
-**Bindings only narrow.** A child's machines must be a subset of its parent's. Both the parent's
-reconciliation and the host check this. A child's model is the one `<Mount model>` names, else
-its parent's. Top-level instances are bound to the deployment's machines unless their spec lists
-roles. With a model binding, an instance calls its model when its code says so
-(`model()`, §3); without one it only reacts.
+**Bindings and persistence only narrow.** A child's machines must be a subset of its parent's.
+Both the parent's reconciliation and the host check this. A child's model is the one `<Mount model>`
+names, else its parent's. `<Mount persistence="full" | "compact" | "ephemeral">` sets the child's
+persistence mode (defaulting to the parent's) and must not exceed its parent's durability
+(`full >= compact >= ephemeral`). Changing `persistence` remounts the child. Top-level instances
+are bound to the deployment's machines unless their spec lists roles. With a model binding, an
+instance calls its model when its code says so (`model()`, §3); without one it only reacts.
 
-Children live on their parent's worker. Each journals in its own instance directory (below),
-like any instance. On restore, a
-parent's replay rebuilds its children set, and each child restores from its own journal and first
-props.
+Children live on their parent's worker. Each durable child journals in its own instance directory
+(below), like any instance. An `ephemeral` child keeps no directory, journal, store file or blobs
+on disk. On restore, a parent's replay rebuilds its children set: durable children restore from
+their own journal and first props, and `ephemeral` children mount fresh.
 
 ## 3. The loop
 
@@ -228,7 +229,7 @@ IDs are overwritten. Held inputs receive IDs only when committed after the turn'
 | `harness.send(ids, payload, {event?, priority?, coalesce?})` | `{delivered, failed, undelivered}` | Array of target IDs, deduplicated in input order. One result after all recipient acknowledgements; counts plus unconfirmed IDs in target order. Empty arrays succeed with zero counts. Self/missing/failed targets fail as for a single send. |
 | `harness.wait({ms?, events?})` | `{woke: "timeout"}` or `{woke: "event", event, payload}` | Parks the task. Without `ms`, waits only for an event. It wakes at once on a matching event journaled after the render its task runs from (one the model had not seen). |
 | `harness.inspect(targets, {select?, since?, as?})` | `{since, instances: {[id]: {version, changed, changes?, status}}}`, or with `as: "text"` `{since, text}` | A read-only copy of other instances' committed state (`targets`: an id, a list, or `"*"`), made on their workers between inputs; nothing is written to their journals. `select`: named hooks and `"props"` (whole, `{key, set}`), or `{key, path?, tail?}` (a followed list: `{key, path, from, items, length}`). `since`: an earlier read's opaque cursor; only changes to selections covered by that cursor are omitted. New/reselected paths, whole/follow modes and tail windows receive their initial copy even at the same journal position. The next cursor covers this call's selections. Values are JSON tagged where JSON has no word (`{"$": "map", entries}`). Needs the spec's `inspect` grant (§5). |
-| `harness.store.put / get / search / list(args)` | `{key}`, `{text, offset, total}`, `{hits}`, `{keys}` | Per-instance storage. |
+| `harness.store.put / get / delete / search / list(args)` | `{key}`, `{text, offset, total}`, `{key, deleted}`, `{hits}`, `{keys}` | Per-instance storage (`delete` removes a key and returns `{key, deleted: boolean}`). |
 | `harness.now()`, `harness.random()` | number | Logged values: replay sees the same. |
 | `harness.stop(value)` | nothing | Stops the instance. |
 | `Promise.all / race / any / allSettled` | as in JavaScript | Reactions run through the instance FIFO queue; `race` does not cancel other inputs. |
@@ -436,16 +437,19 @@ read); a human as a model binding.
 
 ## 7. Storage
 
-`harness.store.*` is per-instance key-value text, persisted to `store.jsonl`. Automatic `bN`
-keys skip keys already present, including explicit keys. Recovery requires string `key` and
-`text` fields and a nondecreasing unsigned `next` counter in every complete record. A complete
+`harness.store.*` is per-instance key-value text, persisted to `store.jsonl` (or `store.<gen>.jsonl`
+after compaction) for durable instances and kept in memory for `ephemeral` instances. Automatic `bN`
+keys skip keys already present, including explicit keys. `store.delete({key})` removes a key,
+appends a tombstone record (`deleted: true`) for durable instances, and returns `{key, deleted}`.
+Recovery requires a string `key`, a string `text` (when not deleted), and a nondecreasing unsigned
+`next` counter in every complete record. A complete
 JSON value with an invalid record shape is an error; only a syntactically torn final append is
 recovered as a torn suffix. With a run
 directory the store keeps each key's byte range in that file, not its text, and reads it back on
 `get` and `search`. Each record names the call that wrote it (`req`: the instance's incarnation and the
-call's task). A put whose call already wrote a record returns that record's key and writes
-nothing, so a put a restore issues again (its record committed, its result not) does not make a
-second entry.
+call's task). A put or delete whose call already wrote a record returns that record's result and
+writes nothing, so a call a restore issues again (its record committed, its result not) does not
+apply a second time.
 
 **Memory.** Large strings are stored as mapped blobs, journals are streamed from disk on
 recovery, and render caches retain recent work. These reduce resident payload memory; they do
@@ -538,18 +542,45 @@ are preserved.
 
 The host writes an image after 256 additional inputs (of the instance if idle, else of its latest
 step boundary), and at shutdown and stop, so a close images every instance that reached a step
-boundary and its restore replays at most the current step's inputs. Instances with configured
-secret environment values do not use recovery caches. Checkpoints require the same app source,
-entry, tokenizer, contract, complete InstanceConfig, replay mode, spill threshold and model
-template; a model server's address, credentials, ranks and sampling are not part of the
-identity. The cache validates its checksum, the journal's last 64 KiB before the image's
-offset (so an image belongs to its journal) and the existence of every blob the journal refers
-to (recorded as lines are journaled); an unusable cache falls back to full replay. Restoring
-from an image reads only the journal after it: validation covers that suffix (the delivery ids
-already taken are in the image), and the last clock comes from the journal's tail. A full replay still reads and validates the whole
-journal. Cache-write failure leaves the durable journal authoritative. Checkpoints neither
-migrate older formats nor serialize suspended stacks or host resources.
-`snapshot.json` remains diagnostic.
+boundary and its restore replays at most the current step's inputs. In `full` mode, instances with
+configured secret environment values do not write recovery caches. Checkpoints require the same
+app source, entry, tokenizer, contract, complete InstanceConfig, replay mode, spill threshold and
+model template; a model server's address, credentials, ranks and sampling are not part of the
+identity. The cache validates its checksum, the journal's last 64 KiB before the image's offset
+(so an image belongs to its journal) and the existence of every blob the journal refers to
+(recorded as lines are journaled); in `full` mode an unusable cache falls back to full replay.
+Restoring from an image reads only the journal after it: validation covers that suffix (the
+delivery ids already taken are in the image), and the last clock comes from the journal's tail or
+the checkpoint's `base_clock_ms`. A full replay still reads and validates the whole journal.
+Cache-write failure leaves the durable journal authoritative. Checkpoints neither migrate older
+formats nor serialize suspended stacks or host resources. `snapshot.json` remains diagnostic.
+
+**Persistence modes and compaction.** Every instance runs in one of three persistence modes
+(`RuntimeConfig.persistence`, overridden per instance or on `<Mount persistence>`):
+
+- `full` (default): append-only `journal.jsonl`, `store.jsonl`, and `blobs/`, with full replay
+  from input 0.
+- `compact`: rolling generational compaction governed by `compact: {every_inputs, max_journal_bytes}`
+  (defaults: 256 inputs, 4 MiB). When a threshold is reached at an idle or step-boundary point,
+  the host writes and syncs `checkpoint.<gen+1>.json` (mode `0600` when secrets are configured),
+  `journal.<gen+1>.jsonl` (the tail after the checkpoint), and `store.<gen+1>.jsonl` (live keys
+  only), promotes `(incarnation, gen+1, len)` atomically in `commit.jsonl` (synced even when
+  `fsync: false`), unlinks the previous generation's files, and schedules mark-and-sweep garbage
+  collection over `blobs/`. Because history before `compacted_before_input` is removed, restore
+  uses `checkpoint.<gen>.json` plus the `journal.<gen>.jsonl` tail (`replay_mode: "checkpoint_tail"`)
+  and refuses to fall back to `t=0` replay if the checkpoint is missing, damaged, or written under
+  a different app or configuration. Message deduplication in `compact` mode retains the latest
+  65,536 delivery IDs.
+- `ephemeral`: in-memory execution only (`replay_mode: "ephemeral_none"`). The instance creates no
+  directory, journal, trace, store file, snapshot, or blob files on disk, and mounts fresh if its
+  parent restores.
+
+Online blob garbage collection (`Control::gc_blobs`, and triggered automatically after compaction)
+gathers live hashes from all workers, active store entries, and active on-disk generation files,
+while pinning any blob touched at or after the oldest active pool job's epoch so concurrent machine
+calls never lose a blob before their result reaches a worker. `max_trace_bytes` (default 16 MiB;
+`0` disables rotation) rotates `trace.jsonl` to `trace.1.jsonl` so long runs keep trace disk usage
+bounded.
 
 **Pins.** `instance.json` records `pins: {contract, app, tokenizer}` from the first start. Each
 journaled reply carries the hash of the prompt it answered. On restore, the first turn whose prompt

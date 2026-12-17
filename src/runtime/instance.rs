@@ -263,6 +263,8 @@ pub enum Command {
         /// replay, different for a later mount under the same key. A restore of the child checks
         /// it, so a crash before a replaced child's files were retired restores the new one.
         mount: u64,
+        /// The child's durability mode (`full`, `compact`, or `ephemeral`), monotonic with its parent.
+        persistence: Persistence,
     },
     /// The child `key`'s props changed.
     Props { key: String, props: J },
@@ -272,6 +274,55 @@ pub enum Command {
     /// is delivered even if the calling handler finishes or the instance stops).
     Callback { name: String, args: J },
 }
+
+/// Durability mode for an instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Persistence {
+    /// Keep the full `t=0` journal, store, and blobs for deterministic replay.
+    #[default]
+    Full,
+    /// Periodically promote a verified checkpoint into a new generation, reclaiming compacted
+    /// journal prefixes, deleted store entries, and unreferenced blobs.
+    Compact,
+    /// Pure in-memory execution: no journal, no disk store, and no disk blobs.
+    Ephemeral,
+}
+
+impl Persistence {
+    /// Parse `"full"`, `"compact"`, or `"ephemeral"`.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "full" => Ok(Self::Full),
+            "compact" => Ok(Self::Compact),
+            "ephemeral" => Ok(Self::Ephemeral),
+            other => Err(format!(
+                "invalid persistence {other:?}: expected \"full\", \"compact\", or \"ephemeral\""
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Compact => "compact",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
+
+    /// Durability strength (`Full > Compact > Ephemeral`): a mounted child may only keep or
+    /// weaken its parent's persistence.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Ephemeral => 0,
+            Self::Compact => 1,
+            Self::Full => 2,
+        }
+    }
+}
+
+/// Bound on retained `seen_msgs` delivery ids in `Persistence::Compact` mode.
+const COMPACT_SEEN_MSGS: usize = 65_536;
 
 /// Fixed per-agent configuration (not journaled: supplied again on restore).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,10 +675,14 @@ pub struct Instance {
     stop_reported: bool,
     /// Delivery ids (`Input::Event.id`) of the events already taken: a resend after a crash is not taken twice.
     seen_msgs: std::collections::BTreeSet<String>,
+    /// FIFO order of `seen_msgs` in `Compact` mode so memory and checkpoints stay bounded over weeks.
+    seen_msg_order: VecDeque<String>,
     /// A journaled reply answered a prompt this app no longer renders: the first such turn.
     diverged_at: Option<u64>,
     /// Refuse (an error) instead of recording `diverged_at`.
     pub strict_replay: bool,
+    /// Durability policy for this instance (`Full`, `Compact`, or `Ephemeral`).
+    pub persistence: Persistence,
     cache: RunCache,
     /// Where strings of at least the runtime's spill size live (see `blobs.rs`); `None`: on the heap.
     blobs: Option<Arc<Blobs>>,
@@ -769,8 +824,10 @@ impl Instance {
             children: BTreeMap::new(),
             stop_reported: false,
             seen_msgs: Default::default(),
+            seen_msg_order: VecDeque::new(),
             diverged_at: None,
             strict_replay: false,
+            persistence: Persistence::Full,
             cache: RunCache::new(true),
             blobs: None,
             resolver: None,
@@ -1043,6 +1100,7 @@ impl Instance {
             // so a restore starts from the last one. Once it is large, one is kept every
             // BOUNDARY_GAP inputs: a recovery image is written far less often than that, and a
             // restore replays at most that many inputs more.
+            self.prune_event_log();
             let bookkeeping = self.event_log.len()
                 + self.seen_msgs.len()
                 + self.children.len()
@@ -1071,8 +1129,140 @@ impl Instance {
         }
         out.extend(self.reconcile(view, enc)?);
         out.extend(self.report_stop());
+        self.prune_event_log();
         self.note_changes();
         Ok(out)
+    }
+
+    /// Drop any retained step-boundary snapshot (called after compaction rotation so pre-compaction
+    /// blob references are no longer held in memory).
+    pub(crate) fn clear_boundary(&mut self) {
+        self.boundary = None;
+    }
+
+    /// Drop `event_log` entries that no running or pending handler can ever read via `harness.wait`.
+    pub(crate) fn prune_event_log(&mut self) {
+        if self.event_log.is_empty() {
+            return;
+        }
+        if self.quiescent() {
+            self.event_log.clear();
+        } else if !self.handlers.is_empty()
+            && self.kept.is_empty()
+            && let Some(min_since) = self.handlers.values().map(|h| h.at.max(h.consumed)).min()
+        {
+            self.event_log.retain(|(at, _, _)| *at > min_since);
+        }
+    }
+
+    fn record_seen_msg(&mut self, id: &str) -> bool {
+        if !self.seen_msgs.insert(id.to_string()) {
+            return false;
+        }
+        if self.persistence == Persistence::Compact {
+            self.seen_msg_order.push_back(id.to_string());
+            while self.seen_msgs.len() > COMPACT_SEEN_MSGS {
+                if let Some(oldest) = self.seen_msg_order.pop_front() {
+                    self.seen_msgs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// Collect every blob reference reachable from this instance's live in-memory state.
+    pub(crate) fn collect_blob_refs(&self, out: &mut std::collections::BTreeSet<String>) {
+        fn scan_json(v: &J, out: &mut std::collections::BTreeSet<String>) {
+            match v {
+                J::String(s) => {
+                    if let Some(hash) = super::blobs::ref_hash(s) {
+                        out.insert(hash.to_string());
+                    }
+                }
+                J::Array(a) => {
+                    for x in a {
+                        scan_json(x, out);
+                    }
+                }
+                J::Object(o) => {
+                    for x in o.values() {
+                        scan_json(x, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn scan_val(
+            v: &Value,
+            out: &mut std::collections::BTreeSet<String>,
+            seen: &mut std::collections::HashSet<usize>,
+        ) {
+            match v {
+                Value::Str(crate::value::Text::Host(h)) => {
+                    let s = h.json();
+                    let raw = s.trim_matches('"');
+                    if let Some(hash) = super::blobs::ref_hash(&raw.replace("\\u0000", "\0")) {
+                        out.insert(hash.to_string());
+                    }
+                }
+                Value::Str(crate::value::Text::Heap(s)) => {
+                    if let Some(hash) = super::blobs::ref_hash(s) {
+                        out.insert(hash.to_string());
+                    }
+                }
+                Value::List(l) => {
+                    if seen.insert(Rc::as_ptr(l) as usize) {
+                        for x in l.read().iter() {
+                            scan_val(x, out, seen);
+                        }
+                    }
+                }
+                Value::Map(m) => {
+                    if seen.insert(Rc::as_ptr(m) as usize) {
+                        for x in m.read().values() {
+                            scan_val(x, out, seen);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for v in self.state.values() {
+            scan_val(v, out, &mut seen);
+        }
+        for v in self.noted.values() {
+            scan_val(v, out, &mut seen);
+        }
+        for (deps, _) in self.effect_state.values() {
+            scan_val(deps, out, &mut seen);
+        }
+        for (_, _, p) in &self.event_log {
+            scan_json(p, out);
+        }
+        for (_, p, _) in &self.events {
+            scan_json(p, out);
+        }
+        for h in self.handlers.values() {
+            scan_json(&h.args, out);
+            for v in h.state.values() {
+                scan_val(v, out, &mut seen);
+            }
+            if let Some(done) = &h.done {
+                scan_json(done, out);
+            }
+        }
+        for child in self.children.values() {
+            scan_json(child, out);
+        }
+        if let Some(s) = &self.stopped {
+            scan_json(s, out);
+        }
+        if let Some(b) = &self.boundary {
+            b.collect_blob_refs(out);
+        }
     }
     fn start_inner(&mut self, view: &View, enc: &Encoder) -> Result<Vec<Command>, String> {
         self.state = state_map(&self.cfg.props)?;
@@ -1188,8 +1378,25 @@ impl Instance {
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| self.cfg.model.clone());
-                if declared.insert(key.clone(), json!({"app": meta["app"], "entry": meta["entry"], "props": props, "model": model, "machines": machines})).is_some() {
-                    return Err(format!("two <Mount>s with key {key:?}"))
+                let persistence = match meta["persistence"].as_str() {
+                    Some(p) => Persistence::parse(p).map_err(|e| format!("<Mount key={key:?}>: {e}"))?,
+                    None => self.persistence,
+                };
+                if persistence.rank() > self.persistence.rank() {
+                    return Err(format!(
+                        "<Mount key={key:?}>: persistence {:?} cannot be stronger than parent persistence {:?} (full >= compact >= ephemeral)",
+                        persistence.as_str(),
+                        self.persistence.as_str()
+                    ));
+                }
+                if declared
+                    .insert(
+                        key.clone(),
+                        json!({"app": meta["app"], "entry": meta["entry"], "props": props, "model": model, "machines": machines, "persistence": persistence.as_str()}),
+                    )
+                    .is_some()
+                {
+                    return Err(format!("two <Mount>s with key {key:?}"));
                 }
             }
         }
@@ -1204,7 +1411,8 @@ impl Instance {
                     if old["app"] == d["app"]
                         && old["entry"] == d["entry"]
                         && old["model"] == d["model"]
-                        && old["machines"] == d["machines"] =>
+                        && old["machines"] == d["machines"]
+                        && old["persistence"] == d["persistence"] =>
                 {
                     d["mount"] = old["mount"].clone();
                     if old["props"] != d["props"] {
@@ -1228,6 +1436,10 @@ impl Instance {
                     mounted += 1;
                     let mount = ((self.journaled as u64) << 16) | mounted;
                     d["mount"] = json!(mount);
+                    let persistence = d["persistence"]
+                        .as_str()
+                        .and_then(|s| Persistence::parse(s).ok())
+                        .unwrap_or(self.persistence);
                     out.push(Command::Mount {
                         key: key.clone(),
                         app: d["app"].as_str().unwrap_or_default().into(),
@@ -1236,6 +1448,7 @@ impl Instance {
                         model: d["model"].as_str().map(str::to_owned),
                         machines,
                         mount,
+                        persistence,
                     });
                 }
             }
@@ -1448,7 +1661,7 @@ impl Instance {
                 }
                 _ => self.note(json!({"t": "late_result", "task": task})),
             },
-            Input::Event { name, id: Some(id), .. } if !self.seen_msgs.insert(id.clone()) => {
+            Input::Event { name, id: Some(id), .. } if !self.record_seen_msg(&id) => {
                 self.note(json!({"t": "duplicate_message", "event": name, "id": id}));
             }
             Input::Event { name, payload, .. } => {
@@ -2273,7 +2486,7 @@ impl Instance {
                     });
                     self.resolve(id, i, Outcome::Ok(J::Null));
                 }
-                "send" | "store.put" | "store.get" | "store.search" | "store.list" | "inspect" => {
+                "send" | "store.put" | "store.get" | "store.delete" | "store.search" | "store.list" | "inspect" => {
                     let mut args = args.clone();
                     if let Some(b) = &self.blobs {
                         b.lower(&mut args)?;

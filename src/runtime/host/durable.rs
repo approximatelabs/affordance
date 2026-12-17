@@ -31,8 +31,17 @@ const COMPACT_BYTES: u64 = 4 << 20;
 const PARALLEL: usize = 32;
 pub(super) const LOG: &str = "commit.jsonl";
 
-/// Each file's place in a cut, by instance id: the incarnation that writes it, and its bytes.
-pub(super) type Files = BTreeMap<String, (u64, u64)>;
+/// Each file's place in a cut, by instance id: `(incarnation, generation, bytes)`.
+pub(super) type Files = BTreeMap<String, (u64, u64, u64)>;
+
+/// Filename for an instance's journal at compaction generation `generation`.
+pub(crate) fn journal_filename(generation: u64) -> String {
+    if generation == 0 {
+        "journal.jsonl".to_owned()
+    } else {
+        format!("journal.{generation}.jsonl")
+    }
+}
 
 /// A committed state of the run's append-only files: every instance's journal and store.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -59,10 +68,10 @@ pub(super) enum Kind {
     Store,
 }
 impl Kind {
-    fn file(self) -> &'static str {
+    fn file(self, generation: u64) -> String {
         match self {
-            Kind::Journal => "journal.jsonl",
-            Kind::Store => "store.jsonl",
+            Kind::Journal => journal_filename(generation),
+            Kind::Store => super::super::store::store_filename(generation),
         }
     }
     fn key(self) -> &'static str {
@@ -92,19 +101,25 @@ pub(super) struct Journal {
     file: Arc<File>,
     id: String,
     incarnation: u64,
+    pub(super) generation: u64,
     len: u64,
     /// The file system it is on (a commit can sync the run's file system at once: `syncfs`).
     dev: Option<u64>,
 }
 
 impl Journal {
+    #[cfg(test)]
     pub(super) fn new(file: File, id: &str, incarnation: u64) -> Result<Journal, String> {
+        Journal::new_gen(file, id, incarnation, 0)
+    }
+    pub(super) fn new_gen(file: File, id: &str, incarnation: u64, generation: u64) -> Result<Journal, String> {
         let meta = file.metadata().map_err(|e| e.to_string())?;
         Ok(Journal {
             dev: device(&meta),
             file: Arc::new(file),
             id: id.into(),
             incarnation,
+            generation,
             len: meta.len(),
         })
     }
@@ -114,9 +129,13 @@ impl Journal {
 struct Entry {
     file: Result<Arc<File>, PathBuf>,
     incarnation: u64,
+    generation: u64,
     len: u64,
     dir: Option<PathBuf>,
     dev: Option<u64>,
+    /// Generation rotations require a full sync of new files and `commit.jsonl` even when `fsync: false`
+    /// so old generation files are never unlinked before the new generation is durable on disk.
+    force_sync: bool,
 }
 
 #[derive(Default)]
@@ -141,17 +160,20 @@ struct State {
 impl State {
     fn put(&mut self, kind: Kind, id: &str, entry: Entry) {
         match self.dirty.get_mut(&(kind, id.to_string())) {
-            Some(old) if old.incarnation == entry.incarnation => {
+            Some(old) if old.incarnation == entry.incarnation && old.generation == entry.generation => {
                 old.len = entry.len;
                 old.file = entry.file;
                 if entry.dir.is_some() {
                     old.dir = entry.dir;
                 }
+                old.force_sync |= entry.force_sync;
             }
-            // A remount under the same id: the old incarnation's file is synced now, since the
-            // cut will name only the new one.
+            // A remount under the same id or a generation rotation: sync an earlier incarnation's
+            // file before replacing it; a superseded generation is about to be unlinked after rotate.
             Some(old) => {
-                let _ = sync_one(old);
+                if old.incarnation != entry.incarnation {
+                    let _ = sync_one(old);
+                }
                 *old = entry;
             }
             None => {
@@ -209,6 +231,56 @@ impl Durable {
         self.mark(journal, Some(dir.to_path_buf()));
     }
 
+    /// Atomically promote a compacted generation (`journal.<new_gen>.jsonl` and optional
+    /// `store.<new_gen>.jsonl`) into `commit.jsonl` and wait until both the new files and
+    /// `commit.jsonl` are synced to disk (even when `fsync: false`).
+    pub(super) fn rotate(&self, journal: &Journal, dir: &Path, store: Option<(&Path, u64)>) -> Result<(), String> {
+        if let Some(error) = self.failed() {
+            return Err(error);
+        }
+        let epoch = {
+            let mut st = super::lock(&self.state);
+            let e = st.open;
+            st.put(
+                Kind::Journal,
+                &journal.id,
+                Entry {
+                    file: Ok(journal.file.clone()),
+                    incarnation: journal.incarnation,
+                    generation: journal.generation,
+                    len: journal.len,
+                    dir: Some(dir.to_path_buf()),
+                    dev: journal.dev,
+                    force_sync: true,
+                },
+            );
+            if let Some((path, len)) = store {
+                let dev = std::fs::metadata(path).ok().as_ref().and_then(device);
+                st.put(
+                    Kind::Store,
+                    &journal.id,
+                    Entry {
+                        file: Err(path.to_path_buf()),
+                        incarnation: journal.incarnation,
+                        generation: journal.generation,
+                        len,
+                        dir: Some(dir.to_path_buf()),
+                        dev,
+                        force_sync: true,
+                    },
+                );
+            }
+            st.written = e;
+            st.requested = true;
+            if st.since.is_none() {
+                st.since = Some(Instant::now());
+            }
+            self.work.notify_one();
+            e
+        };
+        self.wait(epoch)
+    }
+
     fn mark(&self, journal: &Journal, dir: Option<PathBuf>) -> u64 {
         let mut st = super::lock(&self.state);
         let e = st.open;
@@ -218,9 +290,11 @@ impl Durable {
             Entry {
                 file: Ok(journal.file.clone()),
                 incarnation: journal.incarnation,
+                generation: journal.generation,
                 len: journal.len,
                 dir,
                 dev: journal.dev,
+                force_sync: false,
             },
         );
         // A registration counts as written too: the new instance's first calls (from its start,
@@ -237,10 +311,12 @@ impl Durable {
     /// An instance's store file (`path`) now ends at `len`: the next commit syncs it and records
     /// the length, which recovery truncates the store to. `created`: its directory entry is new.
     /// `writer`: the descriptor that wrote it, which the commit syncs it through.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stored(
         &self,
         id: &str,
         incarnation: u64,
+        generation: u64,
         path: &Path,
         writer: Option<std::sync::Arc<File>>,
         len: u64,
@@ -258,9 +334,11 @@ impl Durable {
             Entry {
                 file: writer.ok_or_else(|| path.to_path_buf()),
                 incarnation,
+                generation,
                 len,
                 dir,
                 dev,
+                force_sync: false,
             },
         );
         if st.since.is_none() {
@@ -411,7 +489,8 @@ impl Durable {
             #[cfg(test)]
             on_commit: None,
         };
-        log.snapshot(0).map_err(|e| format!("{}: {e}", log.path.display()))?;
+        log.snapshot(0, false)
+            .map_err(|e| format!("{}: {e}", log.path.display()))?;
         let me = self.clone();
         let thread = std::thread::Builder::new()
             .name("journal-commit".into())
@@ -588,12 +667,13 @@ fn record(epoch: u64, cut: &Cut) -> String {
 
 impl Log {
     /// Replace the log with one line: the complete cut.
-    fn snapshot(&mut self, epoch: u64) -> std::io::Result<()> {
+    fn snapshot(&mut self, epoch: u64, force_sync: bool) -> std::io::Result<()> {
+        let do_sync = self.fsync || force_sync;
         let line = record(epoch, &self.cut);
         let temp = self.path.with_extension("tmp");
         let mut file = File::create(&temp)?;
         file.write_all(line.as_bytes())?;
-        if self.fsync {
+        if do_sync {
             file.sync_all()?;
         }
         // The log's next appends go through a handle opened before the rename publishes it (it
@@ -603,8 +683,9 @@ impl Log {
         std::fs::rename(&temp, &self.path)?;
         self.file = Some(append);
         self.bytes = line.len() as u64;
-        if self.fsync {
+        if do_sync {
             File::open(&self.dir)?.sync_all()?;
+            self.deferred_log_dir = false;
         } else {
             self.deferred_log_dir = true;
         }
@@ -659,8 +740,10 @@ impl Log {
         // The files, then the directory entries of the journals created in this epoch: each
         // directory once (every new instance's entry is in `instances/`).
         let mut files: Vec<&Entry> = batch.values().collect();
+        let force_sync = files.iter().any(|e| e.force_sync);
+        let do_sync = self.fsync || force_sync;
         let mut whole = false;
-        if self.fsync {
+        if do_sync {
             // The directory entries of the journals created in this epoch: each directory once (every
             // new instance's entry is in `instances/`).
             let mut dirs: Vec<&Path> = files
@@ -710,6 +793,12 @@ impl Log {
                     .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", d.display())))
             })
             .map_err(|e| e.to_string())?;
+            if force_sync && self.deferred_log_dir {
+                File::open(&self.dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| format!("{}: {e}", self.dir.display()))?;
+                self.deferred_log_dir = false;
+            }
         } else {
             // Buffered durability: keep every written journal, store, blob and directory queued
             // so clean shutdown (and any recovery-image write) syncs them before closing the log,
@@ -726,31 +815,37 @@ impl Log {
         }
         let mut changes = Cut::default();
         for ((kind, id), e) in batch {
-            let new_inc = e.incarnation;
-            changes.of_mut(kind).insert(id.clone(), (new_inc, e.len));
-            self.cut.of_mut(kind).insert(id.clone(), (new_inc, e.len));
-            if !self.fsync
-                && let Some(old) = self.deferred_entries.insert((kind, id), e)
-            {
-                // If a remount replaced an older incarnation before shutdown, keep its
-                // directory synced and sync the retired file if still present.
-                if let Some(d) = old.dir.as_deref() {
-                    if let Some(parent) = d.parent() {
-                        self.deferred_dirs.insert(parent.to_path_buf());
+            let (new_inc, new_gen, entry_forced) = (e.incarnation, e.generation, e.force_sync);
+            changes.of_mut(kind).insert(id.clone(), (new_inc, new_gen, e.len));
+            self.cut.of_mut(kind).insert(id.clone(), (new_inc, new_gen, e.len));
+            if !self.fsync {
+                if entry_forced {
+                    // Already synced during this forced rotation; drop any stale deferred handle
+                    // to the previous generation so it can be unlinked cleanly.
+                    self.deferred_entries.remove(&(kind, id));
+                } else if let Some(old) = self.deferred_entries.insert((kind, id), e) {
+                    // If a remount replaced an older incarnation before shutdown, keep its
+                    // directory synced and sync the retired file if still present.
+                    if let Some(d) = old.dir.as_deref() {
+                        if let Some(parent) = d.parent() {
+                            self.deferred_dirs.insert(parent.to_path_buf());
+                        }
+                        self.deferred_dirs.insert(d.to_path_buf());
                     }
-                    self.deferred_dirs.insert(d.to_path_buf());
-                }
-                if old.incarnation != new_inc {
-                    let _ = sync_data(&old);
+                    if old.incarnation != new_inc {
+                        let _ = sync_data(&old);
+                    }
                 }
             }
         }
         let written = if self.bytes > COMPACT_BYTES {
-            self.snapshot(epoch)
+            self.snapshot(epoch, force_sync)
         } else {
             let line = record(epoch, &changes);
             let file = self.file.as_mut().expect("the commit log is open");
-            let done = if self.fsync {
+            let done = if force_sync && !self.fsync {
+                file.write_all(line.as_bytes()).and_then(|_| file.sync_all())
+            } else if do_sync {
                 file.write_all(line.as_bytes()).and_then(|_| file.sync_data())
             } else {
                 file.write_all(line.as_bytes())
@@ -919,7 +1014,7 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
                     v[k.key()].as_object().is_some_and(|files| {
                         files
                             .values()
-                            .all(|f| f.as_array().is_some_and(|f| f.len() == 2 && f.iter().all(J::is_u64)))
+                            .all(|f| f.as_array().is_some_and(|f| f.len() == 3 && f.iter().all(J::is_u64)))
                     })
                 })
         };
@@ -952,10 +1047,12 @@ fn read_log(path: &Path) -> Result<Option<(Cut, bool)>, String> {
         }
         for kind in [Kind::Journal, Kind::Store] {
             for (id, file) in value[kind.key()].as_object().into_iter().flatten() {
-                let (Some(incarnation), Some(len)) = (file[0].as_u64(), file[1].as_u64()) else {
+                let (Some(incarnation), Some(generation), Some(len)) =
+                    (file[0].as_u64(), file[1].as_u64(), file[2].as_u64())
+                else {
                     return Err(format!("{}: byte {at}: invalid entry for {id}", path.display()));
                 };
-                cut.of_mut(kind).insert(id.clone(), (incarnation, len));
+                cut.of_mut(kind).insert(id.clone(), (incarnation, generation, len));
             }
         }
         at += line.len();
@@ -1031,7 +1128,7 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
                 // Its start was committed: it fails, as a lost one does, instead of starting anew.
                 // Unless that incarnation was set aside (a replacement whose new record was being
                 // written when the run stopped).
-                let committed_at = committed.as_ref().and_then(|c| c.journals.get(&id)).map(|&(i, _)| i);
+                let committed_at = committed.as_ref().and_then(|c| c.journals.get(&id)).map(|&(i, _, _)| i);
                 if let Some(incarnation) = committed_at
                     && !crate::runtime::layout::retired_incarnations(dir).contains(&(id.clone(), incarnation))
                 {
@@ -1050,20 +1147,38 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             || committed
                 .as_ref()
                 .and_then(|c| c.journals.get(&id))
-                .is_some_and(|&(i, _)| i == incarnation);
+                .is_some_and(|&(i, _, _)| i == incarnation);
         if registered {
             cut.registered.insert(id.clone());
         }
+        let active_journal_gen = committed
+            .as_ref()
+            .and_then(|c| c.journals.get(&id))
+            .and_then(|&(i, g, _)| (i == incarnation).then_some(g))
+            .unwrap_or(0);
+        let active_store_gen = committed
+            .as_ref()
+            .and_then(|c| c.stores.get(&id))
+            .and_then(|&(i, g, _)| (i == incarnation).then_some(g))
+            .unwrap_or(active_journal_gen);
         for kind in [Kind::Journal, Kind::Store] {
-            let file = path.join(kind.file());
-            let len = std::fs::metadata(&file).map(|m| m.len()).ok();
             let named = committed
                 .as_ref()
                 .and_then(|c| c.of(kind).get(&id))
-                .and_then(|&(i, n)| (i == incarnation).then_some(n));
+                .and_then(|&(i, g, n)| (i == incarnation).then_some((g, n)));
+            let generation = named.map_or(
+                match kind {
+                    Kind::Journal => active_journal_gen,
+                    Kind::Store => active_store_gen,
+                },
+                |(g, _)| g,
+            );
+            let file_name = kind.file(generation);
+            let file = path.join(&file_name);
+            let len = std::fs::metadata(&file).map(|m| m.len()).ok();
             let keep = match (&committed, named) {
                 (None, _) => len.unwrap_or(0),
-                (Some(_), Some(n)) => n,
+                (Some(_), Some((_, n))) => n,
                 (Some(_), None) => 0,
             };
             // Committed bytes that are gone: what they recorded (a tool that ran, a message
@@ -1071,13 +1186,12 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             // restore, and the commit keeps its record of what should be there.
             if len.unwrap_or(0) < keep {
                 let why = format!(
-                    "{} is {} bytes, shorter than its last commit ({keep} bytes): committed inputs are missing, so it is not restored (restore its files from a copy)",
-                    kind.file(),
+                    "{file_name} is {} bytes, shorter than its last commit ({keep} bytes): committed inputs are missing, so it is not restored (restore its files from a copy)",
                     len.unwrap_or(0)
                 );
                 eprintln!("{id}: {why}");
                 cut.damaged.insert(id.clone(), why);
-                cut.of_mut(kind).insert(id.clone(), (incarnation, keep));
+                cut.of_mut(kind).insert(id.clone(), (incarnation, generation, keep));
                 continue;
             }
             let Some(len) = len else { continue };
@@ -1085,20 +1199,23 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             // baseline stays what was committed.
             if closed {
                 if registered {
-                    cut.of_mut(kind).insert(id.clone(), (incarnation, keep.min(len)));
+                    cut.of_mut(kind)
+                        .insert(id.clone(), (incarnation, generation, keep.min(len)));
                 }
                 continue;
             }
             if keep < len {
                 let saved = set_aside(&file, keep).map_err(|e| format!("{}: {e}", file.display()))?;
-                eprintln!(
-                    "{id}: {} cut to its last commit, {len} -> {keep} bytes (the rest is in {saved})",
-                    kind.file()
-                );
+                eprintln!("{id}: {file_name} cut to its last commit, {len} -> {keep} bytes (the rest is in {saved})");
             }
             if registered {
-                cut.of_mut(kind).insert(id.clone(), (incarnation, keep));
+                cut.of_mut(kind).insert(id.clone(), (incarnation, generation, keep));
             }
+        }
+        // Remove stale generation files left behind by a crash during compaction rotation
+        // (either partial `gen+1` files before commit, or superseded `gen` files after commit).
+        if registered && committed.is_some() && !cut.damaged.contains_key(&id) {
+            cleanup_stale_generations(&path, active_journal_gen, active_store_gen);
         }
     }
     // What the log says of an instance not found (its record unreadable, so its name unknown) is
@@ -1112,7 +1229,7 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
         // A child's name is also left behind when it, or its parent, is mounted anew and the old
         // tree set aside: that incarnation's record is then under `retired/`, and it is no loss.
         let retired = crate::runtime::layout::retired_incarnations(dir);
-        for (id, _) in c.of(Kind::Journal).iter().filter(|(id, (incarnation, _))| {
+        for (id, _) in c.of(Kind::Journal).iter().filter(|(id, (incarnation, _, _))| {
             !scanned.contains(*id) && (!id.contains('/') || !retired.contains(&((*id).clone(), *incarnation)))
         }) {
             cut.lost.insert(
@@ -1122,6 +1239,40 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
         }
     }
     Ok(cut)
+}
+
+/// Parse the generation number of a versioned `journal`, `store`, or `checkpoint` file.
+fn generation_of(name: &str, stem: &str, ext: &str) -> Option<u64> {
+    let base = format!("{stem}.{ext}");
+    if name == base {
+        return Some(0);
+    }
+    let rest = name
+        .strip_prefix(stem)?
+        .strip_prefix('.')?
+        .strip_suffix(ext)?
+        .strip_suffix('.')?;
+    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| rest.parse::<u64>().ok())
+        .flatten()
+}
+
+/// Remove stale generation files left behind by an interrupted compaction rotation.
+fn cleanup_stale_generations(dir: &Path, active_journal_gen: u64, active_store_gen: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let stale = generation_of(&name, "journal", "jsonl").is_some_and(|g| g != active_journal_gen)
+            || generation_of(&name, "checkpoint", "json").is_some_and(|g| g != active_journal_gen)
+            || generation_of(&name, "store", "jsonl").is_some_and(|g| g != active_store_gen);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Move a file's bytes past `keep` into a new file beside it, and return that file's name.
@@ -1198,9 +1349,9 @@ mod tests {
         std::fs::write(
             d.join(LOG),
             concat!(
-                "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[5,2]},\"stores\":{}}\n",
-                "{\"epoch\":1,\"journals\":{\"a\":[7,4],\"a/kid\":[8,3]},\"stores\":{\"a\":[7,3]}}\n",
-                "{\"epoch\":2,\"journals\":{\"a\":[7,6]"
+                "{\"epoch\":0,\"journals\":{\"a\":[7,0,2],\"b\":[5,0,2]},\"stores\":{}}\n",
+                "{\"epoch\":1,\"journals\":{\"a\":[7,0,4],\"a/kid\":[8,0,3]},\"stores\":{\"a\":[7,0,3]}}\n",
+                "{\"epoch\":2,\"journals\":{\"a\":[7,0,6]"
             ),
         )
         .unwrap();
@@ -1209,10 +1360,10 @@ mod tests {
         // nothing and left out: their starts were not committed, so they start anew.
         assert_eq!(
             cut.journals,
-            Files::from([("a".into(), (7, 4)), ("a/kid".into(), (8, 3))])
+            Files::from([("a".into(), (7, 0, 4)), ("a/kid".into(), (8, 0, 3))])
         );
         assert_eq!(cut.registered, BTreeSet::from(["a".into(), "a/kid".into()]));
-        assert_eq!(cut.stores, Files::from([("a".into(), (7, 3))]));
+        assert_eq!(cut.stores, Files::from([("a".into(), (7, 0, 3))]));
         assert_eq!(
             std::fs::read_to_string(at(&d, "a").join("store.jsonl")).unwrap(),
             "s1\n"
@@ -1239,7 +1390,7 @@ mod tests {
         assert_eq!(recover(&d).unwrap(), cut);
         std::fs::remove_file(d.join(LOG)).unwrap();
         std::fs::write(at(&d, "a").join("journal.jsonl"), "1\n2\n3\n").unwrap();
-        assert_eq!(recover(&d).unwrap().journals["a"], (7, 6));
+        assert_eq!(recover(&d).unwrap().journals["a"], (7, 0, 6));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1251,10 +1402,10 @@ mod tests {
         let d = dir("corrupt");
         instance(&d, "a", 7, "1\n2\n3\n");
         instance(&d, "b", 9, "x\ny\n");
-        let first = "{\"epoch\":0,\"journals\":{\"a\":[7,2]},\"stores\":{}}\n";
+        let first = "{\"epoch\":0,\"journals\":{\"a\":[7,0,2]},\"stores\":{}}\n";
         std::fs::write(
             d.join(LOG),
-            format!("{first}{{\"epoch\":1,\"jour\n{{\"epoch\":2,\"journals\":{{\"a\":[7,6],\"b\":[9,4]}}}}\n"),
+            format!("{first}{{\"epoch\":1,\"jour\n{{\"epoch\":2,\"journals\":{{\"a\":[7,0,6],\"b\":[9,0,4]}}}}\n"),
         )
         .unwrap();
         let error = recover(&d).unwrap_err();
@@ -1272,7 +1423,7 @@ mod tests {
         assert!(recover(&d).is_err());
         // The same bad bytes as the last line are a torn barrier: the cut before them holds.
         std::fs::write(d.join(LOG), format!("{first}{{\"epoch\":1,\"jour\n")).unwrap();
-        assert_eq!(recover(&d).unwrap().journals, Files::from([("a".into(), (7, 2))]));
+        assert_eq!(recover(&d).unwrap().journals, Files::from([("a".into(), (7, 0, 2))]));
         assert_eq!(
             std::fs::read_to_string(at(&d, "a").join("journal.jsonl")).unwrap(),
             "1\n"
@@ -1290,11 +1441,14 @@ mod tests {
         std::fs::write(at(&d, "a").join("instance.json"), "{\"id\":\"a\",\"incarn").unwrap();
         std::fs::write(
             d.join(LOG),
-            "{\"epoch\":0,\"journals\":{\"a\":[7,2],\"b\":[9,2]},\"stores\":{}}\n",
+            "{\"epoch\":0,\"journals\":{\"a\":[7,0,2],\"b\":[9,0,2]},\"stores\":{}}\n",
         )
         .unwrap();
         let cut = recover(&d).unwrap();
-        assert_eq!(cut.journals, Files::from([("a".into(), (7, 2)), ("b".into(), (9, 2))]));
+        assert_eq!(
+            cut.journals,
+            Files::from([("a".into(), (7, 0, 2)), ("b".into(), (9, 0, 2))])
+        );
         assert_eq!(
             std::fs::read_to_string(at(&d, "a").join("journal.jsonl")).unwrap(),
             "1\n2\n3\n"
@@ -1329,7 +1483,11 @@ mod tests {
         let d = dir("twice");
         instance(&d, "a", 1, "1\n");
         instance(&d, "x", 5, "never committed\n");
-        std::fs::write(d.join(LOG), "{\"epoch\":0,\"journals\":{\"a\":[1,2]},\"stores\":{}}\n").unwrap();
+        std::fs::write(
+            d.join(LOG),
+            "{\"epoch\":0,\"journals\":{\"a\":[1,0,2]},\"stores\":{}}\n",
+        )
+        .unwrap();
         let first = recover(&d).unwrap();
         assert!(first.registered.contains("a") && !first.registered.contains("x"));
         // The restarted run writes its first log (the recovered cut), then dies.
@@ -1374,7 +1532,7 @@ mod tests {
         durable.wait(e).unwrap();
         assert!(matches!(durable.watch(0, "a", e), Ready::Now));
         durable.finish(false).unwrap();
-        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 0));
+        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 0, 0));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1423,7 +1581,7 @@ mod tests {
             assert_eq!(times["syncfs"], u64::from(whole && trusted), "{n} files: {times}");
             let cut = read_log(&d.join(LOG)).unwrap().unwrap().0;
             for id in &ids {
-                assert_eq!(cut.journals[id], (1, 5), "{id}");
+                assert_eq!(cut.journals[id], (1, 0, 5), "{id}");
             }
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -1452,7 +1610,7 @@ mod tests {
         let e2 = durable.append(&mut journal, b"two\n").unwrap();
         assert!(e2 > e);
         durable.finish(false).unwrap();
-        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 8));
+        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 0, 8));
         // A clean shutdown closes the log: the journals are complete as they stand.
         let durable = Arc::new(Durable::new());
         durable
@@ -1468,13 +1626,14 @@ mod tests {
     #[test]
     fn a_record_of_the_wrong_shape_is_refused() {
         let d = dir("shape");
-        let good = r#"{"epoch":1,"journals":{"a":[1,100]},"stores":{}}"#;
+        let good = r#"{"epoch":1,"journals":{"a":[1,0,100]},"stores":{}}"#;
         for bad in [
-            r#"{"epoch":2,"journalx":{"a":[1,200]},"stores":{}}"#,
-            r#"{"epoch":2,"journals":{"a":[1,200]},"storex":{}}"#,
-            r#"{"epoch":2,"journals":{"a":[1,200]}}"#,
-            r#"{"epoch":2,"journals":{"a":[1,200]},"stores":{},"closed":true}"#,
-            r#"{"epoch":2,"journals":{"a":[1,200,3]},"stores":{}}"#,
+            r#"{"epoch":2,"journalx":{"a":[1,0,200]},"stores":{}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,0,200]},"storex":{}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,0,200]}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,0,200]},"stores":{},"closed":true}"#,
+            r#"{"epoch":2,"journals":{"a":[1,200]},"stores":{}}"#,
+            r#"{"epoch":2,"journals":{"a":[1,0,200,3]},"stores":{}}"#,
             r#"{"closed":true}"#,
             r#"[1,2]"#,
         ] {
@@ -1483,12 +1642,12 @@ mod tests {
             assert!(read_log(&d.join(LOG)).is_err(), "{bad}");
         }
         // A whole last line of the wrong shape is damage too.
-        let wrong = r#"{"epoch":1,"journals":{"a":[7,"80"]},"stores":{}}"#;
+        let wrong = r#"{"epoch":1,"journals":{"a":[7,0,"80"]},"stores":{}}"#;
         std::fs::write(d.join(LOG), format!("{good}\n{wrong}\n")).unwrap();
         assert!(read_log(&d.join(LOG)).is_err(), "{wrong}");
         // The last line may be torn, whatever it holds.
         std::fs::write(d.join(LOG), format!("{good}\n{{\"epoch\":2,\"jour")).unwrap();
-        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 100));
+        assert_eq!(read_log(&d.join(LOG)).unwrap().unwrap().0.journals["a"], (1, 0, 100));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1528,7 +1687,7 @@ mod tests {
                 panic!("simulated commit panic");
             })),
         };
-        log.snapshot(0).unwrap();
+        log.snapshot(0, false).unwrap();
         let me = durable.clone();
         let thread = std::thread::spawn(move || me.run(log, Weak::new()));
         *super::lock(&durable.thread) = Some(thread);
@@ -1602,7 +1761,7 @@ mod tests {
             deferred_log_dir: false,
             on_commit: None,
         };
-        log.snapshot(0).unwrap();
+        log.snapshot(0, false).unwrap();
         assert!(log.deferred_log_dir);
 
         let line = b"{\"kind\":\"start\"}\n";
@@ -1614,9 +1773,11 @@ mod tests {
             Entry {
                 file: Ok(journal.file.clone()),
                 incarnation: 1,
+                generation: 0,
                 len: journal.len,
                 dir: Some(inst_dir.clone()),
                 dev: journal.dev,
+                force_sync: false,
             },
         );
         log.commit(1, batch).unwrap();

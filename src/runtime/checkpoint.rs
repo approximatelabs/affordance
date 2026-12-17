@@ -1,7 +1,8 @@
 //! Optional, verified recovery images. The complete input journal stays authoritative.
 use super::{
     blobs::Blobs,
-    instance::{Instance, recovery::Image},
+    host::{CompactConfig, durable::journal_filename},
+    instance::{Instance, Persistence, recovery::Image},
 };
 use crate::View;
 use serde::{
@@ -16,21 +17,35 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// 2: images may be taken at a step boundary (`noted`, `fuel`); the journal check is its tail.
-const FORMAT: u32 = 2;
+/// 3: generational checkpoints carrying compaction metadata (`generation`, `compacted`,
+/// `base_inputs`, `base_clock_ms`).
+const FORMAT: u32 = 3;
 const INTERVAL: usize = 256;
 /// How much of the journal before an image's offset its check covers.
 const TAIL: u64 = 64 << 10;
+
+/// Filename for an instance's checkpoint at compaction generation `generation`.
+pub(crate) fn checkpoint_filename(generation: u64) -> String {
+    if generation == 0 {
+        "checkpoint.json".to_owned()
+    } else {
+        format!("checkpoint.{generation}.json")
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     format: u32,
     identity: String,
+    generation: u64,
+    compacted: bool,
+    base_inputs: usize,
+    base_clock_ms: i64,
     offset: u64,
     /// The SHA-256 of the journal's last `TAIL` bytes before `offset`.
     tail: String,
-    /// Every blob the journal before `offset` refers to: a restore from the image checks they
-    /// exist, as a full replay would, without reading the journal.
+    /// Every blob the journal before `offset` refers to (in `full` mode), or every blob
+    /// referenced by `image` (in `compact` mode).
     blobs: Vec<String>,
     image: Image,
 }
@@ -110,6 +125,8 @@ pub(super) struct Loaded {
     pub image: Image,
     pub offset: u64,
     pub refs: BTreeSet<String>,
+    pub compacted: bool,
+    pub base_inputs: usize,
 }
 /// Where the journal ends, and the latest step boundary found while replaying it.
 #[derive(Default)]
@@ -120,6 +137,8 @@ pub(super) struct Seed {
     pub boundary: Option<(usize, u64)>,
     /// The blobs the journal refers to.
     pub refs: BTreeSet<String>,
+    /// Logical input count already folded into the current generation's checkpoint.
+    pub compacted_before_input: usize,
 }
 
 /// The blob references in a journal line (as JSON text: `"\u0000blob:<sha>:<bytes>:<chars>"`).
@@ -173,8 +192,35 @@ fn tail_hash(path: &Path, offset: u64) -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(super) fn load(dir: &Path, identity: &str, blobs: Option<&Blobs>) -> Result<Option<Loaded>, String> {
-    let file = match std::fs::read(dir.join("checkpoint.json")) {
+fn empty_tail_hash() -> String {
+    let mut hash = Sha256::new();
+    hash.update(0u64.to_le_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+/// Read the logical clock stored in `checkpoint.<generation>.json` (used on restore when the active
+/// compacted journal tail is empty).
+pub(super) fn read_clock_ms(dir: &Path, generation: u64) -> Option<i64> {
+    #[derive(Deserialize)]
+    struct ClockData {
+        base_clock_ms: i64,
+    }
+    let file = std::fs::read(dir.join(checkpoint_filename(generation))).ok()?;
+    let envelope: Envelope = serde_json::from_slice(&file).ok()?;
+    let data = envelope.data?.get();
+    if envelope.checksum.as_str() != Some(&crate::sha256_hex(data.as_bytes())) {
+        return None;
+    }
+    serde_json::from_str::<ClockData>(data).ok().map(|d| d.base_clock_ms)
+}
+
+pub(super) fn load(
+    dir: &Path,
+    generation: u64,
+    identity: &str,
+    blobs: Option<&Blobs>,
+) -> Result<Option<Loaded>, String> {
+    let file = match std::fs::read(dir.join(checkpoint_filename(generation))) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
@@ -192,7 +238,13 @@ pub(super) fn load(dir: &Path, identity: &str, blobs: Option<&Blobs>) -> Result<
         return Err("checkpoint configuration changed".into());
     }
     let saved: Saved = serde_json::from_str(data).map_err(|e| e.to_string())?;
-    if tail_hash(&dir.join("journal.jsonl"), saved.offset)? != saved.tail {
+    if saved.generation != generation {
+        return Err(format!(
+            "checkpoint generation mismatch (file says {}, commit log says {generation})",
+            saved.generation
+        ));
+    }
+    if tail_hash(&dir.join(journal_filename(generation)), saved.offset)? != saved.tail {
         return Err("checkpoint journal prefix changed".into());
     }
     if let (Some(blobs), Some(image)) = (blobs, header.image)
@@ -209,13 +261,20 @@ pub(super) fn load(dir: &Path, identity: &str, blobs: Option<&Blobs>) -> Result<
         image: saved.image,
         offset: saved.offset,
         refs: saved.blobs.into_iter().collect(),
+        compacted: saved.compacted,
+        base_inputs: saved.base_inputs,
     }))
 }
 
 pub(super) struct Checkpoint {
+    dir: PathBuf,
+    generation: u64,
     path: PathBuf,
     journal: PathBuf,
     identity: String,
+    persistence: Persistence,
+    compact: CompactConfig,
+    secure_perms: bool,
     bytes: u64,
     /// The latest step boundary the agent kept: its input count and the journal's length there.
     boundary: Option<(usize, u64)>,
@@ -224,27 +283,45 @@ pub(super) struct Checkpoint {
     /// A refusal was reported since the last image (one report per run of refusals).
     told: bool,
     saved: Option<usize>,
+    compacted_before_input: usize,
+    blocked_warned: bool,
     /// The blobs the journal refers to, and how many of them there were at the latest boundary.
     refs: BTreeSet<String>,
     boundary_refs: Option<BTreeSet<String>>,
 }
 impl Checkpoint {
-    pub fn new(dir: &Path, identity: String, restored: Option<Seed>) -> Result<Self, String> {
-        let journal = dir.join("journal.jsonl");
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        dir: &Path,
+        generation: u64,
+        identity: String,
+        persistence: Persistence,
+        compact: CompactConfig,
+        secure_perms: bool,
+        restored: Option<Seed>,
+    ) -> Result<Self, String> {
+        let journal = dir.join(journal_filename(generation));
         let seed = restored.unwrap_or_else(|| Seed {
             bytes: std::fs::metadata(&journal).map(|m| m.len()).unwrap_or(0),
             ..Seed::default()
         });
         Ok(Self {
-            path: dir.join("checkpoint.json"),
+            dir: dir.to_path_buf(),
+            generation,
+            path: dir.join(checkpoint_filename(generation)),
             journal,
             identity,
+            persistence,
+            compact,
+            secure_perms,
             bytes: seed.bytes,
             boundary: seed.boundary,
             boundary_refs: seed.boundary.map(|_| seed.refs.clone()),
             refused: None,
             told: false,
             saved: seed.saved,
+            compacted_before_input: seed.compacted_before_input,
+            blocked_warned: false,
             refs: seed.refs,
         })
     }
@@ -322,13 +399,26 @@ impl Checkpoint {
             self.refused = Some(count);
             return Ok(Due::Nothing(why.filter(|_| !std::mem::replace(&mut self.told, true))));
         };
+        let base_clock_ms = image.clock_ms();
+        let blobs_vec: Vec<String> = if self.persistence == Persistence::Compact {
+            let image_json = serde_json::to_string(&image).map_err(|e| e.to_string())?;
+            let mut live = BTreeSet::new();
+            refs_in(&image_json, &mut live);
+            live.into_iter().collect()
+        } else {
+            blobs.into_iter().collect()
+        };
         // Written as text, never as a `Value` tree (see `Envelope`).
         let data = serde_json::to_string(&Saved {
             format: FORMAT,
             identity: self.identity.clone(),
+            generation: self.generation,
+            compacted: self.generation > 0,
+            base_inputs: self.compacted_before_input,
+            base_clock_ms,
             offset,
             tail: tail_hash(&self.journal, offset)?,
-            blobs: blobs.into_iter().collect(),
+            blobs: blobs_vec,
             image,
         })
         .map_err(|e| e.to_string())?;
@@ -339,28 +429,7 @@ impl Checkpoint {
         // (An image of a step boundary is of an earlier moment than the live agent, even within
         // the same input: it is checked by the tests that restore from one.)
         if why.is_none() && std::env::var_os("AFFORDANCE_VERIFY_IMAGES").is_some() {
-            let read: Saved = serde_json::from_str(&data).map_err(|e| format!("image verification: {e}"))?;
-            let blobs = agent.blobs_handle();
-            let restored = read.image.restore(agent.cfg.clone(), view, |a| {
-                if let Some(b) = blobs {
-                    a.set_blobs(b);
-                }
-            })?;
-            let differs = if restored.state() != agent.state() {
-                Some("state")
-            } else if restored.outstanding() != agent.outstanding() {
-                Some("outstanding work")
-            } else if restored.metrics != agent.metrics {
-                Some("counters")
-            } else {
-                None
-            };
-            // A panic, so the test that wrote the image fails, whatever it was testing.
-            if let Some(what) = differs {
-                panic!(
-                    "image verification: the agent restored from the image written at input {inputs} differs from the live one in its {what}"
-                );
-            }
+            verify_saved_image(&data, agent, view, inputs)?;
         }
         let envelope = format!(
             "{{\"checksum\":\"{}\",\"data\":{data}}}",
@@ -370,7 +439,169 @@ impl Checkpoint {
             path: self.path.clone(),
             envelope,
             inputs,
+            secure_perms: self.secure_perms,
         }))
+    }
+
+    /// Check whether a `compact` instance is due for a rolling generation rotation, and if so
+    /// build the next generation's authoritative checkpoint and tail slice.
+    pub fn prepare_compaction(&mut self, agent: &Instance, view: &View, force: bool) -> Result<CompactDue, String> {
+        if self.persistence != Persistence::Compact {
+            return Ok(CompactDue::Nothing);
+        }
+        let count = agent.journal_len();
+        if self.compacted_before_input == count && self.bytes == 0 {
+            return Ok(CompactDue::Nothing);
+        }
+        let inputs_since = count.saturating_sub(self.compacted_before_input);
+        let due_inputs = inputs_since >= self.compact.every_inputs.max(1);
+        let due_bytes = self.bytes >= self.compact.max_journal_bytes.max(1);
+        if !force && !due_inputs && !due_bytes {
+            return Ok(CompactDue::Nothing);
+        }
+        let idle = if agent.quiescent() {
+            agent.checkpoint_image(view)
+        } else {
+            Err("work is in progress")
+        };
+        let why = idle.as_ref().err().copied();
+        let chosen = idle.ok().map(|image| (count, self.bytes, image)).or_else(|| {
+            let (n, offset) = self.boundary.filter(|(n, _)| *n > self.compacted_before_input)?;
+            agent
+                .boundary_image(view)
+                .filter(|image| image.inputs() == n)
+                .map(|image| (n, offset, image))
+        });
+        let Some((inputs, offset, image)) = chosen else {
+            let warn_at = self.compact.max_journal_bytes.max(1).saturating_mul(2);
+            if self.bytes >= warn_at && !std::mem::replace(&mut self.blocked_warned, true) {
+                return Ok(CompactDue::Blocked(why.unwrap_or("work is in progress")));
+            }
+            return Ok(CompactDue::Nothing);
+        };
+        let tail_bytes = if offset < self.bytes {
+            let mut f = std::fs::File::open(&self.journal).map_err(|e| format!("{}: {e}", self.journal.display()))?;
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("{}: {e}", self.journal.display()))?;
+            let mut buf = vec![0u8; (self.bytes - offset) as usize];
+            f.read_exact(&mut buf)
+                .map_err(|e| format!("{}: {e}", self.journal.display()))?;
+            buf
+        } else {
+            Vec::new()
+        };
+        let new_gen = self.generation + 1;
+        let base_clock_ms = image.clock_ms();
+        let image_json = serde_json::to_string(&image).map_err(|e| e.to_string())?;
+        let mut live_refs = BTreeSet::new();
+        refs_in(&image_json, &mut live_refs);
+        let data = serde_json::to_string(&Saved {
+            format: FORMAT,
+            identity: self.identity.clone(),
+            generation: new_gen,
+            compacted: true,
+            base_inputs: inputs,
+            base_clock_ms,
+            offset: 0,
+            tail: empty_tail_hash(),
+            blobs: live_refs.iter().cloned().collect(),
+            image,
+        })
+        .map_err(|e| e.to_string())?;
+        if why.is_none() && std::env::var_os("AFFORDANCE_VERIFY_IMAGES").is_some() {
+            verify_saved_image(&data, agent, view, inputs)?;
+        }
+        let envelope = format!(
+            "{{\"checksum\":\"{}\",\"data\":{data}}}",
+            crate::sha256_hex(data.as_bytes())
+        );
+        Ok(CompactDue::Ready(CompactionPlan {
+            old_gen: self.generation,
+            new_gen,
+            checkpoint_path: self.dir.join(checkpoint_filename(new_gen)),
+            journal_path: self.dir.join(journal_filename(new_gen)),
+            envelope,
+            tail_bytes,
+            base_inputs: inputs,
+            live_refs,
+            secure_perms: self.secure_perms,
+        }))
+    }
+
+    /// Advance checkpoint state after `commit.jsonl` has durably promoted `plan.new_gen`.
+    pub fn committed_rotation(&mut self, plan: &CompactionPlan) {
+        self.generation = plan.new_gen;
+        self.path = plan.checkpoint_path.clone();
+        self.journal = plan.journal_path.clone();
+        self.bytes = plan.tail_bytes.len() as u64;
+        self.saved = Some(plan.base_inputs);
+        self.compacted_before_input = plan.base_inputs;
+        self.boundary = None;
+        self.boundary_refs = None;
+        self.refused = None;
+        self.told = false;
+        self.blocked_warned = false;
+        self.refs = plan.live_refs.clone();
+        if let Ok(text) = std::str::from_utf8(&plan.tail_bytes) {
+            refs_in(text, &mut self.refs);
+        }
+    }
+}
+
+fn verify_saved_image(data: &str, agent: &Instance, view: &View, inputs: usize) -> Result<(), String> {
+    let read: Saved = serde_json::from_str(data).map_err(|e| format!("image verification: {e}"))?;
+    let blobs = agent.blobs_handle();
+    let persistence = agent.persistence;
+    let restored = read.image.restore(agent.cfg.clone(), view, |a| {
+        a.persistence = persistence;
+        if let Some(b) = blobs {
+            a.set_blobs(b);
+        }
+    })?;
+    let differs = if restored.state() != agent.state() {
+        Some("state")
+    } else if restored.outstanding() != agent.outstanding() {
+        Some("outstanding work")
+    } else if restored.metrics != agent.metrics {
+        Some("counters")
+    } else {
+        None
+    };
+    if let Some(what) = differs {
+        panic!(
+            "image verification: the agent restored from the image written at input {inputs} differs from the live one in its {what}"
+        );
+    }
+    Ok(())
+}
+
+/// What `Checkpoint::prepare_compaction` found.
+pub enum CompactDue {
+    Nothing,
+    Blocked(&'static str),
+    Ready(CompactionPlan),
+}
+
+/// Prepared files for rotating a `compact` instance from `old_gen` to `new_gen`.
+pub struct CompactionPlan {
+    pub old_gen: u64,
+    pub new_gen: u64,
+    pub checkpoint_path: PathBuf,
+    pub journal_path: PathBuf,
+    pub envelope: String,
+    pub tail_bytes: Vec<u8>,
+    pub base_inputs: usize,
+    pub live_refs: BTreeSet<String>,
+    pub secure_perms: bool,
+}
+
+impl CompactionPlan {
+    pub fn write_checkpoint(&self) -> Result<(), String> {
+        super::host::atomic_bytes_mode(
+            &self.checkpoint_path,
+            self.envelope.as_bytes(),
+            self.secure_perms.then_some(0o600),
+        )
     }
 }
 
@@ -386,10 +617,11 @@ pub struct Ready {
     path: PathBuf,
     envelope: String,
     inputs: usize,
+    secure_perms: bool,
 }
 impl Ready {
     /// Write it in place of the last one, durably.
     pub fn write(&self) -> Result<(), String> {
-        super::host::atomic_bytes(&self.path, self.envelope.as_bytes())
+        super::host::atomic_bytes_mode(&self.path, self.envelope.as_bytes(), self.secure_perms.then_some(0o600))
     }
 }

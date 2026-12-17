@@ -87,6 +87,7 @@ pub(crate) struct MountPending {
     entry: Sym,
     model: Option<serde_json::Value>,
     machines: Vec<serde_json::Value>,
+    persistence: Option<String>,
     hidden: usize,
     pub(crate) mark: DocumentMark,
 }
@@ -485,6 +486,16 @@ impl<'p> Interp<'p> {
             (_, Some(Value::List(l))) => l.read().iter().map(|v| v.to_json()).collect(),
             _ => vec![],
         };
+        let persistence = match get("persistence") {
+            None | Some(Value::Undef | Value::None) => None,
+            Some(Value::Str(p)) if matches!(&*p, "full" | "compact" | "ephemeral") => Some(p.to_string()),
+            Some(other) => {
+                return err(format!(
+                    "<Mount key={key:?}>: persistence must be \"full\", \"compact\", or \"ephemeral\", got {}",
+                    crate::jsvalue::to_string(&other)
+                ));
+            }
+        };
         Ok(MountPending {
             key,
             child_name: name,
@@ -492,6 +503,7 @@ impl<'p> Interp<'p> {
             entry: f.name.clone(),
             model: get("model").map(|v| v.to_json()),
             machines,
+            persistence,
             hidden,
             mark,
         })
@@ -547,6 +559,7 @@ impl<'p> Interp<'p> {
             "model": pending.model,
             "machines": pending.machines,
             "callbacks": callbacks,
+            "persistence": pending.persistence,
         });
         self.mount_decls.push(meta.clone());
         out.open(Rc::new(SpanSpec {

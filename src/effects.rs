@@ -350,7 +350,7 @@ impl Interp<'_> {
                 }
                 host("send", r)
             }
-            "store.put" | "store.get" | "store.search" | "store.list" => host(name, a0.to_wire()),
+            "store.put" | "store.get" | "store.search" | "store.list" | "store.delete" => host(name, a0.to_wire()),
             // `harness.inspect(targets, {select, since, as})`: a copy of other instances' state.
             "inspect" => {
                 let mut r = match args.get(1).map(Value::to_wire) {

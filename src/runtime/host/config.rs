@@ -1,6 +1,35 @@
 //! The deployment: what a run is configured with, and each agent's spec.
 use super::*;
 
+use super::super::instance::Persistence;
+
+/// Thresholds controlling when a `Persistence::Compact` instance rotates into a new generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactConfig {
+    /// Compact after this many inputs since the last generation (default: 256).
+    #[serde(default = "default_compact_every_inputs")]
+    pub every_inputs: usize,
+    /// Compact once the active journal segment reaches this size in bytes (default: 4 MiB).
+    #[serde(default = "default_compact_max_journal_bytes")]
+    pub max_journal_bytes: u64,
+}
+
+fn default_compact_every_inputs() -> usize {
+    256
+}
+fn default_compact_max_journal_bytes() -> u64 {
+    4 << 20
+}
+
+impl Default for CompactConfig {
+    fn default() -> Self {
+        Self {
+            every_inputs: default_compact_every_inputs(),
+            max_journal_bytes: default_compact_max_journal_bytes(),
+        }
+    }
+}
+
 /// How a run is configured: the app, its threads and limits, and where its files go.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -25,6 +54,13 @@ pub struct RuntimeConfig {
     /// default). Setting `false` keeps writing full replayable journals and blobs to disk while
     /// skipping per-commit disk syncs for low-latency real-time loops; clean shutdown still syncs.
     pub fsync: bool,
+    /// Default durability mode for instances that do not override `persistence` (`Full` by default).
+    pub persistence: Persistence,
+    /// Default compaction thresholds for `Persistence::Compact` instances.
+    pub compact: CompactConfig,
+    /// Rotate each instance's `trace.jsonl` to `trace.1.jsonl` when it reaches this many bytes.
+    /// `None` disables trace rotation.
+    pub max_trace_bytes: Option<u64>,
     /// Threads that make model calls.
     pub model_threads: usize,
     /// Threads that run machine commands and other host calls.
@@ -152,6 +188,9 @@ impl RuntimeConfig {
             long_input_ms: Some(50),
             syncfs: true,
             fsync: true,
+            persistence: Persistence::Full,
+            compact: CompactConfig::default(),
+            max_trace_bytes: Some(16 << 20),
             model_threads: 64,
             exec_threads: 64,
             model_inflight: None,
@@ -227,6 +266,12 @@ pub struct InstanceSpec {
     /// The model binding it takes turns on; `null`: none (it only reacts, e.g. a root app).
     #[serde(default = "default_model")]
     pub model: Option<String>,
+    /// Durability mode override for this instance (`None` inherits the runtime default or parent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<Persistence>,
+    /// Compaction thresholds override for `Persistence::Compact` instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<CompactConfig>,
 }
 
 pub(super) fn default_model() -> Option<String> {
@@ -263,6 +308,8 @@ impl InstanceSpec {
             entry: None,
             mount: None,
             model: default_model(),
+            persistence: None,
+            compact: None,
         }
     }
 

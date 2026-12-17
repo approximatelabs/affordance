@@ -568,7 +568,7 @@ fn cli_named_bindings_recover_without_reissuing_replies_and_pin_identity() {
         )
         .unwrap();
         let len = std::fs::metadata(crate::shared::instance_dir(&run, id).join("journal.jsonl")).map_or(0, |m| m.len());
-        journals.insert(id.into(), json!([saved["incarnation"], len]));
+        journals.insert(id.into(), json!([saved["incarnation"], 0, len]));
     }
     std::fs::write(
         run.join("commit.jsonl"),

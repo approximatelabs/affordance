@@ -276,12 +276,17 @@ pub(crate) struct Image {
     children: BTreeMap<String, J>,
     stop_reported: bool,
     seen_msgs: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    seen_msg_order: VecDeque<String>,
     /// Microtask fuel spent in the image's input before the boundary.
     fuel: u64,
 }
 impl Image {
     pub(crate) fn inputs(&self) -> usize {
         self.journaled
+    }
+    pub(crate) fn clock_ms(&self) -> i64 {
+        self.clock_ms
     }
     pub(crate) fn restore(
         self,
@@ -328,12 +333,25 @@ impl Image {
         a.children = self.children;
         a.stop_reported = self.stop_reported;
         a.seen_msgs = self.seen_msgs;
+        a.seen_msg_order = self.seen_msg_order;
         Ok(a)
     }
 }
 impl Instance {
-    pub(crate) fn trace_checkpoint_restore(&mut self, from: usize, replayed: usize) {
-        self.note(json!({"t":"checkpoint_restore","from_input":from,"replayed_inputs":replayed}));
+    pub(crate) fn trace_checkpoint_restore_mode(
+        &mut self,
+        from: usize,
+        replayed: usize,
+        mode: &str,
+        compacted_before: usize,
+    ) {
+        self.note(json!({
+            "t": "checkpoint_restore",
+            "from_input": from,
+            "replayed_inputs": replayed,
+            "replay_mode": mode,
+            "compacted_before_input": compacted_before,
+        }));
     }
     /// The agent as an image can describe it: idle (nothing pending), or at a step boundary
     /// (`boundary`: only the effects pass of the current input is pending). Else why not.
@@ -402,6 +420,7 @@ impl Instance {
             children: self.children.clone(),
             stop_reported: self.stop_reported,
             seen_msgs: self.seen_msgs.clone(),
+            seen_msg_order: self.seen_msg_order.clone(),
             fuel: if boundary { self.realm.borrow().fuel } else { 0 },
         })
     }
@@ -491,6 +510,7 @@ impl Instance {
             children: source.children,
             stop_reported: source.stop_reported,
             seen_msgs: source.seen_msgs,
+            seen_msg_order: source.seen_msg_order,
             fuel: source.fuel,
         })
     }
@@ -543,7 +563,59 @@ pub(crate) struct Source {
     children: BTreeMap<String, J>,
     stop_reported: bool,
     seen_msgs: BTreeSet<String>,
+    seen_msg_order: VecDeque<String>,
     fuel: u64,
+}
+
+impl Source {
+    pub(crate) fn collect_blob_refs(&self, out: &mut BTreeSet<String>) {
+        fn scan_val(v: &Value, out: &mut BTreeSet<String>, seen: &mut std::collections::HashSet<usize>) {
+            match v {
+                Value::Str(crate::value::Text::Host(h)) => {
+                    let s = h.json();
+                    let raw = s.trim_matches('"');
+                    if let Some(hash) = super::super::blobs::ref_hash(&raw.replace("\\u0000", "\0")) {
+                        out.insert(hash.to_string());
+                    }
+                }
+                Value::Str(crate::value::Text::Heap(s)) => {
+                    if let Some(hash) = super::super::blobs::ref_hash(s) {
+                        out.insert(hash.to_string());
+                    }
+                }
+                Value::List(l) => {
+                    if seen.insert(Rc::as_ptr(l) as usize) {
+                        for x in l.read().iter() {
+                            scan_val(x, out, seen);
+                        }
+                    }
+                }
+                Value::Map(m) => {
+                    if seen.insert(Rc::as_ptr(m) as usize) {
+                        for x in m.read().values() {
+                            scan_val(x, out, seen);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for v in self.state.values() {
+            scan_val(v, out, &mut seen);
+        }
+        for v in self.noted.values() {
+            scan_val(v, out, &mut seen);
+        }
+        for (_, v) in &self.deps {
+            scan_val(v, out, &mut seen);
+        }
+        for (_, _, p) in &self.event_log {
+            if let Ok(s) = serde_json::to_string(p) {
+                super::super::blobs::extract_hashes_from_json(&s, out);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -880,7 +952,16 @@ export default function Main(){const log=useLog();useConversation(log);
             .append(true)
             .open(dir.join("journal.jsonl"))
             .unwrap();
-        let mut cache = crate::runtime::checkpoint::Checkpoint::new(&dir, "same".into(), None).unwrap();
+        let mut cache = crate::runtime::checkpoint::Checkpoint::new(
+            &dir,
+            0,
+            "same".into(),
+            crate::runtime::Persistence::Full,
+            crate::runtime::CompactConfig::default(),
+            false,
+            None,
+        )
+        .unwrap();
         let path = dir.join("checkpoint.json");
         let mut saved = vec![];
         for n in 1..=257 {
@@ -897,18 +978,20 @@ export default function Main(){const log=useLog();useConversation(log);
             }
         }
         assert_eq!(std::fs::read(&path).unwrap(), saved);
-        let loaded = crate::runtime::checkpoint::load(&dir, "same", None).unwrap().unwrap();
+        let loaded = crate::runtime::checkpoint::load(&dir, 0, "same", None)
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.image.inputs(), 256);
         cache.save(&a, &view, true, &|| Ok(())).unwrap();
         assert_eq!(
-            crate::runtime::checkpoint::load(&dir, "same", None)
+            crate::runtime::checkpoint::load(&dir, 0, "same", None)
                 .unwrap()
                 .unwrap()
                 .image
                 .inputs(),
             257
         );
-        assert!(crate::runtime::checkpoint::load(&dir, "different", None).is_err());
+        assert!(crate::runtime::checkpoint::load(&dir, 0, "different", None).is_err());
     }
     /// An agent that cannot be imaged is told once, with the reason, until it is imaged again.
     #[test]
@@ -928,7 +1011,16 @@ export default function Main(){const log=useLog();useConversation(log);
             .append(true)
             .open(dir.join("journal.jsonl"))
             .unwrap();
-        let mut cache = crate::runtime::checkpoint::Checkpoint::new(&dir, "same".into(), None).unwrap();
+        let mut cache = crate::runtime::checkpoint::Checkpoint::new(
+            &dir,
+            0,
+            "same".into(),
+            crate::runtime::Persistence::Full,
+            crate::runtime::CompactConfig::default(),
+            false,
+            None,
+        )
+        .unwrap();
         let mut reports = vec![];
         for n in 1..=4 {
             let input = Input::Event {
@@ -957,7 +1049,7 @@ export default function Main(){const log=useLog();useConversation(log);
             ]
         );
         assert_eq!(
-            crate::runtime::checkpoint::load(&dir, "same", None)
+            crate::runtime::checkpoint::load(&dir, 0, "same", None)
                 .unwrap()
                 .unwrap()
                 .image

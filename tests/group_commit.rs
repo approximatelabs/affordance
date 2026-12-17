@@ -99,7 +99,7 @@ fn a_crash_between_commits_resumes_from_a_consistent_cut() {
                 // And the hub's journal is longer than its last commit covers: that is what the kill
                 // must leave uncommitted.
                 if commits >= 4 && len(&hub_journal()) > 20_000 {
-                    let committed = commit_cut(&dir).get("hub").map_or(0, |at| at[1].as_u64().unwrap());
+                    let committed = commit_cut(&dir).get("hub").map_or(0, |at| at[2].as_u64().unwrap());
                     if len(&hub_journal()) > committed {
                         break;
                     }
@@ -113,7 +113,7 @@ fn a_crash_between_commits_resumes_from_a_consistent_cut() {
             let mut lost = 0;
             for i in 0..ASKERS {
                 let journal = crate::shared::inst(&dir, &format!("asker-{i}/journal.jsonl"));
-                let keep = cut.get(&format!("asker-{i}")).map_or(0, |at| at[1].as_u64().unwrap());
+                let keep = cut.get(&format!("asker-{i}")).map_or(0, |at| at[2].as_u64().unwrap());
                 lost += len(&journal) - keep;
                 std::fs::OpenOptions::new()
                     .write(true)
@@ -122,7 +122,7 @@ fn a_crash_between_commits_resumes_from_a_consistent_cut() {
                     .set_len(keep)
                     .unwrap();
             }
-            let hub_uncommitted = len(&hub_journal()) - cut["hub"][1].as_u64().unwrap();
+            let hub_uncommitted = len(&hub_journal()) - cut["hub"][2].as_u64().unwrap();
             if lost + hub_uncommitted > 0 {
                 break 'run hub_uncommitted;
             }
@@ -288,7 +288,7 @@ fn a_crash_between_commits_keeps_every_blob_and_store_entry_a_committed_line_ref
         for id in &ids {
             for (file, cut) in [("journal.jsonl", &journals), ("store.jsonl", &stores)] {
                 let path = crate::shared::instance_dir(&dir, id).join(file);
-                let at = cut.get(id).map_or(0, |at| at[1].as_u64().unwrap());
+                let at = cut.get(id).map_or(0, |at| at[2].as_u64().unwrap());
                 keep.extend(blob_refs(&prefix(&path, at)).into_iter().map(|(h, _)| h));
                 if path.exists() {
                     std::fs::OpenOptions::new()
