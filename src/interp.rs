@@ -1438,17 +1438,15 @@ impl<'p> Interp<'p> {
                 if matches!(mode, Call::Normal)
                     && !l.is_async
                     && l.props.is_none()
-                    && !l.uses_super
-                    && l.self_name.is_none()
-                    && self.pending_super.as_ref().is_none_or(|c| c.private_members.is_empty())
                     && let Some(chunk) = l.reg.get_or_init(|| crate::regvm::compile_lambda(l))
                 {
                     let this = self.pending_this.take();
-                    self.pending_super = None;
+                    let home = self.pending_super.take();
+                    let self_val = l.self_name.is_some().then(|| f.clone());
                     let chunk = chunk.clone();
                     let module = env.module.clone();
                     let env = env.clone();
-                    return self.run_regvm(chunk, module, args, Some(env), this);
+                    return self.run_regvm_ex(chunk, module, args, Some(env), this, home, self_val);
                 }
                 let this = self.pending_this.take();
                 let home = self.pending_super.take();
@@ -2640,6 +2638,12 @@ impl<'p> Interp<'p> {
 
     pub(crate) fn eval_keys(&self, v: &Value) -> RResult<Value> {
         Ok(Value::list(crate::jsvalue::keys(v)))
+    }
+
+    pub(crate) fn rethrow_value(&mut self, text: String, v: Value) -> String {
+        self.thrown = Some(v);
+        self.thrown_text = text.clone();
+        text
     }
 
     pub(crate) fn throw_value(&mut self, v: Value) -> String {
@@ -4166,26 +4170,31 @@ impl Interp<'_> {
         def: &crate::ast::ClassDef,
         definition: Option<Rc<crate::ast::ClassDef>>,
     ) -> RResult<Value> {
+        let parent_val = def.parent.as_ref().map(|e| self.eval(e)).transpose()?;
+        self.build_class(def, definition, parent_val, |it, l| it.eval(&Expr::Lambda(l.clone())))
+    }
+
+    pub(crate) fn build_class(
+        &mut self,
+        def: &crate::ast::ClassDef,
+        definition: Option<Rc<crate::ast::ClassDef>>,
+        parent_val: Option<Value>,
+        mut make_lambda: impl FnMut(&mut Self, &Rc<Lambda>) -> RResult<Value>,
+    ) -> RResult<Value> {
         use crate::ast::MemberKind;
         use crate::value::{Class, Field, PrivateMember};
-        let parent = match &def.parent {
+        let parent = match parent_val {
             None => None,
-            Some(e) => match self.eval(e)? {
-                Value::Class(c) => Some(c),
-                Value::Native(n) if is_error_kind(&n) => Some(error_class(&n)),
-                other => {
-                    return err(format!(
-                        "TypeError: Class extends value {} is not a constructor",
-                        crate::jsvalue::to_string(&other)
-                    ));
-                }
-            },
+            Some(Value::Class(c)) => Some(c),
+            Some(Value::Native(n)) if is_error_kind(&n) => Some(error_class(&n)),
+            Some(other) => {
+                return err(format!(
+                    "TypeError: Class extends value {} is not a constructor",
+                    crate::jsvalue::to_string(&other)
+                ));
+            }
         };
-        let ctor = def
-            .ctor
-            .as_ref()
-            .map(|l| self.eval(&Expr::Lambda(l.clone())))
-            .transpose()?;
+        let ctor = def.ctor.as_ref().map(|l| make_lambda(self, l)).transpose()?;
         let (
             mut methods,
             mut getters,
@@ -4207,11 +4216,7 @@ impl Interp<'_> {
         let mut fields = vec![];
         let mut static_fields = vec![];
         for member in &def.members {
-            let value = member
-                .value
-                .as_ref()
-                .map(|l| self.eval(&Expr::Lambda(l.clone())))
-                .transpose()?;
+            let value = member.value.as_ref().map(|l| make_lambda(self, l)).transpose()?;
             if member.private {
                 let slot = private_members.entry(member.key.clone()).or_default();
                 if (slot.field || slot.method.is_some())
@@ -4405,7 +4410,12 @@ impl Interp<'_> {
 
     /// `super(args)` in a derived constructor.
     fn super_call(&mut self, args: Vec<Value>) -> RResult<Value> {
-        let (Value::Class(home), this) = (self.lookup("super"), self.lookup("this")) else {
+        let (sup, this) = (self.lookup("super"), self.lookup("this"));
+        self.super_call_with(sup, this, args)
+    }
+
+    pub(crate) fn super_call_with(&mut self, sup: Value, this: Value, args: Vec<Value>) -> RResult<Value> {
+        let Value::Class(home) = sup else {
             return err("SyntaxError: 'super' keyword unexpected here");
         };
         let Some(parent) = home.parent.clone() else {
@@ -4430,7 +4440,11 @@ impl Interp<'_> {
         self.call_with_receiver(&f, this, args)
     }
     fn super_reference(&mut self, name: &str) -> RResult<(Value, Value)> {
-        let (Value::Class(home), this) = (self.lookup("super"), self.lookup("this")) else {
+        let (sup, this) = (self.lookup("super"), self.lookup("this"));
+        self.super_reference_with(sup, this, name)
+    }
+    pub(crate) fn super_reference_with(&self, sup: Value, this: Value, name: &str) -> RResult<(Value, Value)> {
+        let Value::Class(home) = sup else {
             return err("SyntaxError: 'super' keyword unexpected here");
         };
         let parent = home
@@ -4450,7 +4464,11 @@ impl Interp<'_> {
     }
 
     fn private_owner(&self, name: &str) -> RResult<Rc<crate::value::Class>> {
-        if let Some(Value::List(context)) = self.local("\0private.context") {
+        self.private_owner_from_val(self.local("\0private.context").as_ref(), name)
+    }
+
+    pub(crate) fn private_owner_from_val(&self, ctx: Option<&Value>, name: &str) -> RResult<Rc<crate::value::Class>> {
+        if let Some(Value::List(context)) = ctx {
             for value in context.read().iter() {
                 if let Value::Class(owner) = value
                     && owner.private_members.contains_key(name)
@@ -4481,7 +4499,12 @@ impl Interp<'_> {
             ))
         }
     }
-    fn get_private(&mut self, receiver: &Value, owner: &Rc<crate::value::Class>, name: &str) -> RResult<Value> {
+    pub(crate) fn get_private(
+        &mut self,
+        receiver: &Value,
+        owner: &Rc<crate::value::Class>,
+        name: &str,
+    ) -> RResult<Value> {
         self.private_receiver(receiver, owner, name)?;
         let member = &owner.private_members[name];
         if member.field {
@@ -4511,7 +4534,7 @@ impl Interp<'_> {
         }
         err(format!("TypeError: private member {name} has no getter"))
     }
-    fn set_private(
+    pub(crate) fn set_private(
         &mut self,
         receiver: &Value,
         owner: &Rc<crate::value::Class>,

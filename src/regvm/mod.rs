@@ -234,6 +234,18 @@ pub(crate) enum RegOp {
     MakeMapSpread(u16, u16),
     Template(u16, u16, u16),
     MakeClosure(u16, u16, u16),
+    MakeClass(u16, u16, u16, u16),
+
+    // ---- Private members & super ----
+    GetPrivate(u16, u16, u16),
+    SetPrivate(u16, u16, u16),
+    CallPrivateMethod(u16, u16, u16, u16, u16),
+    CallPrivateMethodSpread(u16, u16, u16, u16),
+    SuperCall(u16, u16, u16),
+    SuperCallSpread(u16, u16),
+    SuperGet(u16, u16),
+    SuperMethod(u16, u16, u16, u16),
+    SuperMethodSpread(u16, u16, u16),
 
     // ---- Calls & mutations ----
     Call(u16, u16, u16, u16),
@@ -247,7 +259,13 @@ pub(crate) enum RegOp {
     CallMethodSpread(u16, u16, u16, u16),
     CallWithRecvSpread(u16, u16, u16, u16),
     OptCall(u16, u16, u16, u16, u32),
+    OptCallSpread(u16, u16, u16, u32),
+    OptCallWithRecv(u16, u16, u16, u16, u16, u32),
+    OptCallWithRecvSpread(u16, u16, u16, u16, u32),
     OptCallMethod(u16, u16, u16, u16, u16, u32),
+    OptCallMethodSpread(u16, u16, u16, u16, u32),
+    ArrayFill(u16, u16, u16, u16, u16, bool),
+    ArrayFillSpread(u16, u16, u16, u16, bool),
     New(u16, u16, u16, u16),
     NewSpread(u16, u16, u16),
     ListPushReg(u16, u16, u16, u16),
@@ -290,6 +308,24 @@ pub(crate) enum RegOp {
     JumpIfNotInstanceOfGlobal(u16, u16, u16, u32),
     Return(u16),
     Throw(u16),
+    Rethrow(u16, u16),
+}
+
+/// Exception handler range in `Chunk::handlers` (ordered inner-to-outer).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TryHandler {
+    pub start_pc: u32,
+    pub end_pc: u32,
+    pub handler_pc: u32,
+    /// Register receiving the caught JS value (`catch`) or pending thrown value (`finally`).
+    pub val_reg: u16,
+    /// For `finally`: register receiving the original error string (`Value::Str`).
+    pub text_reg: u16,
+    /// For `finally`: register set to `Value::Int(2)` (Throw completion tag).
+    pub kind_reg: u16,
+    pub is_finally: bool,
+    /// Active `for-of` iterator count at handler entry; unwind closes `iters[iter_base..]`.
+    pub iter_base: u16,
 }
 
 #[derive(Debug)]
@@ -320,12 +356,17 @@ pub(crate) struct Chunk {
     pub consts: Vec<Value>,
     pub syms: Vec<Sym>,
     pub lambdas: Vec<Rc<Lambda>>,
+    pub classes: Vec<Rc<ClassDef>>,
     pub captures: Vec<CaptureSpec>,
     pub spreads: Vec<SpreadPlan>,
     pub map_spreads: Vec<MapSpreadPlan>,
+    pub handlers: Vec<TryHandler>,
     pub param_slots: Vec<LocalSlot>,
     pub rest_param: Option<LocalSlot>,
     pub this_slot: Option<LocalSlot>,
+    pub super_slot: Option<LocalSlot>,
+    pub self_slot: Option<LocalSlot>,
+    pub priv_slot: Option<LocalSlot>,
     pub num_regs: u16,
     pub num_cells: u16,
     pub num_iters: u16,

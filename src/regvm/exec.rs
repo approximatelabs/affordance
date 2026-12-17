@@ -67,6 +67,16 @@ struct VmFrame {
 }
 
 /// Reusable pool of `Vec<VmFrame>` stacks so nested `run_regvm` calls avoid heap allocations.
+/// Optional per-call frame initialization parameters for `push_vm_frame`.
+#[derive(Default)]
+pub(super) struct FrameInit {
+    pub this_val: Option<Value>,
+    pub ctor_this: Option<Value>,
+    pub home: Option<Rc<crate::value::Class>>,
+    pub self_val: Option<Value>,
+    pub cached_ic_id: Option<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct VmFramePool(Vec<Vec<VmFrame>>);
 
@@ -611,9 +621,7 @@ impl Interp<'_> {
         new_base: usize,
         arg_src: Option<(usize, usize, bool)>,
         arg_vec: Option<Vec<Value>>,
-        this_val: Option<Value>,
-        ctor_this: Option<Value>,
-        cached_ic_id: Option<usize>,
+        init: FrameInit,
         profiling: bool,
     ) -> RResult<()> {
         self.spend()?;
@@ -746,6 +754,51 @@ impl Interp<'_> {
                 }
             }
         }
+        let FrameInit {
+            this_val,
+            ctor_this,
+            home,
+            self_val,
+            cached_ic_id,
+        } = init;
+        if let Some(slot) = chunk.self_slot {
+            let sv = self_val.unwrap_or(Value::Undef);
+            match slot {
+                LocalSlot::Reg(r) => self.reg_stack[frame_base + r as usize] = sv,
+                LocalSlot::Cell(c) => *cells[c as usize].value.borrow_mut() = sv,
+            }
+        }
+        if let Some(slot) = chunk.priv_slot {
+            let mut chain: Vec<Value> = env
+                .as_ref()
+                .and_then(|e| {
+                    e.locals
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| &**n == "\0private.context")
+                        .map(|(_, c)| c.value.borrow().clone())
+                })
+                .and_then(|v| match v {
+                    Value::List(l) => Some(l.read().clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if let Some(owner) = &home {
+                chain.insert(0, Value::Class(owner.clone()));
+            }
+            let pv = Value::list(chain);
+            match slot {
+                LocalSlot::Reg(r) => self.reg_stack[frame_base + r as usize] = pv,
+                LocalSlot::Cell(c) => *cells[c as usize].value.borrow_mut() = pv,
+            }
+        }
+        if let Some(slot) = chunk.super_slot {
+            let sup = home.map_or(Value::Undef, Value::Class);
+            match slot {
+                LocalSlot::Reg(r) => self.reg_stack[frame_base + r as usize] = sup,
+                LocalSlot::Cell(c) => *cells[c as usize].value.borrow_mut() = sup,
+            }
+        }
         if let Some(slot) = chunk.this_slot {
             let tv = this_val.unwrap_or(Value::Undef);
             match slot {
@@ -805,6 +858,20 @@ impl Interp<'_> {
         env: Option<Rc<Env>>,
         this_val: Option<Value>,
     ) -> RResult<Value> {
+        self.run_regvm_ex(chunk, module, args, env, this_val, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_regvm_ex(
+        &mut self,
+        chunk: Rc<Chunk>,
+        module: Rc<crate::modules::Instance>,
+        args: Vec<Value>,
+        env: Option<Rc<Env>>,
+        this_val: Option<Value>,
+        home: Option<Rc<crate::value::Class>>,
+        self_val: Option<Value>,
+    ) -> RResult<Value> {
         let entry_base = self.reg_stack.len();
         let saved_scope = self.scope.clone();
         let saved_line = self.line;
@@ -822,14 +889,18 @@ impl Interp<'_> {
             entry_base,
             None,
             Some(args),
-            this_val,
-            None,
-            None,
+            FrameInit {
+                this_val,
+                home,
+                self_val,
+                ..FrameInit::default()
+            },
             profiling,
         ) {
             self.vm_frame_pool.put(frames);
             self.reg_stack.truncate(entry_base);
             self.scope = saved_scope;
+            self.depth = saved_depth;
             return Err(e);
         }
 
@@ -928,11 +999,73 @@ impl Interp<'_> {
                 new_base,
                 Some((a_start, ac, true)),
                 None,
-                None,
-                None,
-                Some(callee_ic),
+                FrameInit {
+                    cached_ic_id: Some(callee_ic),
+                    ..FrameInit::default()
+                },
                 profiling,
             )
+        }
+    }
+
+    /// Unwind `frames` looking for an active `TryHandler` covering the faulting PC.
+    /// Returns `Ok(())` when a handler caught the exception (leaving the catching frame on top of
+    /// `frames` with its `pc` moved to `handler_pc`), or `Err(err)` when uncaught.
+    #[cold]
+    #[inline(never)]
+    fn handle_exception(&mut self, frames: &mut Vec<VmFrame>, mut err: String) -> RResult<()> {
+        if self.out_of_fuel || err == crate::interp::SUSPEND {
+            return Err(err);
+        }
+        loop {
+            let fi = frames.len() - 1;
+            let fault_pc = frames[fi].pc.saturating_sub(1) as u32;
+            let found = frames[fi]
+                .chunk
+                .handlers
+                .iter()
+                .find(|h| h.start_pc <= fault_pc && fault_pc < h.end_pc)
+                .copied();
+            if let Some(h) = found {
+                let base = frames[fi].base;
+                if let Some(ex) = frames[fi].extra.as_mut() {
+                    let start = (h.iter_base as usize).min(ex.iters.len());
+                    for it in &mut ex.iters[start..] {
+                        *it = None;
+                    }
+                }
+                let val = self.caught(&err);
+                set_reg(&mut self.reg_stack[base + h.val_reg as usize], val);
+                if h.is_finally {
+                    set_reg(&mut self.reg_stack[base + h.text_reg as usize], Value::string(err));
+                    set_reg(&mut self.reg_stack[base + h.kind_reg as usize], Value::Int(2));
+                }
+                frames[fi].pc = h.handler_pc as usize;
+                return Ok(());
+            }
+            if frames.len() == 1 {
+                return Err(err);
+            }
+            let popped = frames.pop().unwrap();
+            self.depth -= 1;
+            if let Some(started) = popped.extra.as_ref().and_then(|ex| ex.profile_start)
+                && let Some(name) = &popped.chunk.name
+            {
+                crate::interp::profile_pop_frame(name, started.elapsed().as_nanos() as u64);
+            }
+            if let (Some(name), Some(file)) = (&popped.chunk.name, &popped.chunk.file) {
+                let line = popped.chunk.line_at(popped.pc.saturating_sub(1));
+                err = self.regvm_frame_error(err, name, file, line, popped.base, popped.chunk.num_regs as usize);
+            }
+            let start = if popped.rest_len > 0 && popped.rest_start as usize + popped.rest_len as usize == popped.base {
+                popped.rest_start as usize
+            } else {
+                popped.base
+            };
+            let end = (popped.base + popped.chunk.num_regs as usize).min(self.reg_stack.len());
+            for slot in &mut self.reg_stack[start..end] {
+                set_reg(slot, Value::Undef);
+            }
         }
     }
 
@@ -953,8 +1086,12 @@ impl Interp<'_> {
                     match $e {
                         Ok(v) => v,
                         Err(err) => {
-                            frames[fi].pc = pc;
-                            return Err(err);
+                            if frames.len() - 1 == fi {
+                                frames[fi].pc = pc;
+                            }
+                            self.handle_exception(frames, err)?;
+                            tail_hops = 0;
+                            continue 'frame;
                         }
                     }
                 };
@@ -1000,9 +1137,10 @@ impl Interp<'_> {
                     }
                     RegOp::CheckTdz(reg, sym) => {
                         if crate::interp::is_uninitialized(&self.reg_stack[base + reg as usize]) {
-                            frames[fi].pc = pc;
                             let name = &syms[sym as usize];
-                            return Err(format!("ReferenceError: Cannot access '{name}' before initialization"));
+                            try_op!(Err(format!(
+                                "ReferenceError: Cannot access '{name}' before initialization"
+                            )));
                         }
                     }
                     RegOp::LoadCell(dst, cell, sym) => {
@@ -1341,10 +1479,10 @@ impl Interp<'_> {
                         let fast_done = if let Value::Map(m) = &self.reg_stack[base + obj as usize]
                             && !m.is_frozen()
                             && can_direct_set(m, sym_ref)
+                            && let Ok(mut w) = m.write()
                         {
                             let v = clone_val(&self.reg_stack[base + val as usize]);
                             crate::value::note_write(&self.reg_stack[base + obj as usize], &v);
-                            let mut w = try_op!(m.write());
                             if let Some(slot) = w.get_mut(&**sym_ref) {
                                 *slot = v;
                             } else {
@@ -1403,10 +1541,11 @@ impl Interp<'_> {
                             &self.reg_stack[base + key as usize],
                         ) {
                             (Value::Map(m), Value::Str(k)) if !m.is_frozen() => {
-                                if can_direct_set(m, k) {
+                                if can_direct_set(m, k)
+                                    && let Ok(mut w) = m.write()
+                                {
                                     let v = clone_val(&self.reg_stack[base + val as usize]);
                                     crate::value::note_write(&self.reg_stack[base + obj as usize], &v);
-                                    let mut w = try_op!(m.write());
                                     if let Some(slot) = w.get_mut(&**k) {
                                         *slot = v;
                                     } else {
@@ -1420,10 +1559,12 @@ impl Interp<'_> {
                             }
                             (Value::List(l), Value::Int(i)) if !l.is_frozen() && *i >= 0 => {
                                 let ui = *i as usize;
-                                if ui < l.read().len() {
+                                if ui < l.read().len()
+                                    && let Ok(mut w) = l.write()
+                                {
                                     let v = clone_val(&self.reg_stack[base + val as usize]);
                                     crate::value::note_write(&self.reg_stack[base + obj as usize], &v);
-                                    try_op!(l.write())[ui] = v;
+                                    w[ui] = v;
                                     true
                                 } else {
                                     false
@@ -1488,7 +1629,7 @@ impl Interp<'_> {
                     }
                     RegOp::TailCallRest(callee_reg) => {
                         frames[fi].pc = pc;
-                        if self.exec_tail_call_rest(frames, fi, base, callee_reg, &mut tail_hops, profiling)? {
+                        if try_op!(self.exec_tail_call_rest(frames, fi, base, callee_reg, &mut tail_hops, profiling)) {
                             continue 'frame;
                         }
                     }
@@ -1520,6 +1661,64 @@ impl Interp<'_> {
                     }
                     RegOp::MakeClosure(dst, lam_idx, cap_idx) => {
                         self.exec_make_closure(frames, fi, base, dst, lam_idx, cap_idx);
+                    }
+                    RegOp::MakeClass(dst, class_idx, cap_idx, parent_reg) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_make_class(frames, fi, base, dst, class_idx, cap_idx, parent_reg));
+                    }
+
+                    // ---- Private members & super ----
+                    RegOp::GetPrivate(dst, obj, sym) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_get_private(frames, fi, base, dst, obj, sym));
+                    }
+                    RegOp::SetPrivate(obj, sym, val) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_set_private(frames, fi, base, obj, sym, val));
+                    }
+                    RegOp::CallPrivateMethod(dst, obj, sym, arg_base, argc) => {
+                        frames[fi].pc = pc;
+                        try_op!(
+                            self.exec_call_private_method(frames, fi, base, dst, obj, sym, arg_base, argc, profiling)
+                        );
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
+                    }
+                    RegOp::CallPrivateMethodSpread(dst, obj, sym, plan_idx) => {
+                        frames[fi].pc = pc;
+                        try_op!(
+                            self.exec_call_private_method_spread(frames, fi, base, dst, obj, sym, plan_idx, profiling)
+                        );
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
+                    }
+                    RegOp::SuperCall(dst, arg_base, argc) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_super_call(frames, fi, base, dst, arg_base, argc));
+                    }
+                    RegOp::SuperCallSpread(dst, plan_idx) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_super_call_spread(frames, fi, base, dst, plan_idx));
+                    }
+                    RegOp::SuperGet(dst, sym) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_super_get(frames, fi, base, dst, sym));
+                    }
+                    RegOp::SuperMethod(dst, sym, arg_base, argc) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_super_method(frames, fi, base, dst, sym, arg_base, argc, profiling));
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
+                    }
+                    RegOp::SuperMethodSpread(dst, sym, plan_idx) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_super_method_spread(frames, fi, base, dst, sym, plan_idx, profiling));
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
                     }
 
                     // ---- Fast array push ----
@@ -1558,9 +1757,9 @@ impl Interp<'_> {
                             set_reg(&mut self.reg_stack[base + dst as usize], Value::Int(new_len));
                         } else {
                             frames[fi].pc = pc;
-                            self.exec_call_with_recv(
+                            try_op!(self.exec_call_with_recv(
                                 frames, fi, base, dst, callee_reg, recv_reg, arg_base, argc, profiling,
-                            )?;
+                            ));
                             if frames.len() - 1 != fi {
                                 continue 'frame;
                             }
@@ -1584,7 +1783,7 @@ impl Interp<'_> {
                                     let module = module.clone();
                                     let callee_ic = *callee_ic;
                                     let new_base = base + chunk.num_regs as usize;
-                                    self.push_ic_compiled(
+                                    try_op!(self.push_ic_compiled(
                                         frames,
                                         callee_chunk,
                                         module,
@@ -1594,7 +1793,7 @@ impl Interp<'_> {
                                         ac,
                                         callee_ic,
                                         profiling,
-                                    )?;
+                                    ));
                                     continue 'frame;
                                 }
                                 IcEntry::FastNative(nat) => {
@@ -1604,7 +1803,9 @@ impl Interp<'_> {
                                     }
                                     frames[fi].pc = pc;
                                     let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
-                                    self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)?;
+                                    try_op!(
+                                        self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)
+                                    );
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }
@@ -1613,7 +1814,9 @@ impl Interp<'_> {
                                 IcEntry::Val(lv) => {
                                     frames[fi].pc = pc;
                                     let lv = clone_val(lv);
-                                    self.regvm_dispatch_call(frames, fi, dst, lv, None, a_start, ac, profiling)?;
+                                    try_op!(
+                                        self.regvm_dispatch_call(frames, fi, dst, lv, None, a_start, ac, profiling)
+                                    );
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }
@@ -1629,7 +1832,16 @@ impl Interp<'_> {
                         } else {
                             None
                         };
-                        self.regvm_call_global(frames, fi, dst, &sym, Some((a_start, ac)), None, ic_slot, profiling)?;
+                        try_op!(self.regvm_call_global(
+                            frames,
+                            fi,
+                            dst,
+                            &sym,
+                            Some((a_start, ac)),
+                            None,
+                            ic_slot,
+                            profiling
+                        ));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1637,8 +1849,8 @@ impl Interp<'_> {
                     RegOp::CallGlobalSpread(dst, sym, plan_idx) => {
                         frames[fi].pc = pc;
                         let sym = syms[sym as usize].clone();
-                        let args = self.collect_spread_args(frames, fi, plan_idx)?;
-                        self.regvm_call_global(frames, fi, dst, &sym, None, Some(args), None, profiling)?;
+                        let args = try_op!(self.collect_spread_args(frames, fi, plan_idx));
+                        try_op!(self.regvm_call_global(frames, fi, dst, &sym, None, Some(args), None, profiling));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1646,7 +1858,7 @@ impl Interp<'_> {
                     RegOp::Call(dst, callee_reg, arg_base, argc) => {
                         frames[fi].pc = pc;
                         let callee = clone_val(&self.reg_stack[base + callee_reg as usize]);
-                        self.regvm_dispatch_call(
+                        try_op!(self.regvm_dispatch_call(
                             frames,
                             fi,
                             dst,
@@ -1655,7 +1867,7 @@ impl Interp<'_> {
                             base + arg_base as usize,
                             argc as usize,
                             profiling,
-                        )?;
+                        ));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1683,7 +1895,7 @@ impl Interp<'_> {
                                     let module = module.clone();
                                     let callee_ic = *callee_ic;
                                     let new_base = base + chunk.num_regs as usize;
-                                    self.push_ic_compiled(
+                                    try_op!(self.push_ic_compiled(
                                         frames,
                                         callee_chunk,
                                         module,
@@ -1693,7 +1905,7 @@ impl Interp<'_> {
                                         ac,
                                         callee_ic,
                                         profiling,
-                                    )?;
+                                    ));
                                     continue 'frame;
                                 }
                                 IcEntry::FastNative(nat) => {
@@ -1703,7 +1915,9 @@ impl Interp<'_> {
                                     }
                                     frames[fi].pc = pc;
                                     let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
-                                    self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)?;
+                                    try_op!(
+                                        self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)
+                                    );
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }
@@ -1717,7 +1931,7 @@ impl Interp<'_> {
                                     frames[fi].pc = pc;
                                     let recv = clone_val(recv);
                                     let callee = clone_val(callee);
-                                    self.regvm_dispatch_call(
+                                    try_op!(self.regvm_dispatch_call(
                                         frames,
                                         fi,
                                         dst,
@@ -1726,7 +1940,7 @@ impl Interp<'_> {
                                         a_start,
                                         ac,
                                         profiling,
-                                    )?;
+                                    ));
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }
@@ -1736,9 +1950,9 @@ impl Interp<'_> {
                             }
                         }
                         frames[fi].pc = pc;
-                        self.exec_call_mod_method_miss(
+                        try_op!(self.exec_call_mod_method_miss(
                             frames, fi, base, dst, mod_sym, prop_sym, a_start, ac, ic, profiling, observing,
-                        )?;
+                        ));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1759,7 +1973,7 @@ impl Interp<'_> {
                                     let module = module.clone();
                                     let callee_ic = *callee_ic;
                                     let new_base = base + chunk.num_regs as usize;
-                                    self.push_ic_compiled(
+                                    try_op!(self.push_ic_compiled(
                                         frames,
                                         callee_chunk,
                                         module,
@@ -1769,7 +1983,7 @@ impl Interp<'_> {
                                         ac,
                                         callee_ic,
                                         profiling,
-                                    )?;
+                                    ));
                                     continue 'frame;
                                 }
                                 IcEntry::FastNative(nat) => {
@@ -1779,7 +1993,9 @@ impl Interp<'_> {
                                     }
                                     frames[fi].pc = pc;
                                     let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
-                                    self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)?;
+                                    try_op!(
+                                        self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)
+                                    );
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }
@@ -1789,27 +2005,27 @@ impl Interp<'_> {
                             }
                         }
                         frames[fi].pc = pc;
-                        self.exec_call_with_recv(
+                        try_op!(self.exec_call_with_recv(
                             frames, fi, base, dst, callee_reg, recv_reg, arg_base, argc, profiling,
-                        )?;
+                        ));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
                     }
                     RegOp::CallMethod(dst, obj_reg, sym, arg_base, argc) => {
                         frames[fi].pc = pc;
-                        self.exec_call_method(
+                        try_op!(self.exec_call_method(
                             frames, fi, base, dst, obj_reg, sym, arg_base, argc, profiling, observing,
-                        )?;
+                        ));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
                     }
                     RegOp::CallWithRecv(dst, callee_reg, recv_reg, arg_base, argc) => {
                         frames[fi].pc = pc;
-                        self.exec_call_with_recv(
+                        try_op!(self.exec_call_with_recv(
                             frames, fi, base, dst, callee_reg, recv_reg, arg_base, argc, profiling,
-                        )?;
+                        ));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1817,8 +2033,8 @@ impl Interp<'_> {
                     RegOp::CallSpread(dst, callee_reg, plan_idx) => {
                         frames[fi].pc = pc;
                         let callee = clone_val(&self.reg_stack[base + callee_reg as usize]);
-                        let args = self.collect_spread_args(frames, fi, plan_idx)?;
-                        self.regvm_dispatch_call_vec(frames, fi, dst, callee, None, args, profiling)?;
+                        let args = try_op!(self.collect_spread_args(frames, fi, plan_idx));
+                        try_op!(self.regvm_dispatch_call_vec(frames, fi, dst, callee, None, args, profiling));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1827,15 +2043,15 @@ impl Interp<'_> {
                         frames[fi].pc = pc;
                         let callee = clone_val(&self.reg_stack[base + callee_reg as usize]);
                         let recv = clone_val(&self.reg_stack[base + recv_reg as usize]);
-                        let args = self.collect_spread_args(frames, fi, plan_idx)?;
-                        self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)?;
+                        let args = try_op!(self.collect_spread_args(frames, fi, plan_idx));
+                        try_op!(self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
                     }
                     RegOp::CallMethodSpread(dst, obj_reg, sym, plan_idx) => {
                         frames[fi].pc = pc;
-                        self.exec_call_method_spread(frames, fi, base, dst, obj_reg, sym, plan_idx, profiling)?;
+                        try_op!(self.exec_call_method_spread(frames, fi, base, dst, obj_reg, sym, plan_idx, profiling));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1846,7 +2062,7 @@ impl Interp<'_> {
                         } else {
                             frames[fi].pc = pc;
                             let callee = clone_val(&self.reg_stack[base + callee_reg as usize]);
-                            self.regvm_dispatch_call(
+                            try_op!(self.regvm_dispatch_call(
                                 frames,
                                 fi,
                                 dst,
@@ -1855,7 +2071,56 @@ impl Interp<'_> {
                                 base + arg_base as usize,
                                 argc as usize,
                                 profiling,
-                            )?;
+                            ));
+                            if frames.len() - 1 != fi {
+                                continue 'frame;
+                            }
+                        }
+                    }
+                    RegOp::OptCallSpread(dst, callee_reg, plan_idx, short_pc) => {
+                        if matches!(self.reg_stack[base + callee_reg as usize], Value::None | Value::Undef) {
+                            pc = short_pc as usize;
+                        } else {
+                            frames[fi].pc = pc;
+                            let callee = clone_val(&self.reg_stack[base + callee_reg as usize]);
+                            let args = try_op!(self.collect_spread_args(frames, fi, plan_idx));
+                            try_op!(self.regvm_dispatch_call_vec(frames, fi, dst, callee, None, args, profiling));
+                            if frames.len() - 1 != fi {
+                                continue 'frame;
+                            }
+                        }
+                    }
+                    RegOp::OptCallWithRecv(dst, callee_reg, recv_reg, arg_base, argc, short_pc) => {
+                        if matches!(self.reg_stack[base + callee_reg as usize], Value::None | Value::Undef) {
+                            pc = short_pc as usize;
+                        } else {
+                            frames[fi].pc = pc;
+                            let callee = clone_val(&self.reg_stack[base + callee_reg as usize]);
+                            let recv = clone_val(&self.reg_stack[base + recv_reg as usize]);
+                            try_op!(self.regvm_dispatch_call(
+                                frames,
+                                fi,
+                                dst,
+                                callee,
+                                Some(recv),
+                                base + arg_base as usize,
+                                argc as usize,
+                                profiling,
+                            ));
+                            if frames.len() - 1 != fi {
+                                continue 'frame;
+                            }
+                        }
+                    }
+                    RegOp::OptCallWithRecvSpread(dst, callee_reg, recv_reg, plan_idx, short_pc) => {
+                        if matches!(self.reg_stack[base + callee_reg as usize], Value::None | Value::Undef) {
+                            pc = short_pc as usize;
+                        } else {
+                            frames[fi].pc = pc;
+                            let callee = clone_val(&self.reg_stack[base + callee_reg as usize]);
+                            let recv = clone_val(&self.reg_stack[base + recv_reg as usize]);
+                            let args = try_op!(self.collect_spread_args(frames, fi, plan_idx));
+                            try_op!(self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling));
                             if frames.len() - 1 != fi {
                                 continue 'frame;
                             }
@@ -1863,21 +2128,46 @@ impl Interp<'_> {
                     }
                     RegOp::OptCallMethod(dst, obj_reg, sym, arg_base, argc, short_pc) => {
                         frames[fi].pc = pc;
-                        self.exec_opt_call_method(
+                        try_op!(self.exec_opt_call_method(
                             frames, fi, base, dst, obj_reg, sym, arg_base, argc, short_pc, profiling,
-                        )?;
+                        ));
                         continue 'frame;
+                    }
+                    RegOp::OptCallMethodSpread(dst, obj_reg, sym, plan_idx, short_pc) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_opt_call_method_spread(
+                            frames, fi, base, dst, obj_reg, sym, plan_idx, short_pc, profiling,
+                        ));
+                        continue 'frame;
+                    }
+                    RegOp::ArrayFill(dst, ctor_reg, cnt_reg, arg_base, argc, is_new) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_array_fill(
+                            frames, fi, base, dst, ctor_reg, cnt_reg, arg_base, argc, is_new, profiling
+                        ));
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
+                    }
+                    RegOp::ArrayFillSpread(dst, ctor_reg, cnt_reg, plan_idx, is_new) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_array_fill_spread(
+                            frames, fi, base, dst, ctor_reg, cnt_reg, plan_idx, is_new, profiling
+                        ));
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
                     }
                     RegOp::New(dst, ctor_reg, arg_base, argc) => {
                         frames[fi].pc = pc;
-                        self.exec_new(frames, fi, base, dst, ctor_reg, arg_base, argc, profiling)?;
+                        try_op!(self.exec_new(frames, fi, base, dst, ctor_reg, arg_base, argc, profiling));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
                     }
                     RegOp::NewSpread(dst, ctor_reg, plan_idx) => {
                         frames[fi].pc = pc;
-                        self.exec_new_spread(frames, fi, base, dst, ctor_reg, plan_idx)?;
+                        try_op!(self.exec_new_spread(frames, fi, base, dst, ctor_reg, plan_idx));
                         if frames.len() - 1 != fi {
                             continue 'frame;
                         }
@@ -1918,8 +2208,7 @@ impl Interp<'_> {
                     }
                     RegOp::RequireObj(src) => {
                         if matches!(self.reg_stack[base + src as usize], Value::None | Value::Undef) {
-                            frames[fi].pc = pc;
-                            return Err("TypeError: Cannot destructure property of undefined or null".into());
+                            try_op!(Err("TypeError: Cannot destructure property of undefined or null".into()));
                         }
                     }
                     RegOp::ObjectRest(dst, src, keys_base, n_keys) => {
@@ -2040,7 +2329,19 @@ impl Interp<'_> {
                         frames[fi].pc = pc;
                         self.sync_frame(&frames[fi]);
                         let val = clone_val(&self.reg_stack[base + r as usize]);
-                        return Err(self.throw_value(val));
+                        let msg = self.throw_value(val);
+                        try_op!(Err(msg));
+                    }
+                    RegOp::Rethrow(text_reg, val_reg) => {
+                        frames[fi].pc = pc;
+                        self.sync_frame(&frames[fi]);
+                        let text = match &self.reg_stack[base + text_reg as usize] {
+                            Value::Str(s) => s.to_string(),
+                            other => crate::jsvalue::to_string(other),
+                        };
+                        let val = clone_val(&self.reg_stack[base + val_reg as usize]);
+                        let msg = self.rethrow_value(text, val);
+                        try_op!(Err(msg));
                     }
                     RegOp::Return(r) => {
                         let mut val = std::mem::replace(&mut self.reg_stack[base + r as usize], Value::Undef);
