@@ -90,6 +90,25 @@ fn collect_captures_target(t: &Target, out: &mut HashSet<Sym>) -> bool {
     }
 }
 
+fn collect_captures_nodes(nodes: &[Node], out: &mut HashSet<Sym>) -> bool {
+    for n in nodes {
+        let ok = match n {
+            Node::Text(_) | Node::Special { .. } => true,
+            Node::Child(e) | Node::DynSpecial(e) | Node::TokId(e) => collect_captures_expr(e, out),
+            Node::Call { attrs, children, .. } | Node::Builtin { attrs, children, .. } => {
+                attrs.iter().all(|a| match &a.value {
+                    AttrVal::Str(_) | AttrVal::Bare => true,
+                    AttrVal::Expr(e) | AttrVal::Spread(e) => collect_captures_expr(e, out),
+                }) && collect_captures_nodes(children, out)
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) -> bool {
     match expr {
         Expr::Lit(_) | Expr::Var(_) => true,
@@ -119,11 +138,6 @@ fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) -> bool {
             collect_captures_expr(c, out) && collect_captures_expr(a, out) && collect_captures_expr(b, out)
         }
         Expr::Call(name, args) => {
-            // Skip `regvm` if the function calls hooks/platform-special builtins that expect
-            // `self.scopes` or AST-level `memoScan` call-site identity (migrated in Wave 2).
-            if matches!(&**name, "memoScan" | "useState" | "useRef" | "useEffect" | "useEvent") {
-                return false;
-            }
             if &**name == "super" {
                 out.insert(Rc::from("super"));
                 out.insert(Rc::from("this"));
@@ -132,12 +146,6 @@ fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) -> bool {
         }
         Expr::New(_, args) => args.iter().all(|a| collect_captures_expr(a, out)),
         Expr::Method(b, _name, args) | Expr::OptMethod(b, _name, args) => {
-            // `harness.*` keeps AST behavior until Wave 2/3.
-            if matches!(b.as_ref(), Expr::Var(v) if &**v == "harness")
-                || matches!(b.as_ref(), Expr::Attr(h, _) if matches!(h.as_ref(), Expr::Var(v) if &**v == "harness"))
-            {
-                return false;
-            }
             if matches!(b.as_ref(), Expr::Var(v) if &**v == "super") {
                 out.insert(Rc::from("super"));
                 out.insert(Rc::from("this"));
@@ -165,15 +173,11 @@ fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) -> bool {
             }
             true
         }
-        Expr::Template { tagged, parts } => {
-            if *tagged {
-                return false;
-            }
-            parts.iter().all(|p| match p {
-                TplPart::Lit(..) => true,
-                TplPart::Expr(e) => collect_captures_expr(e, out),
-            })
-        }
+        Expr::Template { tagged, parts } => parts.iter().all(|p| match p {
+            TplPart::Lit(_, nodes) => !*tagged || collect_captures_nodes(nodes, out),
+            TplPart::Expr(e) => collect_captures_expr(e, out),
+        }),
+        Expr::Markup(nodes) => collect_captures_nodes(nodes, out),
         Expr::Assign(t, _, e) => collect_captures_target(t, out) && collect_captures_expr(e, out),
         Expr::Update(t, _, _) => collect_captures_target(t, out),
         Expr::Mutate(t, _, args) => {
@@ -195,7 +199,7 @@ fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) -> bool {
             out.insert(Rc::from("\0private.context"));
             collect_captures_expr(b, out) && args.iter().all(|a| collect_captures_expr(a, out))
         }
-        Expr::Temp(_) | Expr::Await(_) | Expr::Markup(_) => false,
+        Expr::Temp(_) | Expr::Await(_) => false,
     }
 }
 
@@ -521,6 +525,9 @@ struct Compiler {
     captures: Vec<CaptureSpec>,
     spreads: Vec<SpreadPlan>,
     map_spreads: Vec<MapSpreadPlan>,
+    attr_plans: Vec<AttrPlan>,
+    static_nodes: Vec<Vec<StaticNode>>,
+    mount_specs: Vec<MountSpec>,
     handlers: Vec<TryHandler>,
 
     captured_names: HashSet<Sym>,
@@ -532,6 +539,10 @@ struct Compiler {
     next_cell: u16,
     next_iter: u16,
     active_iters: Vec<u16>,
+    active_frags: u16,
+    max_frags: u16,
+    active_elems: u16,
+    max_elems: u16,
     next_ic: u16,
     targets: Vec<BreakTarget>,
     finallies: Vec<FinallyCtx>,
@@ -551,6 +562,9 @@ impl Compiler {
             captures: Vec::new(),
             spreads: Vec::new(),
             map_spreads: Vec::new(),
+            attr_plans: Vec::new(),
+            static_nodes: Vec::new(),
+            mount_specs: Vec::new(),
             handlers: Vec::new(),
             captured_names,
             virtual_rest_name,
@@ -561,6 +575,10 @@ impl Compiler {
             next_cell: 0,
             next_iter: 0,
             active_iters: Vec::new(),
+            active_frags: 0,
+            max_frags: 0,
+            active_elems: 0,
+            max_elems: 0,
             next_ic: 0,
             targets: Vec::new(),
             finallies: Vec::new(),
@@ -927,6 +945,8 @@ impl Compiler {
             | RegOp::OptCallWithRecvSpread(_, _, _, _, p)
             | RegOp::OptCallMethod(_, _, _, _, _, p)
             | RegOp::OptCallMethodSpread(_, _, _, _, p)
+            | RegOp::ElemOpenCall(_, _, _, _, _, p)
+            | RegOp::ElemOpenBuiltin(_, _, _, _, p)
             | RegOp::IterNext(_, _, p) => *p = t,
             _ => unreachable!("invalid patch target"),
         }
@@ -1441,6 +1461,8 @@ impl Compiler {
                             kind_reg: 0,
                             is_finally: false,
                             iter_base,
+                            frag_base: self.active_frags,
+                            elem_base: self.active_elems,
                         });
                         // Reset pending completion to Normal on entering `catch`.
                         self.ops.push(RegOp::LoadInt(kind_reg, 0));
@@ -1486,6 +1508,8 @@ impl Compiler {
                         kind_reg,
                         is_finally: true,
                         iter_base,
+                        frag_base: self.active_frags,
+                        elem_base: self.active_elems,
                     });
                     let fin = self.finallies.pop().unwrap();
                     self.patch_jump(normal_try, finally_pc as usize);
@@ -1546,6 +1570,8 @@ impl Compiler {
                         kind_reg: 0,
                         is_finally: false,
                         iter_base,
+                        frag_base: self.active_frags,
+                        elem_base: self.active_elems,
                     });
                     self.scopes.push(Vec::new());
                     if let Some(cname) = catch_name {
@@ -2095,6 +2121,20 @@ impl Compiler {
                     self.ops.push(RegOp::RestLen(dst));
                     return;
                 }
+                if let Expr::Var(mod_name) = &**base
+                    && &**mod_name != "tok"
+                    && self.lookup_local(mod_name).is_none()
+                    && !self.is_virtual_rest_var(mod_name)
+                {
+                    let saved = self.next_reg;
+                    let recv = self.alloc_reg();
+                    let mod_sym = self.sym(mod_name);
+                    let field_sym = self.sym(field);
+                    let ic = self.alloc_ic();
+                    self.ops.push(RegOp::LoadModProp(dst, recv, mod_sym, field_sym, ic));
+                    self.next_reg = saved;
+                    return;
+                }
                 let saved = self.next_reg;
                 let obj = self.eval_in_reg(base, true);
                 let sym = self.sym(field);
@@ -2457,6 +2497,34 @@ impl Compiler {
                     self.next_reg = saved;
                     return;
                 }
+                if matches!(base.as_ref(), Expr::Var(v) if &**v == "harness")
+                    && self.lookup_local(&Rc::from("harness")).is_none()
+                {
+                    let (arg_base, len, spread) = self.emit_args(args);
+                    if let Some(plan) = spread {
+                        self.ops.push(RegOp::CallHarnessSpread(dst, sym, plan));
+                    } else {
+                        self.ops.push(RegOp::CallHarness(dst, sym, arg_base, len));
+                    }
+                    self.next_reg = saved;
+                    return;
+                }
+                if let Expr::Attr(h, ns) = base.as_ref()
+                    && matches!(&**ns, "store" | "machine" | "signal")
+                    && matches!(h.as_ref(), Expr::Var(v) if &**v == "harness")
+                    && self.lookup_local(&Rc::from("harness")).is_none()
+                {
+                    let full: Sym = Rc::from(format!("{ns}.{method}"));
+                    let full_sym = self.sym(&full);
+                    let (arg_base, len, spread) = self.emit_args(args);
+                    if let Some(plan) = spread {
+                        self.ops.push(RegOp::CallHarnessSpread(dst, full_sym, plan));
+                    } else {
+                        self.ops.push(RegOp::CallHarness(dst, full_sym, arg_base, len));
+                    }
+                    self.next_reg = saved;
+                    return;
+                }
                 if &**method == "fill"
                     && let Expr::Call(ctor_name, count) | Expr::New(ctor_name, count) = base.as_ref()
                     && count.len() == 1
@@ -2479,7 +2547,8 @@ impl Compiler {
                 let pure = args.iter().all(|a| self.is_pure_arg(a));
                 // Non-local `M.prop(args...)` (such as `J.attr(...)`, `Array.isArray(...)`,
                 // `Object.keys(...)`): resolve `(M, M.prop)` via `mod_prop_cache`.
-                if let Expr::Var(mod_name) = base.as_ref()
+                if &**method != "call"
+                    && let Expr::Var(mod_name) = base.as_ref()
                     && self.lookup_local(mod_name).is_none()
                     && !self.is_virtual_rest_var(mod_name)
                 {
@@ -2519,7 +2588,7 @@ impl Compiler {
                 }
                 let obj = self.alloc_reg();
                 self.emit_expr(base, obj);
-                if pure {
+                if pure || &**method == "call" {
                     let (arg_base, len, spread) = self.emit_args(args);
                     if let Some(plan) = spread {
                         self.ops.push(RegOp::CallMethodSpread(dst, obj, sym, plan));
@@ -2687,6 +2756,35 @@ impl Compiler {
                 self.ops.push(RegOp::Template(dst, base, parts.len() as u16));
                 self.next_reg = saved;
             }
+            Expr::Template { tagged: true, parts } => {
+                let saved = self.next_reg;
+                let frag = self.push_frag();
+                self.ops.push(RegOp::FragNew(frag));
+                for p in parts {
+                    match p {
+                        TplPart::Lit(_, nodes) => self.emit_nodes(nodes, frag),
+                        TplPart::Expr(e) => {
+                            let s = self.next_reg;
+                            let r = self.alloc_reg();
+                            self.emit_expr(e, r);
+                            self.ops.push(RegOp::FragPushVal(frag, r));
+                            self.next_reg = s;
+                        }
+                    }
+                }
+                self.ops.push(RegOp::FragFinish(dst, frag));
+                self.pop_frag();
+                self.next_reg = saved;
+            }
+            Expr::Markup(nodes) => {
+                let saved = self.next_reg;
+                let frag = self.push_frag();
+                self.ops.push(RegOp::FragNew(frag));
+                self.emit_nodes(nodes, frag);
+                self.ops.push(RegOp::FragFinish(dst, frag));
+                self.pop_frag();
+                self.next_reg = saved;
+            }
             Expr::Lambda(l) => {
                 let cap_idx = self.build_capture_spec(l.captures.iter());
                 let lam_idx = self.lambdas.len() as u16;
@@ -2694,33 +2792,285 @@ impl Compiler {
                 self.ops.push(RegOp::MakeClosure(dst, lam_idx, cap_idx));
             }
             Expr::Class(def) => {
-                let saved = self.next_reg;
-                let parent_reg = if let Some(p) = &def.parent {
-                    let r = self.alloc_reg();
-                    self.emit_expr(p, r);
-                    r
-                } else {
-                    u16::MAX
-                };
-                let mut all_caps: Vec<Sym> = Vec::new();
-                for l in def
-                    .ctor
-                    .iter()
-                    .chain(def.members.iter().filter_map(|m| m.value.as_ref()))
-                {
-                    for n in &l.captures {
-                        if !all_caps.contains(n) {
-                            all_caps.push(n.clone());
-                        }
-                    }
-                }
-                let cap_idx = self.build_capture_spec(all_caps.iter());
-                let class_idx = self.classes.len() as u16;
-                self.classes.push(def.clone());
-                self.ops.push(RegOp::MakeClass(dst, class_idx, cap_idx, parent_reg));
-                self.next_reg = saved;
+                self.emit_class(def, dst, false);
             }
             _ => self.failed = true,
+        }
+    }
+
+    fn emit_class(&mut self, def: &Rc<ClassDef>, dst: u16, is_top_level: bool) {
+        let saved = self.next_reg;
+        let parent_reg = if let Some(p) = &def.parent {
+            let r = self.alloc_reg();
+            self.emit_expr(p, r);
+            r
+        } else {
+            u16::MAX
+        };
+        let mut all_caps: Vec<Sym> = Vec::new();
+        for l in def
+            .ctor
+            .iter()
+            .chain(def.members.iter().filter_map(|m| m.value.as_ref()))
+        {
+            for n in &l.captures {
+                if !all_caps.contains(n) {
+                    all_caps.push(n.clone());
+                }
+            }
+        }
+        let cap_idx = self.build_capture_spec(all_caps.iter());
+        let class_idx = self.classes.len() as u16;
+        self.classes.push(def.clone());
+        self.ops
+            .push(RegOp::MakeClass(dst, class_idx, cap_idx, parent_reg, is_top_level));
+        self.next_reg = saved;
+    }
+
+    fn push_frag(&mut self) -> u16 {
+        let slot = self.active_frags;
+        if slot >= u16::MAX - 1 {
+            self.failed = true;
+            return 0;
+        }
+        self.active_frags += 1;
+        self.max_frags = self.max_frags.max(self.active_frags);
+        slot
+    }
+
+    fn pop_frag(&mut self) {
+        self.active_frags = self.active_frags.saturating_sub(1);
+    }
+
+    fn push_elem(&mut self) -> u16 {
+        let slot = self.active_elems;
+        if slot >= u16::MAX - 1 {
+            self.failed = true;
+            return 0;
+        }
+        self.active_elems += 1;
+        self.max_elems = self.max_elems.max(self.active_elems);
+        slot
+    }
+
+    fn pop_elem(&mut self) {
+        self.active_elems = self.active_elems.saturating_sub(1);
+    }
+
+    fn emit_attr_plan(&mut self, attrs: &[Attr]) -> u16 {
+        let dyn_count = attrs
+            .iter()
+            .filter(|a| matches!(a.value, AttrVal::Expr(_) | AttrVal::Spread(_)))
+            .count();
+        let start = if dyn_count > 0 {
+            self.alloc_regs(dyn_count as u16)
+        } else {
+            0
+        };
+        let mut items = Vec::with_capacity(attrs.len());
+        let mut reg_i = 0u16;
+        for a in attrs {
+            match &a.value {
+                AttrVal::Str(s) => items.push(AttrItem::Str(a.name.clone(), s.clone())),
+                AttrVal::Bare => items.push(AttrItem::Bare(a.name.clone())),
+                AttrVal::Expr(e) => {
+                    let s = self.next_reg;
+                    self.emit_expr(e, start + reg_i);
+                    self.next_reg = s;
+                    reg_i += 1;
+                    items.push(AttrItem::Reg(a.name.clone()));
+                }
+                AttrVal::Spread(e) => {
+                    let s = self.next_reg;
+                    self.emit_expr(e, start + reg_i);
+                    self.next_reg = s;
+                    reg_i += 1;
+                    items.push(AttrItem::Spread);
+                }
+            }
+        }
+        if self.attr_plans.len() >= u16::MAX as usize {
+            self.failed = true;
+            return 0;
+        }
+        let idx = self.attr_plans.len() as u16;
+        self.attr_plans.push(AttrPlan { start, items });
+        idx
+    }
+
+    fn emit_nodes(&mut self, nodes: &[Node], frag: u16) {
+        let mut i = 0;
+        while i < nodes.len() {
+            if matches!(nodes[i], Node::Text(_) | Node::Special { .. }) {
+                let mut run = Vec::new();
+                while i < nodes.len() {
+                    match &nodes[i] {
+                        Node::Text(t) => run.push(StaticNode::Text(t.clone())),
+                        Node::Special { text, id } => run.push(StaticNode::Special {
+                            text: text.clone(),
+                            id: id.get(),
+                        }),
+                        _ => break,
+                    }
+                    i += 1;
+                }
+                if self.static_nodes.len() >= u16::MAX as usize {
+                    self.failed = true;
+                    return;
+                }
+                let idx = self.static_nodes.len() as u16;
+                self.static_nodes.push(run);
+                self.ops.push(RegOp::FragPushStatic(frag, idx));
+                continue;
+            }
+            let node = &nodes[i];
+            i += 1;
+            match node {
+                Node::Child(e) => {
+                    let saved = self.next_reg;
+                    let r = self.alloc_reg();
+                    self.emit_expr(e, r);
+                    self.ops.push(RegOp::FragPushChild(frag, r));
+                    self.next_reg = saved;
+                }
+                Node::DynSpecial(e) => {
+                    let saved = self.next_reg;
+                    let r = self.alloc_reg();
+                    self.emit_expr(e, r);
+                    self.ops.push(RegOp::FragPushDynSpecial(frag, r));
+                    self.next_reg = saved;
+                }
+                Node::TokId(e) => {
+                    let saved = self.next_reg;
+                    let r = self.alloc_reg();
+                    self.emit_expr(e, r);
+                    self.ops.push(RegOp::FragPushTokId(frag, r));
+                    self.next_reg = saved;
+                }
+                Node::Call { name, attrs, children } => {
+                    let saved = self.next_reg;
+                    let callee_reg = self.alloc_reg();
+                    let first: Sym = Rc::from(name.split('.').next().unwrap());
+                    let name_sym = self.sym(name);
+                    let base_reg = if let Some((slot, tdz)) = self.lookup_local(&first) {
+                        let r = self.alloc_reg();
+                        match slot {
+                            LocalSlot::Reg(lr) => {
+                                if tdz {
+                                    let fsym = self.sym(&first);
+                                    self.ops.push(RegOp::CheckTdz(lr, fsym));
+                                }
+                                self.ops.push(RegOp::Move(r, lr));
+                            }
+                            LocalSlot::Cell(c) => {
+                                let fsym = self.sym(&first);
+                                self.ops.push(RegOp::LoadCell(r, c, fsym));
+                            }
+                        }
+                        r
+                    } else {
+                        u16::MAX
+                    };
+                    self.ops.push(RegOp::ResolveComponent(callee_reg, name_sym, base_reg));
+                    let plan_idx = self.emit_attr_plan(attrs);
+                    let elem = self.push_elem();
+                    let open_pc = self.ops.len();
+                    self.ops
+                        .push(RegOp::ElemOpenCall(elem, frag, name_sym, callee_reg, plan_idx, 0));
+                    self.next_reg = saved;
+                    let child_reg = if children.is_empty() {
+                        u16::MAX
+                    } else {
+                        let r = self.alloc_reg();
+                        let cfrag = self.push_frag();
+                        self.ops.push(RegOp::FragNew(cfrag));
+                        self.emit_nodes(children, cfrag);
+                        self.ops.push(RegOp::FragFinish(r, cfrag));
+                        self.pop_frag();
+                        r
+                    };
+                    self.ops.push(RegOp::ElemClose(elem, frag, child_reg));
+                    let after = self.ops.len();
+                    self.patch_jump(open_pc, after);
+                    self.pop_elem();
+                    self.next_reg = saved;
+                }
+                Node::Builtin { tag, attrs, children } if &**tag == "mount" => {
+                    let saved = self.next_reg;
+                    let plan_idx = self.emit_attr_plan(attrs);
+                    let mut elements = children
+                        .iter()
+                        .filter(|c| !matches!(c, Node::Text(t) if t.trim().is_empty()));
+                    let child_call = match (elements.next(), elements.next()) {
+                        (Some(Node::Call { name, attrs, children }), None) => {
+                            let has_children = children
+                                .iter()
+                                .any(|c| !matches!(c, Node::Text(t) if t.trim().is_empty()));
+                            Some((name, attrs, has_children))
+                        }
+                        _ => None,
+                    };
+                    let child_local_reg = if let Some((cname, _, _)) = child_call
+                        && let Some((slot, tdz)) = self.lookup_local(cname)
+                    {
+                        let r = self.alloc_reg();
+                        match slot {
+                            LocalSlot::Reg(lr) => {
+                                if tdz {
+                                    let csym = self.sym(cname);
+                                    self.ops.push(RegOp::CheckTdz(lr, csym));
+                                }
+                                self.ops.push(RegOp::Move(r, lr));
+                            }
+                            LocalSlot::Cell(c) => {
+                                let csym = self.sym(cname);
+                                self.ops.push(RegOp::LoadCell(r, c, csym));
+                            }
+                        }
+                        r
+                    } else {
+                        u16::MAX
+                    };
+                    if self.mount_specs.len() >= u16::MAX as usize {
+                        self.failed = true;
+                        return;
+                    }
+                    let spec_idx = self.mount_specs.len() as u16;
+                    self.mount_specs.push(MountSpec {
+                        child_name: child_call.map(|(n, _, _)| n.clone()),
+                        child_has_children: child_call.is_some_and(|(_, _, h)| h),
+                        child_local_reg,
+                    });
+                    let elem = self.push_elem();
+                    self.ops.push(RegOp::MountOpen(elem, frag, plan_idx, spec_idx));
+                    self.next_reg = saved;
+                    if let Some((_, cattrs, _)) = child_call {
+                        let cattr_plan = self.emit_attr_plan(cattrs);
+                        self.ops.push(RegOp::MountClose(elem, frag, cattr_plan));
+                    }
+                    self.pop_elem();
+                    self.next_reg = saved;
+                }
+                Node::Builtin { tag, attrs, children } => {
+                    let saved = self.next_reg;
+                    let tag_sym = self.sym(tag);
+                    let plan_idx = self.emit_attr_plan(attrs);
+                    let elem = self.push_elem();
+                    let open_pc = self.ops.len();
+                    self.ops.push(RegOp::ElemOpenBuiltin(elem, frag, tag_sym, plan_idx, 0));
+                    self.next_reg = saved;
+                    self.emit_nodes(children, frag);
+                    self.ops.push(RegOp::ElemClose(elem, frag, u16::MAX));
+                    let after = self.ops.len();
+                    self.patch_jump(open_pc, after);
+                    self.pop_elem();
+                    self.next_reg = saved;
+                }
+                Node::Text(_) | Node::Special { .. } => unreachable!(),
+            }
+            if self.failed {
+                return;
+            }
         }
     }
 
@@ -2987,6 +3337,119 @@ impl Compiler {
         }
     }
 
+    fn emit_props(
+        &mut self,
+        pp: &[Param],
+        bind_this: bool,
+        bind_super: bool,
+        self_name: Option<&Sym>,
+        bind_priv: bool,
+    ) -> ParamSlots {
+        let props_reg = self.alloc_reg();
+        let param_slots = vec![LocalSlot::Reg(props_reg)];
+        let mut simple = true;
+        let self_slot = if let Some(sname) = self_name {
+            simple = false;
+            let slot = self.alloc_slot(sname);
+            self.scopes.last_mut().unwrap().push(ScopeBinding {
+                name: sname.clone(),
+                slot,
+                tdz: false,
+            });
+            Some(slot)
+        } else {
+            None
+        };
+        let priv_slot = if bind_priv {
+            simple = false;
+            let sym: Sym = Rc::from("\0private.context");
+            let slot = self.alloc_slot(&sym);
+            self.scopes.last_mut().unwrap().push(ScopeBinding {
+                name: sym,
+                slot,
+                tdz: false,
+            });
+            Some(slot)
+        } else {
+            None
+        };
+        let super_slot = if bind_super {
+            simple = false;
+            let sym: Sym = Rc::from("super");
+            let slot = self.alloc_slot(&sym);
+            self.scopes.last_mut().unwrap().push(ScopeBinding {
+                name: sym,
+                slot,
+                tdz: false,
+            });
+            Some(slot)
+        } else {
+            None
+        };
+        let this_slot = if bind_this {
+            let this_sym: Sym = Rc::from("this");
+            let slot = self.alloc_slot(&this_sym);
+            self.scopes.last_mut().unwrap().push(ScopeBinding {
+                name: this_sym,
+                slot,
+                tdz: false,
+            });
+            Some(slot)
+        } else {
+            None
+        };
+        if !pp.is_empty() {
+            let first_sym = self.sym(&pp[0].name);
+            self.ops.push(RegOp::RequirePropObj(props_reg, first_sym));
+        }
+        for p in pp {
+            let slot = self.alloc_slot(&p.name);
+            let sym = self.sym(&p.name);
+            match slot {
+                LocalSlot::Reg(r) => {
+                    self.ops.push(RegOp::GetPropDestr(r, props_reg, sym));
+                    if let Some(default) = &p.default {
+                        let skip = self.ops.len();
+                        self.ops.push(RegOp::JumpIfNotUndef(r, 0));
+                        let saved = self.next_reg;
+                        self.emit_expr(default, r);
+                        self.next_reg = saved;
+                        let end = self.ops.len();
+                        self.patch_jump(skip, end);
+                    }
+                }
+                LocalSlot::Cell(c) => {
+                    let saved = self.next_reg;
+                    let tmp = self.alloc_reg();
+                    self.ops.push(RegOp::GetPropDestr(tmp, props_reg, sym));
+                    if let Some(default) = &p.default {
+                        let skip = self.ops.len();
+                        self.ops.push(RegOp::JumpIfNotUndef(tmp, 0));
+                        self.emit_expr(default, tmp);
+                        let end = self.ops.len();
+                        self.patch_jump(skip, end);
+                    }
+                    self.ops.push(RegOp::InitCell(c, tmp));
+                    self.next_reg = saved;
+                }
+            }
+            self.scopes.last_mut().unwrap().push(ScopeBinding {
+                name: p.name.clone(),
+                slot,
+                tdz: false,
+            });
+        }
+        ParamSlots {
+            param_slots,
+            rest_param: None,
+            this_slot,
+            super_slot,
+            self_slot,
+            priv_slot,
+            simple,
+        }
+    }
+
     fn finish(self, ps: ParamSlots, name: Option<Sym>, file: Option<Sym>, start_line: u32) -> Option<Rc<Chunk>> {
         if self.failed {
             return None;
@@ -2995,6 +3458,8 @@ impl Compiler {
         let fast_frame = ps.simple
             && self.next_cell == 0
             && self.next_iter == 0
+            && self.max_frags == 0
+            && self.max_elems == 0
             && !matches!(ps.this_slot, Some(LocalSlot::Cell(_)))
             && ps.super_slot.is_none()
             && ps.self_slot.is_none()
@@ -3010,6 +3475,9 @@ impl Compiler {
             captures: self.captures,
             spreads: self.spreads,
             map_spreads: self.map_spreads,
+            attr_plans: self.attr_plans,
+            static_nodes: self.static_nodes,
+            mount_specs: self.mount_specs,
             handlers: self.handlers,
             param_slots: ps.param_slots,
             rest_param: ps.rest_param,
@@ -3020,6 +3488,8 @@ impl Compiler {
             num_regs: self.max_reg.max(1),
             num_cells: self.next_cell,
             num_iters: self.next_iter,
+            num_frags: self.max_frags,
+            num_elems: self.max_elems,
             num_ic: self.next_ic,
             simple_params: ps.simple,
             virtual_rest,
@@ -3043,11 +3513,11 @@ struct ParamSlots {
 }
 
 pub(crate) fn compile_func(f: &Func) -> Option<Rc<Chunk>> {
-    if f.is_async || f.props.is_some() {
+    if f.is_async {
         return None;
     }
     let mut captured = HashSet::new();
-    for p in &f.params {
+    for p in f.props.as_deref().unwrap_or(&f.params) {
         if let Some(d) = &p.default
             && !collect_captures_expr(d, &mut captured)
         {
@@ -3057,9 +3527,16 @@ pub(crate) fn compile_func(f: &Func) -> Option<Rc<Chunk>> {
     if !collect_captures_stmts(&f.body, &mut captured) {
         return None;
     }
-    let vrest = detect_virtual_rest(&f.params, &f.body, &captured);
+    let vrest = if f.props.is_none() {
+        detect_virtual_rest(&f.params, &f.body, &captured)
+    } else {
+        None
+    };
     let mut c = Compiler::new(captured, vrest);
-    let ps = c.emit_params(&f.params, !f.arrow && f.uses_this, false, None, false);
+    let ps = match &f.props {
+        Some(pp) => c.emit_props(pp, !f.arrow && f.uses_this, false, None, false),
+        None => c.emit_params(&f.params, !f.arrow && f.uses_this, false, None, false),
+    };
     for s in &f.body {
         c.emit_stmt(s);
         if c.failed {
@@ -3073,11 +3550,11 @@ pub(crate) fn compile_func(f: &Func) -> Option<Rc<Chunk>> {
 }
 
 pub(crate) fn compile_lambda(l: &Lambda) -> Option<Rc<Chunk>> {
-    if l.is_async || l.props.is_some() {
+    if l.is_async {
         return None;
     }
     let mut captured = HashSet::new();
-    for p in &l.params {
+    for p in l.props.as_deref().unwrap_or(&l.params) {
         if let Some(d) = &p.default
             && !collect_captures_expr(d, &mut captured)
         {
@@ -3099,21 +3576,34 @@ pub(crate) fn compile_lambda(l: &Lambda) -> Option<Rc<Chunk>> {
     let bind_priv = !l.arrow
         && (l.captures.iter().any(|c| &**c == "\0private.context")
             || captured.contains(&Rc::from("\0private.context")));
-    let vrest = match &l.body {
-        LambdaBody::Block(b) => detect_virtual_rest(&l.params, b, &captured),
-        LambdaBody::Expr(e) => {
-            let ret = [Stmt::Return(e.clone())];
-            detect_virtual_rest(&l.params, &ret, &captured)
+    let vrest = if l.props.is_none() {
+        match &l.body {
+            LambdaBody::Block(b) => detect_virtual_rest(&l.params, b, &captured),
+            LambdaBody::Expr(e) => {
+                let ret = [Stmt::Return(e.clone())];
+                detect_virtual_rest(&l.params, &ret, &captured)
+            }
         }
+    } else {
+        None
     };
     let mut c = Compiler::new(captured, vrest);
-    let ps = c.emit_params(
-        &l.params,
-        !l.arrow && l.uses_this,
-        !l.arrow && l.uses_super,
-        l.self_name.as_ref(),
-        bind_priv,
-    );
+    let ps = match &l.props {
+        Some(pp) => c.emit_props(
+            pp,
+            !l.arrow && l.uses_this,
+            !l.arrow && l.uses_super,
+            l.self_name.as_ref(),
+            bind_priv,
+        ),
+        None => c.emit_params(
+            &l.params,
+            !l.arrow && l.uses_this,
+            !l.arrow && l.uses_super,
+            l.self_name.as_ref(),
+            bind_priv,
+        ),
+    };
     match &l.body {
         LambdaBody::Expr(e) => {
             let ret = c.alloc_reg();
@@ -3132,5 +3622,22 @@ pub(crate) fn compile_lambda(l: &Lambda) -> Option<Rc<Chunk>> {
             c.ops.push(RegOp::Return(ret));
         }
     }
+    c.finish(ps, None, None, 0)
+}
+
+pub(crate) fn compile_expr(expr: &Expr, top_level_class: bool) -> Option<Rc<Chunk>> {
+    let mut captured = HashSet::new();
+    if !collect_captures_expr(expr, &mut captured) {
+        return None;
+    }
+    let mut c = Compiler::new(captured, None);
+    let ps = c.emit_params(&[], false, false, None, false);
+    let ret = c.alloc_reg();
+    if top_level_class && let Expr::Class(def) = expr {
+        c.emit_class(def, ret, true);
+    } else {
+        c.emit_expr(expr, ret);
+    }
+    c.ops.push(RegOp::Return(ret));
     c.finish(ps, None, None, 0)
 }

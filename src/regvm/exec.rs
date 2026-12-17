@@ -46,9 +46,21 @@ impl IterState {
     }
 }
 
+struct FragSlot {
+    cap: crate::emit::Capture,
+    mark: crate::interp::document::DocumentMark,
+}
+
+enum ElemSlot {
+    Elem(crate::interp::document::Element),
+    Mount(crate::interp::document::MountPending),
+}
+
 struct FrameExtra {
     cells: Vec<Rc<VarCell>>,
     iters: Vec<Option<IterState>>,
+    frags: Vec<Option<FragSlot>>,
+    elems: Vec<Option<ElemSlot>>,
     ctor_this: Option<Value>,
     profile_start: Option<std::time::Instant>,
 }
@@ -182,14 +194,13 @@ impl Interp<'_> {
     /// Build an `IcEntry::CompiledFunc` for a compiled `Func` or zero-capture `Lambda`.
     fn compiled_func_ic(&mut self, callee: &Value, allow_this: bool, obs_recv: Option<Value>) -> Option<IcEntry> {
         let (chunk, module) = match callee {
-            Value::Func(f) if !f.is_async && f.props.is_none() && (allow_this || !f.uses_this) => (
+            Value::Func(f) if !f.is_async && (allow_this || !f.uses_this) => (
                 f.reg.get_or_init(|| compile_func(f)).as_ref()?.clone(),
                 f.module.clone(),
             ),
             Value::Lambda(l, env)
                 if env.locals.is_empty()
                     && !l.is_async
-                    && l.props.is_none()
                     && (allow_this || !l.uses_this)
                     && !l.uses_super
                     && l.self_name.is_none() =>
@@ -252,7 +263,7 @@ impl Interp<'_> {
             }
             return Ok(cached.clone());
         }
-        let v = self.lookup_non_local(sym)?;
+        let v = self.lookup_non_local(sym, observing)?;
         if self.initializing == 0 {
             self.mod_cache.insert(key, v.clone());
         }
@@ -279,9 +290,6 @@ impl Interp<'_> {
                             "ReferenceError: Cannot access '{mod_sym}' before initialization"
                         ));
                     }
-                    if observing && matches!(obj, Value::Map(_)) {
-                        crate::observe::escape(&obj);
-                    }
                     let prop = self.get_prop(&obj, prop_sym)?;
                     return Ok((obj, prop));
                 }
@@ -292,12 +300,11 @@ impl Interp<'_> {
             && let Some((recv, prop)) = self.mod_prop_cache.get(&key)
         {
             if observing && matches!(recv, Value::Map(_)) {
-                crate::observe::escape(recv);
                 crate::observe::field(recv, prop_sym);
             }
             return Ok((recv.clone(), prop.clone()));
         }
-        let recv = self.regvm_load_global(mod_sym, None, observing)?;
+        let recv = self.regvm_load_global(mod_sym, None, false)?;
         let prop = self.get_prop(&recv, prop_sym)?;
         let cacheable = self.initializing == 0
             && (matches!(&recv, Value::Native(_))
@@ -811,16 +818,34 @@ impl Interp<'_> {
         } else {
             Vec::new()
         };
+        let frags = if chunk.num_frags > 0 {
+            (0..chunk.num_frags).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
+        let elems = if chunk.num_elems > 0 {
+            (0..chunk.num_elems).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
         let profile_start = if profiling && chunk.name.is_some() {
             crate::interp::profile_push_frame();
             Some(std::time::Instant::now())
         } else {
             None
         };
-        let extra = if !cells.is_empty() || !iters.is_empty() || ctor_this.is_some() || profile_start.is_some() {
+        let extra = if !cells.is_empty()
+            || !iters.is_empty()
+            || !frags.is_empty()
+            || !elems.is_empty()
+            || ctor_this.is_some()
+            || profile_start.is_some()
+        {
             Some(Box::new(FrameExtra {
                 cells,
                 iters,
+                frags,
+                elems,
                 ctor_this,
                 profile_start,
             }))
@@ -910,7 +935,10 @@ impl Interp<'_> {
         let final_res = match res {
             Ok(v) => Ok(v),
             Err(mut e) => {
-                while let Some(f) = frames.pop() {
+                while let Some(mut f) = frames.pop() {
+                    if let Some(ex) = f.extra.as_mut() {
+                        self.abort_frame_docs(ex, 0, 0);
+                    }
                     if let Some(started) = f.extra.as_ref().and_then(|ex| ex.profile_start)
                         && let Some(name) = &f.chunk.name
                     {
@@ -1008,6 +1036,28 @@ impl Interp<'_> {
         }
     }
 
+    fn abort_frame_docs(&mut self, ex: &mut FrameExtra, frag_base: usize, elem_base: usize) {
+        let mut marks = Vec::new();
+        let fs = frag_base.min(ex.frags.len());
+        for slot in &mut ex.frags[fs..] {
+            if let Some(f) = slot.take() {
+                marks.push(f.mark);
+            }
+        }
+        let es = elem_base.min(ex.elems.len());
+        for slot in &mut ex.elems[es..] {
+            if let Some(el) = slot.take() {
+                match el {
+                    ElemSlot::Elem(e) => marks.push(e.mark),
+                    ElemSlot::Mount(m) => marks.push(m.mark),
+                }
+            }
+        }
+        if !marks.is_empty() {
+            self.abort_elements(marks);
+        }
+    }
+
     /// Unwind `frames` looking for an active `TryHandler` covering the faulting PC.
     /// Returns `Ok(())` when a handler caught the exception (leaving the catching frame on top of
     /// `frames` with its `pc` moved to `handler_pc`), or `Err(err)` when uncaught.
@@ -1033,6 +1083,7 @@ impl Interp<'_> {
                     for it in &mut ex.iters[start..] {
                         *it = None;
                     }
+                    self.abort_frame_docs(ex, h.frag_base as usize, h.elem_base as usize);
                 }
                 let val = self.caught(&err);
                 set_reg(&mut self.reg_stack[base + h.val_reg as usize], val);
@@ -1046,7 +1097,10 @@ impl Interp<'_> {
             if frames.len() == 1 {
                 return Err(err);
             }
-            let popped = frames.pop().unwrap();
+            let mut popped = frames.pop().unwrap();
+            if let Some(ex) = popped.extra.as_mut() {
+                self.abort_frame_docs(ex, 0, 0);
+            }
             self.depth -= 1;
             if let Some(started) = popped.extra.as_ref().and_then(|ex| ex.profile_start)
                 && let Some(name) = &popped.chunk.name
@@ -1181,7 +1235,6 @@ impl Interp<'_> {
                                         && let Some(r) = recv
                                         && matches!(r, Value::Map(_))
                                     {
-                                        crate::observe::escape(r);
                                         crate::observe::field(r, &syms[prop_sym as usize]);
                                     }
                                     set_reg(&mut self.reg_stack[base + recv_dst as usize], Value::Undef);
@@ -1190,7 +1243,6 @@ impl Interp<'_> {
                                 }
                                 IcEntry::ModPair(recv, prop) => {
                                     if observing && matches!(recv, Value::Map(_)) {
-                                        crate::observe::escape(recv);
                                         crate::observe::field(recv, &syms[prop_sym as usize]);
                                     }
                                     set_reg(&mut self.reg_stack[base + recv_dst as usize], clone_val(recv));
@@ -1213,7 +1265,6 @@ impl Interp<'_> {
                                         && let Some(r) = recv
                                         && matches!(r, Value::Map(_))
                                     {
-                                        crate::observe::escape(r);
                                         crate::observe::field(r, &syms[prop_sym as usize]);
                                     }
                                     continue;
@@ -1221,7 +1272,6 @@ impl Interp<'_> {
                                 IcEntry::FastNative(_) => continue,
                                 IcEntry::ModPair(recv, prop) => {
                                     if observing && matches!(recv, Value::Map(_)) {
-                                        crate::observe::escape(recv);
                                         crate::observe::field(recv, &syms[prop_sym as usize]);
                                     }
                                     set_reg(&mut self.reg_stack[base + recv_dst as usize], clone_val(recv));
@@ -1662,9 +1712,124 @@ impl Interp<'_> {
                     RegOp::MakeClosure(dst, lam_idx, cap_idx) => {
                         self.exec_make_closure(frames, fi, base, dst, lam_idx, cap_idx);
                     }
-                    RegOp::MakeClass(dst, class_idx, cap_idx, parent_reg) => {
+                    RegOp::MakeClass(dst, class_idx, cap_idx, parent_reg, is_top_level) => {
                         frames[fi].pc = pc;
-                        try_op!(self.exec_make_class(frames, fi, base, dst, class_idx, cap_idx, parent_reg));
+                        try_op!(self.exec_make_class(
+                            frames,
+                            fi,
+                            base,
+                            dst,
+                            class_idx,
+                            cap_idx,
+                            parent_reg,
+                            is_top_level,
+                        ));
+                    }
+
+                    // ---- Props, harness & JSX markup ----
+                    RegOp::RequirePropObj(props_reg, first_sym) => {
+                        if matches!(self.reg_stack[base + props_reg as usize], Value::Undef | Value::None) {
+                            let s = crate::jsvalue::to_string(&self.reg_stack[base + props_reg as usize]);
+                            let prop = &syms[first_sym as usize];
+                            try_op!(Err(format!(
+                                "TypeError: Cannot destructure property '{prop}' of '{s}' as it is {s}."
+                            )));
+                        }
+                    }
+                    RegOp::GetPropDestr(dst, props_reg, sym) => {
+                        let key = &syms[sym as usize];
+                        let val = match &self.reg_stack[base + props_reg as usize] {
+                            Value::Map(m) => {
+                                if observing {
+                                    crate::observe::field(&self.reg_stack[base + props_reg as usize], key);
+                                }
+                                m.read().get(&**key).cloned().unwrap_or(Value::Undef)
+                            }
+                            other => {
+                                let o = other.clone();
+                                try_op!(crate::jsvalue::index(&o, &Value::Str(key.clone().into())))
+                            }
+                        };
+                        set_reg(&mut self.reg_stack[base + dst as usize], val);
+                    }
+                    RegOp::CallHarness(dst, sym, arg_base, argc) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_call_harness(frames, fi, base, dst, sym, arg_base, argc, profiling));
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
+                    }
+                    RegOp::CallHarnessSpread(dst, sym, plan_idx) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_call_harness_spread(frames, fi, base, dst, sym, plan_idx, profiling));
+                        if frames.len() - 1 != fi {
+                            continue 'frame;
+                        }
+                    }
+                    RegOp::FragNew(slot) => {
+                        let mark = self.document_mark();
+                        frames[fi].extra.as_mut().unwrap().frags[slot as usize] = Some(FragSlot {
+                            cap: crate::emit::Capture::default(),
+                            mark,
+                        });
+                    }
+                    RegOp::FragPushStatic(slot, static_idx) => {
+                        try_op!(self.exec_frag_push_static(frames, fi, slot, static_idx));
+                    }
+                    RegOp::FragPushChild(slot, val_reg) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_frag_push_child(frames, fi, base, slot, val_reg));
+                    }
+                    RegOp::FragPushVal(slot, val_reg) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_frag_push_val(frames, fi, base, slot, val_reg));
+                    }
+                    RegOp::FragPushDynSpecial(slot, val_reg) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_frag_push_dyn_special(frames, fi, base, slot, val_reg));
+                    }
+                    RegOp::FragPushTokId(slot, val_reg) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_frag_push_tok_id(frames, fi, base, slot, val_reg));
+                    }
+                    RegOp::FragFinish(dst, slot) => {
+                        let frag = frames[fi].extra.as_mut().unwrap().frags[slot as usize].take().unwrap();
+                        set_reg(
+                            &mut self.reg_stack[base + dst as usize],
+                            Value::Frag(Rc::new(frag.cap.items)),
+                        );
+                    }
+                    RegOp::ResolveComponent(dst, name_sym, base_reg) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_resolve_component(frames, fi, base, dst, name_sym, base_reg));
+                    }
+                    RegOp::ElemOpenCall(elem_slot, frag_slot, name_sym, callee_reg, plan_idx, skip_pc) => {
+                        frames[fi].pc = pc;
+                        if try_op!(self.exec_elem_open_call(
+                            frames, fi, base, elem_slot, frag_slot, name_sym, callee_reg, plan_idx
+                        )) {
+                            pc = skip_pc as usize;
+                        }
+                    }
+                    RegOp::ElemOpenBuiltin(elem_slot, frag_slot, tag_sym, plan_idx, skip_pc) => {
+                        frames[fi].pc = pc;
+                        if try_op!(
+                            self.exec_elem_open_builtin(frames, fi, base, elem_slot, frag_slot, tag_sym, plan_idx)
+                        ) {
+                            pc = skip_pc as usize;
+                        }
+                    }
+                    RegOp::ElemClose(elem_slot, frag_slot, child_reg) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_elem_close(frames, fi, base, elem_slot, frag_slot, child_reg));
+                    }
+                    RegOp::MountOpen(elem_slot, frag_slot, plan_idx, spec_idx) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_mount_open(frames, fi, base, elem_slot, frag_slot, plan_idx, spec_idx));
+                    }
+                    RegOp::MountClose(elem_slot, frag_slot, plan_idx) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_mount_close(frames, fi, base, elem_slot, frag_slot, plan_idx));
                     }
 
                     // ---- Private members & super ----
@@ -1887,7 +2052,6 @@ impl Interp<'_> {
                                         && let Some(r) = recv
                                         && matches!(r, Value::Map(_))
                                     {
-                                        crate::observe::escape(r);
                                         crate::observe::field(r, &syms[prop_sym as usize]);
                                     }
                                     frames[fi].pc = pc;
@@ -1925,7 +2089,6 @@ impl Interp<'_> {
                                 }
                                 IcEntry::ModPair(recv, callee) => {
                                     if observing && matches!(recv, Value::Map(_)) {
-                                        crate::observe::escape(recv);
                                         crate::observe::field(recv, &syms[prop_sym as usize]);
                                     }
                                     frames[fi].pc = pc;

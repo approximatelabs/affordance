@@ -30,9 +30,13 @@ impl<'p> Interp<'p> {
         let base = self.scopes.len();
         self.frames.push(base);
         self.initializing += 1;
-        let result = match expression {
-            Expr::Class(def) => self.eval_class(def, Some(def.clone())),
-            _ => self.eval(expression),
+        let result = if let Some(chunk) = crate::regvm::compile_expr(expression, true) {
+            self.run_regvm(chunk, instance.clone(), vec![], None, None)
+        } else {
+            match expression {
+                Expr::Class(def) => self.eval_class(def, Some(def.clone())),
+                _ => self.eval(expression),
+            }
         };
         self.scopes.truncate(base);
         self.frames.pop();

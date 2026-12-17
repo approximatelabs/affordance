@@ -377,7 +377,7 @@ fn names_like_the_runs_own_files_are_only_names() {
 fn a_long_turn_shows_in_the_status_while_it_runs_and_in_the_trace_after() {
     const SPIN: &str = r#"export function Main() {
   const [n, setN] = useState(0, "n");
-  useEvent("spin", () => { let x = 0; for (let i = 0; i < 3000000; i++) x += i; setN(k => k + 1); });
+  useEvent("spin", () => { let x = 0; for (let i = 0; i < 120000; i++) x += JSON.stringify({i, s: "spin"}).length; setN(k => k + 1); });
   return <box>{`n=${n}`}</box>;
 }"#;
     let dir = deployment("long-turn", SPIN, None);

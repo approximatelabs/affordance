@@ -40,11 +40,11 @@ struct ComponentCall {
     props: Vec<(Sym, Value)>,
 }
 #[derive(Clone, Copy)]
-pub(super) struct DocumentMark {
-    path: usize,
+pub(crate) struct DocumentMark {
+    pub(crate) path: usize,
     ancestry: usize,
     siblings: usize,
-    identity_edits: usize,
+    pub(crate) identity_edits: usize,
     hooks: usize,
     handlers: usize,
     effects: usize,
@@ -53,10 +53,21 @@ pub(super) struct DocumentMark {
     mounts: usize,
     seen: usize,
 }
-pub(super) struct Element {
+pub(crate) struct Element {
     closes: usize,
     component: Option<ComponentCall>,
-    pub(super) mark: DocumentMark,
+    pub(crate) mark: DocumentMark,
+}
+
+pub(crate) struct MountPending {
+    key: String,
+    child_name: Sym,
+    app: Sym,
+    entry: Sym,
+    model: Option<serde_json::Value>,
+    machines: Vec<serde_json::Value>,
+    hidden: usize,
+    pub(crate) mark: DocumentMark,
 }
 
 /// The token box a computed style makes (its cap, overflow, marker; `pad` and `scroll` resolved
@@ -127,7 +138,7 @@ impl<'p> Interp<'p> {
 
     // ---------------- markup ----------------
 
-    pub(super) fn document_mark(&self) -> DocumentMark {
+    pub(crate) fn document_mark(&self) -> DocumentMark {
         DocumentMark {
             path: self.path.len(),
             ancestry: self.ancestry.len(),
@@ -148,7 +159,7 @@ impl<'p> Interp<'p> {
         self.sibling_counts.truncate(mark.siblings);
         self.hook_counts.truncate(mark.hooks);
     }
-    pub(super) fn abort_document(&mut self, mark: DocumentMark) {
+    pub(crate) fn abort_document(&mut self, mark: DocumentMark) {
         self.leave_document(mark);
         self.sibling_counts.last_mut().unwrap().rollback(mark.identity_edits);
         self.handlers.truncate(mark.handlers);
@@ -158,8 +169,8 @@ impl<'p> Interp<'p> {
         self.mount_decls.truncate(mark.mounts);
         self.ui_seen.truncate(mark.seen);
     }
-    pub(super) fn abort_elements(&mut self, mut marks: Vec<DocumentMark>) {
-        marks.sort_by_key(|mark| std::cmp::Reverse(mark.path));
+    pub(crate) fn abort_elements(&mut self, mut marks: Vec<DocumentMark>) {
+        marks.sort_by_key(|mark| std::cmp::Reverse((mark.path, mark.identity_edits)));
         for mark in marks {
             self.abort_document(mark);
         }
@@ -334,6 +345,253 @@ impl<'p> Interp<'p> {
         Ok(Flow::Normal)
     }
 
+    pub(crate) fn emit_child_val(v: &Value, out: &mut dyn Out) -> RResult<()> {
+        match v {
+            Value::List(l) => {
+                for x in l.read().iter() {
+                    out.segment();
+                    emit_child(x, out)?;
+                }
+                Ok(())
+            }
+            v => emit_child(v, out),
+        }
+    }
+
+    pub(crate) fn emit_dyn_special(&self, v: &Value, out: &mut dyn Out) -> RResult<()> {
+        let s = v.as_str().ok_or("<sp t={..}> needs a string")?;
+        match self.specials.get(s) {
+            Some(Value::Int(i)) => {
+                out.tok(*i as u32);
+                Ok(())
+            }
+            _ => err(format!("{:?} is not a special token of this tokenizer", s)),
+        }
+    }
+
+    pub(crate) fn emit_tok_id(v: &Value, out: &mut dyn Out) -> RResult<()> {
+        match v {
+            Value::Int(i) => {
+                out.tok(*i as u32);
+                Ok(())
+            }
+            _ => err("<tok id> needs an int"),
+        }
+    }
+
+    pub(crate) fn element_open_call(
+        &mut self,
+        name: &Sym,
+        f: Value,
+        attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<Option<Element>> {
+        let mark = self.document_mark();
+        let res = self.element_open_call_inner(name, f, attrs, out, mark);
+        if res.is_err() {
+            self.abort_document(mark);
+        }
+        res
+    }
+
+    fn element_open_call_inner(
+        &mut self,
+        name: &Sym,
+        f: Value,
+        attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+        mark: DocumentMark,
+    ) -> RResult<Option<Element>> {
+        let style = crate::style::compute(&self.prog.styles, name, &attrs, false, &self.ancestry)?;
+        self.enter_element(name, &attrs)?;
+        if style.hidden {
+            out.open(Rc::new(SpanSpec {
+                label: Rc::from(""),
+                kind: SpanKind::Hidden,
+                meta: serde_json::Value::Null,
+            }));
+        }
+        let closes = usize::from(style.hidden) + self.open_style_box(name, &attrs, &style, false, out)?;
+        Ok(Some(Element {
+            closes,
+            component: Some(ComponentCall {
+                function: f,
+                props: attrs,
+            }),
+            mark,
+        }))
+    }
+
+    pub(crate) fn mount_open(
+        &mut self,
+        attrs: Vec<(Sym, Value)>,
+        child_name: Option<Sym>,
+        child_fn: Option<Value>,
+        child_has_children: bool,
+        out: &mut dyn Out,
+    ) -> RResult<MountPending> {
+        let mark = self.document_mark();
+        let res = self.mount_open_inner(attrs, child_name, child_fn, child_has_children, out, mark);
+        if res.is_err() {
+            self.abort_document(mark);
+        }
+        res
+    }
+
+    fn mount_open_inner(
+        &mut self,
+        attrs: Vec<(Sym, Value)>,
+        child_name: Option<Sym>,
+        child_fn: Option<Value>,
+        child_has_children: bool,
+        out: &mut dyn Out,
+        mark: DocumentMark,
+    ) -> RResult<MountPending> {
+        let tag: Sym = Rc::from("mount");
+        if self.initializing > 0
+            && attrs.iter().any(|(name, value)| {
+                name.len() > 2
+                    && name.starts_with("on")
+                    && name.as_bytes()[2].is_ascii_uppercase()
+                    && value.is_callable()
+            })
+        {
+            return err("interactive JSX belongs in component functions, not module initializers");
+        }
+        let style = crate::style::compute(&self.prog.styles, &tag, &attrs, true, &self.ancestry)?;
+        self.enter_element(&tag, &attrs)?;
+        if style.hidden {
+            out.open(Rc::new(SpanSpec {
+                label: Rc::from(""),
+                kind: SpanKind::Hidden,
+                meta: serde_json::Value::Null,
+            }));
+        }
+        let hidden = usize::from(style.hidden);
+        if self.initializing > 0 {
+            return err("mounts belong in component functions, not module initializers");
+        }
+        let get = |k: &str| attrs.iter().find(|(n, _)| &**n == k).map(|(_, v)| v.clone());
+        let key = get("key")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .ok_or("<Mount> needs key (a string naming the child)")?;
+        let Some(name) = child_name else {
+            return err(format!(
+                "<Mount key={key:?}> takes exactly one component element: <Mount ...><App .../></Mount>"
+            ));
+        };
+        if child_has_children {
+            return err(format!(
+                "<Mount key={key:?}>: <{name}> runs as its own instance, so it takes no children (pass data as props)"
+            ));
+        }
+        let f = match child_fn {
+            Some(Value::Func(f)) => f,
+            _ => {
+                return err(format!(
+                    "<Mount key={key:?}>: unknown component <{name}> (import its file)"
+                ));
+            }
+        };
+        if !std::path::Path::new(f.loc.file.as_ref()).is_absolute() {
+            return err("<Mount> needs a file-backed entry; render source-loaded components directly");
+        }
+        let machines: Vec<serde_json::Value> = match (get("machine"), get("machines")) {
+            (Some(Value::Str(m)), _) => vec![serde_json::json!(&*m)],
+            (_, Some(Value::List(l))) => l.read().iter().map(|v| v.to_json()).collect(),
+            _ => vec![],
+        };
+        Ok(MountPending {
+            key,
+            child_name: name,
+            app: f.loc.file.clone(),
+            entry: f.name.clone(),
+            model: get("model").map(|v| v.to_json()),
+            machines,
+            hidden,
+            mark,
+        })
+    }
+
+    pub(crate) fn mount_close(
+        &mut self,
+        pending: MountPending,
+        cattrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<()> {
+        let mark = pending.mark;
+        let res = self.mount_close_inner(pending, cattrs, out);
+        if res.is_err() {
+            self.abort_document(mark);
+        }
+        res
+    }
+
+    fn mount_close_inner(
+        &mut self,
+        pending: MountPending,
+        cattrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<()> {
+        let mut props = serde_json::Map::new();
+        let mut callbacks = vec![];
+        for (n, v) in cattrs {
+            if n.len() > 2 && n.starts_with("on") && n.as_bytes()[2].is_ascii_uppercase() && v.is_callable() {
+                let handler = self.handlers.len();
+                self.handlers.push(v);
+                let label = format!("mount:{}:{n}", pending.key);
+                self.callback_decls.push(Rc::new(SpanSpec {
+                    label: Rc::from(label.as_str()),
+                    kind: SpanKind::Affordance,
+                    meta: serde_json::json!({"name": label, "target": label, "params": [], "required_params": [], "object_param": false, "handler": handler, "props": {}}),
+                }));
+                callbacks.push(n.to_string());
+            } else if let Some(kind) = not_json(&v) {
+                return err(format!(
+                    "<Mount key={:?}>: prop {n} of <{}> is {kind}; props cross to the child instance as JSON, and only onX functions (callbacks) are allowed",
+                    pending.key, pending.child_name
+                ));
+            } else {
+                props.insert(n.to_string(), v.to_wire());
+            }
+        }
+        let meta = serde_json::json!({
+            "key": pending.key,
+            "app": &*pending.app,
+            "entry": &*pending.entry,
+            "props": props,
+            "model": pending.model,
+            "machines": pending.machines,
+            "callbacks": callbacks,
+        });
+        self.mount_decls.push(meta.clone());
+        out.open(Rc::new(SpanSpec {
+            label: Rc::from("mount"),
+            kind: SpanKind::Label,
+            meta,
+        }));
+        out.close()?;
+        for _ in 0..pending.hidden {
+            out.close()?;
+        }
+        self.leave_document(pending.mark);
+        Ok(())
+    }
+
+    pub(crate) fn element_open_builtin(
+        &mut self,
+        tag: &Sym,
+        attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+    ) -> RResult<Option<Element>> {
+        let mark = self.document_mark();
+        let res = self.element_open_builtin_inner(tag, attrs, out, mark);
+        if res.is_err() {
+            self.abort_document(mark);
+        }
+        res
+    }
+
     /// Open an element before evaluating children. Both direct rendering and suspended
     /// markup use this path, including visibility, attributes and affordance registration.
     pub(super) fn element_open(&mut self, node: &Node, out: &mut dyn Out) -> RResult<Option<Element>> {
@@ -360,127 +618,65 @@ impl<'p> Interp<'p> {
                     ));
                 }
                 let attrs = self.attr_vals(attrs)?;
-                let style = crate::style::compute(&self.prog.styles, name, &attrs, false, &self.ancestry)?;
-                self.enter_element(name, &attrs)?;
-                if style.hidden {
-                    out.open(Rc::new(SpanSpec {
-                        label: Rc::from(""),
-                        kind: SpanKind::Hidden,
-                        meta: serde_json::Value::Null,
-                    }));
-                }
-                let closes = usize::from(style.hidden) + self.open_style_box(name, &attrs, &style, false, out)?;
-                Ok(Some(Element {
-                    closes,
-                    component: Some(ComponentCall {
-                        function: f,
-                        props: attrs,
-                    }),
-                    mark,
-                }))
+                self.element_open_call_inner(name, f, attrs, out, mark)
             }
             Node::Builtin { tag, attrs, children } => {
-                let mut attrs = self.attr_vals(attrs)?;
-                if self.initializing > 0
-                    && attrs.iter().any(|(name, value)| {
-                        name.len() > 2
-                            && name.starts_with("on")
-                            && name.as_bytes()[2].is_ascii_uppercase()
-                            && value.is_callable()
-                    })
-                {
-                    return err("interactive JSX belongs in component functions, not module initializers");
-                }
-                let style = crate::style::compute(&self.prog.styles, tag, &attrs, true, &self.ancestry)?;
-                self.enter_element(tag, &attrs)?;
-                if style.hidden {
-                    out.open(Rc::new(SpanSpec {
-                        label: Rc::from(""),
-                        kind: SpanKind::Hidden,
-                        meta: serde_json::Value::Null,
-                    }));
-                }
-                let hidden = usize::from(style.hidden);
-                // <Mount key app props model machine(s) onX...>: a child instance. Zero tokens: a
-                // `mount` span declares it; each onX callback is a harness callback
-                // `mount:<key>:onX` the child invokes as props.onX(...).
+                let attrs = self.attr_vals(attrs)?;
                 if &**tag == "mount" {
-                    if self.initializing > 0 {
-                        return err("mounts belong in component functions, not module initializers");
-                    }
-                    let get = |k: &str| attrs.iter().find(|(n, _)| &**n == k).map(|(_, v)| v.clone());
-                    let key = get("key")
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .ok_or("<Mount> needs key (a string naming the child)")?;
-                    // The child: exactly one component element, recorded (not rendered here).
                     let mut elements = children
                         .iter()
                         .filter(|c| !matches!(c, Node::Text(t) if t.trim().is_empty()));
-                    let (name, cattrs, cchildren) = match (elements.next(), elements.next()) {
-                        (Some(Node::Call { name, attrs, children }), None) => (name, attrs, children),
-                        _ => {
-                            return err(format!(
-                                "<Mount key={key:?}> takes exactly one component element: <Mount ...><App .../></Mount>"
-                            ));
-                        }
+                    let (child_name, cattrs, child_has_children) = match (elements.next(), elements.next()) {
+                        (Some(Node::Call { name, attrs, children }), None) => (
+                            Some(name.clone()),
+                            Some(attrs),
+                            children
+                                .iter()
+                                .any(|c| !matches!(c, Node::Text(t) if t.trim().is_empty())),
+                        ),
+                        _ => (None, None, false),
                     };
-                    if cchildren
-                        .iter()
-                        .any(|c| !matches!(c, Node::Text(t) if t.trim().is_empty()))
-                    {
-                        return err(format!(
-                            "<Mount key={key:?}>: <{name}> runs as its own instance, so it takes no children (pass data as props)"
-                        ));
-                    }
-                    let f = self
-                        .module_function(name)
-                        .ok_or_else(|| format!("<Mount key={key:?}>: unknown component <{name}> (import its file)"))?;
-                    if !std::path::Path::new(f.loc.file.as_ref()).is_absolute() {
-                        return err("<Mount> needs a file-backed entry; render source-loaded components directly");
-                    }
-                    let machines: Vec<serde_json::Value> = match (get("machine"), get("machines")) {
-                        (Some(Value::Str(m)), _) => vec![serde_json::json!(&*m)],
-                        (_, Some(Value::List(l))) => l.read().iter().map(|v| v.to_json()).collect(),
-                        _ => vec![],
-                    };
-                    // Props cross the instance boundary as JSON; a function prop named onX is a
-                    // callback: calling it in the child is an event here, which runs it.
-                    let mut props = serde_json::Map::new();
-                    let mut callbacks = vec![];
-                    for (n, v) in self.attr_vals(cattrs)? {
-                        if n.len() > 2 && n.starts_with("on") && n.as_bytes()[2].is_ascii_uppercase() && v.is_callable()
-                        {
-                            let handler = self.handlers.len();
-                            self.handlers.push(v);
-                            let label = format!("mount:{key}:{n}");
-                            self.callback_decls.push(Rc::new(SpanSpec { label: Rc::from(label.as_str()), kind: SpanKind::Affordance,
-                                    meta: serde_json::json!({"name": label, "target": label, "params": [], "required_params": [], "object_param": false, "handler": handler, "props": {}}) }));
-                            callbacks.push(n.to_string());
-                        } else if let Some(kind) = not_json(&v) {
-                            return err(format!(
-                                "<Mount key={key:?}>: prop {n} of <{name}> is {kind}; props cross to the child instance as JSON, and only onX functions (callbacks) are allowed"
-                            ));
-                        } else {
-                            props.insert(n.to_string(), v.to_wire());
-                        }
-                    }
-                    let meta = serde_json::json!({"key": key, "app": &*f.loc.file, "entry": &*f.name, "props": props, "model": get("model").map(|v| v.to_json()), "machines": machines, "callbacks": callbacks});
-                    self.mount_decls.push(meta.clone());
-                    out.open(Rc::new(SpanSpec {
-                        label: Rc::from("mount"),
-                        kind: SpanKind::Label,
-                        meta,
-                    }));
-                    out.close()?;
-                    for _ in 0..hidden {
-                        out.close()?;
-                    }
-                    self.leave_document(mark);
+                    let child_fn = child_name.as_ref().map(|n| self.lookup(n));
+                    let pending = self.mount_open_inner(attrs, child_name, child_fn, child_has_children, out, mark)?;
+                    let cattrs = self.attr_vals(cattrs.unwrap())?;
+                    self.mount_close_inner(pending, cattrs, out)?;
                     return Ok(None);
                 }
-                // TSX: onX={handler} props become affordances "x" on this element's tokens; the
-                // Destructured fields give parameter names, not JSON primitive types.
-                let mut actions: Vec<(String, Value)> = vec![];
+                self.element_open_builtin_inner(tag, attrs, out, mark)
+            }
+            _ => unreachable!("element header"),
+        }
+    }
+    fn element_open_builtin_inner(
+        &mut self,
+        tag: &Sym,
+        mut attrs: Vec<(Sym, Value)>,
+        out: &mut dyn Out,
+        mark: DocumentMark,
+    ) -> RResult<Option<Element>> {
+        if self.initializing > 0
+            && attrs.iter().any(|(name, value)| {
+                name.len() > 2
+                    && name.starts_with("on")
+                    && name.as_bytes()[2].is_ascii_uppercase()
+                    && value.is_callable()
+            })
+        {
+            return err("interactive JSX belongs in component functions, not module initializers");
+        }
+        let style = crate::style::compute(&self.prog.styles, tag, &attrs, true, &self.ancestry)?;
+        self.enter_element(tag, &attrs)?;
+        if style.hidden {
+            out.open(Rc::new(SpanSpec {
+                label: Rc::from(""),
+                kind: SpanKind::Hidden,
+                meta: serde_json::Value::Null,
+            }));
+        }
+        let hidden = usize::from(style.hidden);
+        // TSX: onX={handler} props become affordances "x" on this element's tokens; the
+        // Destructured fields give parameter names, not JSON primitive types.
+        let mut actions: Vec<(String, Value)> = vec![];
                 attrs.retain(|(n, v)| {
                     if n.len() > 2 && n.starts_with("on") && n.as_bytes()[2].is_ascii_uppercase() && v.is_callable() {
                         if &**n != "onScroll" || !style.scrolls() {
@@ -895,11 +1091,8 @@ impl<'p> Interp<'p> {
                     component: None,
                     mark,
                 }))
-            }
-            _ => unreachable!("element header"),
-        }
     }
-    pub(super) fn element_close(
+    pub(crate) fn element_close(
         &mut self,
         element: Element,
         children: Option<Value>,

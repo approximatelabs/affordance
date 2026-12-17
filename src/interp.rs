@@ -1435,9 +1435,7 @@ impl<'p> Interp<'p> {
                 self.run_async(|it, entry| it.call_value_with(f, args, Call::Body(Some(entry))))
             }
             Value::Lambda(l, env) => {
-                if matches!(mode, Call::Normal)
-                    && !l.is_async
-                    && l.props.is_none()
+                if !l.is_async
                     && let Some(chunk) = l.reg.get_or_init(|| crate::regvm::compile_lambda(l))
                 {
                     let this = self.pending_this.take();
@@ -1535,7 +1533,13 @@ impl<'p> Interp<'p> {
                 let f = f.clone();
                 match mode {
                     Call::Normal => self.invoke(&f, args),
-                    Call::Body(entry) => self.invoke_body(&f, args, entry),
+                    Call::Body(entry) => {
+                        if !f.is_async {
+                            self.invoke(&f, args)
+                        } else {
+                            self.invoke_body(&f, args, entry)
+                        }
+                    }
                 }
             }
             // A callback prop from the parent instance (`<Mount onX={...}>`): calling it is an
@@ -1716,13 +1720,11 @@ impl<'p> Interp<'p> {
             return self.run_async(|it, entry| it.invoke_body(f, pos, Some(entry)));
         }
         if !f.is_async
-            && f.props.is_none()
-            && self.pending_super.as_ref().is_none_or(|c| c.private_members.is_empty())
             && let Some(chunk) = f.reg.get_or_init(|| crate::regvm::compile_func(f))
         {
             let this = self.pending_this.take();
-            self.pending_super = None;
-            return self.run_regvm(chunk.clone(), f.module.clone(), pos, None, this);
+            let home = self.pending_super.take();
+            return self.run_regvm_ex(chunk.clone(), f.module.clone(), pos, None, this, home, None);
         }
         self.invoke_body(f, pos, None)
     }
@@ -2208,7 +2210,7 @@ impl<'p> Interp<'p> {
     }
 
     /// `memoScan(items, init, step, deps)`: see `memo.rs`.
-    fn memo_scan(&mut self, site: usize, a: Vec<Value>) -> RResult<Value> {
+    pub(crate) fn memo_scan(&mut self, site: usize, a: Vec<Value>) -> RResult<Value> {
         let Some(Value::List(items)) = a.first().cloned() else {
             return err("memoScan(items, init, step, deps): items must be a list");
         };
@@ -2592,7 +2594,7 @@ impl<'p> Interp<'p> {
         self.scope.contains(name) || self.prog.globals.contains_key(name) || self.consts.contains_key(name)
     }
 
-    pub(crate) fn lookup_non_local(&self, name: &str) -> RResult<Value> {
+    pub(crate) fn lookup_non_local(&self, name: &str, escape: bool) -> RResult<Value> {
         match self.lookup_raw(name) {
             Value::Undef => match self.scope.unavailable(name) {
                 Some(e) => err(format!("{e} (needed by const {name})")),
@@ -2615,7 +2617,7 @@ impl<'p> Interp<'p> {
             },
             v if is_uninitialized(&v) => tdz_error(name),
             v => {
-                if matches!(v, Value::Map(_)) {
+                if escape && matches!(v, Value::Map(_)) {
                     crate::observe::escape(&v);
                 }
                 Ok(v)

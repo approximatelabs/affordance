@@ -234,7 +234,26 @@ pub(crate) enum RegOp {
     MakeMapSpread(u16, u16),
     Template(u16, u16, u16),
     MakeClosure(u16, u16, u16),
-    MakeClass(u16, u16, u16, u16),
+    MakeClass(u16, u16, u16, u16, bool),
+
+    // ---- Props, harness & JSX markup ----
+    RequirePropObj(u16, u16),
+    GetPropDestr(u16, u16, u16),
+    CallHarness(u16, u16, u16, u16),
+    CallHarnessSpread(u16, u16, u16),
+    FragNew(u16),
+    FragPushStatic(u16, u16),
+    FragPushChild(u16, u16),
+    FragPushVal(u16, u16),
+    FragPushDynSpecial(u16, u16),
+    FragPushTokId(u16, u16),
+    FragFinish(u16, u16),
+    ResolveComponent(u16, u16, u16),
+    ElemOpenCall(u16, u16, u16, u16, u16, u32),
+    ElemOpenBuiltin(u16, u16, u16, u16, u32),
+    ElemClose(u16, u16, u16),
+    MountOpen(u16, u16, u16, u16),
+    MountClose(u16, u16, u16),
 
     // ---- Private members & super ----
     GetPrivate(u16, u16, u16),
@@ -326,6 +345,36 @@ pub(crate) struct TryHandler {
     pub is_finally: bool,
     /// Active `for-of` iterator count at handler entry; unwind closes `iters[iter_base..]`.
     pub iter_base: u16,
+    /// Active fragment/element counts at handler entry; unwind aborts `frags[frag_base..]` and `elems[elem_base..]`.
+    pub frag_base: u16,
+    pub elem_base: u16,
+}
+
+#[derive(Debug)]
+pub(crate) enum AttrItem {
+    Str(Sym, Rc<str>),
+    Bare(Sym),
+    Reg(Sym),
+    Spread,
+}
+
+#[derive(Debug)]
+pub(crate) struct AttrPlan {
+    pub start: u16,
+    pub items: Vec<AttrItem>,
+}
+
+#[derive(Debug)]
+pub(crate) enum StaticNode {
+    Text(Rc<str>),
+    Special { text: Rc<str>, id: Option<u32> },
+}
+
+#[derive(Debug)]
+pub(crate) struct MountSpec {
+    pub child_name: Option<Sym>,
+    pub child_has_children: bool,
+    pub child_local_reg: u16,
 }
 
 #[derive(Debug)]
@@ -360,6 +409,9 @@ pub(crate) struct Chunk {
     pub captures: Vec<CaptureSpec>,
     pub spreads: Vec<SpreadPlan>,
     pub map_spreads: Vec<MapSpreadPlan>,
+    pub attr_plans: Vec<AttrPlan>,
+    pub static_nodes: Vec<Vec<StaticNode>>,
+    pub mount_specs: Vec<MountSpec>,
     pub handlers: Vec<TryHandler>,
     pub param_slots: Vec<LocalSlot>,
     pub rest_param: Option<LocalSlot>,
@@ -370,6 +422,8 @@ pub(crate) struct Chunk {
     pub num_regs: u16,
     pub num_cells: u16,
     pub num_iters: u16,
+    pub num_frags: u16,
+    pub num_elems: u16,
     pub num_ic: u16,
     /// True when every parameter is a plain non-captured register with no defaults and no `...rest`.
     pub simple_params: bool,
@@ -400,5 +454,5 @@ impl Chunk {
 mod compile;
 mod exec;
 
-pub(crate) use compile::{compile_func, compile_lambda};
+pub(crate) use compile::{compile_expr, compile_func, compile_lambda};
 pub(crate) use exec::VmFramePool;
