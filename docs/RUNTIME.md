@@ -311,15 +311,20 @@ to run it.
 - **Persistence modes for long-running and streaming instances.** Set `persistence` at the
   deployment level or per instance (`full`, `compact`, or `ephemeral`), or narrow it on child
   mounts with `<Mount persistence="ephemeral">`:
-  - `full` (default) keeps the complete append-only journal and replays from input 0.
+  - `full` (default) keeps the complete append-only journal and replays from input 0 (or from the
+    gen-0 advisory checkpoint cache, reported as `replay_mode: "checkpoint_cache"`).
   - `compact` rolls `checkpoint.<gen>.json`, `journal.<gen>.jsonl`, and live-only
     `store.<gen>.jsonl` every `compact.every_inputs` inputs (default 256) or
     `compact.max_journal_bytes` bytes (default 4 MiB), syncs the rotation in `commit.jsonl` even
     when `fsync: false`, unlinks the old generation, and sweeps orphaned blobs. Restore requires
-    the active checkpoint and refuses to fall back to input 0 if the app or configuration changed.
+    the active checkpoint and refuses to fall back to input 0 if the app, tokenizer, or model
+    changed, while allowing secret rotation and operational limit changes (`env`, `max_turns`,
+    `max_new`, `max_prompt`, `machines`, `retry`).
   - `ephemeral` runs in memory with zero journal, trace, store, or blob disk writes, suitable for
     high-rate stream ingesters mounted under a durable `compact` parent that records sparse
-    keyframes. On parent restore, an `ephemeral` child remounts fresh.
+    keyframes. Delivery acknowledgements are volatile (in-memory only), blob references from
+    durable parents or peers are expanded before delivery, and on parent restore an `ephemeral`
+    child remounts fresh before parked parent commands run.
 - **Large strings live on disk.** With `dir`, a string of at least `spill_bytes` (default 64 KiB)
   is written once to `<dir>/blobs/<sha256>` and travels through state, journal,
   store and commands as a short reference. The app sees an ordinary string: the language reads

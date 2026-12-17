@@ -334,6 +334,20 @@ impl Image {
         a.stop_reported = self.stop_reported;
         a.seen_msgs = self.seen_msgs;
         a.seen_msg_order = self.seen_msg_order;
+        // When upgrading an existing `full` checkpoint to `compact` (or `ephemeral`), seed the
+        // bounded FIFO ring from `seen_msgs` so deduplication stays bounded on future inputs.
+        if a.persistence != Persistence::Full && !a.seen_msgs.is_empty() && a.seen_msg_order.is_empty() {
+            for id in a.seen_msgs.iter() {
+                a.seen_msg_order.push_back(id.clone());
+            }
+            while a.seen_msgs.len() > COMPACT_SEEN_MSGS {
+                if let Some(oldest) = a.seen_msg_order.pop_front() {
+                    a.seen_msgs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
         Ok(a)
     }
 }
@@ -569,51 +583,18 @@ pub(crate) struct Source {
 
 impl Source {
     pub(crate) fn collect_blob_refs(&self, out: &mut BTreeSet<String>) {
-        fn scan_val(v: &Value, out: &mut BTreeSet<String>, seen: &mut std::collections::HashSet<usize>) {
-            match v {
-                Value::Str(crate::value::Text::Host(h)) => {
-                    let s = h.json();
-                    let raw = s.trim_matches('"');
-                    if let Some(hash) = super::super::blobs::ref_hash(&raw.replace("\\u0000", "\0")) {
-                        out.insert(hash.to_string());
-                    }
-                }
-                Value::Str(crate::value::Text::Heap(s)) => {
-                    if let Some(hash) = super::super::blobs::ref_hash(s) {
-                        out.insert(hash.to_string());
-                    }
-                }
-                Value::List(l) => {
-                    if seen.insert(Rc::as_ptr(l) as usize) {
-                        for x in l.read().iter() {
-                            scan_val(x, out, seen);
-                        }
-                    }
-                }
-                Value::Map(m) => {
-                    if seen.insert(Rc::as_ptr(m) as usize) {
-                        for x in m.read().values() {
-                            scan_val(x, out, seen);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
         let mut seen = std::collections::HashSet::new();
         for v in self.state.values() {
-            scan_val(v, out, &mut seen);
+            super::super::blobs::scan_value_hashes(v, out, &mut seen);
         }
         for v in self.noted.values() {
-            scan_val(v, out, &mut seen);
+            super::super::blobs::scan_value_hashes(v, out, &mut seen);
         }
         for (_, v) in &self.deps {
-            scan_val(v, out, &mut seen);
+            super::super::blobs::scan_value_hashes(v, out, &mut seen);
         }
         for (_, _, p) in &self.event_log {
-            if let Ok(s) = serde_json::to_string(p) {
-                super::super::blobs::extract_hashes_from_json(&s, out);
-            }
+            super::super::blobs::scan_json_hashes(p, out);
         }
     }
 }

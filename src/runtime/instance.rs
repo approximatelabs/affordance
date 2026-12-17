@@ -1145,7 +1145,7 @@ impl Instance {
         if self.event_log.is_empty() {
             return;
         }
-        if self.quiescent() {
+        if self.quiescent() && self.kept.is_empty() {
             self.event_log.clear();
         } else if !self.handlers.is_empty()
             && self.kept.is_empty()
@@ -1159,7 +1159,7 @@ impl Instance {
         if !self.seen_msgs.insert(id.to_string()) {
             return false;
         }
-        if self.persistence == Persistence::Compact {
+        if self.persistence != Persistence::Full {
             self.seen_msg_order.push_back(id.to_string());
             while self.seen_msgs.len() > COMPACT_SEEN_MSGS {
                 if let Some(oldest) = self.seen_msg_order.pop_front() {
@@ -1172,93 +1172,62 @@ impl Instance {
         true
     }
 
-    /// Collect every blob reference reachable from this instance's live in-memory state.
+    /// Outstanding store request IDs (`<incarnation>:<task>`) currently in flight, so store
+    /// compaction preserves their idempotency receipts across generation rotation.
+    pub(crate) fn outstanding_store_reqs(&self, incarnation: u64) -> std::collections::HashSet<String> {
+        self.tasks
+            .iter()
+            .filter_map(|(&task, (_, cmd))| match cmd {
+                Command::Call { name, .. } if name.starts_with("store.") => Some(format!("{incarnation}:{task}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Collect every blob reference reachable from this instance's live in-memory state and
+    /// in-flight commands.
     pub(crate) fn collect_blob_refs(&self, out: &mut std::collections::BTreeSet<String>) {
-        fn scan_json(v: &J, out: &mut std::collections::BTreeSet<String>) {
-            match v {
-                J::String(s) => {
-                    if let Some(hash) = super::blobs::ref_hash(s) {
-                        out.insert(hash.to_string());
-                    }
-                }
-                J::Array(a) => {
-                    for x in a {
-                        scan_json(x, out);
-                    }
-                }
-                J::Object(o) => {
-                    for x in o.values() {
-                        scan_json(x, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        fn scan_val(
-            v: &Value,
-            out: &mut std::collections::BTreeSet<String>,
-            seen: &mut std::collections::HashSet<usize>,
-        ) {
-            match v {
-                Value::Str(crate::value::Text::Host(h)) => {
-                    let s = h.json();
-                    let raw = s.trim_matches('"');
-                    if let Some(hash) = super::blobs::ref_hash(&raw.replace("\\u0000", "\0")) {
-                        out.insert(hash.to_string());
-                    }
-                }
-                Value::Str(crate::value::Text::Heap(s)) => {
-                    if let Some(hash) = super::blobs::ref_hash(s) {
-                        out.insert(hash.to_string());
-                    }
-                }
-                Value::List(l) => {
-                    if seen.insert(Rc::as_ptr(l) as usize) {
-                        for x in l.read().iter() {
-                            scan_val(x, out, seen);
-                        }
-                    }
-                }
-                Value::Map(m) => {
-                    if seen.insert(Rc::as_ptr(m) as usize) {
-                        for x in m.read().values() {
-                            scan_val(x, out, seen);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
         let mut seen = std::collections::HashSet::new();
         for v in self.state.values() {
-            scan_val(v, out, &mut seen);
+            super::blobs::scan_value_hashes(v, out, &mut seen);
         }
         for v in self.noted.values() {
-            scan_val(v, out, &mut seen);
+            super::blobs::scan_value_hashes(v, out, &mut seen);
         }
         for (deps, _) in self.effect_state.values() {
-            scan_val(deps, out, &mut seen);
+            super::blobs::scan_value_hashes(deps, out, &mut seen);
         }
         for (_, _, p) in &self.event_log {
-            scan_json(p, out);
+            super::blobs::scan_json_hashes(p, out);
         }
         for (_, p, _) in &self.events {
-            scan_json(p, out);
+            super::blobs::scan_json_hashes(p, out);
         }
         for h in self.handlers.values() {
-            scan_json(&h.args, out);
+            super::blobs::scan_json_hashes(&h.args, out);
             for v in h.state.values() {
-                scan_val(v, out, &mut seen);
+                super::blobs::scan_value_hashes(v, out, &mut seen);
             }
             if let Some(done) = &h.done {
-                scan_json(done, out);
+                super::blobs::scan_json_hashes(done, out);
+            }
+        }
+        for (_, cmd) in self.tasks.values() {
+            match cmd {
+                Command::Call { args, .. } | Command::Callback { args, .. } => {
+                    super::blobs::scan_json_hashes(args, out);
+                }
+                Command::Mount { props, .. } | Command::Props { props, .. } => {
+                    super::blobs::scan_json_hashes(props, out);
+                }
+                _ => {}
             }
         }
         for child in self.children.values() {
-            scan_json(child, out);
+            super::blobs::scan_json_hashes(child, out);
         }
         if let Some(s) = &self.stopped {
-            scan_json(s, out);
+            super::blobs::scan_json_hashes(s, out);
         }
         if let Some(b) = &self.boundary {
             b.collect_blob_refs(out);
@@ -1378,21 +1347,26 @@ impl Instance {
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| self.cfg.model.clone());
-                let persistence = match meta["persistence"].as_str() {
-                    Some(p) => Persistence::parse(p).map_err(|e| format!("<Mount key={key:?}>: {e}"))?,
-                    None => self.persistence,
+                let explicit_persistence = match meta["persistence"].as_str() {
+                    Some(p) => Some(Persistence::parse(p).map_err(|e| format!("<Mount key={key:?}>: {e}"))?),
+                    None => None,
                 };
-                if persistence.rank() > self.persistence.rank() {
+                let effective_persistence = explicit_persistence.unwrap_or(self.persistence);
+                if effective_persistence.rank() > self.persistence.rank() {
                     return Err(format!(
                         "<Mount key={key:?}>: persistence {:?} cannot be stronger than parent persistence {:?} (full >= compact >= ephemeral)",
-                        persistence.as_str(),
+                        effective_persistence.as_str(),
                         self.persistence.as_str()
                     ));
                 }
+                // Record only the explicit `<Mount persistence="...">` attribute (null when
+                // inherited) so switching a deployment from `full` to `compact` does not remount
+                // children that inherit their parent's persistence.
+                let recorded_persistence = explicit_persistence.map(|p| p.as_str());
                 if declared
                     .insert(
                         key.clone(),
-                        json!({"app": meta["app"], "entry": meta["entry"], "props": props, "model": model, "machines": machines, "persistence": persistence.as_str()}),
+                        json!({"app": meta["app"], "entry": meta["entry"], "props": props, "model": model, "machines": machines, "persistence": recorded_persistence}),
                     )
                     .is_some()
                 {

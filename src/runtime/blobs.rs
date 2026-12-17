@@ -292,6 +292,84 @@ fn opens_string(bytes: &[u8], quote: usize) -> bool {
     bytes[quote] == b'"' && bytes[..quote].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0
 }
 
+/// Collect every blob sha256 referenced inside a JSON value.
+pub(crate) fn scan_json_hashes(v: &J, out: &mut BTreeSet<String>) {
+    match v {
+        J::String(s) => {
+            if let Some(hash) = ref_hash(s) {
+                out.insert(hash.to_owned());
+            }
+        }
+        J::Array(a) => {
+            for x in a {
+                scan_json_hashes(x, out);
+            }
+        }
+        J::Object(o) => {
+            for x in o.values() {
+                scan_json_hashes(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect every blob sha256 referenced inside a runtime JS value graph (cycle-safe).
+pub(crate) fn scan_value_hashes(
+    v: &crate::value::Value,
+    out: &mut BTreeSet<String>,
+    seen: &mut std::collections::HashSet<usize>,
+) {
+    use crate::value::{Text, Value};
+    match v {
+        Value::Str(Text::Host(h)) => {
+            let s = h.json();
+            let raw = s.trim_matches('"');
+            if let Some(hash) = ref_hash(&raw.replace("\\u0000", "\0")) {
+                out.insert(hash.to_owned());
+            }
+        }
+        Value::Str(Text::Heap(s)) => {
+            if let Some(hash) = ref_hash(s) {
+                out.insert(hash.to_owned());
+            }
+        }
+        Value::List(l) => {
+            if seen.insert(Rc::as_ptr(l) as usize) {
+                for x in l.read().iter() {
+                    scan_value_hashes(x, out, seen);
+                }
+            }
+        }
+        Value::Map(m) => {
+            if seen.insert(Rc::as_ptr(m) as usize) {
+                for x in m.read().values() {
+                    scan_value_hashes(x, out, seen);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Stream a JSON/JSONL file line by line and extract every blob sha256 reference without
+/// loading the whole file into memory.
+pub(crate) fn scan_file_hashes(path: &Path, out: &mut BTreeSet<String>) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        extract_hashes_from_json(&line, out);
+    }
+    Ok(())
+}
+
 impl Blobs {
     /// A blob store in `dir` for strings of at least `min_bytes`.
     pub fn new(dir: PathBuf, min_bytes: usize) -> Result<Blobs, String> {
@@ -572,12 +650,29 @@ impl Blobs {
         (parse(s).is_some() && !self.present(s)).then(|| s.trim_start_matches('\0').to_string())
     }
 
+    fn touch_ref(&self, s: &str) {
+        if let Some((hash, _, _)) = parse(s) {
+            let mut known = self.known.lock().unwrap();
+            let epoch = self.put_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            match known.get_mut(hash) {
+                Some(BlobState::Ready(ep)) => *ep = epoch,
+                Some(BlobState::Writing(_, ep)) => *ep = epoch,
+                None => {
+                    known.insert(hash.to_owned(), BlobState::Ready(epoch));
+                }
+            }
+        }
+    }
+
     /// Replace every string of at least `min_bytes`, and any string that looks like a reference
-    /// without being one, with a reference. References already present are left as they are.
+    /// without being one, with a reference. References already present are left as they are and
+    /// pinned at the current GC epoch.
     pub fn lower(&self, j: &mut J) -> Result<(), String> {
         match j {
             J::String(s) if s.starts_with(PREFIX) => {
-                if !self.is_ref(s) {
+                if self.is_ref(s) {
+                    self.touch_ref(s);
+                } else {
                     *s = self.put(s)?;
                 }
             }

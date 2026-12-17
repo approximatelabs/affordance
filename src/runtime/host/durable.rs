@@ -668,7 +668,9 @@ fn record(epoch: u64, cut: &Cut) -> String {
 impl Log {
     /// Replace the log with one line: the complete cut.
     fn snapshot(&mut self, epoch: u64, force_sync: bool) -> std::io::Result<()> {
-        let do_sync = self.fsync || force_sync;
+        let has_compacted =
+            self.cut.journals.values().any(|&(_, g, _)| g > 0) || self.cut.stores.values().any(|&(_, g, _)| g > 0);
+        let do_sync = self.fsync || force_sync || has_compacted;
         let line = record(epoch, &self.cut);
         let temp = self.path.with_extension("tmp");
         let mut file = File::create(&temp)?;
@@ -1090,6 +1092,18 @@ fn instances(dir: &Path) -> Vec<(String, PathBuf)> {
     crate::runtime::layout::scan(dir)
 }
 
+/// True if `name` is a compacted generation file (`journal.<g>.jsonl`, `checkpoint.<g>.json`,
+/// or `store.<g>.jsonl` with `g > 0`).
+fn has_nonzero_generation(name: &str) -> bool {
+    let parse_gen = |prefix: &str, suffix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+            .and_then(|g| g.parse::<u64>().ok())
+            .is_some_and(|g| g > 0)
+    };
+    parse_gen("journal.", ".jsonl") || parse_gen("checkpoint.", ".json") || parse_gen("store.", ".jsonl")
+}
+
 /// Truncate every journal and store under `dir` to the last committed cut and return the cut
 /// the run starts from. A file the cut does not name (or names for another incarnation) was
 /// created after the last commit: it is emptied. Bytes past the cut are kept aside in
@@ -1102,6 +1116,24 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
         Some((cut, closed)) => (Some(cut), closed),
         None => (None, false),
     };
+    if committed.is_none() {
+        for (id, path) in instances(dir) {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if has_nonzero_generation(&name) {
+                        return Err(format!(
+                            "{}: {} is missing, but {id} has compacted generation file {name}; refusing to recover without {LOG}",
+                            dir.display(),
+                            LOG
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let mut cut = Cut::default();
     let mut scanned = BTreeSet::new();
     for (id, path) in instances(dir) {
@@ -1181,9 +1213,18 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
                 (Some(_), Some((_, n))) => n,
                 (Some(_), None) => 0,
             };
-            // Committed bytes that are gone: what they recorded (a tool that ran, a message
-            // taken) is lost, and replaying the rest would do it again. The instance fails its
-            // restore, and the commit keeps its record of what should be there.
+            // Committed bytes that are gone, or a committed file (even empty at a compacted
+            // generation) that was removed: what it recorded is lost or its active generation
+            // cannot be verified, so refuse to restore or fall back to an earlier generation.
+            if len.is_none() && named.is_some() {
+                let why = format!(
+                    "{file_name} is missing, though its last commit recorded generation {generation} ({keep} bytes): refusing to fall back to an earlier generation (restore its files from a copy)"
+                );
+                eprintln!("{id}: {why}");
+                cut.damaged.insert(id.clone(), why);
+                cut.of_mut(kind).insert(id.clone(), (incarnation, generation, keep));
+                continue;
+            }
             if len.unwrap_or(0) < keep {
                 let why = format!(
                     "{file_name} is {} bytes, shorter than its last commit ({keep} bytes): committed inputs are missing, so it is not restored (restore its files from a copy)",

@@ -26,14 +26,24 @@ pub(crate) fn store_filename(generation: u64) -> String {
 
 #[derive(serde::Deserialize)]
 struct Record {
+    #[serde(default)]
     key: String,
     /// The request that wrote it (`call_for`), so the same request after a restore gets this key.
     #[serde(default)]
     req: Option<String>,
     #[serde(default)]
-    text: String,
+    text: Option<String>,
     #[serde(default)]
     deleted: bool,
+    /// For delete records: whether the key existed when deleted (defaults to `true` for older records).
+    #[serde(default)]
+    existed: Option<bool>,
+    /// Counter-only or receipt-only sentinel written during compaction without mutating live keys.
+    #[serde(default)]
+    counter_only: bool,
+    /// Optional stored reply for a preserved pending request receipt across compaction.
+    #[serde(default)]
+    receipt: Option<J>,
     next: u64,
 }
 
@@ -49,6 +59,7 @@ pub(crate) struct SpaceCompaction {
     new_gen: u64,
     file: Option<(PathBuf, u64)>,
     blobs: BTreeMap<String, At>,
+    retained_reqs: std::collections::HashMap<String, J>,
 }
 
 impl SpaceCompaction {
@@ -172,9 +183,15 @@ impl Store {
             }
         }
     }
-    /// Write only the live keys of `agent` to `store.<new_gen>.jsonl` and sync it, without yet
-    /// switching the live space until `commit.jsonl` promotes `new_gen` (`finish_compact`).
-    pub(crate) fn compact_to(&self, agent: &str, new_gen: u64) -> Result<Option<SpaceCompaction>, String> {
+    /// Write only the live keys of `agent` (plus any `pending_reqs` receipts for in-flight store
+    /// calls) to `store.<new_gen>.jsonl` and sync it, without yet switching the live space until
+    /// `commit.jsonl` promotes `new_gen` (`finish_compact`).
+    pub(crate) fn compact_to(
+        &self,
+        agent: &str,
+        new_gen: u64,
+        pending_reqs: &std::collections::HashSet<String>,
+    ) -> Result<Option<SpaceCompaction>, String> {
         let Some(layout) = &self.layout else {
             return Ok(None);
         };
@@ -187,11 +204,18 @@ impl Store {
             return Ok(None);
         };
         let old_path = dir.join(store_filename(space.generation));
-        if !old_path.exists() && space.blobs.is_empty() && space.next == 0 {
+        let mut retained_reqs: std::collections::HashMap<String, J> = std::collections::HashMap::new();
+        for req in pending_reqs {
+            if let Some(reply) = space.requests.get(req) {
+                retained_reqs.insert(req.clone(), reply.clone());
+            }
+        }
+        if !old_path.exists() && space.blobs.is_empty() && space.next == 0 && retained_reqs.is_empty() {
             return Ok(Some(SpaceCompaction {
                 new_gen,
                 file: None,
                 blobs: BTreeMap::new(),
+                retained_reqs,
             }));
         }
         let old_file = if old_path.exists() {
@@ -202,12 +226,17 @@ impl Store {
         let new_path = dir.join(store_filename(new_gen));
         let mut new_file = std::fs::File::create(&new_path).map_err(|e| format!("{}: {e}", new_path.display()))?;
         let mut new_blobs = BTreeMap::new();
+        let mut written_reqs = std::collections::HashSet::new();
         let mut offset = 0u64;
         for key in &space.order {
             let at = &space.blobs[key];
             let (text, req) = Store::read_record(old_file.as_ref(), at)?;
             let mut record = json!({"key": key, "text": text, "next": space.next});
             if let Some(req) = req {
+                written_reqs.insert(req.clone());
+                if let Some(reply) = space.requests.get(&req) {
+                    retained_reqs.insert(req.clone(), reply.clone());
+                }
                 record["req"] = json!(req);
             }
             let mut line = record.to_string();
@@ -219,8 +248,27 @@ impl Store {
             new_blobs.insert(key.clone(), At::Line(offset, line.len() - 1, hashes));
             offset += line.len() as u64;
         }
-        if space.order.is_empty() && space.next > 0 {
-            let mut line = json!({"key": "", "deleted": true, "next": space.next}).to_string();
+        // Preserve any pending store request receipt whose key was deleted or overwritten so a
+        // crash retry after compaction still replays its exact answer.
+        for (req, reply) in &retained_reqs {
+            if written_reqs.contains(req) {
+                continue;
+            }
+            let mut line = json!({
+                "counter_only": true,
+                "req": req,
+                "receipt": reply,
+                "next": space.next,
+            })
+            .to_string();
+            line.push('\n');
+            new_file
+                .write_all(line.as_bytes())
+                .map_err(|e| format!("{}: {e}", new_path.display()))?;
+            offset += line.len() as u64;
+        }
+        if offset == 0 && space.next > 0 {
+            let mut line = json!({"counter_only": true, "next": space.next}).to_string();
             line.push('\n');
             new_file
                 .write_all(line.as_bytes())
@@ -234,6 +282,7 @@ impl Store {
             new_gen,
             file: Some((new_path, offset)),
             blobs: new_blobs,
+            retained_reqs,
         }))
     }
     /// Switch `agent` to the compacted generation after `commit.jsonl` has promoted it.
@@ -245,6 +294,7 @@ impl Store {
             space.blobs = comp.blobs;
             space.writer = None;
         }
+        space.requests = comp.retained_reqs;
     }
     /// The blob store its large texts go to, if any.
     pub fn blobs(&self) -> Option<&Arc<Blobs>> {
@@ -299,7 +349,8 @@ impl Store {
                 let mut buf = vec![0; *len];
                 f.read_exact_at(&mut buf, *offset).map_err(|e| format!("store: {e}"))?;
                 let record: Record = serde_json::from_slice(&buf).map_err(|e| format!("store: invalid record: {e}"))?;
-                Ok((record.text, record.req))
+                let text = record.text.ok_or_else(|| "store: record is missing text".to_string())?;
+                Ok((text, record.req))
             }
         }
     }
@@ -337,22 +388,36 @@ impl Store {
                         row.offset
                     ));
                 }
-                if record.deleted {
-                    if !record.key.is_empty() {
+                if record.counter_only {
+                    if let (Some(req), Some(receipt)) = (record.req, record.receipt) {
+                        space.requests.insert(req, receipt);
+                    }
+                } else if record.deleted {
+                    let existed = record.existed.unwrap_or(true);
+                    if existed {
                         space.blobs.remove(&record.key);
                         space.order.retain(|k| k != &record.key);
-                        if let Some(req) = record.req {
-                            space.requests.insert(req, json!({"key": record.key, "deleted": true}));
-                        }
+                    }
+                    if let Some(req) = record.req {
+                        space
+                            .requests
+                            .insert(req, json!({"key": record.key, "deleted": existed}));
                     }
                 } else {
+                    let Some(text) = record.text else {
+                        return Err(format!(
+                            "{} at byte {}: store record is missing text",
+                            path.display(),
+                            row.offset
+                        ));
+                    };
                     if !space.blobs.contains_key(&record.key) {
                         space.order.push(record.key.clone());
                     }
                     if let Some(req) = record.req {
                         space.requests.insert(req, json!({"key": record.key}));
                     }
-                    let hashes = text_blob_hashes(&record.text);
+                    let hashes = text_blob_hashes(&text);
                     space.blobs.insert(record.key, At::Line(row.offset, row.len, hashes));
                 }
                 space.next = record.next;
@@ -466,53 +531,53 @@ impl Store {
                 }
                 let key = args["key"].as_str().ok_or("store.delete needs key")?.to_string();
                 let existed = space.blobs.contains_key(&key);
-                if existed {
-                    let file = if space.ephemeral {
-                        None
-                    } else {
-                        match &self.layout {
-                            Some(layout) => Some(layout.dir_or_new(agent)?.join(store_filename(space.generation))),
-                            None => None,
-                        }
-                    };
-                    if let Some(path) = file {
-                        let f = match space.writer.take() {
-                            Some((open, f)) if open == path => f,
-                            _ => Arc::new(
-                                std::fs::OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(&path)
-                                    .map_err(|e| e.to_string())?,
-                            ),
-                        };
-                        let mut record = json!({"key": key, "deleted": true, "next": space.next});
-                        if let Some(req) = request {
-                            record["req"] = json!(req);
-                        }
-                        let mut line = record.to_string();
-                        line.push('\n');
-                        let deferred = self.deferred;
-                        let res = append_or_rollback(&f, deferred, |mut f| {
-                            f.write_all(line.as_bytes())?;
-                            if deferred {
-                                return Ok(());
-                            }
-                            f.sync_all()?;
-                            std::fs::File::open(path.parent().unwrap())?.sync_all()
-                        })
-                        .map_err(|failure| {
-                            let error = format!("{}: {}", path.display(), failure.message);
-                            if failure.unknown_tail {
-                                space.write_error = Some(error.clone());
-                            }
-                            error
-                        });
-                        if deferred {
-                            space.writer = Some((path.clone(), f));
-                        }
-                        res?;
+                let file = if space.ephemeral {
+                    None
+                } else {
+                    match &self.layout {
+                        Some(layout) => Some(layout.dir_or_new(agent)?.join(store_filename(space.generation))),
+                        None => None,
                     }
+                };
+                if let Some(path) = file {
+                    let f = match space.writer.take() {
+                        Some((open, f)) if open == path => f,
+                        _ => Arc::new(
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&path)
+                                .map_err(|e| e.to_string())?,
+                        ),
+                    };
+                    let mut record = json!({"key": key, "deleted": true, "existed": existed, "next": space.next});
+                    if let Some(req) = request {
+                        record["req"] = json!(req);
+                    }
+                    let mut line = record.to_string();
+                    line.push('\n');
+                    let deferred = self.deferred;
+                    let res = append_or_rollback(&f, deferred, |mut f| {
+                        f.write_all(line.as_bytes())?;
+                        if deferred {
+                            return Ok(());
+                        }
+                        f.sync_all()?;
+                        std::fs::File::open(path.parent().unwrap())?.sync_all()
+                    })
+                    .map_err(|failure| {
+                        let error = format!("{}: {}", path.display(), failure.message);
+                        if failure.unknown_tail {
+                            space.write_error = Some(error.clone());
+                        }
+                        error
+                    });
+                    if deferred {
+                        space.writer = Some((path.clone(), f));
+                    }
+                    res?;
+                }
+                if existed {
                     space.blobs.remove(&key);
                     space.order.retain(|k| k != &key);
                 }

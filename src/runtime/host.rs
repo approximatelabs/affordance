@@ -33,19 +33,56 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 mod alloc;
 mod batching;
+mod compaction;
 mod config;
 mod delivery;
 pub(crate) mod durable;
+mod gc;
 mod model_gate;
 mod pipe;
 mod status;
 use alloc::*;
 pub use alloc::{pad_heaps, tune_allocator};
+use compaction::TraceWriter;
 pub use config::{CompactConfig, InstanceSpec, Observed, Observer, RuntimeConfig};
 use durable::{Durable, Journal, Ready};
+use gc::{BlobGc, BlobRootGather};
 use model_gate::*;
 use pipe::Pipe;
 use status::*;
+
+/// How an instance started or restored its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayMode {
+    /// Started fresh with no prior journal.
+    #[default]
+    Fresh,
+    /// Replayed from `t=0` over the full journal.
+    FullT0,
+    /// Restored from a gen-0 advisory checkpoint cache in `full` mode (with optional journal tail).
+    CheckpointCache,
+    /// Restored from an authoritative compacted checkpoint and its generation journal tail.
+    CheckpointTail,
+    /// Started in `ephemeral` mode (no journal or disk state).
+    EphemeralNone,
+    /// Failed to start or restore.
+    Failed,
+}
+
+impl ReplayMode {
+    /// Stable snake_case string name used in traces, status, and reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplayMode::Fresh => "fresh",
+            ReplayMode::FullT0 => "full_t0",
+            ReplayMode::CheckpointCache => "checkpoint_cache",
+            ReplayMode::CheckpointTail => "checkpoint_tail",
+            ReplayMode::EphemeralNone => "ephemeral_none",
+            ReplayMode::Failed => "failed",
+        }
+    }
+}
 
 /// The harness contract version a journal is written against (`spec/HARNESS.md`).
 pub const CONTRACT_VERSION: u32 = 10;
@@ -130,15 +167,6 @@ enum Msg {
     /// Collect live blob hashes held by this worker's instances and queues for online GC.
     CollectBlobRoots(Arc<BlobRootGather>),
     Shutdown,
-}
-
-/// Coordinates a lock-free online mark-and-sweep pass across all render workers.
-struct BlobRootGather {
-    safe_before_epoch: u64,
-    pending: AtomicUsize,
-    roots: Mutex<BTreeSet<String>>,
-    reply: Mutex<Option<Sender<Result<GcStats, String>>>>,
-    background: bool,
 }
 
 /// An `inspect` call being answered: each worker adds its instances' copies, and the last one
@@ -277,6 +305,9 @@ enum InputKind {
         model: Option<String>,
         machines: Vec<String>,
         restore: bool,
+        /// True for children reconstructed during boot so ephemeral children also mount before
+        /// parked parent commands are released.
+        boot: bool,
         /// Which mount of its key this is (`Command::Mount::mount`).
         mount: u64,
         /// Requested persistence mode (monotonically bounded by the parent's persistence).
@@ -355,7 +386,8 @@ struct Status {
     retrying: Option<(u32, &'static str)>,
     persistence: Persistence,
     compacted_before_input: usize,
-    replay_mode: &'static str,
+    compaction_blocked: Option<&'static str>,
+    replay_mode: ReplayMode,
 }
 
 /// What a worker is doing, read by the run's status while it runs: a turn that stalls shows here
@@ -410,9 +442,8 @@ struct Shared {
     /// they may create until their completion message is posted to a worker.
     active_jobs: Mutex<BTreeMap<u64, u64>>,
     next_job_id: AtomicU64,
-    /// Coalesces automatic online blob GC triggered by compaction rotations.
-    gc_running: AtomicBool,
-    gc_pending: AtomicBool,
+    /// Coordinates online blob GC passes and owns background sweep threads.
+    gc: BlobGc,
     /// Live work, by (agent, incarnation, task): one record a call (`Live`), listed when the call
     /// is issued and removed when it is answered (`done`). "Nothing is live" is this map empty.
     cancels: Mutex<HashMap<(String, u64, u64), Live>>,
@@ -1127,8 +1158,7 @@ impl Runtime {
                 .unwrap_or_default(),
             active_jobs: Mutex::new(BTreeMap::new()),
             next_job_id: AtomicU64::new(1),
-            gc_running: AtomicBool::new(false),
-            gc_pending: AtomicBool::new(false),
+            gc: BlobGc::default(),
             cancels: Mutex::new(HashMap::new()),
             // One lane a rank of every binding, each binding's lanes after the previous one's
             // (`lane_of`): two bindings never share a lane.
@@ -1189,11 +1219,20 @@ impl Runtime {
                     );
                 }
             }
-            // Sweep blobs orphaned by a previous compaction or crash before workers start.
-            if let Some(blobs) = shared.store.blobs() {
+            // Sweep blobs orphaned by a previous compaction or crash before workers start,
+            // only when compaction is active or prior compacted generations exist so `full`
+            // deployments pay zero boot-time scan cost.
+            let needs_startup_gc = self.cfg.persistence == Persistence::Compact
+                || self.specs.iter().any(|s| s.persistence == Some(Persistence::Compact))
+                || shared.generations.values().any(|&g| g > 0)
+                || shared.store_generations.values().any(|&g| g > 0);
+            if needs_startup_gc && let Some(blobs) = shared.store.blobs() {
                 let mut roots = BTreeSet::new();
-                collect_disk_blob_roots(dir, &mut roots);
-                let _ = blobs.sweep(&roots, u64::MAX);
+                if let Err(e) = gc::collect_disk_blob_roots(dir, &mut roots) {
+                    eprintln!("affordance: startup blob GC skipped: {e}");
+                } else if let Err(e) = blobs.sweep(&roots, u64::MAX) {
+                    eprintln!("affordance: startup blob GC sweep failed: {e}");
+                }
             }
         }
         shared.booting.store(n_workers, Ordering::SeqCst);
@@ -1312,7 +1351,7 @@ impl Runtime {
                         if closing.is_some() {
                             let _ = reply.send(Err(delivery::CLOSING.into()));
                         } else {
-                            start_blob_gc(&shared, Some(reply));
+                            gc::start_blob_gc(&shared, Some(reply));
                         }
                     }
                 }
@@ -1421,7 +1460,10 @@ impl Runtime {
             }
         }
         agents.extend(std::mem::take(&mut *lock(&shared.retired)).into_values());
-        // Every worker has stopped: no line is written after this commit, which closes the log.
+        // Every worker has stopped: join any in-flight blob GC sweep before closing the commit
+        // log and releasing `runtime.lock` (`_owner`).
+        shared.gc.shutdown_and_join();
+        // No line is written after this commit, which closes the log.
         committing.1 = true;
         drop(committing);
         if let Some(error) = durable.failed() {
@@ -1457,7 +1499,7 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
     let statuses: Vec<(String, Status)> = lock(&shared.status).iter().map(|(id, s)| (id.clone(), *s)).collect();
     let agents: Vec<J> = statuses.iter().map(|(id,s)| json!({"id":id,"state":if s.failed {"failed"} else if s.stopped {"stopped"} else if s.last_activity_ms == 0 {"starting"} else if s.retrying.is_some() {"retrying"} else {s.phase}, "healthy":!s.failed && !s.stopped && s.last_activity_ms > 0,
         "retrying":s.retrying.map(|(failures, error)| json!({"failures":failures,"error":error})),"turns":s.turns,"generated_tokens":s.generated_tokens,"handler_errors":s.handler_errors,"last_activity_ms":s.last_activity_ms,"outstanding":s.outstanding,
-        "persistence":s.persistence.as_str(),"compacted_before_input":s.compacted_before_input,"replay_mode":s.replay_mode})).collect();
+        "persistence":s.persistence.as_str(),"compacted_before_input":s.compacted_before_input,"compaction_blocked":s.compaction_blocked,"replay_mode":s.replay_mode.as_str()})).collect();
     let (model_active, model_queued) = shared.model_gate.counts();
     // Each worker now: how long its current turn has run (0: waiting for input), which instance it
     // is for, the inputs queued behind it, how long the latest turn waited to start, and its turns
@@ -1591,55 +1633,11 @@ fn redact(mut value: J, secrets: &[(String, String)]) -> J {
 /// The shortest secret the runtime redacts: a shorter one would also replace ordinary text.
 const MIN_SECRET: usize = 4;
 
-/// Size-bounded trace log writer: rotates `trace.jsonl` to `trace.1.jsonl` once `max_bytes` is reached.
-struct TraceWriter {
-    path: PathBuf,
-    file: std::fs::File,
-    bytes: u64,
-    max_bytes: Option<u64>,
-}
-
-impl TraceWriter {
-    fn open(path: PathBuf, max_bytes: Option<u64>) -> Result<Self, String> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
-        let bytes = file.metadata().map_or(0, |m| m.len());
-        Ok(Self {
-            path,
-            file,
-            bytes,
-            max_bytes,
-        })
-    }
-
-    fn write_line(&mut self, line: &str) {
-        if writeln!(self.file, "{line}").is_ok() {
-            self.bytes = self.bytes.saturating_add(line.len() as u64 + 1);
-            if self.max_bytes.is_some_and(|limit| limit > 0 && self.bytes >= limit) {
-                let backup = self.path.with_file_name("trace.1.jsonl");
-                if std::fs::rename(&self.path, &backup).is_ok()
-                    && let Ok(fresh) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)
-                {
-                    self.file = fresh;
-                    self.bytes = 0;
-                }
-            }
-        }
-    }
-
-    fn sync_all(&self) -> Result<(), String> {
-        self.file.sync_all().map_err(|e| e.to_string())
-    }
-}
-
 struct Slot {
     incarnation: u64,
     persistence: Persistence,
     compacted_before_input: usize,
-    replay_mode: &'static str,
+    replay_mode: ReplayMode,
     agent: Instance,
     spec: InstanceSpec,
     app: PathBuf,
@@ -1821,34 +1819,10 @@ fn lost(shared: &Shared, w: usize, id: &str, error: String) {
             journal_len: 0,
             persistence: Persistence::Full,
             compacted_before_input: 0,
-            replay_mode: "failed".into(),
+            replay_mode: ReplayMode::Failed.as_str().into(),
             error: Some(error),
         },
     );
-}
-
-/// What a recovery image was computed under: what the agent computes and how its journal
-/// replays. Only that: an operational setting (workers, thread pools, `model_inflight`,
-/// `restore_concurrency`, timeouts, machines' commands, where the app is installed) changes
-/// none of it, and an image kept across a change of one saves its agent a full replay.
-fn checkpoint_identity(shared: &Shared, cfg: &InstanceConfig, view: &View, enc: &Encoder) -> String {
-    // Which model answers and how prompts are laid out (`replay_identity`), not how it is
-    // reached: moving a server or changing a timeout keeps images.
-    let model = cfg
-        .model
-        .as_ref()
-        .and_then(|name| shared.models.get(name))
-        .and_then(|(_, m)| m.replay_identity());
-    // The app is its files' contents and their paths relative to the root view (`source_hash`),
-    // and which of them is the root: its name, not its absolute path. A deploy that installs
-    // the same files in a new release directory moved every image's root path, and each agent
-    // of four 256-agent fleets replayed its whole journal on restore (347 s).
-    let root = std::path::Path::new(&*view.prog.root)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned());
-    super::model_config::fingerprint(json!({"contract":CONTRACT_VERSION,"app":view.source_hash,"root":root,
-        "entry":&*view.prog.entry,"tokenizer":enc.identity,"model":model,"config":cfg,
-        "strict":shared.cfg.strict_replay,"spill_bytes":shared.cfg.spill_bytes}))
 }
 
 /// Rebuild an agent from its recovery image and the journal after it, or from the whole journal.
@@ -1864,8 +1838,13 @@ fn restore_instance(
     generation: u64,
     persistence: Persistence,
     allow_cache: bool,
-) -> Result<(Instance, Vec<Command>, super::checkpoint::Seed, &'static str), String> {
-    let key = checkpoint_identity(shared, &cfg, view, enc);
+) -> Result<(Instance, Vec<Command>, super::checkpoint::Seed, ReplayMode), String> {
+    if generation > 0 && persistence == Persistence::Full {
+        return Err(format!(
+            "cannot restore compacted instance (generation {generation}) in full persistence mode: history before generation {generation} was compacted"
+        ));
+    }
+    let key = compaction::identity_for(shared, &cfg, view, enc, persistence, generation);
     let setup = |a: &mut Instance| {
         a.persistence = persistence;
         if let Some(b) = shared.store.blobs() {
@@ -1963,11 +1942,11 @@ fn restore_instance(
         let commands = agent.outstanding();
         let replayed = agent.journal_len() - from;
         let replay_mode = if compacted || generation > 0 {
-            "checkpoint_tail"
+            ReplayMode::CheckpointTail
         } else {
-            "full_t0"
+            ReplayMode::CheckpointCache
         };
-        agent.trace_checkpoint_restore_mode(from, replayed, replay_mode, base_inputs);
+        agent.trace_checkpoint_restore_mode(from, replayed, replay_mode.as_str(), base_inputs);
         seen.extend(refs);
         Ok((
             agent,
@@ -2027,248 +2006,8 @@ fn restore_instance(
                 refs,
                 compacted_before_input: 0,
             },
-            "full_t0",
+            ReplayMode::FullT0,
         ))
-    }
-}
-
-/// Trigger rolling generational compaction for a `compact` instance when its policy thresholds
-/// (`every_inputs` or `max_journal_bytes`) are met, or on forced shutdown/unmount.
-fn maybe_compact(shared: &Arc<Shared>, slot: &mut Slot, view: &View, force: bool) {
-    if slot.error.is_some() || slot.persistence != Persistence::Compact {
-        return;
-    }
-    if !force && shared.durable.files_busy() {
-        return;
-    }
-    let plan = {
-        let Some(cache) = slot.checkpoint.as_mut() else {
-            return;
-        };
-        match cache.prepare_compaction(&slot.agent, view, force) {
-            Ok(super::checkpoint::CompactDue::Nothing) => return,
-            Ok(super::checkpoint::CompactDue::Blocked(reason)) => {
-                let inputs = slot.agent.journal_len();
-                trace(
-                    slot,
-                    json!({"t": "compaction_blocked", "inputs": inputs, "reason": reason}),
-                );
-                return;
-            }
-            Ok(super::checkpoint::CompactDue::Ready(plan)) => plan,
-            Err(error) => {
-                trace(slot, json!({"t": "compaction_error", "error": error}));
-                return;
-            }
-        }
-    };
-    let Some(dir) = shared.instance_dir(&slot.spec.id) else {
-        return;
-    };
-    let run = (|| -> Result<(), String> {
-        shared.durable.sync_files()?;
-        plan.write_checkpoint()?;
-        {
-            let mut jf = std::fs::File::create(&plan.journal_path)
-                .map_err(|e| format!("{}: {e}", plan.journal_path.display()))?;
-            if !plan.tail_bytes.is_empty() {
-                jf.write_all(&plan.tail_bytes)
-                    .map_err(|e| format!("{}: {e}", plan.journal_path.display()))?;
-            }
-            jf.sync_all()
-                .map_err(|e| format!("{}: {e}", plan.journal_path.display()))?;
-        }
-        let store_comp = shared.store.compact_to(&slot.spec.id, plan.new_gen)?;
-        std::fs::File::open(&dir)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&plan.journal_path)
-            .map_err(|e| format!("{}: {e}", plan.journal_path.display()))?;
-        let new_journal = Journal::new_gen(file, &slot.spec.id, slot.incarnation, plan.new_gen)?;
-        shared
-            .durable
-            .rotate(&new_journal, &dir, store_comp.as_ref().and_then(|c| c.file()))?;
-        slot.journal = Some(new_journal);
-        if let Some(comp) = store_comp {
-            shared.store.finish_compact(&slot.spec.id, comp);
-        }
-        if let Some(cache) = slot.checkpoint.as_mut() {
-            cache.committed_rotation(&plan);
-        }
-        slot.compacted_before_input = plan.base_inputs;
-        slot.agent.clear_boundary();
-        if let Some(status) = lock(&shared.status).get_mut(&slot.spec.id) {
-            status.compacted_before_input = plan.base_inputs;
-        }
-        let _ = std::fs::remove_file(dir.join(super::checkpoint::checkpoint_filename(plan.old_gen)));
-        let _ = std::fs::remove_file(dir.join(durable::journal_filename(plan.old_gen)));
-        let _ = std::fs::remove_file(dir.join(super::store::store_filename(plan.old_gen)));
-        Ok(())
-    })();
-    match run {
-        Ok(()) => {
-            trace(
-                slot,
-                json!({
-                    "t": "compacted",
-                    "generation": plan.new_gen,
-                    "base_inputs": plan.base_inputs,
-                    "tail_bytes": plan.tail_bytes.len(),
-                }),
-            );
-            start_blob_gc(shared, None);
-        }
-        Err(error) => {
-            trace(slot, json!({"t": "compaction_error", "error": error}));
-        }
-    }
-}
-
-/// Start an online mark-and-sweep GC pass over `blobs/` across all render workers.
-fn start_blob_gc(shared: &Arc<Shared>, reply: Option<Sender<Result<GcStats, String>>>) {
-    let Some(blobs) = shared.store.blobs() else {
-        if let Some(tx) = reply {
-            let _ = tx.send(Ok(GcStats::default()));
-        }
-        return;
-    };
-    let background = reply.is_none();
-    if background {
-        if shared.closing.load(Ordering::SeqCst) {
-            return;
-        }
-        if shared.gc_running.swap(true, Ordering::SeqCst) {
-            shared.gc_pending.store(true, Ordering::SeqCst);
-            return;
-        }
-    }
-    let cur = blobs.current_epoch();
-    let active_min = lock(&shared.active_jobs).values().copied().min();
-    let safe_before_epoch = active_min.map_or(cur, |m| m.min(cur));
-    let gather = Arc::new(BlobRootGather {
-        safe_before_epoch,
-        pending: AtomicUsize::new(shared.workers.len()),
-        roots: Mutex::new(BTreeSet::new()),
-        reply: Mutex::new(reply),
-        background,
-    });
-    for w in 0..shared.workers.len() {
-        shared.post(w, Msg::CollectBlobRoots(gather.clone()));
-    }
-}
-
-fn collect_command_blob_refs(cmd: &Command, out: &mut BTreeSet<String>) {
-    match cmd {
-        Command::Call { args, .. } | Command::Callback { args, .. } => {
-            super::blobs::extract_hashes_from_json(&args.to_string(), out);
-        }
-        Command::Mount { props, .. } | Command::Props { props, .. } => {
-            super::blobs::extract_hashes_from_json(&props.to_string(), out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_input_kind_blob_refs(kind: &InputKind, out: &mut BTreeSet<String>) {
-    match kind {
-        InputKind::Completion { input, .. } => collect_input_kind_blob_refs(input, out),
-        InputKind::Event { payload, .. } => super::blobs::extract_hashes_from_json(&payload.to_string(), out),
-        InputKind::Result { outcome, .. } => {
-            if let Ok(s) = serde_json::to_string(outcome) {
-                super::blobs::extract_hashes_from_json(&s, out);
-            }
-        }
-        InputKind::Mount { props, .. } | InputKind::Props { props } => {
-            super::blobs::extract_hashes_from_json(&props.to_string(), out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_worker_blob_roots(
-    shared: &Arc<Shared>,
-    slots: &BTreeMap<String, Slot>,
-    local: &VecDeque<Msg>,
-    pending: &VecDeque<Msg>,
-    gather: &Arc<BlobRootGather>,
-) {
-    let mut roots = BTreeSet::new();
-    for slot in slots.values() {
-        if slot.persistence == Persistence::Ephemeral {
-            continue;
-        }
-        slot.agent.collect_blob_refs(&mut roots);
-        for (_, held) in &slot.held {
-            if let Held::Command(cmd) = held {
-                collect_command_blob_refs(cmd, &mut roots);
-            }
-        }
-        for cmd in &slot.parked {
-            collect_command_blob_refs(cmd, &mut roots);
-        }
-    }
-    for msg in local.iter().chain(pending.iter()) {
-        if let Msg::Input(_, kind, _) = msg {
-            collect_input_kind_blob_refs(kind, &mut roots);
-        }
-    }
-    lock(&gather.roots).extend(roots);
-    if gather.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-        let shared = shared.clone();
-        let gather = gather.clone();
-        std::thread::spawn(move || finish_blob_gc(shared, gather));
-    }
-}
-
-/// Scan active on-disk generation files in `instances/*/` for blob hashes (covers full journals,
-/// stopped/unmounted instances, and damaged/lost instances).
-fn collect_disk_blob_roots(run_dir: &std::path::Path, out: &mut BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(run_dir.join(super::layout::INSTANCES)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let Ok(files) = std::fs::read_dir(&dir) else { continue };
-        for file in files.flatten() {
-            let Some(name) = file.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let is_durable = (name.starts_with("journal") && name.ends_with(".jsonl"))
-                || (name.starts_with("store") && name.ends_with(".jsonl"))
-                || (name.starts_with("checkpoint") && name.ends_with(".json"));
-            if !is_durable {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(file.path()) {
-                super::blobs::extract_hashes_from_json(&text, out);
-            }
-        }
-    }
-}
-
-fn finish_blob_gc(shared: Arc<Shared>, gather: Arc<BlobRootGather>) {
-    let res = (|| -> Result<GcStats, String> {
-        let Some(blobs) = shared.store.blobs() else {
-            return Ok(GcStats::default());
-        };
-        shared.durable.sync_files()?;
-        let mut roots = std::mem::take(&mut *lock(&gather.roots));
-        shared.store.live_blob_refs(&mut roots);
-        if let Some(dir) = &shared.cfg.dir {
-            collect_disk_blob_roots(dir, &mut roots);
-        }
-        blobs.sweep(&roots, gather.safe_before_epoch)
-    })();
-    if let Some(tx) = lock(&gather.reply).take() {
-        let _ = tx.send(res);
-    }
-    if gather.background {
-        shared.gc_running.store(false, Ordering::SeqCst);
-        if shared.gc_pending.swap(false, Ordering::SeqCst) {
-            start_blob_gc(&shared, None);
-        }
     }
 }
 
@@ -2367,9 +2106,14 @@ fn start_instance(
         .machines
         .clone()
         .unwrap_or_else(|| shared.machines.keys().cloned().collect());
+    let props = if ephemeral && let Some(blobs) = shared.store.blobs() {
+        blobs.expand(&spec.props)?
+    } else {
+        spec.props.clone()
+    };
     let mut cfg = InstanceConfig {
         id: spec.id.clone(),
-        props: spec.props.clone(),
+        props,
         env,
         max_new: spec.max_new,
         max_turns: spec.max_turns,
@@ -2410,7 +2154,11 @@ fn start_instance(
             incarnation,
             persistence,
             compacted_before_input: 0,
-            replay_mode: if ephemeral { "ephemeral_none" } else { "failed" },
+            replay_mode: if ephemeral {
+                ReplayMode::EphemeralNone
+            } else {
+                ReplayMode::Failed
+            },
             agent,
             spec,
             app,
@@ -2627,7 +2375,13 @@ fn start_instance(
                     eprintln!("{}: restore failed: {e}", spec.id);
                     let mut a = Instance::new(cfg)?;
                     a.persistence = persistence;
-                    (a, vec![], Some(format!("restore failed: {e}")), None, "failed")
+                    (
+                        a,
+                        vec![],
+                        Some(format!("restore failed: {e}")),
+                        None,
+                        ReplayMode::Failed,
+                    )
                 }
             }
         }
@@ -2637,7 +2391,11 @@ fn start_instance(
             if !ephemeral && let Some(b) = shared.store.blobs() {
                 a.set_blobs(b.clone());
             }
-            let mode = if ephemeral { "ephemeral_none" } else { "fresh" };
+            let mode = if ephemeral {
+                ReplayMode::EphemeralNone
+            } else {
+                ReplayMode::Fresh
+            };
             match contained(|| a.start(&view, &enc)) {
                 Ok(c) => (a, c, None, None, mode),
                 Err(e) => (a, vec![], Some(e), None, mode),
@@ -2649,7 +2407,7 @@ fn start_instance(
         .as_ref()
         .filter(|_| allow_checkpoint && error.is_none())
         .and_then(|d| {
-            let key = checkpoint_identity(shared, &agent.cfg, &view, &enc);
+            let key = compaction::identity_for(shared, &agent.cfg, &view, &enc, persistence, active_gen);
             match super::checkpoint::Checkpoint::new(
                 d,
                 active_gen,
@@ -2752,6 +2510,7 @@ fn start_instance(
                     model: d["model"].as_str().map(str::to_owned),
                     machines,
                     restore: child_persistence != Persistence::Ephemeral,
+                    boot: true,
                     mount: d["mount"].as_u64().unwrap_or(0),
                     persistence: child_persistence,
                 },
@@ -2760,7 +2519,7 @@ fn start_instance(
     }
     flush(shared, slot, timers);
     if slot.persistence == Persistence::Compact {
-        maybe_compact(shared, slot, &view, slot.agent.stopped().is_some());
+        compaction::maybe_compact(shared, slot, &view, slot.agent.stopped().is_some());
     } else {
         save_checkpoint(shared, slot, &view, slot.agent.stopped().is_some());
     }
@@ -2934,7 +2693,7 @@ fn worker(
             later.push_back(msg);
             continue;
         };
-        if !matches!(kind, InputKind::Mount { restore: true, .. }) {
+        if !matches!(kind, InputKind::Mount { boot: true, .. }) {
             later.push_back(Msg::Input(id, kind, queued));
             continue;
         }
@@ -3066,7 +2825,7 @@ fn worker(
                 shared.inflight.fetch_sub(1, Ordering::SeqCst);
             }
             Some(Msg::CollectBlobRoots(gather)) => {
-                collect_worker_blob_roots(&shared, &slots, &local, &pending, &gather);
+                gc::collect_worker_blob_roots(&shared, &slots, &local, &pending, &gather);
                 shared.inflight.fetch_sub(1, Ordering::SeqCst);
             }
             Some(Msg::Shutdown) => break,
@@ -3099,10 +2858,14 @@ fn worker(
     let mut snapshots = vec![];
     for slot in slots.values_mut() {
         let entry = slot.spec.entry.as_deref().unwrap_or(&shared.cfg.entry);
-        if let Ok((view, _)) = views.get(&shared, &slot.app, entry, slot.agent.cfg.model.as_deref())
-            && let Some(image) = due_image(slot, &view)
-        {
-            images.push((slot.spec.id.clone(), image));
+        if let Ok((view, _)) = views.get(&shared, &slot.app, entry, slot.agent.cfg.model.as_deref()) {
+            if slot.persistence == Persistence::Compact {
+                // Compact instances never overwrite their authoritative `checkpoint.<G>.json` in
+                // place; clean shutdown rotates to a fresh generation with full sync instead.
+                compaction::maybe_compact(&shared, slot, &view, true);
+            } else if let Some(image) = due_image(slot, &view) {
+                images.push((slot.spec.id.clone(), image));
+            }
         }
         // A lost instance's placeholder never ran: the snapshot the instance left is kept, for
         // whoever repairs it. (A fresh child mounted later under its name writes its own.)
@@ -3166,7 +2929,7 @@ fn report_of(shared: &Shared, s: &Slot) -> InstanceReport {
         journal_len: s.agent.journal_len(),
         persistence: s.persistence,
         compacted_before_input: s.compacted_before_input,
-        replay_mode: s.replay_mode.to_owned(),
+        replay_mode: s.replay_mode.as_str().to_owned(),
         error: s.error.clone(),
     }
 }
@@ -3199,6 +2962,7 @@ fn feed(
             model,
             machines,
             restore,
+            boot: _,
             mount,
             persistence,
         } => {
@@ -3310,7 +3074,7 @@ fn feed(
                 let entry = slot.spec.entry.as_deref().unwrap_or(&shared.cfg.entry);
                 if let Ok((view, _)) = views.get(shared, &slot.app, entry, slot.agent.cfg.model.as_deref()) {
                     if slot.persistence == Persistence::Compact {
-                        maybe_compact(shared, &mut slot, &view, true);
+                        compaction::maybe_compact(shared, &mut slot, &view, true);
                     } else {
                         save_checkpoint(shared, &mut slot, &view, true);
                     }
@@ -3461,6 +3225,42 @@ fn settle(
     }
 }
 
+/// Prepare an input for `slot`: durable instances lower large strings into `blobs/` before
+/// journaling, while ephemeral instances expand any incoming blob references from durable
+/// parents or peers so they receive plain strings without creating disk state.
+fn prepare_input(shared: &Shared, slot: &Slot, input: &mut Input) -> Result<(), String> {
+    if slot.persistence == Persistence::Ephemeral {
+        expand_input_for_ephemeral(shared, input)
+    } else {
+        slot.agent.lower_input(input)
+    }
+}
+
+fn expand_input_for_ephemeral(shared: &Shared, input: &mut Input) -> Result<(), String> {
+    let Some(blobs) = shared.store.blobs() else {
+        return Ok(());
+    };
+    match input {
+        Input::Batch { inputs } => {
+            for member in inputs {
+                expand_input_for_ephemeral(shared, member)?;
+            }
+        }
+        Input::Event { payload, .. } => {
+            *payload = blobs.expand(payload)?;
+        }
+        Input::Props { props, .. } => {
+            *props = blobs.expand(props)?;
+        }
+        Input::Result { outcome, .. } => match outcome {
+            Outcome::Ok(v) => *v = blobs.expand(v)?,
+            Outcome::Error(e) => *e = blobs.text(e)?.into_owned(),
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Journal `input`, then apply it. Returns whether it was journaled (durable).
 fn apply(
@@ -3473,8 +3273,8 @@ fn apply(
     timers: &mut Timers,
     local: &mut VecDeque<Msg>,
 ) -> bool {
-    // Large strings are on disk before the journal line that refers to them is written.
-    if let Err(e) = slot.agent.lower_input(&mut input) {
+    // Large strings are lowered on disk for durable instances or expanded for ephemeral ones.
+    if let Err(e) = prepare_input(shared, slot, &mut input) {
         slot.error = Some(format!("blob storage failed: {e}"));
         flush(shared, slot, timers);
         return false;
@@ -3515,7 +3315,7 @@ fn apply(
     }
     let just_stopped = !was_stopped && slot.agent.stopped().is_some();
     if slot.persistence == Persistence::Compact {
-        maybe_compact(shared, slot, view, just_stopped);
+        compaction::maybe_compact(shared, slot, view, just_stopped);
     } else {
         save_checkpoint(shared, slot, view, just_stopped);
     }
@@ -3723,6 +3523,7 @@ fn flush(shared: &Shared, slot: &mut Slot, timers: &mut Timers) {
             retrying,
             persistence: slot.persistence,
             compacted_before_input: slot.compacted_before_input,
+            compaction_blocked: slot.checkpoint.as_ref().and_then(|c| c.blocked_reason()),
             replay_mode: slot.replay_mode,
         },
     );
@@ -3843,6 +3644,7 @@ fn dispatch_now(
                     model,
                     machines,
                     restore: false,
+                    boot: false,
                     mount,
                     persistence,
                 },

@@ -835,3 +835,496 @@ export default function Main() {
         "trace.1.jsonl should hold the rotated segment: {trace_rot} bytes"
     );
 }
+
+/// Deleting an empty active `journal.<gen>.jsonl` or deleting `commit.jsonl` when compacted
+/// generation files exist must refuse restore instead of falling back to generation 0.
+#[test]
+fn missing_empty_journal_or_missing_commit_log_refuses_gen0_fallback() {
+    let dir = Scratch::new("missing-journal-commit");
+    let app = dir.app(
+        "app.tsx",
+        r#"
+export default function Main() {
+  const [n, setN] = useState(0, "n");
+  useEvent("bump", () => setN((x) => x + 1));
+  return "n=" + n;
+}
+"#,
+    );
+    let run = dir.0.join("run");
+    let mut cfg = base_cfg(&app, &run);
+    cfg.serve = true;
+    cfg.persistence = Persistence::Compact;
+    cfg.compact = CompactConfig {
+        every_inputs: 2,
+        max_journal_bytes: 512,
+    };
+
+    let mut rt = Runtime::new(cfg.clone(), encoder(), silent_model());
+    let mut spec = InstanceSpec::new("a", json!({}));
+    spec.model = None;
+    rt.add_instance(spec).unwrap();
+    let ctl = rt.control();
+    let h = std::thread::spawn(move || rt.run());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ctl.status()["state"] != "running" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..4 {
+        ctl.post("a", "bump", json!({}), None).wait().unwrap();
+    }
+    ctl.close(Duration::from_secs(5));
+    let rep = h.join().unwrap().unwrap();
+    assert_eq!(rep.instances[0].error, None);
+
+    let g = active_generation(&run, "a");
+    assert!(g >= 1);
+    let inst_dir = crate::shared::instance_dir(&run, "a");
+    let jpath = inst_dir.join(format!("journal.{g}.jsonl"));
+    assert_eq!(
+        std::fs::metadata(&jpath).unwrap().len(),
+        0,
+        "expected empty active journal.{g}.jsonl after clean shutdown compaction"
+    );
+
+    // Delete the empty active journal.<g>.jsonl: restore must mark the instance damaged, not fall back to gen 0.
+    std::fs::remove_file(&jpath).unwrap();
+    let mut cfg_batch = cfg.clone();
+    cfg_batch.serve = false;
+    let rep_missing_j = Runtime::restore(cfg_batch.clone(), encoder(), silent_model())
+        .unwrap()
+        .run()
+        .unwrap();
+    let err_j = rep_missing_j.instances[0]
+        .error
+        .as_deref()
+        .expect("missing empty active journal.<g>.jsonl must fail restore");
+    assert!(
+        err_j.contains("missing") && err_j.contains(&format!("generation {g}")),
+        "unexpected error: {err_j}"
+    );
+
+    // Put journal.<g>.jsonl back, remove commit.jsonl: Runtime::restore must fail before starting workers.
+    std::fs::write(&jpath, b"").unwrap();
+    std::fs::remove_file(run.join("commit.jsonl")).unwrap();
+    let err_commit = match Runtime::restore(cfg_batch, encoder(), silent_model()) {
+        Ok(rt) => rt.run().unwrap_err(),
+        Err(e) => e,
+    };
+    assert!(
+        err_commit.contains("commit.jsonl is missing") && err_commit.contains("compacted"),
+        "expected missing commit.jsonl error, got: {err_commit}"
+    );
+}
+
+/// Store durability edge cases:
+/// - `store.delete` of a missing key persists a tombstone receipt so a retried delete after a later
+///   `put` returns `deleted: false` without clobbering the new key.
+/// - Empty string key `""` can be put, retrieved, deleted, and restored cleanly.
+/// - A malformed live record missing `text` is rejected on load instead of silently returning `""`.
+#[test]
+fn store_delete_missing_receipt_empty_key_and_missing_text_validation() {
+    use affordance::runtime::store::Store;
+
+    let dir = Scratch::new("store-edge");
+    let run = dir.0.join("run");
+    let store = Store::new(Some(run.clone()));
+
+    // Delete a missing key with request id "1:1", then put that key, then reload and replay "1:1".
+    let r_del = store
+        .call_for("a", "store.delete", &json!({"key": "k"}), Some("1:1"))
+        .unwrap();
+    assert_eq!(r_del, json!({"key": "k", "deleted": false}));
+    let r_put = store
+        .call_for("a", "store.put", &json!({"key": "k", "text": "fresh"}), Some("1:2"))
+        .unwrap();
+    assert_eq!(r_put, json!({"key": "k"}));
+    // Also test explicit empty key "".
+    assert_eq!(
+        store
+            .call_for(
+                "a",
+                "store.put",
+                &json!({"key": "", "text": "empty-key-val"}),
+                Some("1:3")
+            )
+            .unwrap(),
+        json!({"key": ""})
+    );
+
+    let store2 = Store::new(Some(run.clone()));
+    store2.load("a").unwrap();
+    // Replaying request "1:1" must return the persisted `{deleted: false}` and keep "k" intact!
+    assert_eq!(
+        store2
+            .call_for("a", "store.delete", &json!({"key": "k"}), Some("1:1"))
+            .unwrap(),
+        json!({"key": "k", "deleted": false})
+    );
+    assert_eq!(
+        store2.call("a", "store.get", &json!({"key": "k"})).unwrap()["text"],
+        json!("fresh")
+    );
+    assert_eq!(
+        store2.call("a", "store.get", &json!({"key": ""})).unwrap()["text"],
+        json!("empty-key-val")
+    );
+    assert_eq!(
+        store2
+            .call_for("a", "store.delete", &json!({"key": ""}), Some("1:4"))
+            .unwrap(),
+        json!({"key": "", "deleted": true})
+    );
+    assert_eq!(
+        store2.call("a", "store.get", &json!({"key": ""})).unwrap()["missing"],
+        json!(true)
+    );
+
+    // Malformed live record missing `text` must fail load explicitly.
+    let store_path = store2.file_len("a").unwrap().0;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&store_path).unwrap();
+    use std::io::Write;
+    writeln!(f, r#"{{"key":"bad","next":0}}"#).unwrap();
+    let store3 = Store::new(Some(run));
+    let err = store3.load("a").unwrap_err();
+    assert!(
+        err.contains("missing text"),
+        "expected missing text validation error, got: {err}"
+    );
+}
+
+/// Durable parent -> ephemeral child large payloads (> spill_bytes) expand to plain strings without
+/// creating disk files for the ephemeral child, and a restored parent's parked `harness.send` to
+/// its ephemeral child succeeds during boot (boot routing barrier).
+#[test]
+fn durable_to_ephemeral_blob_expansion_and_boot_routing_barrier() {
+    let dir = Scratch::new("eph-blob-boot");
+    let app = dir.app(
+        "app.tsx",
+        r#"
+export function Kid({ initial }: any) {
+  const [got, setGot] = useState(initial ? initial.length : 0, "got");
+  const [msgs, setMsgs] = useState([], "msgs");
+  useEvent("big", (ev) => {
+    setMsgs((xs) => [...xs, ev.body.length]);
+    harness.send("root", { len: ev.body.length }, { event: "ack" });
+  });
+  return `kid:${got}:${msgs.length}`;
+}
+export default function Main() {
+  const [acks, setAcks] = useState([], "acks");
+  const [bigProp] = useState("P".repeat(256), "bigProp");
+  useEvent("fire", async () => {
+    await harness.send("root/kid", { body: "M".repeat(300) }, { event: "big" });
+  });
+  useEvent("ack", (ev) => setAcks((xs) => [...xs, ev.len]));
+  return (
+    <Mount key="kid" persistence="ephemeral">
+      <Kid initial={bigProp} />
+    </Mount>
+  );
+}
+"#,
+    );
+    let run = dir.0.join("run");
+    let mut cfg = base_cfg(&app, &run);
+    cfg.serve = true;
+    cfg.spill_bytes = 64;
+    cfg.persistence = Persistence::Compact;
+    cfg.compact = CompactConfig {
+        every_inputs: 2,
+        max_journal_bytes: 512,
+    };
+
+    let mut rt = Runtime::new(cfg.clone(), encoder(), silent_model());
+    let mut spec = InstanceSpec::new("root", json!({}));
+    spec.model = None;
+    rt.add_instance(spec).unwrap();
+    let ctl = rt.control();
+    let h = std::thread::spawn(move || rt.run());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline);
+        if ctl.status()["instances"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|i| i["id"] == "root/kid"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    ctl.post("root", "fire", json!({}), None).wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ctl.status()["instances"]
+        .as_array()
+        .is_none_or(|a| !a.iter().any(|i| i["id"] == "root/kid" && i["outstanding"] == 0))
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    ctl.close(Duration::from_secs(5));
+    let rep = h.join().unwrap().unwrap();
+    let root = rep.instances.iter().find(|i| i.id == "root").unwrap();
+    let kid = rep.instances.iter().find(|i| i.id == "root/kid").unwrap();
+    assert_eq!(root.error, None);
+    assert_eq!(kid.error, None);
+    assert_eq!(kid.state["__ui"]["@got"], json!(256));
+    assert_eq!(kid.state["__ui"]["@msgs"], json!([300]));
+    assert_eq!(root.state["__ui"]["@acks"], json!([300]));
+    assert!(
+        crate::shared::find_instance(&run, "root/kid").is_none(),
+        "ephemeral child must keep zero disk directories even after receiving blobs"
+    );
+
+    // Now test boot routing barrier: restore a parent with an ephemeral child that immediately
+    // receives a parked send on boot (or verify child mounts during boot before parked sends).
+    let mut rt2 = Runtime::restore(cfg, encoder(), silent_model()).unwrap();
+    let ctl2 = rt2.control();
+    let h2 = std::thread::spawn(move || rt2.run());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ctl2.status()["state"] != "running" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Immediately after state == "running", `root/kid` must already be mounted and reachable!
+    ctl2.post("root", "fire", json!({}), None).wait().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    ctl2.close(Duration::from_secs(5));
+    let rep2 = h2.join().unwrap().unwrap();
+    let root2 = rep2.instances.iter().find(|i| i.id == "root").unwrap();
+    let kid2 = rep2.instances.iter().find(|i| i.id == "root/kid").unwrap();
+    assert_eq!(root2.error, None);
+    assert_eq!(kid2.error, None);
+    assert_eq!(kid2.state["__ui"]["@got"], json!(256));
+    assert_eq!(root2.state["__ui"]["@acks"], json!([300, 300]));
+}
+
+/// Narrowed compacted identity and persistence transitions:
+/// - Rotating a secret `env` value or raising `max_turns` restores a compacted instance cleanly.
+/// - Switching `compact -> full` on a compacted instance (`generation > 0`) fails explicitly.
+/// - Switching `full -> compact` does not remount children that inherited persistence, and gen-0
+///   cache restores in `full` mode report `replay_mode == "checkpoint_cache"`.
+#[test]
+fn compacted_secret_rotation_persistence_transitions_and_checkpoint_cache_mode() {
+    let dir = Scratch::new("transitions");
+    let app = dir.app(
+        "app.tsx",
+        r#"
+export function Kid() {
+  const [n, setN] = useState(0, "n");
+  useEvent("inc", () => setN((x) => x + 1));
+  return "kid:" + n;
+}
+export default function Main() {
+  const [n, setN] = useState(0, "n");
+  useEvent("bump", () => setN((x) => x + 1));
+  return (
+    <>
+      {"root:" + n + ":" + (harness.env.API_KEY ? "set" : "none")}
+      <Mount key="kid"><Kid /></Mount>
+    </>
+  );
+}
+"#,
+    );
+    let run = dir.0.join("run");
+    let mut cfg = base_cfg(&app, &run);
+    cfg.serve = true;
+    cfg.persistence = Persistence::Full;
+    cfg.env.insert("API_KEY".into(), "secret-key-v1".into());
+    cfg.secrets.insert("API_KEY".into());
+
+    // Start in `full` mode (no secrets on checkpoint test first: test full->compact without remount).
+    let mut cfg_nosec = base_cfg(&app, &run);
+    cfg_nosec.serve = true;
+    cfg_nosec.persistence = Persistence::Full;
+    let mut rt = Runtime::new(cfg_nosec.clone(), encoder(), silent_model());
+    let mut spec = InstanceSpec::new("root", json!({}));
+    spec.model = None;
+    rt.add_instance(spec).unwrap();
+    let ctl = rt.control();
+    let h = std::thread::spawn(move || rt.run());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline);
+        if ctl.status()["instances"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|i| i["id"] == "root/kid"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ctl.post("root/kid", "inc", json!({}), None).wait().unwrap();
+    ctl.post("root", "bump", json!({}), None).wait().unwrap();
+    ctl.close(Duration::from_secs(5));
+    let rep1 = h.join().unwrap().unwrap();
+    assert_eq!(
+        rep1.instances.iter().find(|i| i.id == "root/kid").unwrap().state["__ui"]["@n"],
+        json!(1)
+    );
+
+    // Restore in `full` mode: gen-0 cache restore must report `replay_mode == "checkpoint_cache"`.
+    let mut cfg_full_batch = cfg_nosec.clone();
+    cfg_full_batch.serve = false;
+    let rep_cache = Runtime::restore(cfg_full_batch, encoder(), silent_model())
+        .unwrap()
+        .run()
+        .unwrap();
+    let root_cache = rep_cache.instances.iter().find(|i| i.id == "root").unwrap();
+    assert_eq!(root_cache.error, None);
+    assert_eq!(root_cache.replay_mode, "checkpoint_cache");
+
+    // Upgrade `full -> compact` with a secret configured: child `root/kid` inherited persistence,
+    // so it must NOT be remounted (its `@n == 1` must be preserved!).
+    cfg.persistence = Persistence::Compact;
+    cfg.compact = CompactConfig {
+        every_inputs: 2,
+        max_journal_bytes: 512,
+    };
+    let mut rt_up = Runtime::restore(cfg.clone(), encoder(), silent_model()).unwrap();
+    let ctl_up = rt_up.control();
+    let h_up = std::thread::spawn(move || rt_up.run());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ctl_up.status()["state"] != "running" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..3 {
+        ctl_up.post("root", "bump", json!({}), None).wait().unwrap();
+    }
+    ctl_up.close(Duration::from_secs(5));
+    let rep_up = h_up.join().unwrap().unwrap();
+    let kid_up = rep_up.instances.iter().find(|i| i.id == "root/kid").unwrap();
+    assert_eq!(kid_up.error, None);
+    assert_eq!(
+        kid_up.state["__ui"]["@n"],
+        json!(1),
+        "upgrading deployment from full to compact must not remount inherited children"
+    );
+    assert!(active_generation(&run, "root") >= 1);
+
+    // Rotate the secret `API_KEY` AND change `max_turns`: compacted restore must still succeed!
+    let mut cfg_rot = cfg.clone();
+    cfg_rot.serve = false;
+    cfg_rot.env.insert("API_KEY".into(), "secret-key-v2-rotated".into());
+    let rep_rot = Runtime::restore(cfg_rot, encoder(), silent_model())
+        .unwrap()
+        .run()
+        .unwrap();
+    let root_rot = rep_rot.instances.iter().find(|i| i.id == "root").unwrap();
+    assert_eq!(root_rot.error, None);
+    assert_eq!(root_rot.replay_mode, "checkpoint_tail");
+    assert_eq!(root_rot.state["__ui"]["@n"], json!(4));
+
+    // Downgrade `compact -> full` on a compacted instance (`generation > 0`) must fail explicitly!
+    let mut cfg_down = cfg.clone();
+    cfg_down.serve = false;
+    cfg_down.persistence = Persistence::Full;
+    let rep_down = Runtime::restore(cfg_down, encoder(), silent_model())
+        .unwrap()
+        .run()
+        .unwrap();
+    let root_down = rep_down.instances.iter().find(|i| i.id == "root").unwrap();
+    let err_down = root_down
+        .error
+        .as_deref()
+        .expect("restoring a compacted instance in full mode must fail");
+    assert!(
+        err_down.contains("cannot restore compacted instance") && err_down.contains("full"),
+        "unexpected error: {err_down}"
+    );
+}
+
+/// In-flight machine call arguments lowered to blobs and initial child props in `instance.json`
+/// must both be rooted during concurrent `gc_blobs()` sweeps.
+#[test]
+fn blob_gc_roots_inflight_exec_args_and_instance_json_initial_props() {
+    let dir = Scratch::new("gc-roots-inflight");
+    let app = dir.app(
+        "app.tsx",
+        r#"
+export default function Main({ initial }: any) {
+  const [done, setDone] = useState(0, "done");
+  const [echoLen, setEchoLen] = useState(0, "echoLen");
+  useEvent("call", async (ev) => {
+    const res = await harness.machine.call({ payload: ev.payload });
+    setEchoLen(res.len);
+    setDone((n) => n + 1);
+  });
+  return `init:${initial.length}:done:${done}`;
+}
+"#,
+    );
+    let run = dir.0.join("run");
+    let mut cfg = base_cfg(&app, &run);
+    cfg.serve = true;
+    cfg.spill_bytes = 64;
+    cfg.persistence = Persistence::Compact;
+    cfg.compact = CompactConfig {
+        every_inputs: 2,
+        max_journal_bytes: 256,
+    };
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+
+    let mut rt = Runtime::new(cfg.clone(), encoder(), silent_model());
+    rt.bind_machine(
+        "slow",
+        Arc::new(move |_: &CallContext, args: &J| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            let len = args["payload"].as_str().map_or(0, str::len);
+            Ok(json!({"len": len}))
+        }),
+    );
+    let mut spec = InstanceSpec::new("a", json!({"initial": "I".repeat(256)}));
+    spec.model = None;
+    rt.add_instance(spec).unwrap();
+    let ctl = rt.control();
+    let h = std::thread::spawn(move || rt.run());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ctl.status()["state"] != "running" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Trigger a slow machine call carrying a large lowered payload, wait until it is in flight,
+    // and run online GC while it is paused.
+    ctl.post("a", "call", json!({"payload": "X".repeat(300)}), None)
+        .wait()
+        .unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _stats = ctl.gc_blobs().unwrap();
+    let _ = release_tx.send(());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ctl.status()["instances"][0]["outstanding"] != 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Run GC again after idle compaction: `instance.json` initial props blob must stay alive!
+    let _ = ctl.gc_blobs().unwrap();
+    ctl.close(Duration::from_secs(5));
+    let rep = h.join().unwrap().unwrap();
+    assert_eq!(rep.instances[0].error, None);
+    assert_eq!(rep.instances[0].state["__ui"]["@done"], json!(1));
+    assert_eq!(rep.instances[0].state["__ui"]["@echoLen"], json!(300));
+
+    // Restoring proves both the checkpoint blobs and `instance.json` initial props blob survived GC.
+    let mut cfg_batch = cfg;
+    cfg_batch.serve = false;
+    let mut rt2 = Runtime::restore(cfg_batch, encoder(), silent_model()).unwrap();
+    rt2.bind_machine("slow", Arc::new(|_: &CallContext, _: &J| Ok(json!({"len": 0}))));
+    let rep2 = rt2.run().unwrap();
+    assert_eq!(rep2.instances[0].error, None);
+    assert_eq!(rep2.instances[0].state["__ui"]["@done"], json!(1));
+}

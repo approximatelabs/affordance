@@ -121,7 +121,7 @@ pub(super) fn feed_group(
             ),
             _ => unreachable!("only eligible inputs enter a frame"),
         };
-        if let Err(error) = slot.agent.lower_input(&mut input) {
+        if let Err(error) = prepare_input(shared, slot, &mut input) {
             slot.error = Some(error);
             flush(shared, slot, timers);
             return;

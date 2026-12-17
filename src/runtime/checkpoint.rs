@@ -285,6 +285,9 @@ pub(super) struct Checkpoint {
     saved: Option<usize>,
     compacted_before_input: usize,
     blocked_warned: bool,
+    /// Last input count and reason compaction could not run (avoids re-attempting image capture on
+    /// every input while blocked by non-imageable state).
+    compact_refused: Option<(usize, &'static str)>,
     /// The blobs the journal refers to, and how many of them there were at the latest boundary.
     refs: BTreeSet<String>,
     boundary_refs: Option<BTreeSet<String>>,
@@ -322,8 +325,13 @@ impl Checkpoint {
             saved: seed.saved,
             compacted_before_input: seed.compacted_before_input,
             blocked_warned: false,
+            compact_refused: None,
             refs: seed.refs,
         })
+    }
+    /// Current reason compaction is blocked, if any (surfaced in runtime status).
+    pub fn blocked_reason(&self) -> Option<&'static str> {
+        self.compact_refused.map(|(_, why)| why)
     }
     /// Called only after the exact input bytes have been appended and synced.
     pub fn appended(&mut self, line: &[u8]) {
@@ -459,6 +467,15 @@ impl Checkpoint {
         if !force && !due_inputs && !due_bytes {
             return Ok(CompactDue::Nothing);
         }
+        // Back off after a refusal until another `every_inputs` interval passes or a new step
+        // boundary arrives, so non-imageable state does not retry full image capture every input.
+        if !force
+            && let Some((at, _)) = self.compact_refused
+            && count < at.saturating_add(self.compact.every_inputs.max(1))
+            && self.boundary.is_none_or(|(n, _)| n <= at)
+        {
+            return Ok(CompactDue::Nothing);
+        }
         let idle = if agent.quiescent() {
             agent.checkpoint_image(view)
         } else {
@@ -473,12 +490,15 @@ impl Checkpoint {
                 .map(|image| (n, offset, image))
         });
         let Some((inputs, offset, image)) = chosen else {
+            let reason = why.unwrap_or("work is in progress");
+            self.compact_refused = Some((count, reason));
             let warn_at = self.compact.max_journal_bytes.max(1).saturating_mul(2);
             if self.bytes >= warn_at && !std::mem::replace(&mut self.blocked_warned, true) {
-                return Ok(CompactDue::Blocked(why.unwrap_or("work is in progress")));
+                return Ok(CompactDue::Blocked(reason));
             }
             return Ok(CompactDue::Nothing);
         };
+        self.compact_refused = None;
         let tail_bytes = if offset < self.bytes {
             let mut f = std::fs::File::open(&self.journal).map_err(|e| format!("{}: {e}", self.journal.display()))?;
             f.seek(SeekFrom::Start(offset))
@@ -541,6 +561,7 @@ impl Checkpoint {
         self.refused = None;
         self.told = false;
         self.blocked_warned = false;
+        self.compact_refused = None;
         self.refs = plan.live_refs.clone();
         if let Ok(text) = std::str::from_utf8(&plan.tail_bytes) {
             refs_in(text, &mut self.refs);

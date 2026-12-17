@@ -559,24 +559,32 @@ formats nor serialize suspended stacks or host resources. `snapshot.json` remain
 (`RuntimeConfig.persistence`, overridden per instance or on `<Mount persistence>`):
 
 - `full` (default): append-only `journal.jsonl`, `store.jsonl`, and `blobs/`, with full replay
-  from input 0.
+  from input 0 (`replay_mode: "full_t0"`, or `"checkpoint_cache"` when restored from the gen-0
+  advisory cache).
 - `compact`: rolling generational compaction governed by `compact: {every_inputs, max_journal_bytes}`
   (defaults: 256 inputs, 4 MiB). When a threshold is reached at an idle or step-boundary point,
   the host writes and syncs `checkpoint.<gen+1>.json` (mode `0600` when secrets are configured),
   `journal.<gen+1>.jsonl` (the tail after the checkpoint), and `store.<gen+1>.jsonl` (live keys
-  only), promotes `(incarnation, gen+1, len)` atomically in `commit.jsonl` (synced even when
-  `fsync: false`), unlinks the previous generation's files, and schedules mark-and-sweep garbage
-  collection over `blobs/`. Because history before `compacted_before_input` is removed, restore
-  uses `checkpoint.<gen>.json` plus the `journal.<gen>.jsonl` tail (`replay_mode: "checkpoint_tail"`)
-  and refuses to fall back to `t=0` replay if the checkpoint is missing, damaged, or written under
-  a different app or configuration. Message deduplication in `compact` mode retains the latest
-  65,536 delivery IDs.
+  and any pending store request receipts), promotes `(incarnation, gen+1, len)` atomically in
+  `commit.jsonl` (synced even when `fsync: false`), unlinks the previous generation's files, and
+  schedules mark-and-sweep garbage collection over `blobs/`. Because history before
+  `compacted_before_input` is removed, restore uses `checkpoint.<gen>.json` plus the
+  `journal.<gen>.jsonl` tail (`replay_mode: "checkpoint_tail"`) and refuses to fall back to `t=0`
+  replay if the checkpoint or active journal is missing, damaged, or written under a different
+  app, tokenizer, model, or initial props. Operational settings such as rotated secrets (`env`),
+  `max_turns`, `max_new`, `max_prompt`, `machines`, and `retry` are excluded from the compacted
+  checkpoint identity so rotating a secret does not strand compacted instances. Message
+  deduplication in `compact` and `ephemeral` modes retains the latest 65,536 delivery IDs.
 - `ephemeral`: in-memory execution only (`replay_mode: "ephemeral_none"`). The instance creates no
-  directory, journal, trace, store file, snapshot, or blob files on disk, and mounts fresh if its
-  parent restores.
+  directory, journal, trace, store file, snapshot, or blob files on disk. Delivery
+  acknowledgements from `ephemeral` instances confirm in-memory receipt rather than disk
+  durability, and any blob references sent from durable parents or peers are expanded to plain
+  strings before delivery. On parent restore, `ephemeral` children mount fresh during boot before
+  parked parent commands are dispatched.
 
 Online blob garbage collection (`Control::gc_blobs`, and triggered automatically after compaction)
-gathers live hashes from all workers, active store entries, and active on-disk generation files,
+gathers live hashes from all workers (including in-flight commands), active store entries, and
+streaming fail-closed scans of all durable files under `instances/*/` (including `instance.json`),
 while pinning any blob touched at or after the oldest active pool job's epoch so concurrent machine
 calls never lose a blob before their result reaches a worker. `max_trace_bytes` (default 16 MiB;
 `0` disables rotation) rotates `trace.jsonl` to `trace.1.jsonl` so long runs keep trace disk usage
