@@ -714,9 +714,9 @@ fn pure_tsx_atomic_motor_lease_fences_stale_slow_brain_directives() {
         "slow_brain.tsx",
         r#"export function SlowBrain({ onDirective }) {
   useEvent("observe", async (p) => {
-    // Simulate Slow Brain planning latency; obs_seq 1 returns a stale Ctrl+Z after a delay.
+    // Simulate Slow Brain planning latency; obs_seq 1 blocks until released after the stroke.
     if (p.obs_seq === 1) {
-      await harness.wait({ ms: 40 });
+      await harness.machine.get("gate").call({ op: "slow_wait" });
       onDirective({ obs_seq: p.obs_seq, action: "Ctrl+Z" });
     } else {
       onDirective({ obs_seq: p.obs_seq, action: "save" });
@@ -730,7 +730,7 @@ fn pure_tsx_atomic_motor_lease_fences_stale_slow_brain_directives() {
         r#"export function Motor({ onLeaseAcquire, onLeaseRelease, onApplied }) {
   useEvent("start_stroke", async () => {
     onLeaseAcquire({ holder: "motor" });
-    await harness.wait({ ms: 20 });
+    await harness.machine.get("gate").call({ op: "stroke_wait" });
     onLeaseRelease({ holder: "motor" });
   });
   useEvent("directive", (d) => {
@@ -768,6 +768,21 @@ export default function Main() {
   });
 
   useEffect(() => {
+    if (lease !== null) {
+      harness.machine.get("gate").call({ op: "notify", what: "lease_acquired" });
+    }
+  }, [lease]);
+  useEffect(() => {
+    if (fenceSeq > 0) {
+      harness.machine.get("gate").call({ op: "notify", what: "lease_released" });
+    }
+  }, [fenceSeq]);
+  useEffect(() => {
+    if (fenced.length >= 1) {
+      harness.machine.get("gate").call({ op: "notify", what: "stale_fenced" });
+    }
+  }, [fenced]);
+  useEffect(() => {
     if (applied.length >= 1) {
       harness.stop({ suppressed, fenced, applied, fenceSeq });
     }
@@ -775,7 +790,7 @@ export default function Main() {
 
   return (
     <box>
-      <Mount key="slow_brain">
+      <Mount key="slow_brain" machines={["gate"]}>
         <SlowBrain
           onDirective={(d) => {
             if (lease !== null || d.obs_seq < fenceSeq) {
@@ -786,7 +801,7 @@ export default function Main() {
           }}
         />
       </Mount>
-      <Mount key="motor">
+      <Mount key="motor" machines={["gate"]}>
         <Motor
           onLeaseAcquire={(info) => setLease(info)}
           onLeaseRelease={() => {
@@ -803,37 +818,100 @@ export default function Main() {
 }"#,
     );
 
+    let (slow_started_tx, slow_started_rx) = std::sync::mpsc::channel::<()>();
+    let (slow_release_tx, slow_release_rx) = std::sync::mpsc::channel::<()>();
+    let (stroke_release_tx, stroke_release_rx) = std::sync::mpsc::channel::<()>();
+    let (lease_acq_tx, lease_acq_rx) = std::sync::mpsc::channel::<()>();
+    let (lease_rel_tx, lease_rel_rx) = std::sync::mpsc::channel::<()>();
+    let (stale_fenced_tx, stale_fenced_rx) = std::sync::mpsc::channel::<()>();
+
+    let slow_started_tx = Mutex::new(Some(slow_started_tx));
+    let slow_release_rx = Mutex::new(slow_release_rx);
+    let stroke_release_rx = Mutex::new(stroke_release_rx);
+    let lease_acq_tx = Mutex::new(Some(lease_acq_tx));
+    let lease_rel_tx = Mutex::new(Some(lease_rel_tx));
+    let stale_fenced_tx = Mutex::new(Some(stale_fenced_tx));
+
     let mut cfg = RuntimeConfig::new(&app);
     cfg.workers = 1;
     cfg.serve = true;
     cfg.max_wall = Some(Duration::from_secs(10));
     cfg.library = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let mut rt = Runtime::new(cfg, enc(), no_model());
+    rt.bind_machine(
+        "gate",
+        Arc::new(move |_ctx: &CallContext, args: &J| -> Result<J, String> {
+            match args["op"].as_str().unwrap_or("") {
+                "slow_wait" => {
+                    if let Some(tx) = slow_started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = slow_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+                "stroke_wait" => {
+                    let _ = stroke_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+                "notify" => match args["what"].as_str().unwrap_or("") {
+                    "lease_acquired" => {
+                        if let Some(tx) = lease_acq_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    "lease_released" => {
+                        if let Some(tx) = lease_rel_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    "stale_fenced" => {
+                        if let Some(tx) = stale_fenced_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            Ok(json!({"ok": true}))
+        }),
+    );
     let mut root = InstanceSpec::new("root", json!({}));
     root.model = None;
+    root.machines = Some(vec!["gate".into()]);
     rt.add_instance(root).unwrap();
 
     let control = rt.control();
     let driver = std::thread::spawn(move || {
-        while control.status()["state"] != "running" {
+        while {
+            let st = control.status();
+            let insts = st["instances"].as_array();
+            st["state"] != "running"
+                || !insts.is_some_and(|arr| {
+                    arr.iter().any(|i| i["id"] == "root/slow_brain") && arr.iter().any(|i| i["id"] == "root/motor")
+                })
+        } {
             std::thread::sleep(Duration::from_millis(2));
         }
-        // 1. Send initial frame (obs_seq = 1) -> Slow Brain starts slow 40 ms plan ("Ctrl+Z").
+        // 1. Send initial frame (obs_seq = 1) -> Slow Brain begins slow plan ("Ctrl+Z").
         control
             .post("root", "frame", json!({"frame": "f1"}), None)
             .wait()
             .unwrap();
-        // 2. Motor immediately begins an atomic 20 ms stroke lease.
+        slow_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 2. Motor begins atomic stroke lease; wait until root observes the lease.
         control.post("root", "motor_stroke", json!({}), None).wait().unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        // 3. Mid-stroke frame -> must be suppressed from Slow Brain.
+        lease_acq_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 3. Mid-stroke frame -> must be suppressed while lease is held.
         control
             .post("root", "frame", json!({"frame": "f_mid_stroke"}), None)
             .wait()
             .unwrap();
-        // 4. Wait past lease release (20 ms) and past stale Slow Brain reply (40 ms).
-        std::thread::sleep(Duration::from_millis(60));
-        // 5. Send fresh post-lease frame (obs_seq = 3 >= fenceSeq = 2) -> "save" must apply!
+        // 4. Release the stroke lease and wait until root advances fenceSeq = 2.
+        let _ = stroke_release_tx.send(());
+        lease_rel_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 5. Now let the stale Slow Brain plan (obs_seq = 1 < fenceSeq = 2) finish; it must be fenced.
+        let _ = slow_release_tx.send(());
+        stale_fenced_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 6. Send fresh post-lease frame (obs_seq = 3 >= fenceSeq = 2) -> "save" must apply!
         control
             .post("root", "frame", json!({"frame": "f_after"}), None)
             .wait()
