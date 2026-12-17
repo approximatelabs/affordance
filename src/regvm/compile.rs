@@ -86,7 +86,6 @@ fn collect_captures_target(t: &Target, out: &mut HashSet<Sym>) -> bool {
             out.insert(Rc::from("\0private.context"));
             collect_captures_target(b, out)
         }
-        Target::Temp(_) => false,
     }
 }
 
@@ -199,7 +198,7 @@ fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) -> bool {
             out.insert(Rc::from("\0private.context"));
             collect_captures_expr(b, out) && args.iter().all(|a| collect_captures_expr(a, out))
         }
-        Expr::Temp(_) | Expr::Await(_) => false,
+        Expr::Await(b) => collect_captures_expr(b, out),
     }
 }
 
@@ -253,13 +252,12 @@ fn count_var_in_target(name: &Sym, t: &Target) -> usize {
         Target::Attr(b, _) | Target::Private(b, _) => count_var_in_target(name, b),
         Target::Index(b, k) => count_var_in_target(name, b) + count_var_in_expr(name, k),
         Target::Expr(e) => count_var_in_expr(name, e),
-        Target::Temp(_) => 0,
     }
 }
 
 fn count_var_in_expr(name: &Sym, expr: &Expr) -> usize {
     match expr {
-        Expr::Lit(_) | Expr::Temp(_) => 0,
+        Expr::Lit(_) => 0,
         Expr::Var(n) => usize::from(n == name),
         Expr::List(xs) => xs.iter().map(|e| count_var_in_expr(name, e)).sum(),
         Expr::Map(entries) => entries
@@ -325,13 +323,12 @@ fn rest_ok_target(r: &Sym, t: &Target, fixed_params: &[Sym]) -> bool {
         Target::Attr(b, _) | Target::Private(b, _) => rest_ok_target(r, b, fixed_params),
         Target::Index(b, k) => rest_ok_target(r, b, fixed_params) && rest_ok_expr(r, k, false, fixed_params),
         Target::Expr(e) => rest_ok_expr(r, e, false, fixed_params),
-        Target::Temp(_) => true,
     }
 }
 
 fn rest_ok_expr(r: &Sym, expr: &Expr, allow_escape: bool, fixed_params: &[Sym]) -> bool {
     match expr {
-        Expr::Lit(_) | Expr::Temp(_) => true,
+        Expr::Lit(_) => true,
         Expr::Var(n) => n != r || allow_escape,
         Expr::Attr(b, field) => {
             if let Expr::Var(n) = &**b
@@ -1914,7 +1911,7 @@ impl Compiler {
                     }
                 }
             }
-            Target::Expr(_) | Target::Temp(_) => self.failed = true,
+            Target::Expr(_) => self.failed = true,
         }
     }
 
@@ -1947,7 +1944,6 @@ impl Compiler {
                 self.next_reg = saved;
             }
             Target::Expr(e) => self.emit_expr(e, dst),
-            Target::Temp(_) => self.failed = true,
         }
     }
 
@@ -2078,8 +2074,12 @@ impl Compiler {
                 if !has_spread {
                     let base = self.alloc_regs((entries.len() * 2) as u16);
                     for (i, (k, v)) in entries.iter().enumerate() {
-                        self.emit_expr(k, base + (i * 2) as u16);
-                        self.emit_expr(v, base + (i * 2 + 1) as u16);
+                        let kr = base + (i * 2) as u16;
+                        self.emit_expr(k, kr);
+                        if !matches!(k, Expr::Lit(Value::Str(_))) {
+                            self.ops.push(RegOp::ToString(kr, kr));
+                        }
+                        self.emit_expr(v, kr + 1);
                     }
                     self.ops.push(RegOp::MakeMap(dst, base, entries.len() as u16));
                 } else {
@@ -2090,14 +2090,27 @@ impl Compiler {
                     let base = self.alloc_regs(total_regs as u16);
                     let mut is_spread = Vec::with_capacity(entries.len());
                     let mut r = base;
-                    for (k, v) in entries {
+                    for (idx, (k, v)) in entries.iter().enumerate() {
                         if let Expr::Spread(inner) = k {
                             is_spread.push(true);
                             self.emit_expr(inner, r);
+                            let later_impure = entries[idx + 1..].iter().any(|(lk, lv)| {
+                                if let Expr::Spread(x) = lk {
+                                    !self.is_pure_arg(x)
+                                } else {
+                                    !self.is_pure_arg(lk) || !self.is_pure_arg(lv)
+                                }
+                            });
+                            if later_impure {
+                                self.ops.push(RegOp::MapSpreadSnap(r, r));
+                            }
                             r += 1;
                         } else {
                             is_spread.push(false);
                             self.emit_expr(k, r);
+                            if !matches!(k, Expr::Lit(Value::Str(_))) {
+                                self.ops.push(RegOp::ToString(r, r));
+                            }
                             self.emit_expr(v, r + 1);
                             r += 2;
                         }
@@ -2794,7 +2807,14 @@ impl Compiler {
             Expr::Class(def) => {
                 self.emit_class(def, dst, false);
             }
-            _ => self.failed = true,
+            Expr::Await(x) => {
+                self.emit_expr(x, dst);
+                self.ops.push(RegOp::Await(dst, dst));
+            }
+            Expr::Spread(_) => {
+                let msg = self.sym(&Rc::from("`...` spreads only inside an array or object literal"));
+                self.ops.push(RegOp::RuntimeError(msg));
+            }
         }
     }
 
@@ -3200,7 +3220,7 @@ impl Compiler {
                 self.ops.push(RegOp::SetIndex(obj, key, val));
                 self.next_reg = saved;
             }
-            Target::Expr(_) | Target::Temp(_) => self.failed = true,
+            Target::Expr(_) => self.failed = true,
         }
     }
 
@@ -3450,12 +3470,20 @@ impl Compiler {
         }
     }
 
-    fn finish(self, ps: ParamSlots, name: Option<Sym>, file: Option<Sym>, start_line: u32) -> Option<Rc<Chunk>> {
+    fn finish(
+        self,
+        ps: ParamSlots,
+        is_async: bool,
+        name: Option<Sym>,
+        file: Option<Sym>,
+        start_line: u32,
+    ) -> Option<Rc<Chunk>> {
         if self.failed {
             return None;
         }
         let virtual_rest = self.virtual_rest_name.is_some();
-        let fast_frame = ps.simple
+        let fast_frame = !is_async
+            && ps.simple
             && self.next_cell == 0
             && self.next_iter == 0
             && self.max_frags == 0
@@ -3513,9 +3541,6 @@ struct ParamSlots {
 }
 
 pub(crate) fn compile_func(f: &Func) -> Option<Rc<Chunk>> {
-    if f.is_async {
-        return None;
-    }
     let mut captured = HashSet::new();
     for p in f.props.as_deref().unwrap_or(&f.params) {
         if let Some(d) = &p.default
@@ -3527,7 +3552,7 @@ pub(crate) fn compile_func(f: &Func) -> Option<Rc<Chunk>> {
     if !collect_captures_stmts(&f.body, &mut captured) {
         return None;
     }
-    let vrest = if f.props.is_none() {
+    let vrest = if !f.is_async && f.props.is_none() {
         detect_virtual_rest(&f.params, &f.body, &captured)
     } else {
         None
@@ -3546,13 +3571,16 @@ pub(crate) fn compile_func(f: &Func) -> Option<Rc<Chunk>> {
     let ret = c.alloc_reg();
     c.ops.push(RegOp::LoadUndef(ret));
     c.ops.push(RegOp::Return(ret));
-    c.finish(ps, Some(f.name.clone()), Some(f.loc.file.clone()), f.loc.line)
+    c.finish(
+        ps,
+        f.is_async,
+        Some(f.name.clone()),
+        Some(f.loc.file.clone()),
+        f.loc.line,
+    )
 }
 
 pub(crate) fn compile_lambda(l: &Lambda) -> Option<Rc<Chunk>> {
-    if l.is_async {
-        return None;
-    }
     let mut captured = HashSet::new();
     for p in l.props.as_deref().unwrap_or(&l.params) {
         if let Some(d) = &p.default
@@ -3576,7 +3604,7 @@ pub(crate) fn compile_lambda(l: &Lambda) -> Option<Rc<Chunk>> {
     let bind_priv = !l.arrow
         && (l.captures.iter().any(|c| &**c == "\0private.context")
             || captured.contains(&Rc::from("\0private.context")));
-    let vrest = if l.props.is_none() {
+    let vrest = if !l.is_async && l.props.is_none() {
         match &l.body {
             LambdaBody::Block(b) => detect_virtual_rest(&l.params, b, &captured),
             LambdaBody::Expr(e) => {
@@ -3622,7 +3650,7 @@ pub(crate) fn compile_lambda(l: &Lambda) -> Option<Rc<Chunk>> {
             c.ops.push(RegOp::Return(ret));
         }
     }
-    c.finish(ps, None, None, 0)
+    c.finish(ps, l.is_async, None, None, 0)
 }
 
 pub(crate) fn compile_expr(expr: &Expr, top_level_class: bool) -> Option<Rc<Chunk>> {
@@ -3639,5 +3667,5 @@ pub(crate) fn compile_expr(expr: &Expr, top_level_class: bool) -> Option<Rc<Chun
         c.emit_expr(expr, ret);
     }
     c.ops.push(RegOp::Return(ret));
-    c.finish(ps, None, None, 0)
+    c.finish(ps, false, None, None, 0)
 }

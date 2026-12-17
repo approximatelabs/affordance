@@ -105,7 +105,6 @@ pub enum LambdaBody {
 
 #[derive(Debug)]
 pub struct Lambda {
-    pub(crate) code: std::cell::OnceCell<Rc<crate::bytecode::Code>>,
     pub(crate) reg: std::cell::OnceCell<Option<Rc<crate::regvm::Chunk>>>,
     /// Lexical file scope, also retained when a closure crosses a call or replay boundary.
     pub module: Sym,
@@ -146,8 +145,6 @@ pub enum TplPart {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
-    /// Internal saved operand; never produced by the source parser.
-    Temp(usize),
     Lit(Value),
     Var(Sym),
     List(Vec<Expr>),
@@ -242,8 +239,6 @@ pub struct Member {
 
 #[derive(Debug, Clone)]
 pub enum Target {
-    /// Internal saved receiver.
-    Temp(usize),
     Var(Sym),
     Attr(Box<Target>, Sym),
     Private(Box<Target>, Sym),
@@ -354,7 +349,6 @@ pub struct Loc {
 
 #[derive(Debug)]
 pub struct Func {
-    pub(crate) code: std::cell::OnceCell<Rc<crate::bytecode::Code>>,
     pub(crate) reg: std::cell::OnceCell<Option<Rc<crate::regvm::Chunk>>>,
     pub name: Sym,
     pub params: Vec<Param>,
@@ -458,7 +452,6 @@ macro_rules! plain_parts {
 
 impl Expr {
     plain_parts!(plain_parts);
-    plain_parts!(plain_parts_mut, mut);
 
     /// Everything directly inside this expression, in source order: what any walk over the
     /// tree visits. A function's body is its own tree and is not a child.
@@ -467,7 +460,7 @@ impl Expr {
             es.iter().for_each(|e| f(Child::Expr(e)))
         }
         match self {
-            Expr::Lit(_) | Expr::Temp(_) | Expr::Var(_) | Expr::Lambda(_) => {}
+            Expr::Lit(_) | Expr::Var(_) | Expr::Lambda(_) => {}
             Expr::Neg(_)
             | Expr::Not(_)
             | Expr::Truthy(_)
@@ -580,7 +573,6 @@ impl Names {
     pub fn target(&mut self, t: &Target) {
         match t {
             Target::Var(n) => self.add(n),
-            Target::Temp(_) => {}
             Target::Attr(b, _) => self.target(b),
             Target::Private(b, _) => {
                 self.target(b);

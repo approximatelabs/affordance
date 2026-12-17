@@ -380,7 +380,6 @@ impl Linter {
 
     fn target(&mut self, t: &Target) {
         match t {
-            Target::Temp(_) => {}
             Target::Var(_) => {}
             Target::Attr(b, _) | Target::Private(b, _) => self.target(b),
             Target::Index(b, e) => {

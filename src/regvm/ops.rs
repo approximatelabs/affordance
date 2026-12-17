@@ -1821,6 +1821,41 @@ impl Interp<'_> {
 
     #[cold]
     #[inline(never)]
+    pub(super) fn exec_map_spread_snap(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        src: u16,
+    ) -> RResult<()> {
+        self.sync_frame(&frames[fi]);
+        let mut m = Map::default();
+        match &self.reg_stack[base + src as usize] {
+            Value::Map(o) => {
+                for (k, v) in o.read().iter() {
+                    crate::jsvalue::obj_insert(&mut m, k.clone(), v.clone());
+                }
+            }
+            v @ (Value::List(_) | Value::Str(_)) => {
+                for (i, x) in crate::interp::iterate(v)?.into_iter().enumerate() {
+                    crate::jsvalue::obj_insert(&mut m, Rc::from(i.to_string()), x);
+                }
+            }
+            Value::None | Value::Undef | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::BigInt(_) => {
+                self.reg_stack[base + dst as usize] = Value::Undef;
+                return Ok(());
+            }
+            other => {
+                return Err(format!("cannot spread a {} into an object", other.type_name()));
+            }
+        }
+        self.reg_stack[base + dst as usize] = Value::map(m);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn exec_object_rest(&mut self, base: usize, dst: u16, src: u16, keys_base: u16, n_keys: u16) {
         let k_start = base + keys_base as usize;
         let mut exclude = ahash::AHashSet::with_capacity(n_keys as usize);
@@ -2021,79 +2056,69 @@ impl Interp<'_> {
         // Direct VM-to-VM call for compiled Func / Lambda / Method / Bound (zero Rust recursion, zero Vec!).
         let new_base = frames[fi].base + frames[fi].chunk.num_regs as usize;
         let resolved: Option<(Rc<Chunk>, Rc<crate::modules::Instance>, Option<Rc<Env>>, FrameInit)> = match callee {
-            Value::Func(ref f) if !f.is_async => {
-                f.reg.get_or_init(|| compile_func(f)).as_ref().map(|c| {
+            Value::Func(ref f) if !f.is_async => f.reg.get_or_init(|| compile_func(f)).as_ref().map(|c| {
+                (
+                    c.clone(),
+                    f.module.clone(),
+                    None,
+                    FrameInit {
+                        this_val: receiver.clone(),
+                        ..FrameInit::default()
+                    },
+                )
+            }),
+            Value::Lambda(ref l, ref env) if !l.is_async => l.reg.get_or_init(|| compile_lambda(l)).as_ref().map(|c| {
+                (
+                    c.clone(),
+                    env.module.clone(),
+                    Some(env.clone()),
+                    FrameInit {
+                        this_val: receiver.clone(),
+                        self_val: l.self_name.is_some().then(|| callee.clone()),
+                        ..FrameInit::default()
+                    },
+                )
+            }),
+            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
+                Value::Func(f) if !f.is_async => f.reg.get_or_init(|| compile_func(f)).as_ref().map(|c| {
                     (
                         c.clone(),
                         f.module.clone(),
                         None,
                         FrameInit {
-                            this_val: receiver.clone(),
+                            this_val: Some(b.1.clone()),
                             ..FrameInit::default()
                         },
                     )
-                })
-            }
-            Value::Lambda(ref l, ref env) if !l.is_async => {
-                l.reg.get_or_init(|| compile_lambda(l)).as_ref().map(|c| {
+                }),
+                Value::Lambda(l, env) if !l.is_async => l.reg.get_or_init(|| compile_lambda(l)).as_ref().map(|c| {
+                    (
+                        c.clone(),
+                        env.module.clone(),
+                        Some(env.clone()),
+                        FrameInit {
+                            this_val: Some(b.1.clone()),
+                            self_val: l.self_name.is_some().then(|| b.0.clone()),
+                            ..FrameInit::default()
+                        },
+                    )
+                }),
+                _ => None,
+            },
+            Value::Method(ref m) => match &m.function {
+                Value::Lambda(l, env) if !l.is_async => l.reg.get_or_init(|| compile_lambda(l)).as_ref().map(|c| {
                     (
                         c.clone(),
                         env.module.clone(),
                         Some(env.clone()),
                         FrameInit {
                             this_val: receiver.clone(),
-                            self_val: l.self_name.is_some().then(|| callee.clone()),
+                            home: Some(m.home.clone()),
+                            self_val: l.self_name.is_some().then(|| m.function.clone()),
                             ..FrameInit::default()
                         },
                     )
-                })
-            }
-            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
-                Value::Func(f) if !f.is_async => {
-                    f.reg.get_or_init(|| compile_func(f)).as_ref().map(|c| {
-                        (
-                            c.clone(),
-                            f.module.clone(),
-                            None,
-                            FrameInit {
-                                this_val: Some(b.1.clone()),
-                                ..FrameInit::default()
-                            },
-                        )
-                    })
-                }
-                Value::Lambda(l, env) if !l.is_async => {
-                    l.reg.get_or_init(|| compile_lambda(l)).as_ref().map(|c| {
-                        (
-                            c.clone(),
-                            env.module.clone(),
-                            Some(env.clone()),
-                            FrameInit {
-                                this_val: Some(b.1.clone()),
-                                self_val: l.self_name.is_some().then(|| b.0.clone()),
-                                ..FrameInit::default()
-                            },
-                        )
-                    })
-                }
-                _ => None,
-            },
-            Value::Method(ref m) => match &m.function {
-                Value::Lambda(l, env) if !l.is_async => {
-                    l.reg.get_or_init(|| compile_lambda(l)).as_ref().map(|c| {
-                        (
-                            c.clone(),
-                            env.module.clone(),
-                            Some(env.clone()),
-                            FrameInit {
-                                this_val: receiver.clone(),
-                                home: Some(m.home.clone()),
-                                self_val: l.self_name.is_some().then(|| m.function.clone()),
-                                ..FrameInit::default()
-                            },
-                        )
-                    })
-                }
+                }),
                 _ => None,
             },
             _ => None,
@@ -2373,10 +2398,7 @@ impl Interp<'_> {
     ) -> RResult<()> {
         use crate::emit::Out;
         let frame = &mut frames[fi];
-        let cap = &mut frame.extra.as_mut().unwrap().frags[slot as usize]
-            .as_mut()
-            .unwrap()
-            .cap;
+        let cap = &mut frame.extra.as_mut().unwrap().frags[slot as usize].as_mut().unwrap().cap;
         for node in &frame.chunk.static_nodes[static_idx as usize] {
             match node {
                 StaticNode::Text(t) => cap.text_rc(t),

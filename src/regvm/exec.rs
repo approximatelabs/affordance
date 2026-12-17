@@ -78,7 +78,20 @@ struct VmFrame {
     extra: Option<Box<FrameExtra>>,
 }
 
-/// Reusable pool of `Vec<VmFrame>` stacks so nested `run_regvm` calls avoid heap allocations.
+/// A suspended `async` function activation awaiting a `Promise`.
+pub(crate) struct Activation {
+    frame: VmFrame,
+    regs: Vec<Value>,
+    run: u64,
+    pub result: Rc<crate::effects::Promise>,
+    pub waiting: Option<(Rc<crate::effects::Promise>, u16)>,
+}
+
+enum LoopExit {
+    Done(Value),
+    Await { val: Value, dst: u16 },
+}
+
 /// Optional per-call frame initialization parameters for `push_vm_frame`.
 #[derive(Default)]
 pub(super) struct FrameInit {
@@ -929,26 +942,14 @@ impl Interp<'_> {
             return Err(e);
         }
 
-        let res = self.regvm_loop(&mut frames, profiling, observing);
+        let res = self.regvm_loop(&mut frames, profiling, observing, false);
 
         // Unwind any remaining frames on error, appending stack frames & closing profile entries.
         let final_res = match res {
-            Ok(v) => Ok(v),
+            Ok(LoopExit::Done(v)) => Ok(v),
+            Ok(LoopExit::Await { .. }) => unreachable!(),
             Err(mut e) => {
-                while let Some(mut f) = frames.pop() {
-                    if let Some(ex) = f.extra.as_mut() {
-                        self.abort_frame_docs(ex, 0, 0);
-                    }
-                    if let Some(started) = f.extra.as_ref().and_then(|ex| ex.profile_start)
-                        && let Some(name) = &f.chunk.name
-                    {
-                        crate::interp::profile_pop_frame(name, started.elapsed().as_nanos() as u64);
-                    }
-                    if let (Some(name), Some(file)) = (&f.chunk.name, &f.chunk.file) {
-                        let line = f.chunk.line_at(f.pc.saturating_sub(1));
-                        e = self.regvm_frame_error(e, name, file, line, f.base, f.chunk.num_regs as usize);
-                    }
-                }
+                self.unwind_frames(&mut frames, &mut e);
                 Err(e)
             }
         };
@@ -960,6 +961,188 @@ impl Interp<'_> {
         self.depth = saved_depth;
         self.line = saved_line;
         final_res
+    }
+
+    fn unwind_frames(&mut self, frames: &mut Vec<VmFrame>, e: &mut String) {
+        while let Some(mut f) = frames.pop() {
+            if let Some(ex) = f.extra.as_mut() {
+                self.abort_frame_docs(ex, 0, 0);
+            }
+            if let Some(started) = f.extra.as_ref().and_then(|ex| ex.profile_start)
+                && let Some(name) = &f.chunk.name
+            {
+                crate::interp::profile_pop_frame(name, started.elapsed().as_nanos() as u64);
+            }
+            if let (Some(name), Some(file)) = (&f.chunk.name, &f.chunk.file) {
+                let line = f.chunk.line_at(f.pc.saturating_sub(1));
+                let cur = std::mem::take(e);
+                *e = self.regvm_frame_error(cur, name, file, line, f.base, f.chunk.num_regs as usize);
+            }
+        }
+    }
+
+    /// Start an `async` function or lambda activation on `regvm`, settling `result` or suspending
+    /// on the first `await` into the microtask realm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_regvm_activation(
+        &mut self,
+        chunk: Rc<Chunk>,
+        module: Rc<crate::modules::Instance>,
+        args: Vec<Value>,
+        env: Option<Rc<Env>>,
+        this_val: Option<Value>,
+        home: Option<Rc<crate::value::Class>>,
+        self_val: Option<Value>,
+        result: Rc<crate::effects::Promise>,
+    ) -> RResult<Value> {
+        let entry_base = self.reg_stack.len();
+        let saved_scope = self.scope.clone();
+        let saved_line = self.line;
+        let saved_depth = self.depth;
+        let saved_run = self.run;
+        let profiling = crate::interp::profiling_active();
+        let observing = crate::observe::active();
+        let mut frames = self.vm_frame_pool.take();
+
+        if let Err(e) = self.push_vm_frame(
+            &mut frames,
+            chunk,
+            module,
+            env,
+            0,
+            entry_base,
+            None,
+            Some(args),
+            FrameInit {
+                this_val,
+                home,
+                self_val,
+                ..FrameInit::default()
+            },
+            profiling,
+        ) {
+            self.vm_frame_pool.put(frames);
+            self.reg_stack.truncate(entry_base);
+            self.scope = saved_scope;
+            self.depth = saved_depth;
+            self.line = saved_line;
+            self.run = saved_run;
+            return Err(e);
+        }
+
+        let outcome = self.regvm_loop(&mut frames, profiling, observing, true);
+        self.finish_regvm_activation(frames, entry_base, result.clone(), outcome);
+        self.scope = saved_scope;
+        self.depth = saved_depth;
+        self.line = saved_line;
+        self.run = saved_run;
+        Ok(Value::Promise(result))
+    }
+
+    /// Resume a suspended `async` activation after its awaited `Promise` has settled.
+    pub(crate) fn resume_activation(&mut self, mut activation: Activation) -> RResult<()> {
+        let entry_base = self.reg_stack.len();
+        let saved_scope = self.scope.clone();
+        let saved_line = self.line;
+        let saved_depth = self.depth;
+        let saved_run = self.run;
+        let profiling = crate::interp::profiling_active();
+        let observing = crate::observe::active();
+
+        self.run = activation.run;
+        self.depth = 1;
+        self.scope = activation.frame.module.clone();
+        self.reg_stack.extend(activation.regs);
+        activation.frame.base = entry_base;
+        activation.frame.ic_id = if self.initializing == 0 && activation.frame.chunk.num_ic > 0 {
+            self.ic_store.get_or_alloc(
+                activation.frame.chunk.id,
+                activation.frame.module.id,
+                activation.frame.chunk.num_ic,
+            )
+        } else {
+            usize::MAX
+        };
+
+        let mut frames = self.vm_frame_pool.take();
+        frames.push(activation.frame);
+
+        let mut early: Option<RResult<LoopExit>> = None;
+        if let Some((source, dst)) = activation.waiting.take() {
+            match source.completed().expect("await reaction") {
+                crate::effects::Settle::Ok(val) => {
+                    set_reg(&mut self.reg_stack[entry_base + dst as usize], val);
+                }
+                crate::effects::Settle::Err(error) => {
+                    self.thrown = Some(error.reason);
+                    self.thrown_text = error.text.clone();
+                    if let Err(e) = self.handle_exception(&mut frames, error.text) {
+                        early = Some(Err(e));
+                    }
+                }
+                crate::effects::Settle::Pending => unreachable!(),
+            }
+        }
+        let outcome = early.unwrap_or_else(|| self.regvm_loop(&mut frames, profiling, observing, true));
+        self.finish_regvm_activation(frames, entry_base, activation.result, outcome);
+        self.scope = saved_scope;
+        self.depth = saved_depth;
+        self.line = saved_line;
+        self.run = saved_run;
+        Ok(())
+    }
+
+    fn finish_regvm_activation(
+        &mut self,
+        mut frames: Vec<VmFrame>,
+        entry_base: usize,
+        result: Rc<crate::effects::Promise>,
+        outcome: RResult<LoopExit>,
+    ) {
+        let realm = self.realm.as_ref().expect("execution realm").clone();
+        match outcome {
+            Ok(LoopExit::Await { val, dst }) => {
+                let mut frame = frames.pop().expect("suspended root frame");
+                let n = frame.chunk.num_regs as usize;
+                let mut regs = Vec::with_capacity(n);
+                for slot in &mut self.reg_stack[entry_base..entry_base + n] {
+                    regs.push(std::mem::replace(slot, Value::Undef));
+                }
+                self.reg_stack.truncate(entry_base);
+                self.vm_frame_pool.put(frames);
+                frame.base = 0;
+                let source = realm.borrow_mut().promise(self.task, val);
+                let activation = Activation {
+                    frame,
+                    regs,
+                    run: self.run,
+                    result,
+                    waiting: Some((source, dst)),
+                };
+                realm.borrow_mut().wait_body(self.task, activation);
+            }
+            Ok(LoopExit::Done(value)) => {
+                self.vm_frame_pool.put(frames);
+                self.reg_stack.truncate(entry_base);
+                realm.borrow_mut().resolve(self.task, &result, value);
+            }
+            Err(error) if error == crate::interp::SUSPEND => {
+                let mut ignored = error;
+                self.unwind_frames(&mut frames, &mut ignored);
+                self.vm_frame_pool.put(frames);
+                self.reg_stack.truncate(entry_base);
+            }
+            Err(mut text) => {
+                self.unwind_frames(&mut frames, &mut text);
+                self.vm_frame_pool.put(frames);
+                self.reg_stack.truncate(entry_base);
+                let reason = self.caught(&text);
+                realm.borrow_mut().settle(
+                    &result,
+                    crate::effects::Settle::Err(crate::effects::Rejection { text, reason }),
+                );
+            }
+        }
     }
 
     fn regvm_frame_error(
@@ -1123,7 +1306,13 @@ impl Interp<'_> {
         }
     }
 
-    fn regvm_loop(&mut self, frames: &mut Vec<VmFrame>, profiling: bool, observing: bool) -> RResult<Value> {
+    fn regvm_loop(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        profiling: bool,
+        observing: bool,
+        suspend: bool,
+    ) -> RResult<LoopExit> {
         let mut tail_hops: usize = 0;
         'frame: loop {
             let fi = frames.len() - 1;
@@ -2366,6 +2555,10 @@ impl Interp<'_> {
                     RegOp::SpreadSnap(dst, src) => {
                         try_op!(self.exec_spread_snap(base, dst, src));
                     }
+                    RegOp::MapSpreadSnap(dst, src) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_map_spread_snap(frames, fi, base, dst, src));
+                    }
                     RegOp::SliceFrom(dst, list_reg, start) => {
                         self.exec_slice_from(base, dst, list_reg, start);
                     }
@@ -2506,6 +2699,24 @@ impl Interp<'_> {
                         let msg = self.rethrow_value(text, val);
                         try_op!(Err(msg));
                     }
+                    RegOp::Await(dst, src) => {
+                        frames[fi].pc = pc;
+                        if self.initializing > 0 {
+                            try_op!(Err("module initializers cannot await".into()));
+                        }
+                        let val = clone_val(&self.reg_stack[base + src as usize]);
+                        if suspend && fi == 0 {
+                            return Ok(LoopExit::Await { val, dst });
+                        }
+                        self.sync_frame(&frames[fi]);
+                        let resolved = try_op!(self.resolve_promise(&val));
+                        set_reg(&mut self.reg_stack[base + dst as usize], resolved);
+                    }
+                    RegOp::RuntimeError(sym) => {
+                        frames[fi].pc = pc;
+                        let msg = syms[sym as usize].to_string();
+                        try_op!(Err(msg));
+                    }
                     RegOp::Return(r) => {
                         let mut val = std::mem::replace(&mut self.reg_stack[base + r as usize], Value::Undef);
                         let popped = frames.pop().unwrap();
@@ -2540,7 +2751,7 @@ impl Interp<'_> {
                             set_reg(&mut self.reg_stack[parent.base + popped.dst as usize], val);
                             continue 'frame;
                         } else {
-                            return Ok(val);
+                            return Ok(LoopExit::Done(val));
                         }
                     }
                 }

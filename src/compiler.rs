@@ -27,19 +27,11 @@ impl<'p> Interp<'p> {
         let old_acting = std::mem::replace(&mut self.acting, false);
         // Initializer ASTs are transient; their results are already retained as constants.
         let old_memo = self.memo.take();
-        let base = self.scopes.len();
-        self.frames.push(base);
         self.initializing += 1;
-        let result = if let Some(chunk) = crate::regvm::compile_expr(expression, true) {
-            self.run_regvm(chunk, instance.clone(), vec![], None, None)
-        } else {
-            match expression {
-                Expr::Class(def) => self.eval_class(def, Some(def.clone())),
-                _ => self.eval(expression),
-            }
+        let result = match crate::regvm::compile_expr(expression, true) {
+            Some(chunk) => self.run_regvm(chunk, instance.clone(), vec![], None, None),
+            None => err("RangeError: module initializer exceeds bytecode compiler limit"),
         };
-        self.scopes.truncate(base);
-        self.frames.pop();
         self.initializing -= 1;
         self.scope = old_scope;
         self.acting = old_acting;

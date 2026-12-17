@@ -1,16 +1,14 @@
-//! Tree-walking interpreter: state (JSON) + view program -> token stream.
+//! TSX runtime interpreter: state (JSON) + view program -> token stream via `regvm`.
 
 use crate::ast::*;
 #[path = "compiler.rs"]
 pub(crate) mod compiler;
 #[path = "document.rs"]
 pub(crate) mod document;
-#[path = "vm.rs"]
-pub(crate) mod vm;
-use crate::emit::{Capture, Item, Out, SpanKind, SpanSpec};
+use crate::emit::{Item, Out, SpanKind, SpanSpec};
 use crate::modules::Binding;
 use crate::value::*;
-use document::{Element, Siblings};
+use document::Siblings;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -39,58 +37,14 @@ pub struct Program {
     pub templates: Vec<String>,
 }
 
-#[derive(Debug)]
-enum Flow {
-    Normal,
-    Break(Option<Sym>),
-    Continue(Option<Sym>),
-    Return(Value),
-}
-
 enum Call {
     Normal,
     Body(Option<Rc<crate::effects::Promise>>),
-}
-impl Call {
-    fn entry(self) -> Option<Rc<crate::effects::Promise>> {
-        match self {
-            Self::Normal => None,
-            Self::Body(entry) => entry,
-        }
-    }
 }
 
 /// Steps (loop iterations and function calls) one render or handler run may take: a runaway
 /// view is an error, never a hung worker that hosts other instances.
 pub const FUEL: u64 = 10_000_000;
-
-/// `[...x, more]` or `[...x.slice(0, -k), more]` assigned to `x`: how many items to drop first.
-fn grow_in_place(name: &Sym, items: &[Expr]) -> Option<usize> {
-    let Some(Expr::Spread(first)) = items.first() else {
-        return None;
-    };
-    let int = |e: &Expr| match e {
-        Expr::Lit(Value::Int(i)) => Some(*i),
-        Expr::Neg(x) => match &**x {
-            Expr::Lit(Value::Int(i)) => Some(-*i),
-            _ => None,
-        },
-        _ => None,
-    };
-    match &**first {
-        Expr::Var(v) if v == name => Some(0),
-        Expr::Method(base, m, args)
-            if &**m == "slice"
-                && matches!(&**base, Expr::Var(v) if v == name)
-                && args.len() == 2
-                && int(&args[0]) == Some(0)
-                && int(&args[1]).is_some_and(|k| k < 0) =>
-        {
-            Some((-int(&args[1]).unwrap()) as usize)
-        }
-        _ => None,
-    }
-}
 
 thread_local! {
     static COLLECT_AT_INPUT_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -295,7 +249,6 @@ impl Snapshot {
 
 #[derive(Clone)]
 pub struct Interp<'p> {
-    temps: Vec<Value>,
     /// Reusable contiguous register file for `regvm`.
     pub(crate) reg_stack: Vec<Value>,
     /// Reusable `Vec<VmFrame>` pool for re-entrant `regvm` calls.
@@ -320,8 +273,6 @@ pub struct Interp<'p> {
     globals: Rc<Map>,
     specials: Rc<Map>,
     consts: Map,
-    scopes: Vec<(Sym, Slot)>,
-    frames: Vec<usize>,
     pub now: chrono::NaiveDateTime,
     pub(crate) depth: usize,
     // ---- useState / actions ----
@@ -386,59 +337,11 @@ pub struct Interp<'p> {
     pending_super: Option<Rc<crate::value::Class>>,
 }
 
-#[derive(Clone)]
-enum ReferenceKey {
-    Public(Value),
-    Private(Rc<crate::value::Class>, Sym),
-}
-
-/// A local variable: a plain value, or a cell shared with the closures that captured it.
-#[derive(Clone)]
-pub(crate) enum Slot {
-    Val(Value),
-    Cell(Rc<VarCell>),
-    /// A variable a closure kept from an earlier run captured: its value as that run left it.
-    /// It cannot be assigned (the assignment would not last past this run).
-    Kept(Value),
-}
-
-impl Slot {
-    fn get(&self) -> Value {
-        match self {
-            Slot::Val(v) | Slot::Kept(v) => v.clone(),
-            Slot::Cell(c) => c.value.borrow().clone(),
-        }
-    }
-    fn set(&mut self, v: Value) {
-        match self {
-            Slot::Val(s) => *s = v,
-            Slot::Cell(c) => *c.value.borrow_mut() = v,
-            Slot::Kept(_) => unreachable!("set_var refuses a kept variable"),
-        }
-    }
-    /// Assigning it would be lost: a kept closure's variable (`Slot::Kept`, or a cell whose value
-    /// was frozen when its closure was kept).
-    fn kept(&self) -> bool {
-        matches!(self, Slot::Kept(_)) || matches!(self, Slot::Cell(c) if c.frozen.get())
-    }
-    /// The value, leaving undefined (so a uniquely held list or object can be updated in place).
-    fn take(&mut self) -> Value {
-        match self {
-            Slot::Val(s) => std::mem::replace(s, Value::Undef),
-            Slot::Cell(c) => std::mem::replace(&mut *c.value.borrow_mut(), Value::Undef),
-            Slot::Kept(v) => v.clone(),
-        }
-    }
-}
-
 /// A fresh run id.
 fn next_run() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-
-/// Unwinds an optional chain whose base was null or undefined (`a?.b.c`).
-pub(crate) const SHORT_CIRCUIT: &str = "\u{0}optional-chain";
 
 /// A declared `let`/`const` before its declaration runs (the temporal dead zone): reading it is
 /// a ReferenceError. Only ever a variable's value, never an expression's.
@@ -551,7 +454,6 @@ impl<'p> Interp<'p> {
         }
         let mut it = Interp {
             prog,
-            temps: vec![],
             reg_stack: Vec::with_capacity(256),
             vm_frame_pool: crate::regvm::VmFramePool::default(),
             mod_cache: ahash::AHashMap::default(),
@@ -568,8 +470,6 @@ impl<'p> Interp<'p> {
             globals,
             specials,
             consts: Map::default(),
-            scopes: vec![],
-            frames: vec![0],
             now,
             steps: 0,
             initializing: 0,
@@ -670,21 +570,6 @@ impl<'p> Interp<'p> {
     /// Define a program-wide constant (e.g. the `tok` namespace of the bound tokenizer).
     pub fn set_const(&mut self, name: &str, v: Value) {
         self.consts.insert(Rc::from(name), v);
-    }
-
-    // Direct context fields are observed individually. Any other use of the context variable
-    // escapes the whole object and conservatively observes every field.
-    fn receiver(&mut self, expression: &Expr) -> RResult<Value> {
-        if let Expr::Var(name) = expression
-            && &**name == "harness"
-            && self.platform_binding("harness")
-        {
-            let value = self.lookup(name);
-            if !matches!(value, Value::Undef) {
-                return Ok(value);
-            }
-        }
-        self.eval(expression)
     }
 
     /// Keep `memoScan`s in `store` between renders (see `memo.rs`).
@@ -811,48 +696,6 @@ impl<'p> Interp<'p> {
         Ok((v, tail))
     }
 
-    // ---------------- scopes ----------------
-
-    fn lookup(&self, name: &str) -> Value {
-        let base = *self.frames.last().unwrap();
-        for (n, v) in self.scopes[base..].iter().rev() {
-            if &**n == name {
-                return v.get();
-            }
-        }
-        if self.scope.contains(name) {
-            return self.scope.get(name);
-        }
-        if let Some(value) = self.consts.get(name) {
-            return value.clone();
-        }
-        // A state key is a global, but data never replaces the language's own names (`Math`,
-        // `JSON`): state `{"JSON": 5}` must not change what code means.
-        if let Some(v) = self.globals.get(name)
-            && matches!(intrinsic(name), Value::Undef)
-        {
-            return v.clone();
-        }
-        self.prog
-            .globals
-            .get(name)
-            .map_or_else(|| intrinsic(name), |key| self.binding_value(key))
-    }
-
-    /// `name` is only a state key: no code declares it. Calling it calls the platform function of
-    /// that name (`model`, `dispatch`, `useState`), so a prop named `model` cannot disable `model()`.
-    fn only_state_key(&self, name: &str) -> bool {
-        self.globals.contains_key(name)
-            && self.local(name).is_none()
-            && !self.scope.contains(name)
-            && !self.prog.globals.contains_key(name)
-            && !self.consts.contains_key(name)
-    }
-
-    fn platform_binding(&self, name: &str) -> bool {
-        self.local(name).is_none() && !self.scope.contains(name)
-    }
-
     fn binding_value(&self, key: &Binding) -> Value {
         self.instances
             .get(&key.module)
@@ -860,496 +703,10 @@ impl<'p> Interp<'p> {
     }
 
     fn module_function(&self, name: &str) -> Option<Rc<Function>> {
-        match self.lookup(name) {
+        match self.lookup_raw(name) {
             Value::Func(f) => Some(f),
             _ => None,
         }
-    }
-
-    fn eval_list_literal(&mut self, items: &[Expr]) -> RResult<Value> {
-        let mut v = Vec::with_capacity(items.len());
-        for i in items {
-            match i {
-                // A spread is one step: its items count against the bulk array limit.
-                Expr::Spread(x) => match self.eval(x)? {
-                    Value::Str(s) => {
-                        crate::jsvalue::bulk_array(v.len() + s.char_count())?;
-                        v.extend(s.chars().map(|c| Value::string(c.to_string())))
-                    }
-                    other => {
-                        let items = iterate(&other)?;
-                        crate::jsvalue::bulk_array(v.len() + items.len())?;
-                        v.extend(items)
-                    }
-                },
-                i => v.push(self.eval(i)?),
-            }
-        }
-        Ok(Value::list(v))
-    }
-
-    /// A local variable's value, taken out of its slot (left undefined), so its list can be
-    /// updated in place when nothing else holds it.
-    fn take_var(&mut self, name: &Sym) -> Option<Value> {
-        let base = *self.frames.last().unwrap();
-        self.scopes[base..]
-            .iter_mut()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, slot)| slot.take())
-    }
-
-    fn set_var(&mut self, name: &Sym, value: Value) -> RResult<()> {
-        if is_uninitialized(&self.lookup(name)) {
-            return tdz_error(name);
-        }
-        self.init_var(name, value)
-    }
-
-    fn init_var(&mut self, name: &Sym, v: Value) -> RResult<()> {
-        let base = *self.frames.last().unwrap();
-        for (n, slot) in self.scopes[base..].iter_mut().rev() {
-            if n == name {
-                if let Slot::Cell(c) = slot {
-                    crate::value::note_cell_write(c, &v)
-                }
-                if slot.kept() {
-                    return err(format!(
-                        "TypeError: Assignment to `{name}`, a variable of a closure kept from an earlier run (a render's handler or effect): the assignment would not last past this run; keep it in state (useState)"
-                    ));
-                }
-                slot.set(v);
-                return Ok(());
-            }
-        }
-        if self.scope.contains(name) {
-            return err(format!(
-                "TypeError: Assignment to read-only module binding `{name}`; keep mutable app data in useState"
-            ));
-        }
-        err(format!(
-            "ReferenceError: {name} is not defined (assignment to an undeclared variable; declare it with let)"
-        ))
-    }
-
-    /// A local variable of this name is in scope.
-    fn is_declared(&self, name: &str) -> bool {
-        let base = *self.frames.last().unwrap();
-        self.scopes[base..].iter().any(|(n, _)| &**n == name)
-            || self.scope.contains(name)
-            || self.prog.globals.contains_key(name)
-            || self.consts.contains_key(name)
-            || self.globals.contains_key(name)
-            || name == "undefined"
-            || !matches!(intrinsic(name), Value::Undef)
-    }
-
-    fn assign(&mut self, t: &Target, value: Value) -> RResult<()> {
-        let reference = self.reference(t)?;
-        self.write_reference(&reference, value)
-    }
-
-    // ---------------- expressions ----------------
-
-    pub fn eval(&mut self, e: &Expr) -> RResult<Value> {
-        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.eval_inner(e))
-    }
-
-    fn eval_inner(&mut self, e: &Expr) -> RResult<Value> {
-        Ok(match e {
-            // A global regex literal makes a new RegExp each time it is evaluated (its `lastIndex`
-            // is its own).
-            Expr::Lit(Value::Regex(r)) if r.global => Value::Regex(Rc::new(r.fresh())),
-            Expr::Lit(v) => v.clone(),
-            Expr::Temp(r) => self.temps[*r].clone(),
-            Expr::Var(n) => match self.lookup(n) {
-                Value::Undef => match self.scope.unavailable(n) {
-                    Some(e) => return err(format!("{e} (needed by const {n})")),
-                    None => match crate::migrate::name(n) {
-                        Some(js) => return err(format!("ReferenceError: {n} is not defined (Python; use {js})")),
-                        // A name declared nowhere (not a local, a module const or function, nor a
-                        // key of the state) is a ReferenceError, as in JavaScript.
-                        None if !self.is_declared(n) => {
-                            return err(match crate::migrate::platform(n) {
-                                Some(hint) => format!("ReferenceError: {n} is not defined ({hint})"),
-                                None => format!("ReferenceError: {n} is not defined"),
-                            });
-                        }
-                        None => Value::Undef,
-                    },
-                },
-                v if is_uninitialized(&v) => return tdz_error(n),
-                v => {
-                    crate::observe::escape(&v);
-                    v
-                }
-            },
-            Expr::List(items) => self.eval_list_literal(items)?,
-            Expr::Map(items) => {
-                let mut m = Map::default();
-                for (k, v) in items {
-                    if let Expr::Spread(x) = k {
-                        match self.eval(x)? {
-                            Value::Map(o) => {
-                                for (k, v) in o.read().iter() {
-                                    crate::jsvalue::obj_insert(&mut m, k.clone(), v.clone());
-                                }
-                            }
-                            // An array's items and a string's characters spread under their indexes.
-                            v @ (Value::List(_) | Value::Str(_)) => {
-                                for (i, x) in iterate(&v)?.into_iter().enumerate() {
-                                    crate::jsvalue::obj_insert(&mut m, Rc::from(i.to_string()), x);
-                                }
-                            }
-                            // Primitives have no own properties to spread.
-                            Value::None
-                            | Value::Undef
-                            | Value::Bool(_)
-                            | Value::Int(_)
-                            | Value::Float(_)
-                            | Value::BigInt(_) => {}
-                            other => return err(format!("cannot spread a {} into an object", other.type_name())),
-                        }
-                        continue;
-                    }
-                    let k = self.eval(k)?;
-                    let k: Rc<str> = match k {
-                        Value::Str(s) => s.to_rc(),
-                        other => Rc::from(crate::jsvalue::to_string(&self.primitive(&other, true)?)),
-                    };
-                    let v = self.eval(v)?;
-                    crate::jsvalue::obj_insert(&mut m, k, v);
-                }
-                Value::map(m)
-            }
-            Expr::Private(b, name) => {
-                let recv = self.eval(b)?;
-                let owner = self.private_owner(name)?;
-                self.get_private(&recv, &owner, name)?
-            }
-            Expr::PrivateMethod(b, name, args) => {
-                let recv = self.eval(b)?;
-                let owner = self.private_owner(name)?;
-                let function = self.get_private(&recv, &owner, name)?;
-                let args = self.eval_args(args)?;
-                self.pending_this = Some(recv);
-                self.call_value(&function, args)?
-            }
-            Expr::Attr(b, n) => {
-                let v = self.receiver(b)?;
-                let r = self.get_prop(&v, n)?;
-                if matches!(r, Value::Undef)
-                    && matches!(&**b, Expr::Var(t) if &**t == "tok")
-                    && self.platform_binding("tok")
-                {
-                    return err(format!("this tokenizer has no special token tok.{}", n));
-                }
-                r
-            }
-            Expr::Index(b, i) => {
-                let v = self.receiver(b)?;
-                let i = self.eval(i)?;
-                self.get_dynamic(&v, &i)?
-            }
-            Expr::Call(name, args) => self.call(name, args)?,
-            Expr::Await(x) => {
-                if self.initializing > 0 {
-                    return err("module initializers cannot await");
-                }
-
-                let value = self.eval(x)?;
-                self.resolve_promise(&value)?
-            }
-            Expr::Method(b, name, args)
-                if matches!(b.as_ref(), Expr::Var(v) if v.as_ref() == "harness")
-                    && self.platform_binding("harness") =>
-            {
-                let pos = self.eval_args(args)?;
-                self.harness_method(name, pos)?
-            }
-            // `harness.store.put(..)`, `harness.machine.call(..)`: a namespaced harness API.
-            // `harness.machine.get(role)` is not an effect: it names one of this instance's machines.
-            Expr::Method(b, name, args)
-                if matches!(b.as_ref(), Expr::Attr(h, ns) if matches!(&**ns, "store" | "machine" | "signal") && matches!(h.as_ref(), Expr::Var(v) if v.as_ref() == "harness"))
-                    && self.platform_binding("harness") =>
-            {
-                let Expr::Attr(_, ns) = b.as_ref() else { unreachable!() };
-                let pos = self.eval_args(args)?;
-                if &**ns == "machine" && &**name == "get" {
-                    let role = pos
-                        .first()
-                        .and_then(Value::as_str)
-                        .ok_or("harness.machine.get expects a machine role")?;
-                    let mut m = Map::default();
-                    m.insert(Rc::from("__machine"), Value::str(role));
-                    Value::map(m)
-                } else if &**ns == "machine" && &**name == "call" {
-                    self.machine_call(Value::str(""), pos)?
-                } else {
-                    self.harness_method(&format!("{ns}.{name}"), pos)?
-                }
-            }
-            Expr::Method(b, name, args) if &**name == "call" => {
-                let recv = self.eval(b)?;
-                let pos = self.eval_args(args)?;
-                match &recv {
-                    Value::Map(m) if m.read().contains_key("__machine") => {
-                        let role = m.read()["__machine"].clone();
-                        self.machine_call(role, pos)?
-                    }
-                    _ => self.method(&recv, name, pos)?,
-                }
-            }
-            // `super.m(..)`: the parent class's method, on this object.
-            Expr::Method(b, name, args) if matches!(b.as_ref(), Expr::Var(v) if &**v == "super") => {
-                let pos = self.eval_args(args)?;
-                self.super_method(name, pos)?
-            }
-            // Array(n).fill is the supported dense-array construction. Recognize it only
-            // when the receiver's binding is the actual Array intrinsic.
-            Expr::Method(b, name, args)
-                if &**name == "fill"
-                    && matches!(b.as_ref(), Expr::Call(n, a) | Expr::New(n, a) if a.len() == 1 && matches!(self.lookup(n), Value::Native(ref k) if &**k == "Array")) =>
-            {
-                let (Expr::Call(_, count) | Expr::New(_, count)) = b.as_ref() else {
-                    unreachable!()
-                };
-                let mut pos = self.eval_args(count)?;
-                pos.extend(self.eval_args(args)?);
-                self.builtin("__arrayFill", pos)?
-            }
-            Expr::Method(b, name, args) => {
-                let recv = self.eval(b)?;
-                let function = self.get_prop(&recv, name)?;
-                let pos = self.eval_args(args)?;
-                if !function.is_callable() {
-                    return err(not_a_function(
-                        if matches!(recv, Value::List(_)) {
-                            "array"
-                        } else {
-                            crate::jsvalue::type_of(&recv)
-                        },
-                        name,
-                    ));
-                }
-                self.call_with_receiver(&function, recv, pos)?
-            }
-            Expr::Class(def) => self.eval_class(def, None)?,
-            Expr::New(name, args) => {
-                let (constructor, _) = self.eval_callee(&Expr::Var(name.clone()))?;
-                let pos = self.eval_args(args)?;
-                self.construct_value(&constructor, pos)?
-            }
-            Expr::Neg(x) => match self.eval(x)? {
-                Value::Int(i) if i != 0 => Value::Int(-i),
-                v => match self.primitive(&v, false)? {
-                    Value::Int(i) if i != 0 => Value::Int(-i),
-                    v => crate::jsvalue::number(-crate::jsvalue::to_number(&v)),
-                },
-            },
-            Expr::Not(x) => Value::Bool(!crate::jsvalue::truthy(&self.eval(x)?)),
-            Expr::Truthy(x) => Value::Bool(crate::jsvalue::truthy(&self.eval(x)?)),
-            Expr::And(a, b) => {
-                let a = self.eval(a)?;
-                if !crate::jsvalue::truthy(&a) { a } else { self.eval(b)? }
-            }
-            Expr::Or(a, b) => {
-                let a = self.eval(a)?;
-                if crate::jsvalue::truthy(&a) { a } else { self.eval(b)? }
-            }
-            Expr::ToString(x) => match self.eval(x)? {
-                // Fragments keep their meaning (a plain template literal with one is an error).
-                v @ (Value::Frag(_) | Value::Token(..)) => v,
-                v => Value::string(crate::jsvalue::try_to_string(&self.primitive(&v, true)?)?),
-            },
-            Expr::Keys(x) => Value::list(crate::jsvalue::keys(&self.eval(x)?)),
-            Expr::Spread(_) => return err("`...` spreads only inside an array or object literal"),
-            // An optional link whose base is null or undefined ends its whole chain (`Expr::Chain`).
-            Expr::OptAttr(b, n) => match self.eval(b)? {
-                Value::None | Value::Undef => return err(SHORT_CIRCUIT),
-                v => self.get_prop(&v, n)?,
-            },
-            Expr::OptMethod(b, name, args) => match self.eval(b)? {
-                Value::None | Value::Undef => return err(SHORT_CIRCUIT),
-                recv => {
-                    let function = self.get_prop(&recv, name)?;
-                    let pos = self.eval_args(args)?;
-                    self.call_with_receiver(&function, recv, pos)?
-                }
-            },
-            Expr::OptIndex(b, i) => match self.eval(b)? {
-                Value::None | Value::Undef => return err(SHORT_CIRCUIT),
-                v => {
-                    let i = self.eval(i)?;
-                    self.get_dynamic(&v, &i)?
-                }
-            },
-            Expr::OptApply(f, args) => {
-                let (f, receiver) = self.eval_callee(f)?;
-                if matches!(f, Value::None | Value::Undef) {
-                    return err(SHORT_CIRCUIT);
-                }
-                let pos = self.eval_args(args)?;
-                self.pending_this = receiver;
-                self.call_value(&f, pos)?
-            }
-            Expr::Chain(x) => match self.eval(x) {
-                Err(e) if e == SHORT_CIRCUIT => Value::Undef,
-                r => r?,
-            },
-            Expr::Apply(f, args) => {
-                let (f, receiver) = self.eval_callee(f)?;
-                let pos = self.eval_args(args)?;
-                self.pending_this = receiver;
-                self.call_value(&f, pos)?
-            }
-            Expr::Unary(op, x) => {
-                let v = self.eval(x)?;
-                let v = if matches!(op, UnaryOp::Void) {
-                    v
-                } else {
-                    self.primitive(&v, false)?
-                };
-                match op {
-                    UnaryOp::Plus => crate::jsvalue::number(crate::jsvalue::to_number(&v)),
-                    UnaryOp::BitNot => Value::Int(!crate::jsvalue::to_int32(&v) as i64),
-                    UnaryOp::Void => Value::Undef,
-                }
-            }
-            Expr::Comma(a, b) => {
-                self.eval(a)?;
-                self.eval(b)?
-            }
-            Expr::Assign(t, op, v) => self.eval_assign(t, *op, v)?,
-            Expr::Update(t, delta, prefix) => {
-                let reference = self.reference(t)?;
-                let old = self.read_reference(&reference)?;
-                let old = crate::jsvalue::number(crate::jsvalue::to_number(&self.primitive(&old, false)?));
-                let new = crate::jsvalue::add(&old, &Value::Int(*delta as i64))?;
-                self.write_reference(&reference, new.clone())?;
-                if *prefix { new } else { old }
-            }
-            Expr::Mutate(t, name, args) => self.eval_mutate(t, name, args)?,
-            Expr::Typeof(x) => {
-                // `typeof undeclared` is "undefined", not an error.
-                let v = match &**x {
-                    Expr::Var(n) => match self.lookup(n) {
-                        v if is_uninitialized(&v) => return tdz_error(n),
-                        v => v,
-                    },
-                    e => self.eval(e)?,
-                };
-                Value::str(crate::jsvalue::type_of(&v))
-            }
-            Expr::Nullish(a, b) => {
-                let a = self.eval(a)?;
-                if matches!(a, Value::Undef | Value::None) {
-                    self.eval(b)?
-                } else {
-                    a
-                }
-            }
-            Expr::Cond(c, a, b) => {
-                if crate::jsvalue::truthy(&self.eval(c)?) {
-                    self.eval(a)?
-                } else {
-                    self.eval(b)?
-                }
-            }
-            Expr::Bin(op, a, b) => {
-                let a = self.eval(a)?;
-                let b = self.eval(b)?;
-                self.bin(*op, &a, &b)?
-            }
-            Expr::Lambda(l) => {
-                // A lexical closure: it shares the enclosing variables it names (each becomes a
-                // cell, shared by this scope and every closure that captures it).
-                let base = *self.frames.last().unwrap();
-                let mut env = Vec::with_capacity(l.captures.len());
-                for name in &l.captures {
-                    if let Some(i) = self.scopes[base..].iter().rposition(|(n, _)| n == name) {
-                        let slot = &mut self.scopes[base + i].1;
-                        let cell = match slot {
-                            Slot::Cell(c) if c.run == self.run => c.clone(),
-                            _ => {
-                                let (v, kept) = match slot {
-                                    Slot::Val(v) => (std::mem::replace(v, Value::Undef), false),
-                                    Slot::Cell(c) => (c.value.borrow().clone(), false),
-                                    Slot::Kept(v) => (v.clone(), true),
-                                };
-                                let c = Rc::new(VarCell::new(self.run, v));
-                                // A kept variable stays unassignable through the new closure too.
-                                if kept {
-                                    c.frozen.set(true)
-                                }
-                                *slot = Slot::Cell(c.clone());
-                                c
-                            }
-                        };
-                        env.push((name.clone(), cell));
-                    }
-                }
-                Value::Lambda(
-                    l.clone(),
-                    Rc::new(Env {
-                        locals: env,
-                        module: self.scope.clone(),
-                    }),
-                )
-            }
-            Expr::Markup(nodes) => {
-                let mut cap = Capture::default();
-                match self.nodes(nodes, &mut cap)? {
-                    Flow::Normal => {}
-                    _ => return err("break/continue/return inside JSX"),
-                }
-                Value::Frag(Rc::new(cap.items))
-            }
-            Expr::Template { tagged, parts } => {
-                if *tagged {
-                    let mut cap = Capture::default();
-                    for p in parts {
-                        match p {
-                            TplPart::Lit(_, nodes) => {
-                                self.nodes(nodes, &mut cap)?;
-                            }
-                            TplPart::Expr(e) => {
-                                let v = self.eval(e)?;
-                                emit_child(&v, &mut cap)?;
-                            }
-                        }
-                    }
-                    Value::Frag(Rc::new(cap.items))
-                } else {
-                    let mut s = crate::jsvalue::StrBuf::default();
-                    for p in parts {
-                        match p {
-                            TplPart::Lit(t, _) => s.append(t)?,
-                            TplPart::Expr(e) => {
-                                let v = self.eval(e)?;
-                                s.append(&crate::jsvalue::try_to_string(&self.primitive(&v, true)?)?)?
-                            }
-                        }
-                    }
-                    Value::string(s.into_string())
-                }
-            }
-        })
-    }
-
-    fn eval_args(&mut self, args: &[Expr]) -> RResult<Vec<Value>> {
-        let mut v = Vec::with_capacity(args.len());
-        for a in args {
-            match a {
-                Expr::Spread(x) => {
-                    let items = iterate(&self.eval(x)?)?;
-                    crate::jsvalue::bulk_array(v.len() + items.len())?;
-                    v.extend(items)
-                }
-                a => v.push(self.eval(a)?),
-            }
-        }
-        Ok(v)
     }
 
     pub fn call_value(&mut self, f: &Value, args: Vec<Value>) -> RResult<Value> {
@@ -1435,111 +792,27 @@ impl<'p> Interp<'p> {
                 self.run_async(|it, entry| it.call_value_with(f, args, Call::Body(Some(entry))))
             }
             Value::Lambda(l, env) => {
-                if !l.is_async
-                    && let Some(chunk) = l.reg.get_or_init(|| crate::regvm::compile_lambda(l))
-                {
-                    let this = self.pending_this.take();
-                    let home = self.pending_super.take();
-                    let self_val = l.self_name.is_some().then(|| f.clone());
-                    let chunk = chunk.clone();
-                    let module = env.module.clone();
-                    let env = env.clone();
-                    return self.run_regvm_ex(chunk, module, args, Some(env), this, home, self_val);
-                }
+                let Some(chunk) = l.reg.get_or_init(|| crate::regvm::compile_lambda(l)) else {
+                    return err("RangeError: function exceeds bytecode compiler limit");
+                };
                 let this = self.pending_this.take();
                 let home = self.pending_super.take();
-                self.spend()?;
-                if self.depth >= 400 {
-                    return err("RangeError: Maximum call stack size exceeded (recursion deeper than 400 calls)");
+                let self_val = l.self_name.is_some().then(|| f.clone());
+                let chunk = chunk.clone();
+                let module = env.module.clone();
+                let env = Some(env.clone());
+                if let Call::Body(Some(entry)) = mode
+                    && l.is_async
+                {
+                    return self.start_regvm_activation(chunk, module, args, env, this, home, self_val, entry);
                 }
-                self.depth += 1;
-                let caller_scope = std::mem::replace(&mut self.scope, env.module.clone());
-                let base = self.scopes.len();
-                self.frames.push(base);
-                // The captured variables: shared within this run; a closure from an earlier run
-                // (a render's handler) starts from a copy of their values.
-                let run = self.run;
-                self.scopes.extend(env.iter().map(|(n, c)| {
-                    (
-                        n.clone(),
-                        if c.run == run {
-                            Slot::Cell(c.clone())
-                        } else {
-                            Slot::Kept(c.value.borrow().clone())
-                        },
-                    )
-                }));
-                if let Some(n) = &l.self_name {
-                    self.scopes.push((n.clone(), Slot::Val(f.clone())));
-                }
-                if let Some(owner) = &home {
-                    let mut chain = match self.local("\0private.context") {
-                        Some(Value::List(v)) => v.read().clone(),
-                        _ => vec![],
-                    };
-                    chain.insert(0, Value::Class(owner.clone()));
-                    self.scopes
-                        .push((Rc::from("\0private.context"), Slot::Val(Value::list(chain))));
-                }
-                if !l.arrow && l.uses_this {
-                    self.scopes
-                        .push((Rc::from("this"), Slot::Val(this.unwrap_or(Value::Undef))));
-                }
-                if !l.arrow && l.uses_super {
-                    self.scopes
-                        .push((Rc::from("super"), Slot::Val(home.map_or(Value::Undef, Value::Class))));
-                }
-                let bound = match &l.props {
-                    Some(pp) => self.bind_props(pp, args.first().cloned().unwrap_or(Value::Undef)),
-                    None => self.bind_params(&l.params, args),
-                };
-                if let Err(e) = bound {
-                    self.scope = caller_scope;
-                    self.scopes.truncate(base);
-                    self.frames.pop();
-                    self.depth -= 1;
-                    return Err(e);
-                }
-                let caller_line = self.line;
-                let r = match &l.body {
-                    LambdaBody::Expr(e) => {
-                        let code = l.code.get_or_init(|| crate::bytecode::Code::expression(e)).clone();
-                        self.exec_code(code, mode.entry()).map(|f| match f {
-                            Flow::Return(v) => v,
-                            _ => Value::Undef,
-                        })
-                    }
-                    LambdaBody::Block(b) => self
-                        .exec_code(
-                            l.code.get_or_init(|| crate::bytecode::Code::block(b)).clone(),
-                            mode.entry(),
-                        )
-                        .map(|f| match f {
-                            Flow::Return(v) => v,
-                            _ => Value::Undef,
-                        }),
-                };
-                // An error keeps the lambda's line: the enclosing function's frame reports it.
-                if r.is_ok() {
-                    self.line = caller_line;
-                }
-                self.scopes.truncate(base);
-                self.frames.pop();
-                self.depth -= 1;
-                self.scope = caller_scope;
-                r
+                self.run_regvm_ex(chunk, module, args, env, this, home, self_val)
             }
             Value::Func(f) => {
                 let f = f.clone();
                 match mode {
                     Call::Normal => self.invoke(&f, args),
-                    Call::Body(entry) => {
-                        if !f.is_async {
-                            self.invoke(&f, args)
-                        } else {
-                            self.invoke_body(&f, args, entry)
-                        }
-                    }
+                    Call::Body(entry) => self.invoke_with(&f, args, entry),
                 }
             }
             // A callback prop from the parent instance (`<Mount onX={...}>`): calling it is an
@@ -1689,44 +962,31 @@ impl<'p> Interp<'p> {
         Ok(Value::list(vec![read, Value::Setter(key)]))
     }
 
-    /// Destructure a props object (`({a, b = 1})`): missing or undefined keys take the default.
-    /// Each name is bound before the next default is evaluated (a default sees the earlier ones).
-    fn bind_props(&mut self, pp: &[Param], props: Value) -> RResult<()> {
-        if matches!(props, Value::Undef | Value::None) && !pp.is_empty() {
-            return err(format!(
-                "TypeError: Cannot destructure property '{}' of '{}' as it is {}.",
-                pp[0].name,
-                crate::jsvalue::to_string(&props),
-                crate::jsvalue::to_string(&props)
-            ));
-        }
-        for p in pp {
-            let v = match &props {
-                Value::Map(m) => m.read().get(&*p.name).cloned().unwrap_or(Value::Undef),
-                other => crate::jsvalue::index(other, &Value::Str(p.name.clone().into()))?,
-            };
-            let v = match (v, &p.default) {
-                (Value::Undef, Some(d)) => self.eval(d)?,
-                (v, _) => v,
-            };
-            self.scopes.push((p.name.clone(), Slot::Val(v)));
-        }
-        Ok(())
-    }
-
     /// Call a user function (positional args, or one props object for a component).
     pub fn invoke(&mut self, f: &Rc<Function>, pos: Vec<Value>) -> RResult<Value> {
         if f.is_async && self.async_active() {
-            return self.run_async(|it, entry| it.invoke_body(f, pos, Some(entry)));
+            return self.run_async(|it, entry| it.invoke_with(f, pos, Some(entry)));
         }
-        if !f.is_async
-            && let Some(chunk) = f.reg.get_or_init(|| crate::regvm::compile_func(f))
+        self.invoke_with(f, pos, None)
+    }
+
+    fn invoke_with(
+        &mut self,
+        f: &Rc<Function>,
+        pos: Vec<Value>,
+        entry: Option<Rc<crate::effects::Promise>>,
+    ) -> RResult<Value> {
+        let Some(chunk) = f.reg.get_or_init(|| crate::regvm::compile_func(f)) else {
+            return err("RangeError: function exceeds bytecode compiler limit");
+        };
+        let this = self.pending_this.take();
+        let home = self.pending_super.take();
+        if let Some(entry) = entry
+            && f.is_async
         {
-            let this = self.pending_this.take();
-            let home = self.pending_super.take();
-            return self.run_regvm_ex(chunk.clone(), f.module.clone(), pos, None, this, home, None);
+            return self.start_regvm_activation(chunk.clone(), f.module.clone(), pos, None, this, home, None, entry);
         }
-        self.invoke_body(f, pos, None)
+        self.run_regvm_ex(chunk.clone(), f.module.clone(), pos, None, this, home, None)
     }
 
     /// One step of the run's fuel.
@@ -1745,134 +1005,6 @@ impl<'p> Interp<'p> {
             ));
         }
         Ok(())
-    }
-
-    fn invoke_body(
-        &mut self,
-        f: &Rc<Function>,
-        pos: Vec<Value>,
-        entry: Option<Rc<crate::effects::Promise>>,
-    ) -> RResult<Value> {
-        if profiling() {
-            PROFILE_CHILDREN.with(|c| c.borrow_mut().push(0));
-            let started = std::time::Instant::now();
-            let r = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.invoke_body_inner(f, pos, entry));
-            let ns = started.elapsed().as_nanos() as u64;
-            let children = PROFILE_CHILDREN.with(|c| {
-                let mut c = c.borrow_mut();
-                let mine = c.pop().unwrap_or(0);
-                if let Some(parent) = c.last_mut() {
-                    *parent += ns;
-                }
-                mine
-            });
-            PROFILE.with(|p| {
-                if let Some(m) = p.borrow_mut().as_mut() {
-                    let e = m.entry(f.name.to_string()).or_default();
-                    e.calls += 1;
-                    e.inclusive_ns += ns;
-                    e.self_ns += ns.saturating_sub(children);
-                }
-            });
-            return r;
-        }
-        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.invoke_body_inner(f, pos, entry))
-    }
-
-    fn invoke_body_inner(
-        &mut self,
-        f: &Rc<Function>,
-        pos: Vec<Value>,
-        entry: Option<Rc<crate::effects::Promise>>,
-    ) -> RResult<Value> {
-        let this = self.pending_this.take();
-        self.spend()?;
-        if self.depth >= 400 {
-            return err("RangeError: Maximum call stack size exceeded (recursion deeper than 400 calls)");
-        }
-        self.depth += 1;
-        let caller_scope = std::mem::replace(&mut self.scope, f.module.clone());
-        let base = self.scopes.len();
-        self.frames.push(base);
-        let caller_line = std::mem::replace(&mut self.line, f.loc.line);
-        if !f.arrow && f.uses_this {
-            self.scopes
-                .push((Rc::from("this"), Slot::Val(this.unwrap_or(Value::Undef))));
-        }
-        // Parameters are bound in the callee's scope (a default sees the earlier parameters).
-        let bound = match &f.props {
-            Some(pp) => self.bind_props(pp, pos.into_iter().next().unwrap_or(Value::Undef)),
-            None => self.bind_params(&f.params, pos),
-        };
-        let r = match bound {
-            Ok(()) => self.exec_code(
-                f.code.get_or_init(|| crate::bytecode::Code::block(&f.body)).clone(),
-                entry,
-            ),
-            Err(e) => Err(e),
-        };
-        let r = r.map_err(|e| self.frame_error(e, &f.name, &f.loc.file, self.line, base));
-        self.line = caller_line;
-        self.scopes.truncate(base);
-        self.frames.pop();
-        self.depth -= 1;
-        self.scope = caller_scope;
-        match r? {
-            Flow::Return(v) => Ok(v),
-            _ => Ok(Value::Undef),
-        }
-    }
-
-    /// Add one stack frame (`at name (file:line)`) to an error leaving a user function or
-    /// component. The first frame whose locals hold a turn map from `templateInput` also names
-    /// the TurnStrategy log record being rendered. The message itself stays the first line.
-    fn frame_error(&self, mut e: String, name: &str, file: &str, line: u32, base: usize) -> String {
-        if e == SUSPEND {
-            return e;
-        }
-        e.push_str(&format!("\n    at {name} ({file}:{line})"));
-        if !self.turn_origins.is_empty() && !e.contains("\n    while rendering TurnStrategy log[") {
-            let found = self.scopes[base.min(self.scopes.len())..]
-                .iter()
-                .rev()
-                .find_map(|(_, v)| match v.get() {
-                    Value::Map(m) => self.turn_origins.get(&(Rc::as_ptr(&m) as usize)),
-                    _ => None,
-                });
-            if let Some((i, kind)) = found {
-                e.push_str(&format!("\n    while rendering TurnStrategy log[{i}] (kind {kind:?})"));
-            }
-        }
-        e
-    }
-
-    /// Positional parameters; a default applies when the argument is missing or undefined.
-    /// Each parameter is bound before the next default is evaluated (a default sees the earlier ones).
-    fn bind_params(&mut self, params: &[Param], pos: Vec<Value>) -> RResult<()> {
-        let mut pos = pos.into_iter();
-        for p in params {
-            if p.rest {
-                self.scopes
-                    .push((p.name.clone(), Slot::Val(Value::list(pos.by_ref().collect()))));
-                break;
-            }
-            let v = match (pos.next(), &p.default) {
-                (None | Some(Value::Undef), Some(d)) => self.eval(d)?,
-                (v, _) => v.unwrap_or(Value::Undef),
-            };
-            self.scopes.push((p.name.clone(), Slot::Val(v)));
-        }
-        Ok(())
-    }
-
-    /// A local variable of this name, if one is in scope.
-    fn local(&self, name: &str) -> Option<Value> {
-        let base = *self.frames.last().unwrap();
-        self.scopes[base..]
-            .iter()
-            .rev()
-            .find(|(n, _)| &**n == name)
-            .map(|(_, v)| v.get())
     }
 
     /// JavaScript's ToPrimitive for an object that defines `toString` or `valueOf` itself (or
@@ -2076,139 +1208,6 @@ impl<'p> Interp<'p> {
         }
         Ok(value)
     }
-    fn eval_callee(&mut self, expression: &Expr) -> RResult<(Value, Option<Value>)> {
-        // Lexical platform calls retain their meaning when argument evaluation suspends.
-        if let Expr::Attr(base, name) = expression {
-            if self.platform_binding("harness") {
-                let method = match &**base {
-                    Expr::Var(v) if &**v == "harness" => Some(name.to_string()),
-                    Expr::Attr(h, ns)
-                        if matches!(&**h,Expr::Var(v) if &**v=="harness")
-                            && matches!(&**ns, "store" | "machine" | "signal") =>
-                    {
-                        Some(format!("{ns}.{name}"))
-                    }
-                    _ => None,
-                };
-                if let Some(method) = method {
-                    return Ok((
-                        Value::Native(Rc::<str>::from(format!("\0harness.{method}")).into()),
-                        None,
-                    ));
-                }
-            }
-            if matches!(&**base,Expr::Var(n) if &**n=="super") {
-                return self.super_reference(name).map(|(f, r)| (f, Some(r)));
-            }
-        }
-        if let Expr::Var(name) = expression
-            && !self.is_declared(name)
-            && matches!(self.lookup(name), Value::Undef)
-        {
-            let f = Value::Native(name.clone().into());
-            return Ok((
-                if &**name == "memoScan" {
-                    Value::Bound(Rc::new((
-                        f,
-                        Value::Undef,
-                        vec![Value::Int(expression as *const Expr as usize as i64)],
-                    )))
-                } else {
-                    f
-                },
-                None,
-            ));
-        }
-        match expression {
-            Expr::Attr(base, name) | Expr::OptAttr(base, name) => {
-                let receiver = self.eval(base)?;
-                if matches!(expression, Expr::OptAttr(..)) && matches!(receiver, Value::None | Value::Undef) {
-                    return err(SHORT_CIRCUIT);
-                };
-                let function =
-                    if &**name == "call" && matches!(&receiver,Value::Map(m) if m.read().contains_key("__machine")) {
-                        Value::Bound(Rc::new((
-                            Value::Native(Rc::<str>::from("\0machine.call").into()),
-                            Value::Undef,
-                            vec![get_attr(&receiver, "__machine")?],
-                        )))
-                    } else {
-                        self.get_prop(&receiver, name)?
-                    };
-                Ok((function, Some(receiver)))
-            }
-            Expr::Index(base, key) | Expr::OptIndex(base, key) => {
-                let receiver = self.eval(base)?;
-                if matches!(expression, Expr::OptIndex(..)) && matches!(receiver, Value::None | Value::Undef) {
-                    return err(SHORT_CIRCUIT);
-                };
-                let key = self.eval(key)?;
-                let function = self.get_dynamic(&receiver, &key)?;
-                Ok((function, Some(receiver)))
-            }
-            Expr::Private(base, name) => {
-                let receiver = self.eval(base)?;
-                let owner = self.private_owner(name)?;
-                let function = self.get_private(&receiver, &owner, name)?;
-                Ok((function, Some(receiver)))
-            }
-            _ => Ok((self.eval(expression)?, None)),
-        }
-    }
-
-    fn call(&mut self, name: &Sym, args: &[Expr]) -> RResult<Value> {
-        if &**name == "super" {
-            let pos = self.eval_args(args)?;
-            return self.super_call(pos);
-        }
-        // Resolve the reference before arguments can assign a different function to it.
-        let local = self.local(name);
-        let lv = local.clone().unwrap_or_else(|| self.lookup(name));
-        if is_uninitialized(&lv) {
-            return tdz_error(name);
-        }
-        let pos = self.eval_args(args)?;
-        // A local function (or variable) shadows a top-level function of the same name.
-        if let Some(lv) = local {
-            return match lv {
-                v if is_uninitialized(&v) => tdz_error(name),
-                Value::Method(_)
-                | Value::Native(_)
-                | Value::Lambda(..)
-                | Value::Setter(_)
-                | Value::Func(_)
-                | Value::Bound(_)
-                | Value::Class(_) => self.call_value(&lv, pos),
-                Value::Map(ref m) if m.read().contains_key("__parent") => self.call_value(&lv, pos),
-                other => err(format!(
-                    "TypeError: {name} is not a function (it is {})",
-                    crate::jsvalue::type_of(&other)
-                )),
-            };
-        }
-        if let Value::Method(_)
-        | Value::Native(_)
-        | Value::Lambda(..)
-        | Value::Setter(_)
-        | Value::Func(_)
-        | Value::Bound(_)
-        | Value::Class(_) = lv
-        {
-            return self.call_value(&lv, pos);
-        }
-        if matches!(&lv, Value::Map(m) if m.read().contains_key("__parent")) {
-            return self.call_value(&lv, pos);
-        }
-        if self.is_declared(name) && !self.only_state_key(name) {
-            return err(format!("TypeError: {name} is not a function"));
-        }
-        // The call site identifies a scan: its arguments' place in the program.
-        if &**name == "memoScan" {
-            return self.memo_scan(args.as_ptr() as usize, pos);
-        }
-        self.builtin(name, pos)
-    }
-
     /// `memoScan(items, init, step, deps)`: see `memo.rs`.
     pub(crate) fn memo_scan(&mut self, site: usize, a: Vec<Value>) -> RResult<Value> {
         let Some(Value::List(items)) = a.first().cloned() else {
@@ -2335,185 +1334,6 @@ impl<'p> Interp<'p> {
         Ok(Value::map(r))
     }
 
-    // ---------------- statements ----------------
-
-    fn exec_simple(&mut self, b: &[Stmt]) -> RResult<Flow> {
-        for s in b {
-            match s {
-                Stmt::Let(n, e) => {
-                    let v = self.eval(e)?;
-                    self.scopes.push((n.clone(), Slot::Val(v)));
-                }
-                Stmt::Init(n, e) => {
-                    let v = self.eval(e)?;
-                    self.init_var(n, v)?;
-                }
-                Stmt::Declare(names) => {
-                    self.scopes
-                        .extend(names.iter().map(|n| (n.clone(), Slot::Val(uninitialized()))));
-                }
-                // `x = [...x, more]` / `x = [...x.slice(0, -k), more]`: the idiomatic way to grow a
-                // list in a template. When nothing else holds x's array it is updated in place
-                // (the same result, without copying the list each step: O(n), not O(n^2)).
-                Stmt::Assign(Target::Var(n), Expr::List(items)) if grow_in_place(n, items).is_some() => {
-                    let drop = grow_in_place(n, items).unwrap();
-                    // `...x` is read before the later items run: one of them may change x
-                    // (`x = [...x, f()]` where f pushes to x), and that change is not spread.
-                    let spread_len = match self.local(n) {
-                        Some(Value::List(l)) => Some(l.read().len()),
-                        _ => None,
-                    };
-                    let mut more = Vec::with_capacity(items.len() - 1);
-                    for i in &items[1..] {
-                        match i {
-                            Expr::Spread(x) => match self.eval(x)? {
-                                Value::Str(s) => more.extend(s.chars().map(|c| Value::string(c.to_string()))),
-                                other => more.extend(iterate(&other)?),
-                            },
-                            i => more.push(self.eval(i)?),
-                        }
-                    }
-                    match self.take_var(n) {
-                        // Only x held the array, so nothing can see it change.
-                        Some(Value::List(l)) if Rc::strong_count(&l) == 1 && !l.is_frozen() => {
-                            {
-                                let mut v = l.write()?;
-                                let keep = spread_len.unwrap_or(v.len()).min(v.len()).saturating_sub(drop);
-                                v.truncate(keep);
-                                v.extend(more);
-                            }
-                            self.set_var(n, Value::List(l))?;
-                        }
-                        // Not a list (or not a declared variable): as written, with the items
-                        // already evaluated (each runs once).
-                        old => {
-                            if let Some(old) = old {
-                                self.set_var(n, old)?;
-                            }
-                            let Expr::Spread(first) = &items[0] else { unreachable!() };
-                            let mut v = match self.eval(first)? {
-                                Value::Str(s) => s.chars().map(|c| Value::string(c.to_string())).collect(),
-                                other => iterate(&other)?,
-                            };
-                            v.extend(more);
-                            self.set_var(n, Value::list(v))?;
-                        }
-                    }
-                }
-                Stmt::Assign(t, e) => {
-                    self.eval_assign(t, AssignOp::Set, e)?;
-                }
-                Stmt::Expr(e) => {
-                    self.eval(e)?;
-                }
-                Stmt::Return(e) => return Ok(Flow::Return(self.eval(e)?)),
-                Stmt::LetPattern(p, e, init) => {
-                    let v = self.eval(e)?;
-                    self.bind_pattern(p, v, *init)?;
-                }
-                Stmt::AssignPattern(targets, e) => {
-                    let v = self.eval(e)?;
-                    let items = iterate(&v)?;
-                    for (i, t) in targets.iter().enumerate() {
-                        self.assign(t, items.get(i).cloned().unwrap_or(Value::Undef))?;
-                    }
-                }
-                Stmt::Line(n) => self.line = *n,
-                Stmt::Throw(e) => {
-                    let v = self.eval(e)?;
-                    // Thrown values travel as error text; `catch (e)` gets the value itself.
-                    let msg = match member_read(&v, &Value::str("message")) {
-                        Ok(m @ Value::Str(_)) if matches!(&v, Value::Map(_)) => crate::jsvalue::to_string(&m),
-                        _ => crate::jsvalue::to_string(&v),
-                    };
-                    // An uncaught `throw new TypeError(..)` is a type error (like an invalid
-                    // operation); any other thrown value is an explicit raise.
-                    let type_error =
-                        matches!(&v, Value::Map(m) if m.class().is_some_and(|c| c.is_a(&error_class("TypeError"))));
-                    let text = if type_error {
-                        format!("TypeError: {msg}")
-                    } else {
-                        format!("raise: {msg}")
-                    };
-                    self.thrown = Some(v);
-                    self.thrown_text = text.clone();
-                    return err(text);
-                }
-                _ => unreachable!("control flow is compiled to function instructions"),
-            }
-        }
-        Ok(Flow::Normal)
-    }
-
-    /// Bind a declaration pattern to a value: push new variables, or (`init`) initialize the
-    /// declared ones.
-    fn bind_pattern(&mut self, p: &Pattern, v: Value, init: bool) -> RResult<()> {
-        match p {
-            Pattern::Name(n) => {
-                if init {
-                    self.init_var(n, v)?;
-                } else {
-                    self.scopes.push((n.clone(), Slot::Val(v)));
-                }
-            }
-            Pattern::Array(items, rest) => {
-                let xs = iterate(&v)?;
-                for (i, item) in items.iter().enumerate() {
-                    if let Some((p, d)) = item {
-                        let x = match (xs.get(i).cloned().unwrap_or(Value::Undef), d) {
-                            (Value::Undef, Some(d)) => self.eval(d)?,
-                            (x, _) => x,
-                        };
-                        self.bind_pattern(p, x, init)?;
-                    }
-                }
-                if let Some(r) = rest {
-                    self.bind_pattern(r, Value::list(xs.get(items.len()..).unwrap_or(&[]).to_vec()), init)?;
-                }
-            }
-            Pattern::Object(items, rest) => {
-                if matches!(v, Value::Undef | Value::None) {
-                    let s = crate::jsvalue::to_string(&v);
-                    return err(format!("TypeError: Cannot destructure '{s}' as it is {s}."));
-                }
-                let mut taken = Vec::with_capacity(items.len());
-                for (k, p, d) in items {
-                    let key = self.eval(k)?;
-                    let key = Value::string(crate::jsvalue::to_string(&self.primitive(&key, true)?));
-                    let x = match (crate::jsvalue::index(&v, &key)?, d) {
-                        (Value::Undef, Some(d)) => self.eval(d)?,
-                        (x, _) => x,
-                    };
-                    taken.push(key);
-                    self.bind_pattern(p, x, init)?;
-                }
-                if let Some(r) = rest {
-                    let mut m = Map::default();
-                    let own: Vec<(Rc<str>, Value)> = match &v {
-                        Value::Map(o) => o.read().iter().map(|(k, x)| (k.clone(), x.clone())).collect(),
-                        Value::List(_) | Value::Str(_) => iterate(&v)?
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, x)| (Rc::from(i.to_string()), x))
-                            .collect(),
-                        _ => vec![],
-                    };
-                    for (k, x) in own {
-                        if !taken.iter().any(|t| t.as_str() == Some(&*k)) {
-                            m.insert(k, x);
-                        }
-                    }
-                    if init {
-                        self.init_var(r, Value::map(m))?;
-                    } else {
-                        self.scopes.push((r.clone(), Slot::Val(Value::map(m))));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// What `catch (e)` binds: the thrown value itself, or for a failed operation an error
     /// object (`{name, message, stack}`).
     pub(crate) fn caught(&mut self, e: &str) -> Value {
@@ -2531,45 +1351,6 @@ impl<'p> Interp<'p> {
         self.error_object(e)
     }
 
-    /// `t = v`, `t += v`, `t ??= v` ... as an expression: the value assigned (or, for a logical
-    /// assignment that does not assign, the old value).
-    fn eval_assign(&mut self, t: &Target, op: AssignOp, v: &Expr) -> RResult<Value> {
-        if op == AssignOp::Set
-            && let Target::Var(n) = t
-        {
-            let v = self.eval(v)?;
-            self.set_var(n, v.clone())?;
-            return Ok(v);
-        }
-        let reference = self.reference(t)?;
-        let new = match op {
-            AssignOp::Set => self.eval(v)?,
-            AssignOp::Bin(b) => {
-                let old = self.read_reference(&reference)?;
-                let rhs = self.eval(v)?;
-                self.bin(b, &old, &rhs)?
-            }
-            AssignOp::And | AssignOp::Or | AssignOp::Nullish => {
-                let old = self.read_reference(&reference)?;
-                let keep = match op {
-                    AssignOp::And => !crate::jsvalue::truthy(&old),
-                    AssignOp::Or => crate::jsvalue::truthy(&old),
-                    _ => !matches!(old, Value::Undef | Value::None),
-                };
-                if keep {
-                    return Ok(old);
-                }
-                self.eval(v)?
-            }
-        };
-        self.write_reference(&reference, new.clone())?;
-        Ok(new)
-    }
-
-    /// `xs.push(v)`, `xs.sort()`, `delete o.k`, `Object.assign(o, ..)`: the value at `t` is
-    /// updated (in place when nothing else holds it) and the method's result returned.
-    /// A changing method (`xs.push(v)`, `delete o.k`, `Object.assign(o, ..)`) on the object a
-    /// target names: the object changes in place, and every reference to it sees the change.
     /// Non-local variable lookup for `regvm` (module bindings, consts, globals, intrinsics, with
     /// exact ReferenceError / TDZ diagnostics).
     pub(crate) fn lookup_raw(&self, name: &str) -> Value {
@@ -2716,12 +1497,6 @@ impl<'p> Interp<'p> {
         }
     }
 
-    fn eval_mutate(&mut self, t: &Target, name: &str, args: &[Expr]) -> RResult<Value> {
-        let recv = self.target_value(t)?;
-        let pos = self.eval_args(args)?;
-        self.mutate_value(&recv, name, pos)
-    }
-
     // ---------------- builtins ----------------
 
     pub(crate) fn builtin(&mut self, name: &str, a: Vec<Value>) -> RResult<Value> {
@@ -2730,26 +1505,6 @@ impl<'p> Interp<'p> {
         }
         if self.initializing > 0 && matches!(name, "useState" | "useRef" | "useEffect" | "useEvent") {
             return err("hooks belong in component functions, not module initializers");
-        }
-        if let Some(method) = name.strip_prefix("\0harness.") {
-            if method == "machine.get" {
-                let role = a
-                    .first()
-                    .and_then(Value::as_str)
-                    .ok_or("harness.machine.get expects a machine role")?;
-                let mut m = Map::default();
-                m.insert(Rc::from("__machine"), Value::str(role));
-                return Ok(Value::map(m));
-            }
-            if method == "machine.call" {
-                return self.machine_call(Value::str(""), a);
-            }
-            return self.harness_method(method, a);
-        }
-        if name == "\0machine.call" {
-            let mut a = a;
-            let role = a.remove(0);
-            return self.machine_call(role, a);
         }
         if name == "\0scroll" {
             return self.scroll(a);
@@ -2772,13 +1527,6 @@ impl<'p> Interp<'p> {
                 .or_else(|| self.ui_value(&key))
                 .or_else(|| self.ui_seen.get(&key).cloned())
                 .unwrap_or(Value::Undef));
-        }
-        if name == "memoScan" {
-            let site = match a.first() {
-                Some(Value::Int(site)) => *site as usize,
-                _ => unreachable!(),
-            };
-            return self.memo_scan(site, a[1..].to_vec());
         }
         let a0 = a.first().cloned().unwrap_or(Value::Undef);
         Ok(match name {
@@ -4167,15 +2915,6 @@ fn is_error_kind(name: &str) -> bool {
 
 impl Interp<'_> {
     /// Class declarations keep private slots separate from public property names.
-    fn eval_class(
-        &mut self,
-        def: &crate::ast::ClassDef,
-        definition: Option<Rc<crate::ast::ClassDef>>,
-    ) -> RResult<Value> {
-        let parent_val = def.parent.as_ref().map(|e| self.eval(e)).transpose()?;
-        self.build_class(def, definition, parent_val, |it, l| it.eval(&Expr::Lambda(l.clone())))
-    }
-
     pub(crate) fn build_class(
         &mut self,
         def: &crate::ast::ClassDef,
@@ -4411,11 +3150,6 @@ impl Interp<'_> {
     }
 
     /// `super(args)` in a derived constructor.
-    fn super_call(&mut self, args: Vec<Value>) -> RResult<Value> {
-        let (sup, this) = (self.lookup("super"), self.lookup("this"));
-        self.super_call_with(sup, this, args)
-    }
-
     pub(crate) fn super_call_with(&mut self, sup: Value, this: Value, args: Vec<Value>) -> RResult<Value> {
         let Value::Class(home) = sup else {
             return err("SyntaxError: 'super' keyword unexpected here");
@@ -4437,14 +3171,6 @@ impl Interp<'_> {
     }
 
     /// `super.m(args)` in a method: the method of the class above the method's own, on `this`.
-    fn super_method(&mut self, name: &str, args: Vec<Value>) -> RResult<Value> {
-        let (f, this) = self.super_reference(name)?;
-        self.call_with_receiver(&f, this, args)
-    }
-    fn super_reference(&mut self, name: &str) -> RResult<(Value, Value)> {
-        let (sup, this) = (self.lookup("super"), self.lookup("this"));
-        self.super_reference_with(sup, this, name)
-    }
     pub(crate) fn super_reference_with(&self, sup: Value, this: Value, name: &str) -> RResult<(Value, Value)> {
         let Value::Class(home) = sup else {
             return err("SyntaxError: 'super' keyword unexpected here");
@@ -4463,10 +3189,6 @@ impl Interp<'_> {
             ));
         }
         err(format!("TypeError: (intermediate value).{name} is not a function"))
-    }
-
-    fn private_owner(&self, name: &str) -> RResult<Rc<crate::value::Class>> {
-        self.private_owner_from_val(self.local("\0private.context").as_ref(), name)
     }
 
     pub(crate) fn private_owner_from_val(&self, ctx: Option<&Value>, name: &str) -> RResult<Rc<crate::value::Class>> {

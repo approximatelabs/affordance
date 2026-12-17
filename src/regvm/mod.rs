@@ -1,14 +1,9 @@
-//! Register bytecode compiler and iterative VM for synchronous TSX functions and lambdas.
+//! Register bytecode compiler and iterative VM for TSX functions, lambdas, and initializers.
 //!
-//! Compiles synchronous functions/lambdas into compact register instructions with O(1) lexical
-//! local slots (plain registers for non-captured locals, `VarCell` slots for closure-captured
-//! locals), inline IIFE lowering, reusable contiguous register windows, and iterative VM-to-VM
-//! calls without Rust stack recursion or per-call `Vec<Value>` allocations.
-//!
-//! Functions that use `async`/`await`, `try`/`catch`/`finally`, JSX markup, `class`, `switch`,
-//! labeled statements, `this`/`super`, or props destructuring return `None` from `compile_*` and
-//! continue using the general suspension-capable VM (`bytecode.rs` + `vm.rs`). Both VMs
-//! interoperate seamlessly in either call direction.
+//! Compiles every function, lambda, and module initializer into compact register instructions with
+//! O(1) lexical local slots (plain registers for non-captured locals, `VarCell` slots for
+//! closure-captured locals), inline IIFE lowering, reusable contiguous register windows,
+//! iterative VM-to-VM calls, and single-frame `async`/`await` suspension.
 
 use crate::ast::*;
 use crate::value::Value;
@@ -301,6 +296,7 @@ pub(crate) enum RegOp {
     IterEnd(u16),
     ToArray(u16, u16),
     SpreadSnap(u16, u16),
+    MapSpreadSnap(u16, u16),
     SliceFrom(u16, u16, u16),
     ObjectRest(u16, u16, u16, u16),
     RequireObj(u16),
@@ -328,6 +324,8 @@ pub(crate) enum RegOp {
     Return(u16),
     Throw(u16),
     Rethrow(u16, u16),
+    Await(u16, u16),
+    RuntimeError(u16),
 }
 
 /// Exception handler range in `Chunk::handlers` (ordered inner-to-outer).
@@ -429,7 +427,7 @@ pub(crate) struct Chunk {
     pub simple_params: bool,
     /// True when `...rest` stays as a virtual `(rest_start, rest_len)` window on `reg_stack`.
     pub virtual_rest: bool,
-    /// True when `simple_params && num_cells == 0 && num_iters == 0 && !matches!(this_slot, Some(LocalSlot::Cell(_)))`.
+    /// True when `simple_params && num_cells == 0 && num_iters == 0 && !is_async && ...`.
     pub fast_frame: bool,
     pub name: Option<Sym>,
     pub file: Option<Sym>,
@@ -455,4 +453,4 @@ mod compile;
 mod exec;
 
 pub(crate) use compile::{compile_expr, compile_func, compile_lambda};
-pub(crate) use exec::VmFramePool;
+pub(crate) use exec::{Activation, VmFramePool};
