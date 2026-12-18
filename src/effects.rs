@@ -65,23 +65,241 @@ pub struct Effect {
     pub settled: Option<u64>,
 }
 
+/// One `"abort"` listener registered on an `AbortSignal`. `key` identifies the user callback for
+/// deduplication and `removeEventListener`; `invoke` calls it with `this` and the abort event.
+#[derive(Debug, Clone)]
+pub struct SignalListener {
+    pub key: Value,
+    pub invoke: Value,
+}
+
 /// The `AbortSignal`s of one instance (the browser's `AbortController`): a counter naming each
 /// new signal, and the aborted ones with their reasons (`{reason?}`; none: the default
-/// `AbortError`). Deterministic like the clock and the random state: a handler creates and aborts
-/// signals in its own code, so replaying it does the same.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// `AbortError`; `{timeout: true}`: `TimeoutError`). Deterministic like the clock and the random
+/// state: a handler creates and aborts signals in its own code, so replaying it does the same.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Signals {
     /// The id the next signal gets.
     pub next: u64,
-    /// The aborted signals, each with `{reason?}`.
+    /// The aborted signals, each with `{reason?}` or `{timeout: true}`.
     pub aborted: std::collections::BTreeMap<u64, J>,
+    /// Derived signal edges (`source -> dependents`) created by `AbortSignal.any`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub links: std::collections::BTreeMap<u64, Vec<u64>>,
+    /// Active deadlines (`signal_id -> at_ms`) created by `AbortSignal.timeout(ms)`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub timeouts: std::collections::BTreeMap<u64, i64>,
     /// Signals aborted since the instance last took them (it aborts the calls bound to them).
     #[serde(skip)]
     pub fresh: Vec<u64>,
+    /// Signal ids whose timeout timers may need to be emitted by the instance.
+    #[serde(skip)]
+    pub fresh_timers: Vec<u64>,
+    /// Registered `"abort"` listeners per signal id.
+    #[serde(skip)]
+    pub listeners: std::collections::BTreeMap<u64, Vec<SignalListener>>,
+}
+
+impl PartialEq for Signals {
+    fn eq(&self, other: &Self) -> bool {
+        self.next == other.next
+            && self.aborted == other.aborted
+            && self.links == other.links
+            && self.timeouts == other.timeouts
+    }
+}
+
+impl Signals {
+    /// Abort `id` and all its un-aborted transitive `AbortSignal.any` dependents with `reason`.
+    /// Returns every newly aborted signal id in propagation order.
+    pub fn abort(&mut self, id: u64, reason: J) -> Vec<u64> {
+        let mut newly = vec![];
+        if id >= self.next || self.aborted.contains_key(&id) {
+            return newly;
+        }
+        let mut queue = std::collections::VecDeque::from([id]);
+        while let Some(cur) = queue.pop_front() {
+            if cur >= self.next || self.aborted.contains_key(&cur) {
+                continue;
+            }
+            self.aborted.insert(cur, reason.clone());
+            self.timeouts.remove(&cur);
+            self.fresh.push(cur);
+            newly.push(cur);
+            if let Some(children) = self.links.remove(&cur) {
+                queue.extend(children);
+            }
+        }
+        newly
+    }
+
+    /// Create a composite signal that aborts when any signal in `ids` aborts (`AbortSignal.any`).
+    pub fn create_any(&mut self, ids: &[u64]) -> Result<u64, String> {
+        for &src in ids {
+            if src >= self.next {
+                return Err("TypeError: AbortSignal.any expects AbortSignal values".into());
+            }
+        }
+        let n = self.next;
+        self.next += 1;
+        for &src in ids {
+            if let Some(reason) = self.aborted.get(&src).cloned() {
+                self.aborted.insert(n, reason);
+                return Ok(n);
+            }
+        }
+        for &src in ids {
+            let deps = self.links.entry(src).or_default();
+            if !deps.contains(&n) {
+                deps.push(n);
+            }
+        }
+        Ok(n)
+    }
+
+    /// Create a signal that aborts with `TimeoutError` at `at_ms` (`AbortSignal.timeout`).
+    pub fn create_timeout(&mut self, at_ms: i64) -> u64 {
+        let n = self.next;
+        self.next += 1;
+        self.timeouts.insert(n, at_ms);
+        self.fresh_timers.push(n);
+        n
+    }
+
+    /// Register an `"abort"` listener on an un-aborted signal, ignoring duplicates.
+    pub fn add_listener(&mut self, id: u64, listener: SignalListener) {
+        if id >= self.next || self.aborted.contains_key(&id) {
+            return;
+        }
+        let list = self.listeners.entry(id).or_default();
+        if list
+            .iter()
+            .any(|existing| crate::jsvalue::strict_eq(&existing.key, &listener.key))
+        {
+            return;
+        }
+        list.push(listener);
+        self.fresh_timers.push(id);
+    }
+
+    /// Remove a registered `"abort"` listener from `id`.
+    pub fn remove_listener(&mut self, id: u64, key: &Value) {
+        if let Some(list) = self.listeners.get_mut(&id) {
+            if let Some(pos) = list
+                .iter()
+                .position(|existing| crate::jsvalue::strict_eq(&existing.key, key))
+            {
+                list.remove(pos);
+            }
+            if list.is_empty() {
+                self.listeners.remove(&id);
+            }
+        }
+    }
+
+    /// Pop the next queued listener for `id` (used during synchronous dispatch so a listener may
+    /// remove a later listener on the same signal).
+    pub fn pop_listener(&mut self, id: u64) -> Option<SignalListener> {
+        let list = self.listeners.get_mut(&id)?;
+        let item = if list.is_empty() { None } else { Some(list.remove(0)) };
+        if list.is_empty() {
+            self.listeners.remove(&id);
+        }
+        item
+    }
+
+    /// Expire all timeout signals whose deadline is at or before `now_ms`, returning triggered
+    /// `(signal_id, listeners)` in deterministic id order.
+    pub fn expire_timeouts(&mut self, now_ms: i64) -> Vec<(u64, Vec<SignalListener>)> {
+        let due: Vec<u64> = self
+            .timeouts
+            .iter()
+            .filter(|(_, at)| **at <= now_ms)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut fired = vec![];
+        for tid in due {
+            for sid in self.abort(tid, serde_json::json!({"timeout": true})) {
+                if let Some(list) = self.listeners.remove(&sid)
+                    && !list.is_empty()
+                {
+                    fired.push((sid, list));
+                }
+            }
+        }
+        fired
+    }
+
+    /// Error text for a call rejected by an aborted signal (`TimeoutError` or `AbortError`).
+    pub fn abort_error(&self, id: u64) -> &'static str {
+        if self
+            .aborted
+            .get(&id)
+            .is_some_and(|v| v.get("timeout") == Some(&J::Bool(true)))
+        {
+            TIMED_OUT
+        } else {
+            ABORTED
+        }
+    }
+
+    /// True if `src` or any transitive dependent of `src` via `links` satisfies `pred`.
+    fn reaches(&self, src: u64, pred: impl Fn(u64) -> bool) -> bool {
+        let mut stack = vec![src];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if pred(cur) {
+                return true;
+            }
+            if let Some(children) = self.links.get(&cur) {
+                stack.extend(children.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// Deadlines of timeout signals currently observed by `observed` open calls or by listeners.
+    pub fn active_timers(&self, observed: impl IntoIterator<Item = u64>) -> Vec<i64> {
+        if self.timeouts.is_empty() {
+            return vec![];
+        }
+        let obs: std::collections::HashSet<u64> = observed.into_iter().collect();
+        self.timeouts
+            .iter()
+            .filter(|&(&tid, _)| self.reaches(tid, |s| obs.contains(&s) || self.listeners.contains_key(&s)))
+            .map(|(_, &at)| at)
+            .collect()
+    }
+
+    /// Deadlines of timeout signals that can abort `target` (itself or through `AbortSignal.any`).
+    pub fn timers_for(&self, target: u64) -> Vec<i64> {
+        if self.timeouts.is_empty() {
+            return vec![];
+        }
+        self.timeouts
+            .iter()
+            .filter(|&(&tid, _)| self.reaches(tid, |s| s == target))
+            .map(|(_, &at)| at)
+            .collect()
+    }
+
+    /// True when at least one pending timeout signal can trigger a registered `"abort"` listener.
+    pub fn has_listening_timeout(&self) -> bool {
+        !self.listeners.is_empty()
+            && self
+                .timeouts
+                .keys()
+                .any(|&tid| self.reaches(tid, |s| self.listeners.contains_key(&s)))
+    }
 }
 
 /// What an aborted call rejects with.
 pub(crate) const ABORTED: &str = "AbortError: This operation was aborted";
+/// What a timed-out call rejects with.
+pub(crate) const TIMED_OUT: &str = "TimeoutError: The operation timed out";
 
 pub use crate::microtasks::Promise;
 pub(crate) use crate::microtasks::{Combinator, Rejection, Settle};
@@ -257,16 +475,15 @@ impl Interp<'_> {
         if !self.acting {
             return Err(format!("harness.{name} is an effect and may only run in a handler"));
         }
-        // What goes to the host is JSON: a value that contains itself cannot be sent.
-        for arg in &args {
+        let check_wire = |arg: &Value| -> Result<(), String> {
             match crate::value::check_graph(arg, 128) {
-                Ok(()) => {}
-                Err(crate::value::GraphFault::Cycle) => {
-                    return Err("TypeError: Converting circular structure to JSON (a value that contains itself cannot be sent to the host)".into());
-                }
-                Err(_) => return Err("RangeError: a value sent to the host nests at most 128 levels".into()),
+                Ok(()) => Ok(()),
+                Err(crate::value::GraphFault::Cycle) => Err(
+                    "TypeError: Converting circular structure to JSON (a value that contains itself cannot be sent to the host)".into(),
+                ),
+                Err(_) => Err("RangeError: a value sent to the host nests at most 128 levels".into()),
             }
-        }
+        };
         let a0 = args.first().cloned().unwrap_or(Value::None);
         // The abort signals under `AbortController` (`web.tsx`): synchronous, the instance's own.
         let id = || match &a0 {
@@ -284,10 +501,17 @@ impl Interp<'_> {
                 if n < self.signals.next && !self.signals.aborted.contains_key(&n) {
                     let reason = match args.get(1) {
                         None | Some(Value::Undef) => serde_json::json!({}),
-                        Some(r) => serde_json::json!({"reason": r.to_wire()}),
+                        Some(r) => {
+                            check_wire(r)?;
+                            serde_json::json!({"reason": r.to_wire()})
+                        }
                     };
-                    self.signals.aborted.insert(n, reason);
-                    self.signals.fresh.push(n);
+                    let newly = self.signals.abort(n, reason);
+                    for sid in newly {
+                        while let Some(listener) = self.signals.pop_listener(sid) {
+                            self.call_value(&listener.invoke, vec![])?;
+                        }
+                    }
                 }
                 return Ok(Value::Undef);
             }
@@ -295,7 +519,60 @@ impl Interp<'_> {
                 let n = id()?;
                 return Ok(self.signals.aborted.get(&n).map_or(Value::None, Value::from_json));
             }
+            "signal.any" => {
+                let ids: Vec<u64> = match &a0 {
+                    Value::List(list) => list
+                        .read()
+                        .iter()
+                        .map(|v| match v {
+                            Value::Int(n) if *n >= 0 => Ok(*n as u64),
+                            _ => Err("TypeError: AbortSignal.any expects AbortSignal values".into()),
+                        })
+                        .collect::<Result<Vec<u64>, String>>()?,
+                    _ => return Err("TypeError: AbortSignal.any expects an iterable of AbortSignals".into()),
+                };
+                let n = self.signals.create_any(&ids)?;
+                return Ok(Value::Int(n as i64));
+            }
+            "signal.timeout" => {
+                let ms: u64 = match &a0 {
+                    Value::Int(n) if *n >= 0 => *n as u64,
+                    Value::Float(f) if f.is_finite() && *f >= 0.0 => f.trunc().min(i64::MAX as f64) as u64,
+                    _ => {
+                        return Err(
+                            "TypeError: AbortSignal.timeout expects a non-negative finite number of milliseconds"
+                                .into(),
+                        );
+                    }
+                };
+                let clock = self.services.map_or(0, |(c, _)| c);
+                let at_ms = clock.saturating_add(ms.min(i64::MAX as u64) as i64);
+                let n = self.signals.create_timeout(at_ms);
+                return Ok(Value::Int(n as i64));
+            }
+            "signal.listen" => {
+                let n = id()?;
+                let Some(key) = args.get(1).cloned().filter(Value::is_callable) else {
+                    return Ok(Value::Undef);
+                };
+                let Some(invoke) = args.get(2).cloned().filter(Value::is_callable) else {
+                    return Ok(Value::Undef);
+                };
+                self.signals.add_listener(n, SignalListener { key, invoke });
+                return Ok(Value::Undef);
+            }
+            "signal.unlisten" => {
+                let n = id()?;
+                if let Some(key) = args.get(1) {
+                    self.signals.remove_listener(n, key);
+                }
+                return Ok(Value::Undef);
+            }
             _ => {}
+        }
+        // What goes to the host is JSON: a value that contains itself cannot be sent.
+        for arg in &args {
+            check_wire(arg)?;
         }
         // `{signal}` in a call's options: its id goes with the request. A call whose signal is
         // already aborted is never issued; it rejects at once, as `fetch` does.
@@ -312,10 +589,13 @@ impl Interp<'_> {
                 _ => return Err("TypeError: the signal option must be an AbortSignal".into()),
             },
         };
-        if signal.is_some_and(|n| self.signals.aborted.contains_key(&n)) {
+        if let Some(n) = signal
+            && self.signals.aborted.contains_key(&n)
+        {
+            let err = self.signals.abort_error(n);
             return Ok(Value::Promise(Promise::settled(Settle::Err(Rejection {
-                text: ABORTED.into(),
-                reason: self.error_object(ABORTED),
+                text: err.into(),
+                reason: self.error_object(err),
             }))));
         }
         // The options as sent: the signal by its id.

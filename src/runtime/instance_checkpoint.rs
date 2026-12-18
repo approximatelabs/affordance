@@ -397,6 +397,9 @@ impl Instance {
             if self.effect_state.values().any(|(_, cleanup)| cleanup.is_some()) {
                 return Err("an effect has a cleanup");
             }
+            if !self.signals.listeners.is_empty() {
+                return Err("an abort signal has a listener");
+            }
             if self.kept.values().any(|k| k.view.is_some()) {
                 return Err("a model output's view is kept for its dispatch");
             }

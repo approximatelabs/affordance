@@ -58,6 +58,67 @@ export default function Main(){
     seen.push(fresh.signal.reason.name);
     setOut(seen);
   });
+  useEvent('listeners',()=>{
+    const c=new AbortController();
+    const log=[];
+    const f1=function(ev){
+      log.push(['f1',ev.type,ev.target===c.signal,this===c.signal,c.signal.aborted,c.signal.reason]);
+      c.signal.removeEventListener('abort',f2);
+    };
+    const f2=()=>{log.push(['f2']);};
+    const f3=(ev)=>{log.push(['f3',ev.type]);};
+    c.signal.addEventListener('abort',f1);
+    c.signal.addEventListener('abort',f1); // duplicate ignored
+    c.signal.addEventListener('abort',f2);
+    c.signal.addEventListener('abort',f3,{once:true});
+    const gate=new AbortController();
+    const f4=()=>{log.push(['f4']);};
+    c.signal.addEventListener('abort',f4,{signal:gate.signal});
+    gate.abort();
+    c.abort('boom');
+    // Adding after abort is a no-op.
+    c.signal.addEventListener('abort',()=>{log.push(['late']);});
+    setOut(log);
+  });
+  useEvent('any_test',async()=>{
+    const a=new AbortController();
+    const b=new AbortController();
+    const both=AbortSignal.any([a.signal,b.signal]);
+    const events=[];
+    both.addEventListener('abort',()=>{events.push(both.reason);});
+    setTurn(a);
+    // Already-aborted input aborts composite immediately with the first aborted reason.
+    const pre=AbortSignal.any([AbortSignal.abort('first'),AbortSignal.abort('second')]);
+    try{
+      await harness.machine.get('http').call({path:'/slow'},{signal:both});
+      setOut('answered');
+    }catch(e){
+      setOut({err:e.name,reason:both.reason,events,pre:pre.reason,b_aborted:b.signal.aborted});
+    }
+  });
+  useEvent('timeout_model',async()=>{
+    const outer=new AbortController();
+    setTurn(outer);
+    const t=AbortSignal.timeout(500);
+    const sig=AbortSignal.any([outer.signal,t]);
+    const o=await model(<Ask/>,{signal:sig});
+    setOut({text:o.text,aborted:!!o.aborted,sig_aborted:sig.aborted,reason:sig.reason?sig.reason.name:null});
+  });
+  useEvent('timeout_call',async()=>{
+    const t=AbortSignal.timeout(250);
+    try{
+      await harness.machine.get('http').call({path:'/slow'},{signal:t});
+      setOut('answered');
+    }catch(e){
+      setOut({err:e.name,reason:t.reason?t.reason.name:null});
+    }
+  });
+  useEvent('timeout_listener',()=>{
+    const t=AbortSignal.timeout(100);
+    t.addEventListener('abort',(ev)=>{
+      setOut({fired:true,type:ev.type,reason:ev.target.reason.name});
+    });
+  });
   return <GLM53App><TurnStrategy strategy='unrolled' log={[]}/></GLM53App>;
 }"#;
 
@@ -486,4 +547,106 @@ fn a_native_reply_is_piped_without_waiting_on_a_slow_sink() {
         "the app's own write came after every piece: {written:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn abort_signal_listeners_fire_synchronously_dedup_and_honor_removal() {
+    let mut rig = Rig::new();
+    rig.event("listeners");
+    assert_eq!(
+        rig.out(),
+        json!([["f1", "abort", true, true, true, "boom"], ["f3", "abort"]])
+    );
+    assert_eq!(rig.restored().0.state(), rig.agent.state());
+}
+
+#[test]
+fn abort_signal_any_propagates_first_abort_across_handlers_and_cancels_call() {
+    let mut rig = Rig::new();
+    let commands = rig.event("any_test");
+    let task = commands
+        .iter()
+        .find_map(|c| match c {
+            Command::Call { task, .. } => Some(*task),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(rig.event("stop"), vec![Command::Cancel { task }]);
+    assert_eq!(
+        rig.out(),
+        json!({
+            "err": "AbortError",
+            "reason": {"name": "AbortError"},
+            "events": [{"name": "AbortError"}],
+            "pre": "first",
+            "b_aborted": false
+        })
+    );
+    assert_eq!(rig.restored().0.state(), rig.agent.state());
+}
+
+#[test]
+fn abort_signal_timeout_aborts_composed_model_call_and_drops_timer_on_early_reply() {
+    // Path 1: timeout fires -> model call aborted with TimeoutError reason.
+    let mut rig = Rig::new();
+    let commands = rig.event("timeout_model");
+    let (task, abortable) = generate(&commands);
+    assert!(abortable);
+    assert!(
+        commands.contains(&Command::Timer { at_ms: 501 }),
+        "expected timeout timer at 501: {commands:?}"
+    );
+    // Restore mid-call keeps both Generate and Timer.
+    let (_, outstanding) = rig.restored();
+    assert!(outstanding.contains(&Command::Timer { at_ms: 501 }), "{outstanding:?}");
+    let tick_cmds = rig.input(Input::Tick { clock_ms: 501 });
+    assert_eq!(tick_cmds, vec![Command::Abort { task }]);
+    assert!(rig.reply(task, "</think>Partial", false, true).is_empty());
+    assert_eq!(
+        rig.out(),
+        json!({"text": "Partial", "aborted": true, "sig_aborted": true, "reason": "TimeoutError"})
+    );
+    assert!(rig.agent.quiescent());
+    assert!(rig.agent.outstanding_summary().timers.is_empty());
+    assert_eq!(rig.restored().0.state(), rig.agent.state());
+
+    // Path 2: model answers early -> timeout timer is dropped and instance is quiescent immediately.
+    let mut rig2 = Rig::new();
+    let commands2 = rig2.event("timeout_model");
+    let (task2, _) = generate(&commands2);
+    assert!(rig2.reply(task2, "</think>Fast", true, false).is_empty());
+    assert_eq!(
+        rig2.out(),
+        json!({"text": "Fast", "aborted": false, "sig_aborted": false, "reason": null})
+    );
+    assert!(rig2.agent.quiescent());
+    assert!(rig2.agent.outstanding_summary().timers.is_empty());
+}
+
+#[test]
+fn abort_signal_timeout_rejects_machine_call_with_timeout_error_and_fires_listener() {
+    let mut rig = Rig::new();
+    let commands = rig.event("timeout_call");
+    let task = commands
+        .iter()
+        .find_map(|c| match c {
+            Command::Call { task, .. } => Some(*task),
+            _ => None,
+        })
+        .unwrap();
+    assert!(commands.contains(&Command::Timer { at_ms: 251 }), "{commands:?}");
+    let tick_cmds = rig.input(Input::Tick { clock_ms: 251 });
+    assert_eq!(tick_cmds, vec![Command::Cancel { task }]);
+    assert_eq!(rig.out(), json!({"err": "TimeoutError", "reason": "TimeoutError"}));
+    assert_eq!(rig.restored().0.state(), rig.agent.state());
+
+    // Standalone AbortSignal.timeout with listener stays non-quiescent until tick fires listener.
+    let mut rig2 = Rig::new();
+    let cmds2 = rig2.event("timeout_listener");
+    assert!(cmds2.contains(&Command::Timer { at_ms: 101 }), "{cmds2:?}");
+    assert!(!rig2.agent.quiescent());
+    assert!(rig2.input(Input::Tick { clock_ms: 101 }).is_empty());
+    assert_eq!(rig2.out(), json!({"fired": true, "type": "abort", "reason": "TimeoutError"}));
+    assert!(rig2.agent.quiescent());
+    assert_eq!(rig2.restored().0.state(), rig2.agent.state());
 }
