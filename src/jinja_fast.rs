@@ -132,10 +132,7 @@ fn data_nonempty(m: &Obj<Map>) -> Option<bool> {
 fn mk_data(jc: &JinjaClasses, pieces: Vec<Value>, text: Option<Rc<str>>) -> Value {
     let mut map = Map::default();
     map.insert(Rc::from("pieces"), Value::list(pieces));
-    map.insert(
-        Rc::from("_text"),
-        text.map_or(Value::Undef, |s| Value::Str(s.into())),
-    );
+    map.insert(Rc::from("_text"), text.map_or(Value::Undef, |s| Value::Str(s.into())));
     Value::Map(Rc::new(Obj::instance(map, jc.data.clone())))
 }
 
@@ -271,13 +268,25 @@ fn fast_eq(jc: &JinjaClasses, a: &Value, b: &Value, depth: u8) -> Option<bool> {
             let na = match a {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
-                Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 _ => unreachable!(),
             };
             let nb = match b {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
-                Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 _ => unreachable!(),
             };
             Some(na == nb)
@@ -317,12 +326,34 @@ fn fast_eq(jc: &JinjaClasses, a: &Value, b: &Value, depth: u8) -> Option<bool> {
 
 fn fast_order(jc: &JinjaClasses, a: &Value, b: &Value) -> Option<i8> {
     match (a, b) {
-        (Value::Int(x), Value::Int(y)) => return Some(if x < y { -1 } else if x > y { 1 } else { 0 }),
-        (Value::Str(x), Value::Str(y)) => return Some(if **x < **y { -1 } else if **x > **y { 1 } else { 0 }),
+        (Value::Int(x), Value::Int(y)) => {
+            return Some(if x < y {
+                -1
+            } else if x > y {
+                1
+            } else {
+                0
+            });
+        }
+        (Value::Str(x), Value::Str(y)) => {
+            return Some(if **x < **y {
+                -1
+            } else if **x > **y {
+                1
+            } else {
+                0
+            });
+        }
         _ => {}
     }
     if let (Some(sa), Some(sb)) = (unwrap_str(jc, a), unwrap_str(jc, b)) {
-        return Some(if *sa < *sb { -1 } else if *sa > *sb { 1 } else { 0 });
+        return Some(if *sa < *sb {
+            -1
+        } else if *sa > *sb {
+            1
+        } else {
+            0
+        });
     }
     let to_num = |v: &Value| match v {
         Value::Int(n) => Some(*n as f64),
@@ -331,7 +362,13 @@ fn fast_order(jc: &JinjaClasses, a: &Value, b: &Value) -> Option<i8> {
         _ => None,
     };
     if let (Some(x), Some(y)) = (to_num(a), to_num(b)) {
-        return Some(if x < y { -1 } else if x > y { 1 } else { 0 });
+        return Some(if x < y {
+            -1
+        } else if x > y {
+            1
+        } else {
+            0
+        });
     }
     None
 }
@@ -576,13 +613,14 @@ fn fast_add(jc: &JinjaClasses, a: &Value, b: &Value) -> Option<Value> {
             None => Value::Float(*x as f64 + *y as f64),
         }),
         (Value::List(la), Value::List(lb)) => {
-            if Rc::strong_count(la) == 1 && !la.is_frozen() {
-                if let Ok(mut w) = la.write() {
-                    let lb_r = lb.read();
-                    w.extend(lb_r.iter().cloned());
-                    drop(w);
-                    return Some(a.clone());
-                }
+            if Rc::strong_count(la) == 1
+                && !la.is_frozen()
+                && let Ok(mut w) = la.write()
+            {
+                let lb_r = lb.read();
+                w.extend(lb_r.iter().cloned());
+                drop(w);
+                return Some(a.clone());
             }
             let la = la.read();
             let lb = lb.read();
@@ -595,13 +633,25 @@ fn fast_add(jc: &JinjaClasses, a: &Value, b: &Value) -> Option<Value> {
             let x = match a {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
-                Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 _ => unreachable!(),
             };
             let y = match b {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
-                Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 _ => unreachable!(),
             };
             Some(Value::Float(x + y))
@@ -633,13 +683,25 @@ fn fast_sub(a: &Value, b: &Value) -> Option<Value> {
             let x = match a {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
-                Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 _ => unreachable!(),
             };
             let y = match b {
                 Value::Int(n) => *n as f64,
                 Value::Float(f) => *f,
-                Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
                 _ => unreachable!(),
             };
             Some(Value::Float(x - y))
@@ -1250,9 +1312,7 @@ impl Interp<'_> {
                     && let (Value::Native(n), Value::Map(m)) = (&b.0, &b.2[0])
                 {
                     match &**n {
-                        "\0jinja_dict_get" => {
-                            fast_dict_get(jc, m, args.get(1).unwrap_or(&Value::Undef), args.get(2))
-                        }
+                        "\0jinja_dict_get" => fast_dict_get(jc, m, args.get(1).unwrap_or(&Value::Undef), args.get(2)),
                         "\0jinja_dict_items" => Some(fast_dict_items(jc, m)),
                         "\0jinja_dict_keys" => Some(fast_dict_keys(jc, m)),
                         "\0jinja_dict_values" => Some(fast_dict_values(m)),
@@ -1296,8 +1356,7 @@ impl Interp<'_> {
                 let Some(Value::Map(m)) = args.first() else {
                     return Err("TypeError: dict.get called on non-dict".into());
                 };
-                Ok(fast_dict_get(&jc, m, args.get(1).unwrap_or(&Value::Undef), args.get(2))
-                    .unwrap_or(Value::None))
+                Ok(fast_dict_get(&jc, m, args.get(1).unwrap_or(&Value::Undef), args.get(2)).unwrap_or(Value::None))
             }
             "\0jinja_dict_items" => {
                 let Some(Value::Map(m)) = args.first() else {
@@ -1387,7 +1446,7 @@ impl Interp<'_> {
             "\0jinja_lt" | "\0jinja_le" | "\0jinja_gt" | "\0jinja_ge" => {
                 let a = args.first().unwrap_or(&Value::Undef);
                 let b = args.get(1).unwrap_or(&Value::Undef);
-                let cmp = self.jinja_order(&jc, a, b)?;
+                let cmp = Self::jinja_order(&jc, a, b)?;
                 Ok(Value::Bool(match name {
                     "\0jinja_lt" => cmp < 0,
                     "\0jinja_le" => cmp <= 0,
@@ -1543,7 +1602,7 @@ impl Interp<'_> {
         }
     }
 
-    fn jinja_order(&self, jc: &JinjaClasses, a: &Value, b: &Value) -> RResult<i8> {
+    fn jinja_order(jc: &JinjaClasses, a: &Value, b: &Value) -> RResult<i8> {
         if let Some(c) = fast_order(jc, a, b) {
             return Ok(c);
         }
@@ -1554,7 +1613,7 @@ impl Interp<'_> {
             let la = la.read();
             let lb = lb.read();
             for (x, y) in la.iter().zip(lb.iter()) {
-                let c = self.jinja_order(jc, x, y)?;
+                let c = Self::jinja_order(jc, x, y)?;
                 if c != 0 {
                     return Ok(c);
                 }

@@ -341,7 +341,13 @@ export default function Main({{override}}) {{
         std::rc::Rc::new(map)
     };
     let r_default = view
-        .render_with_harness(&enc, state_of(json!({"override": null})), &mut cache, now, harness.clone())
+        .render_with_harness(
+            &enc,
+            state_of(json!({"override": null})),
+            &mut cache,
+            now,
+            harness.clone(),
+        )
         .unwrap();
     let proto_default = r_default
         .spans

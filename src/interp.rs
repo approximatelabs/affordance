@@ -1869,14 +1869,9 @@ impl<'p> Interp<'p> {
                             Some(&mut cache.publisher_cache),
                         )?
                     }
-                    _ => crate::publisher::check(
-                        &parts,
-                        a.get(1).unwrap_or(&Value::None),
-                        &replies,
-                        splice,
-                        &cx,
-                        None,
-                    )?,
+                    _ => {
+                        crate::publisher::check(&parts, a.get(1).unwrap_or(&Value::None), &replies, splice, &cx, None)?
+                    }
                 }
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).

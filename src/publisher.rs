@@ -1090,6 +1090,9 @@ struct WalkCheckpoint {
     hex: String,
 }
 
+type DecodedReply = Option<(String, Vec<(usize, String)>)>;
+type ReplyTextCache = HashMap<(Vec<u32>, Vec<u32>), DecodedReply, ahash::RandomState>;
+
 /// Prefix + decoded-reply cache kept on `RunCache` across turns for `publisher::check`.
 pub(crate) struct PublisherCache {
     enc_id: String,
@@ -1100,7 +1103,7 @@ pub(crate) struct PublisherCache {
     marks: Vec<(usize, String)>,
     checkpoints: Vec<WalkCheckpoint>,
     /// Cached `reply_text` by `(ids, stops)` so past replies are decoded once per agent session.
-    reply_texts: HashMap<(Vec<u32>, Vec<u32>), Option<(String, Vec<(usize, String)>)>, ahash::RandomState>,
+    reply_texts: ReplyTextCache,
 }
 
 fn part_same(a: &Value, b: &Value) -> bool {
@@ -1407,7 +1410,7 @@ pub(crate) fn check(
         end = len + n;
     }
     let kept: Vec<usize> = (first..spans.len()).collect();
-    if let Some(slot) = cache_slot.as_deref_mut() {
+    if let Some(slot) = cache_slot {
         *slot = Some(PublisherCache {
             enc_id: enc.identity.clone(),
             safe: cx.safe,

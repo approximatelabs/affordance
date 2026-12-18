@@ -646,7 +646,10 @@ fn abort_signal_timeout_rejects_machine_call_with_timeout_error_and_fires_listen
     assert!(cmds2.contains(&Command::Timer { at_ms: 101 }), "{cmds2:?}");
     assert!(!rig2.agent.quiescent());
     assert!(rig2.input(Input::Tick { clock_ms: 101 }).is_empty());
-    assert_eq!(rig2.out(), json!({"fired": true, "type": "abort", "reason": "TimeoutError"}));
+    assert_eq!(
+        rig2.out(),
+        json!({"fired": true, "type": "abort", "reason": "TimeoutError"})
+    );
     assert!(rig2.agent.quiescent());
     assert_eq!(rig2.restored().0.state(), rig2.agent.state());
 }

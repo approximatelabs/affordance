@@ -2193,9 +2193,7 @@ impl Interp<'_> {
                                         continue;
                                     }
                                     frames[fi].pc = pc;
-                                    if nat == FastNative::JinjaCall
-                                        && ac >= 1
-                                        && self.reg_stack[a_start].is_callable()
+                                    if nat == FastNative::JinjaCall && ac >= 1 && self.reg_stack[a_start].is_callable()
                                     {
                                         let target = clone_val(&self.reg_stack[a_start]);
                                         try_op!(self.regvm_dispatch_call(
@@ -2352,9 +2350,7 @@ impl Interp<'_> {
                                         continue;
                                     }
                                     frames[fi].pc = pc;
-                                    if nat == FastNative::JinjaCall
-                                        && ac >= 1
-                                        && self.reg_stack[a_start].is_callable()
+                                    if nat == FastNative::JinjaCall && ac >= 1 && self.reg_stack[a_start].is_callable()
                                     {
                                         let target = clone_val(&self.reg_stack[a_start]);
                                         try_op!(self.regvm_dispatch_call(
@@ -2446,9 +2442,7 @@ impl Interp<'_> {
                                         continue;
                                     }
                                     frames[fi].pc = pc;
-                                    if nat == FastNative::JinjaCall
-                                        && ac >= 1
-                                        && self.reg_stack[a_start].is_callable()
+                                    if nat == FastNative::JinjaCall && ac >= 1 && self.reg_stack[a_start].is_callable()
                                     {
                                         let target = clone_val(&self.reg_stack[a_start]);
                                         try_op!(self.regvm_dispatch_call(

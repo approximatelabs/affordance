@@ -2872,7 +2872,8 @@ impl Compiler {
                         u16::MAX
                     };
                     let ic = self.alloc_ic();
-                    self.ops.push(RegOp::JinjaDictGet(dst, mod_sym, obj_r, key_r, def_r, ic));
+                    self.ops
+                        .push(RegOp::JinjaDictGet(dst, mod_sym, obj_r, key_r, def_r, ic));
                     self.next_reg = saved;
                     return;
                 }
@@ -2900,7 +2901,7 @@ impl Compiler {
                                     && matches!(b.as_ref(), Expr::Var(v) if v == mod_name)
                                     && aa.len() == 2
                                     && matches!(&aa[0], Expr::Var(v) if v == ns_var)
-                                    && matches!(&aa[1], Expr::Lit(Value::Str(s)) if &**s == &*field_rc)
+                                    && matches!(&aa[1], Expr::Lit(Value::Str(s)) if **s == *field_rc)
                         )
                     };
                     let is_undef = |e: &Expr| -> bool {

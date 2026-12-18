@@ -1969,7 +1969,13 @@ impl Chat {
         super::model_config::validate_options_allowing(&self.provider_options, &self.sampling, overrides, allowed)?;
         super::model_config::validate_extra_body(&self.extra_body, allowed)?;
         super::model_config::validate_extra_body(extra_body, allowed)?;
-        for options in [&self.provider_options, &self.extra_body, &self.sampling, overrides, extra_body] {
+        for options in [
+            &self.provider_options,
+            &self.extra_body,
+            &self.sampling,
+            overrides,
+            extra_body,
+        ] {
             if let Some(o) = options.as_object() {
                 if responses
                     && let Some(key) = o.keys().find(|k| {

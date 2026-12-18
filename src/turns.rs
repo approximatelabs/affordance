@@ -888,10 +888,19 @@ pub(crate) fn laid_text(
         if *VERIFY_TEXT.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some()) {
             if start_at > 0 {
                 let mut ref_out = TextOut::new(enc, safe, controls);
-                assert!(written_text(items, 0, &mut ref_out, &mut |sub| boxes(sub, cache), None)?);
+                assert!(written_text(
+                    items,
+                    0,
+                    &mut ref_out,
+                    &mut |sub| boxes(sub, cache),
+                    None
+                )?);
                 let ref_text = ref_out.finish()?;
                 assert_eq!(text, ref_text, "cached laid_text output differs from full pass");
-                assert_eq!(out.found, ref_out.found, "cached laid_text controls differ from full pass");
+                assert_eq!(
+                    out.found, ref_out.found,
+                    "cached laid_text controls differ from full pass"
+                );
             }
             if items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance))) {
                 let mut live = Live::new(enc, cache);

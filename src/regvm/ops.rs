@@ -1213,8 +1213,11 @@ impl Interp<'_> {
         let ns = self.reg_stack[base + ns_reg as usize].clone();
         let rhs = self.reg_stack[base + rhs_reg as usize].clone();
         let attr_fn = self.get_prop(&recv, "attr")?;
-        let mut cur =
-            self.call_with_receiver(&attr_fn, recv.clone(), vec![ns.clone(), Value::Str(k_ref.clone().into())])?;
+        let mut cur = self.call_with_receiver(
+            &attr_fn,
+            recv.clone(),
+            vec![ns.clone(), Value::Str(k_ref.clone().into())],
+        )?;
         if replace_last != 0 {
             let slice_fn = self.get_prop(&recv, "slice")?;
             cur = self.call_with_receiver(

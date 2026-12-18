@@ -2596,10 +2596,7 @@ impl Instance {
         out.extend(self.take_aborts(enc));
         // Active timeout signals (listening or bound to open calls) schedule their timers.
         if !std::mem::take(&mut self.signals.fresh_timers).is_empty() {
-            for at_ms in self
-                .signals
-                .active_timers(self.open.values().filter_map(|o| o.signal))
-            {
+            for at_ms in self.signals.active_timers(self.open.values().filter_map(|o| o.signal)) {
                 out.push(Command::Timer { at_ms });
             }
         }
