@@ -174,6 +174,7 @@ impl Instance {
         let max_new = opts["max_new"].as_u64().map_or(self.cfg.max_new, |n| n as usize);
         let gen_opts = GenOptions {
             sampling: opts["sampling"].clone(),
+            extra_body: opts["extra_body"].clone(),
             tag: opts["tag"].as_str().map(str::to_owned),
             priority: opts["priority"].as_bool().unwrap_or(false),
             abortable: self.open.get(&owner).is_some_and(|o| o.signal.is_some()),

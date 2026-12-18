@@ -1332,6 +1332,7 @@ fn a_render_has_its_own_options_and_respects_max_prompt() {
         opts,
         &GenOptions {
             sampling: json!({"temperature": 0.2}),
+            extra_body: J::Null,
             tag: Some("polish".into()),
             priority: true,
             abortable: false,

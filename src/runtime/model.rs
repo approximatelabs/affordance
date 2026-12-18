@@ -259,6 +259,8 @@ pub struct GenRequest {
     pub cancel: CancelToken,
     /// Merged over the client's own sampling (a render's options); `null` for a turn.
     pub sampling: J,
+    /// Extra top-level JSON fields merged into the model request body; `null` for none.
+    pub extra_body: J,
     /// Recorded in the request's capture (`harness.render`'s `tag`).
     pub tag: Option<String>,
     /// The prompt's images (data URLs, `instance::image_source`), one per placeholder, in order.
@@ -288,6 +290,7 @@ impl GenRequest {
             rank,
             cancel,
             sampling: J::Null,
+            extra_body: J::Null,
             tag: None,
             images: vec![],
             media: vec![],
@@ -1128,6 +1131,7 @@ impl Sglang {
         merge(&mut sampling, &req.sampling);
         let mut rest = json!({"sampling_params": sampling, "stream": stream, "rid": rid});
         merge(&mut rest, &self.provider_options);
+        merge(&mut rest, &req.extra_body);
         // Images, audio and video go with the ids, one per placeholder the prompt holds, each
         // kind in its own field in prompt order. A source's type says which it is.
         for (kind, field) in [
@@ -1251,6 +1255,7 @@ impl Model for Sglang {
     fn generate(&self, req: &GenRequest) -> Result<GenReply, ModelError> {
         self.check()?;
         validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])?;
         if self.stream {
             return self.generate_stream(req, &mut |_| true);
         }
@@ -1343,6 +1348,7 @@ impl Model for Sglang {
     ) -> Result<GenReply, ModelError> {
         self.check()?;
         validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])?;
         let headers = self.headers(req)?;
         let base = new_rid();
         let started = std::time::Instant::now();
@@ -1489,6 +1495,7 @@ impl Completions {
         }
         merge(&mut rest, &self.provider_options);
         merge(&mut rest, &self.sampling);
+        merge(&mut rest, &req.extra_body);
         merge(&mut rest, &req.sampling);
         ids_body("prompt", &req.ids, &rest)
     }
@@ -1539,6 +1546,7 @@ impl Model for Completions {
     ) -> Result<GenReply, ModelError> {
         self.check()?;
         validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])?;
         if !req.images.is_empty() {
             return Err(ModelError::fatal(
                 "this binding sends token ids to a completions endpoint, which takes no images, audio or video (an <img>, <audio> or <video> in the prompt); bind the model with kind \"chat\" and the server will apply its own template to them",
@@ -1639,6 +1647,7 @@ impl Model for Completions {
     fn generate(&self, req: &GenRequest) -> Result<GenReply, ModelError> {
         self.check()?;
         validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])?;
         if !req.images.is_empty() {
             return Err(ModelError::fatal(
                 "this binding sends token ids to a completions endpoint, which takes no images, audio or video (an <img>, <audio> or <video> in the prompt); bind the model with kind \"chat\" and the server will apply its own template to them",
@@ -1746,6 +1755,8 @@ pub struct Chat {
     pub sampling: J,
     /// Fixed provider options merged into every request.
     pub provider_options: J,
+    /// Extra top-level JSON fields merged into every chat completions request (`extra_body`).
+    pub extra_body: J,
     /// The longest a request may take.
     pub timeout: Duration,
     /// The longest a streamed reply may go without data (`stall_s`); none: only `timeout` bounds it.
@@ -1815,6 +1826,7 @@ impl Chat {
             key_header: None,
             sampling: json!({}),
             provider_options: json!({}),
+            extra_body: json!({}),
             timeout: Duration::from_secs(600),
             stall: None,
             headers: Default::default(),
@@ -1860,7 +1872,7 @@ impl Chat {
     /// The configuration's own validity: `validate` less the window.
     pub(crate) fn check(&self) -> Result<(), ModelError> {
         validate_url(&self.url, true)?;
-        self.validate_hosted_options(&J::Null)?;
+        self.validate_hosted_options(&J::Null, &J::Null)?;
         if self.model.is_empty() || self.timeout.is_zero() {
             return Err(ModelError::fatal(
                 "chat model and request timeout must be nonempty/positive",
@@ -1922,6 +1934,9 @@ impl Model for Chat {
     fn binding_identity(&self) -> Option<J> {
         let mut identity = json!({"kind":"chat","url":self.url,"model":self.model,"sampling":self.sampling,"provider_options":self.provider_options,
             "auth":self.auth.as_ref().map(Credentials::identity),"headers":self.headers});
+        if self.extra_body.as_object().is_some_and(|o| !o.is_empty()) {
+            identity["extra_body"] = self.extra_body.clone();
+        }
         if let Some(h) = &self.key_header {
             identity["key_header"] = json!(h.to_ascii_lowercase());
         }
@@ -1948,15 +1963,19 @@ impl Model for Chat {
 }
 
 impl Chat {
-    fn validate_hosted_options(&self, overrides: &J) -> Result<(), ModelError> {
+    fn validate_hosted_options(&self, overrides: &J, extra_body: &J) -> Result<(), ModelError> {
         let responses = matches!(self.api, Api::Responses { .. });
-        super::model_config::validate_options_allowing(
+        let allowed: &[&str] = if responses { &["text"] } else { &[] };
+        super::model_config::validate_options_allowing(&self.provider_options, &self.sampling, overrides, allowed)?;
+        super::model_config::validate_extra_body(&self.extra_body, allowed)?;
+        super::model_config::validate_extra_body(extra_body, allowed)?;
+        for options in [
             &self.provider_options,
+            &self.extra_body,
             &self.sampling,
             overrides,
-            if responses { &["text"] } else { &[] },
-        )?;
-        for options in [&self.provider_options, &self.sampling, overrides] {
+            extra_body,
+        ] {
             if let Some(o) = options.as_object() {
                 if responses
                     && let Some(key) = o.keys().find(|k| {
@@ -2015,7 +2034,7 @@ impl Chat {
 
     fn call(&self, req: &GenRequest, on: Option<&mut dyn FnMut(Delta<'_>) -> bool>) -> Result<GenReply, ModelError> {
         self.check()?;
-        self.validate_hosted_options(&req.sampling)?;
+        self.validate_hosted_options(&req.sampling, &req.extra_body)?;
         req.cancel.check().map_err(ModelError::cancelled)?;
         let text = self.enc.decode(&req.ids)?;
         let mut doc: J = serde_json::from_str(text.lines().next().unwrap_or(""))
@@ -2048,7 +2067,9 @@ impl Chat {
         };
         body[limit] = json!(req.max_new);
         merge(&mut body, &self.provider_options);
+        merge(&mut body, &self.extra_body);
         merge(&mut body, &self.sampling);
+        merge(&mut body, &req.extra_body);
         merge(&mut body, &req.sampling);
         if !callable {
             // Keep definitions for descriptions/caching, while disabling every invocation.

@@ -72,7 +72,15 @@ fn main() {
         context: None,
         retry: Default::default(),
         template: Some(
-            affordance::runtime::model::ModelTemplate::new(template.clone(), json!({"enable_thinking": true})).unwrap(),
+            affordance::runtime::model::ModelTemplate::new(
+                template.clone(),
+                if template == "glm53" {
+                    json!({})
+                } else {
+                    json!({"enable_thinking": true})
+                },
+            )
+            .unwrap(),
         ),
         id: "agent-0001".into(),
         props,

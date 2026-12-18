@@ -71,6 +71,12 @@ impl ModelTemplate {
                 }
             ));
         }
+        if self.name == "messages"
+            && let Some(syntax) = options.get("syntax")
+            && !matches!(syntax.as_str(), Some("chat" | "lumine"))
+        {
+            return Err("template \"messages\" option \"syntax\" must be \"chat\" or \"lumine\"".into());
+        }
         Ok(())
     }
 }
@@ -340,6 +346,18 @@ pub(crate) fn validate_sampling(value: &J) -> Result<(), ModelError> {
     }
     Ok(())
 }
+pub(crate) fn validate_extra_body(value: &J, allowed: &[&str]) -> Result<(), ModelError> {
+    if let Some(o) = object(value, "extra_body")? {
+        for key in o.keys() {
+            if OWNED.contains(&key.to_ascii_lowercase().as_str()) && !allowed.contains(&key.as_str()) {
+                return Err(ModelError::fatal(format!(
+                    "extra_body cannot override host-owned field `{key}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 pub(crate) fn validate_options(options: &J, sampling: &J, overrides: &J) -> Result<(), ModelError> {
     validate_options_allowing(options, sampling, overrides, &[])
 }
@@ -461,6 +479,7 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
             "stream",
             "stall_s",
             "max_tokens_field",
+            "extra_body",
         ],
         "anthropic" => &["model", "headers", "key_header", "stream", "stall_s", "cache_ttl"],
         "responses" => &["model", "headers", "key_header", "stream", "stall_s", "strict_tools"],
@@ -682,6 +701,12 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
             };
             c.sampling = sampling;
             c.provider_options = options;
+            if let Some(extra) = m.get("extra_body") {
+                if !extra.is_object() {
+                    return Err("model.extra_body must be an object".into());
+                }
+                c.extra_body = extra.clone();
+            }
             if let Some(headers) = m.get("headers") {
                 c.headers = serde_json::from_value(headers.clone())
                     .map_err(|_| "model.headers must be an object of string values")?;

@@ -9,7 +9,8 @@ import { TurnStrategy } from "../strategies/turn_strategy.tsx";
 export const templateApps = templates;
 
 // Template selection belongs to the binding. History selection still belongs to the app.
-export function ModelContext({ children, system, log = [], strategy = "last-turn", callable = true }) {
+// `templateOptions`, if given, overrides fields of the binding's `template_options` for this render.
+export function ModelContext({ children, system, log = [], strategy = "last-turn", callable = true, templateOptions = null }) {
   const binding = harness.model;
   if (!binding || !binding.template) throw new Error("ModelContext needs to know the model's format: set `template` on the model in the deployment, or pass --template NAME to affordance render");
   const Template = templates[binding.template];
@@ -17,7 +18,8 @@ export function ModelContext({ children, system, log = [], strategy = "last-turn
   // Chat transport replies carry JSON token IDs, not native assistant-turn IDs.
   const records = binding.template === "messages"
     ? memoScan(log, null, (s, r) => [null, {...r, ids: null}], null).outs : log;
-  return <Template {...binding.template_options} system={system}>
+  const opts = templateOptions ? {...(binding.template_options || {}), ...templateOptions} : binding.template_options;
+  return <Template {...opts} system={system}>
     <TurnStrategy log={records} strategy={strategy} callable={callable}>{children}</TurnStrategy>
   </Template>;
 }

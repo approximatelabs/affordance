@@ -663,7 +663,7 @@ export function attr(o, name) {
   // `dict.x`: the class has no attribute x, so Jinja reads `dict['x']`, which on Python 3.9 and
   // later is a generic alias of dict, and calling it calls dict (GigaChat 3.5 writes
   // `dict.from_keys(pairs)`). `dict.fromkeys` is the real class method.
-  if (o === dict) return name === "fromkeys" ? (keys, v) => dict(iter(keys).map(key => [key, v === undefined ? null : v])) : dict;
+  if (o === dict || o === J.dict) return name === "fromkeys" ? (keys, v) => dict(iter(keys).map(key => [key, v === undefined ? null : v])) : dict;
   return undefined;
 }
 // `o[key]` (Jinja tries an item, then an attribute).
@@ -949,9 +949,13 @@ export function deep_sort(v) {
   for (const k of Object.keys(v).sort((a, b) => order(a, b))) out[k] = deep_sort(v[k]);
   return out;
 }
+const _jr = __jinjaRuntime(Data, DataDict, Namespace, Loop, Cycler, Joiner, attr, item, iter, test, str, concat, join, add, namespace, dict, slice, filter, neg, unpack);
 // Everything above, as the one name converted views use.
-export const J = {
-  kw, t, str, eq, lt, le, gt, ge, has, add, sub, mul, div, floordiv, mod, pow, neg, concat, iter, len, slice, attr, item, call,
-  namespace, setattr, loop, cycler, joiner, range, dict, raise_exception, strftime_now, test, filter, args, unpack, pairs, deep_sort,
-  join, obj, plainDeep, marked, data, piecesOfText, textOf,
-};
+export const J = Object.freeze({
+  kw: _jr.kw, t: _jr.t, str: _jr.str, eq: _jr.eq, lt: _jr.lt, le: _jr.le, gt: _jr.gt, ge: _jr.ge,
+  has: _jr.has, add: _jr.add, sub: _jr.sub, mul, div, floordiv, mod, pow, neg: _jr.neg, concat: _jr.concat,
+  iter: _jr.iter, len: _jr.len, slice: _jr.slice, attr: _jr.attr, item: _jr.item, call: _jr.call,
+  namespace: _jr.namespace, setattr: _jr.setattr, loop: _jr.loop, cycler, joiner, range, dict: _jr.dict,
+  raise_exception, strftime_now, test: _jr.test, filter: _jr.filter, args, unpack: _jr.unpack, pairs, deep_sort,
+  join: _jr.join, obj, plainDeep, marked, data: _jr.data, piecesOfText, textOf,
+});

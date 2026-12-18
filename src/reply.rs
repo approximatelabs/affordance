@@ -47,6 +47,8 @@ pub enum Syntax {
     /// A hosted chat API's reply as JSON: `{reasoning?, content, tool_calls: [{name, arguments}]}`
     /// (`MessagesApp`, `runtime::model::Chat`).
     Chat,
+    /// A hosted chat API's JSON reply whose `content` carries a Lumine 2 action (`chat:lumine`).
+    ChatLumine,
     /// A decision model's reply: one option code (`A`), which names the action the template app
     /// listed under it (the protocol span's `codes`), called with no arguments.
     Choice,
@@ -67,7 +69,7 @@ pub enum Syntax {
 
 impl Syntax {
     /// Every syntax's name, as a template app's protocol span gives it.
-    pub const NAMES: [&'static str; 20] = [
+    pub const NAMES: [&'static str; 21] = [
         "hermes",
         "xml",
         "glm",
@@ -82,6 +84,7 @@ impl Syntax {
         "harmony",
         "atem",
         "chat",
+        "chat:lumine",
         "choice",
         "pattern",
         "text",
@@ -103,7 +106,13 @@ impl Syntax {
     /// block, or a pattern format (its measured markers are not reliable).
     pub fn thinking(self) -> Option<(&'static str, &'static [&'static str])> {
         match self {
-            Syntax::Harmony | Syntax::Atem | Syntax::Lumine | Syntax::Choice | Syntax::Chat | Syntax::Pattern => None,
+            Syntax::Harmony
+            | Syntax::Atem
+            | Syntax::Lumine
+            | Syntax::Choice
+            | Syntax::Chat
+            | Syntax::ChatLumine
+            | Syntax::Pattern => None,
             Syntax::MistralArgs => Some(("[THINK]", &["[/THINK]"])),
             Syntax::Ernie => Some(("<ernie:think>", &["</ernie:think>"])),
             Syntax::Xtml => Some((
@@ -131,6 +140,7 @@ impl Syntax {
             "harmony" => Ok(Syntax::Harmony),
             "atem" => Ok(Syntax::Atem),
             "chat" => Ok(Syntax::Chat),
+            "chat:lumine" => Ok(Syntax::ChatLumine),
             "choice" => Ok(Syntax::Choice),
             "pattern" => Ok(Syntax::Pattern),
             "text" => Ok(Syntax::Text),
@@ -467,6 +477,22 @@ pub fn parse_reply(text: &str, syntax: Syntax, actions: &ActionSet, in_think: bo
         Syntax::Ernie => f::ernie(text, in_think),
         Syntax::Atem => f::atem(text),
         Syntax::Chat => f::chat(text),
+        Syntax::ChatLumine => {
+            let mut outer = f::chat(text);
+            if outer.calls.is_empty() && outer.errors.is_empty() {
+                let only = match actions.actions.as_slice() {
+                    [one] => Some(one.name.as_str()),
+                    _ => None,
+                };
+                let mut inner = f::lumine(&outer.prose, only);
+                if inner.think.is_none() {
+                    inner.think = outer.think;
+                }
+                inner.provider_state = outer.provider_state;
+                outer = inner;
+            }
+            outer
+        }
         Syntax::Lumine => {
             let only = match actions.actions.as_slice() {
                 [one] => Some(one.name.as_str()),

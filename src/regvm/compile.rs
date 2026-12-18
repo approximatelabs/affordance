@@ -2845,10 +2845,108 @@ impl Compiler {
                     self.next_reg = saved;
                     return;
                 }
+                // Fused `J.call(J.attr(obj, "get"), key [, def])` -> single register op (zero `Bound` alloc).
+                if &**method == "call"
+                    && let Expr::Var(mod_name) = base.as_ref()
+                    && self.lookup_local(mod_name).is_none()
+                    && !self.is_virtual_rest_var(mod_name)
+                    && (args.len() == 2 || args.len() == 3)
+                    && !args.iter().any(|a| matches!(a, Expr::Spread(_)))
+                    && let Expr::Method(a_base, a_method, a_args) = &args[0]
+                    && &**a_method == "attr"
+                    && matches!(a_base.as_ref(), Expr::Var(v) if v == mod_name)
+                    && a_args.len() == 2
+                    && !matches!(&a_args[0], Expr::Spread(_))
+                    && matches!(&a_args[1], Expr::Lit(Value::Str(s)) if &**s == "get")
+                {
+                    let mod_sym = self.sym(mod_name);
+                    let obj_r = self.alloc_reg();
+                    self.emit_expr(&a_args[0], obj_r);
+                    let key_r = self.alloc_reg();
+                    self.emit_expr(&args[1], key_r);
+                    let def_r = if args.len() == 3 {
+                        let r = self.alloc_reg();
+                        self.emit_expr(&args[2], r);
+                        r
+                    } else {
+                        u16::MAX
+                    };
+                    let ic = self.alloc_ic();
+                    self.ops
+                        .push(RegOp::JinjaDictGet(dst, mod_sym, obj_r, key_r, def_r, ic));
+                    self.next_reg = saved;
+                    return;
+                }
+                // Fused `J.setattr(ns, "k", J.add([J.slice(]J.attr(ns, "k")[..)], rhs))` -> O(1) in-place append.
+                if &**method == "setattr"
+                    && let Expr::Var(mod_name) = base.as_ref()
+                    && self.lookup_local(mod_name).is_none()
+                    && !self.is_virtual_rest_var(mod_name)
+                    && args.len() == 3
+                    && !args.iter().any(|a| matches!(a, Expr::Spread(_)))
+                    && let Expr::Var(ns_var) = &args[0]
+                    && let Expr::Lit(Value::Str(field_name)) = &args[1]
+                    && let Expr::Method(add_base, add_m, add_args) = &args[2]
+                    && &**add_m == "add"
+                    && matches!(add_base.as_ref(), Expr::Var(v) if v == mod_name)
+                    && add_args.len() == 2
+                    && !add_args.iter().any(|a| matches!(a, Expr::Spread(_)))
+                {
+                    let field_rc = field_name.to_rc();
+                    let is_same_attr = |e: &Expr| -> bool {
+                        matches!(
+                            e,
+                            Expr::Method(b, m, aa)
+                                if &**m == "attr"
+                                    && matches!(b.as_ref(), Expr::Var(v) if v == mod_name)
+                                    && aa.len() == 2
+                                    && matches!(&aa[0], Expr::Var(v) if v == ns_var)
+                                    && matches!(&aa[1], Expr::Lit(Value::Str(s)) if **s == *field_rc)
+                        )
+                    };
+                    let is_undef = |e: &Expr| -> bool {
+                        matches!(e, Expr::Lit(Value::Undef))
+                            || matches!(e, Expr::Var(v) if &**v == "undefined" && self.lookup_local(v).is_none())
+                    };
+                    let replace_last = if is_same_attr(&add_args[0]) {
+                        Some(0u8)
+                    } else if let Expr::Method(sb, sm, sa) = &add_args[0]
+                        && &**sm == "slice"
+                        && matches!(sb.as_ref(), Expr::Var(v) if v == mod_name)
+                        && sa.len() == 4
+                        && is_same_attr(&sa[0])
+                        && is_undef(&sa[1])
+                        && is_undef(&sa[3])
+                        && matches!(
+                            &sa[2],
+                            Expr::Method(nb, nm, na)
+                                if &**nm == "neg"
+                                    && matches!(nb.as_ref(), Expr::Var(v) if v == mod_name)
+                                    && na.len() == 1
+                                    && matches!(&na[0], Expr::Lit(Value::Int(1)))
+                        )
+                    {
+                        Some(1u8)
+                    } else {
+                        None
+                    };
+                    if let Some(rl) = replace_last {
+                        let mod_sym = self.sym(mod_name);
+                        let key_sym = self.sym(&field_rc);
+                        let ns_r = self.alloc_reg();
+                        self.emit_expr(&args[0], ns_r);
+                        let rhs_r = self.alloc_reg();
+                        self.emit_expr(&add_args[1], rhs_r);
+                        self.ops
+                            .push(RegOp::JinjaNsAppend(dst, mod_sym, ns_r, key_sym, rhs_r, rl));
+                        self.next_reg = saved;
+                        return;
+                    }
+                }
                 let pure = args.iter().all(|a| self.is_pure_arg(a));
                 // Non-local `M.prop(args...)` (such as `J.attr(...)`, `Array.isArray(...)`,
                 // `Object.keys(...)`): resolve `(M, M.prop)` via `mod_prop_cache`.
-                if &**method != "call"
+                if (&**method != "call" || matches!(base.as_ref(), Expr::Var(v) if &**v == "J"))
                     && let Expr::Var(mod_name) = base.as_ref()
                     && self.lookup_local(mod_name).is_none()
                     && !self.is_virtual_rest_var(mod_name)

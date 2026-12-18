@@ -206,6 +206,7 @@ pub struct Snapshot {
     instances: HashMap<Sym, Rc<crate::modules::Instance>>,
     scope: Rc<crate::modules::Instance>,
     turn_origins: Rc<TurnOrigins>,
+    jinja: Option<Rc<crate::jinja_fast::JinjaClasses>>,
 }
 
 impl Snapshot {
@@ -323,6 +324,8 @@ pub struct Interp<'p> {
     pub(crate) out_of_fuel: bool,
     /// `memoScan`'s store (an agent's renders), and this render's count of calls per scan site.
     memo: Option<Rc<std::cell::RefCell<crate::memo::MemoStore>>>,
+    /// Classes and fallback helpers registered by `views/common/jinja.tsx`.
+    pub(crate) jinja: Option<Rc<crate::jinja_fast::JinjaClasses>>,
     /// The agent's last tool table (`RunCache::tools`), bound with its memo store.
     tools: Option<crate::adapter::KeptTools>,
     memo_counts: HashMap<(usize, String), usize>,
@@ -505,6 +508,7 @@ impl<'p> Interp<'p> {
             pending_this: None,
             pending_super: None,
             memo: None,
+            jinja: None,
             tools: None,
             memo_counts: HashMap::new(),
             run: next_run(),
@@ -544,6 +548,7 @@ impl<'p> Interp<'p> {
             instances: self.instances.clone(),
             scope: self.scope.clone(),
             turn_origins: self.turn_origins.clone(),
+            jinja: self.jinja.clone(),
         })
     }
 
@@ -559,6 +564,7 @@ impl<'p> Interp<'p> {
         it.instances = s.instances.clone();
         it.scope = s.scope.clone();
         it.turn_origins = s.turn_origins.clone();
+        it.jinja = s.jinja.clone();
         it
     }
 
@@ -1775,7 +1781,7 @@ impl<'p> Interp<'p> {
                     Value::List(_) => {
                         let mut cap = crate::emit::Capture::default();
                         emit_child(&a0, &mut cap)?;
-                        Value::Frag(Rc::new(cap.items))
+                        Value::Frag(Rc::new(cap.into_items()))
                     }
                     v => v.clone(),
                 };
@@ -1850,13 +1856,23 @@ impl<'p> Interp<'p> {
                     Some(v) => iterate(v)?,
                 };
                 let splice = a.get(3).is_some_and(crate::jsvalue::truthy);
-                crate::publisher::check(
-                    &parts,
-                    a.get(1).unwrap_or(&Value::None),
-                    &replies,
-                    splice,
-                    &self.publisher_cx(enc),
-                )?
+                let cx = self.publisher_cx(enc);
+                match self.projection_cache {
+                    Some((cache, enabled)) if enabled => {
+                        let mut cache = cache.borrow_mut();
+                        crate::publisher::check(
+                            &parts,
+                            a.get(1).unwrap_or(&Value::None),
+                            &replies,
+                            splice,
+                            &cx,
+                            Some(&mut cache.publisher_cache),
+                        )?
+                    }
+                    _ => {
+                        crate::publisher::check(&parts, a.get(1).unwrap_or(&Value::None), &replies, splice, &cx, None)?
+                    }
+                }
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {
@@ -2024,6 +2040,8 @@ impl<'p> Interp<'p> {
                 crate::observe::clock();
                 Value::Int(self.now.and_utc().timestamp_millis())
             }
+            "__jinjaRuntime" => self.jinja_register(a)?,
+            n if n.starts_with("\0jinja_") => self.jinja_builtin(n, a)?,
             n if n.contains('.')
                 || matches!(
                     n,

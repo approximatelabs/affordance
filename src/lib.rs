@@ -46,6 +46,7 @@ mod fit;
 mod heap;
 mod interp;
 mod intrinsic;
+mod jinja_fast;
 mod jsbuiltins;
 mod jsmath;
 mod jsregex;

@@ -409,6 +409,7 @@ impl Interp<'_> {
             FastNative::ObjectAssign => {
                 argc >= 1 && self.fast_object_assign(arg_start, arg_start + 1, argc - 1, base + dst as usize)
             }
+            _ => self.exec_jinja_fast(native, base, dst, arg_start, argc),
         }
     }
 
@@ -2021,7 +2022,7 @@ impl Interp<'_> {
                         let frag = frames[fi].extra.as_mut().unwrap().frags[slot as usize].take().unwrap();
                         set_reg(
                             &mut self.reg_stack[base + dst as usize],
-                            Value::Frag(Rc::new(frag.cap.items)),
+                            Value::Frag(Rc::new(frag.cap.into_items())),
                         );
                     }
                     RegOp::ResolveComponent(dst, name_sym, base_reg) => {
@@ -2192,10 +2193,25 @@ impl Interp<'_> {
                                         continue;
                                     }
                                     frames[fi].pc = pc;
-                                    let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
-                                    try_op!(
-                                        self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)
-                                    );
+                                    if nat == FastNative::JinjaCall && ac >= 1 && self.reg_stack[a_start].is_callable()
+                                    {
+                                        let target = clone_val(&self.reg_stack[a_start]);
+                                        try_op!(self.regvm_dispatch_call(
+                                            frames,
+                                            fi,
+                                            dst,
+                                            target,
+                                            None,
+                                            a_start + 1,
+                                            ac - 1,
+                                            profiling,
+                                        ));
+                                    } else {
+                                        let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
+                                        try_op!(self.regvm_dispatch_call(
+                                            frames, fi, dst, callee, None, a_start, ac, profiling
+                                        ));
+                                    }
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }
@@ -2262,6 +2278,37 @@ impl Interp<'_> {
                             continue 'frame;
                         }
                     }
+                    RegOp::JinjaDictGet(dst, mod_sym, obj_reg, key_reg, def_reg, ic) => {
+                        if ic_id != usize::MAX
+                            && self.initializing == 0
+                            && matches!(
+                                self.ic_store.arena[ic_id][ic as usize],
+                                IcEntry::FastNative(FastNative::JinjaCall)
+                            )
+                            && self.exec_jinja_dict_get_fast(base, dst, obj_reg, key_reg, def_reg)
+                        {
+                            continue;
+                        }
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_jinja_dict_get_slow(
+                            frames, fi, base, dst, mod_sym, obj_reg, key_reg, def_reg, ic, observing
+                        ));
+                    }
+                    RegOp::JinjaNsAppend(dst, mod_sym, ns_reg, key_sym, rhs_reg, replace_last) => {
+                        frames[fi].pc = pc;
+                        try_op!(self.exec_jinja_ns_append(
+                            frames,
+                            fi,
+                            base,
+                            dst,
+                            mod_sym,
+                            ns_reg,
+                            key_sym,
+                            rhs_reg,
+                            replace_last,
+                            observing
+                        ));
+                    }
                     RegOp::CallModMethod(dst, mod_sym, prop_sym, arg_base, argc, ic) => {
                         let a_start = base + arg_base as usize;
                         let ac = argc as usize;
@@ -2303,10 +2350,25 @@ impl Interp<'_> {
                                         continue;
                                     }
                                     frames[fi].pc = pc;
-                                    let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
-                                    try_op!(
-                                        self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)
-                                    );
+                                    if nat == FastNative::JinjaCall && ac >= 1 && self.reg_stack[a_start].is_callable()
+                                    {
+                                        let target = clone_val(&self.reg_stack[a_start]);
+                                        try_op!(self.regvm_dispatch_call(
+                                            frames,
+                                            fi,
+                                            dst,
+                                            target,
+                                            None,
+                                            a_start + 1,
+                                            ac - 1,
+                                            profiling,
+                                        ));
+                                    } else {
+                                        let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
+                                        try_op!(self.regvm_dispatch_call(
+                                            frames, fi, dst, callee, None, a_start, ac, profiling
+                                        ));
+                                    }
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }
@@ -2380,10 +2442,25 @@ impl Interp<'_> {
                                         continue;
                                     }
                                     frames[fi].pc = pc;
-                                    let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
-                                    try_op!(
-                                        self.regvm_dispatch_call(frames, fi, dst, callee, None, a_start, ac, profiling)
-                                    );
+                                    if nat == FastNative::JinjaCall && ac >= 1 && self.reg_stack[a_start].is_callable()
+                                    {
+                                        let target = clone_val(&self.reg_stack[a_start]);
+                                        try_op!(self.regvm_dispatch_call(
+                                            frames,
+                                            fi,
+                                            dst,
+                                            target,
+                                            None,
+                                            a_start + 1,
+                                            ac - 1,
+                                            profiling,
+                                        ));
+                                    } else {
+                                        let callee = Value::Native(Rc::<str>::from(nat.as_name()).into());
+                                        try_op!(self.regvm_dispatch_call(
+                                            frames, fi, dst, callee, None, a_start, ac, profiling
+                                        ));
+                                    }
                                     if frames.len() - 1 != fi {
                                         continue 'frame;
                                     }

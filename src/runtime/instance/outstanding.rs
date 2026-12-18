@@ -26,13 +26,18 @@ pub(super) fn agent_outstanding_summary(agent: &Instance) -> OutstandingSummary 
         })
         .collect();
     let task_timers = timers.len();
-    // Finite waits and render retries are timers too (as in `outstanding()`).
+    // Finite waits, render retries, and active AbortSignal.timeout deadlines are timers too.
     timers.extend(
         agent
             .open
             .values()
             .filter_map(|o| o.wait.as_ref().map(|w| w.until_ms).filter(|t| *t != i64::MAX))
-            .chain(agent.open.values().filter_map(|o| o.retry.as_ref().and_then(|r| r.at))),
+            .chain(agent.open.values().filter_map(|o| o.retry.as_ref().and_then(|r| r.at)))
+            .chain(
+                agent
+                    .signals
+                    .active_timers(agent.open.values().filter_map(|o| o.signal)),
+            ),
     );
     let count = agent.tasks.len() + (timers.len() - task_timers);
     let phase = if count == 0 {
@@ -75,6 +80,12 @@ pub(super) fn agent_outstanding(agent: &Instance) -> Vec<Command> {
         if let Some(at_ms) = o.retry.as_ref().and_then(|r| r.at) {
             out.push(Command::Timer { at_ms });
         }
+    }
+    for at_ms in agent
+        .signals
+        .active_timers(agent.open.values().filter_map(|o| o.signal))
+    {
+        out.push(Command::Timer { at_ms });
     }
     out
 }

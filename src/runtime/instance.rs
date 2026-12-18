@@ -179,6 +179,9 @@ pub struct GenOptions {
     /// Merged over the model binding's sampling, e.g. `{"temperature": 0.2}`.
     #[serde(default)]
     pub sampling: J,
+    /// Extra top-level JSON fields merged into the model request body (e.g. `{cursor_xy, action_only}`).
+    #[serde(default, skip_serializing_if = "J::is_null")]
+    pub extra_body: J,
     /// Recorded with the request's capture and trace, e.g. `"summary"`.
     #[serde(default)]
     pub tag: Option<String>,
@@ -397,6 +400,10 @@ enum Origin {
     Cleanup {
         key: String,
     },
+    /// An `AbortSignal` `"abort"` listener fired by a timeout tick.
+    Signal {
+        signal: u64,
+    },
 }
 impl Origin {
     /// As a trace names it: `tool shell`, `effect chat~0`.
@@ -406,6 +413,7 @@ impl Origin {
             Origin::Callback { event } => format!("callback {event}"),
             Origin::Effect { key } => format!("effect {key}"),
             Origin::Cleanup { key } => format!("cleanup {key}"),
+            Origin::Signal { signal } => format!("signal {signal}"),
         }
     }
 }
@@ -946,7 +954,8 @@ impl Instance {
     }
     /// True when the agent waits for nothing: stopped, or idle with no outstanding work.
     pub fn quiescent(&self) -> bool {
-        self.stopped.is_some() || (self.tasks.is_empty() && self.handlers.is_empty())
+        self.stopped.is_some()
+            || (self.tasks.is_empty() && self.handlers.is_empty() && !self.signals.has_listening_timeout())
     }
 
     /// Keep strings of at least the blob store's size on disk (set before `start`).
@@ -1719,6 +1728,22 @@ impl Instance {
                         publisher,
                     }));
                 }
+                let fired = self.signals.expire_timeouts(self.clock_ms);
+                out.extend(self.take_aborts(enc));
+                if !fired.is_empty() {
+                    let prepared = self.evaluate(view, enc)?;
+                    for (sid, listeners) in fired {
+                        for listener in listeners {
+                            out.extend(self.start_closure(
+                                view,
+                                enc,
+                                Origin::Signal { signal: sid },
+                                prepared.clone(),
+                                listener.invoke,
+                            )?);
+                        }
+                    }
+                }
                 let due: Vec<(u64, usize)> = self
                     .open
                     .iter()
@@ -1750,6 +1775,8 @@ impl Instance {
             self.realm.borrow_mut().finish(crate::microtasks::DOCUMENT);
             self.handlers.clear();
             self.open.clear();
+            self.signals.listeners.clear();
+            self.signals.timeouts.clear();
         } else {
             self.forget_render_promises();
         }
@@ -2163,7 +2190,8 @@ impl Instance {
                     Some((task, false)) => {
                         self.tasks.remove(&task);
                         self.cancelled.push(task);
-                        self.resolve(h, i, Outcome::Error(crate::effects::ABORTED.into()));
+                        let err = self.signals.abort_error(signal);
+                        self.resolve(h, i, Outcome::Error(err.into()));
                     }
                     None if self.open.get_mut(&(h, i)).is_some_and(|o| o.retry.take().is_some()) => {
                         let outcome = self.aborted_reply(enc, h, i, &[]);
@@ -2268,6 +2296,11 @@ impl Instance {
                 ..Open::default()
             },
         );
+        if let Some(sig) = signal {
+            for at_ms in self.signals.timers_for(sig) {
+                out.push(Command::Timer { at_ms });
+            }
+        }
         match request {
             Request::Now => {
                 self.resolve(id, i, Outcome::Ok(json!(self.clock_ms)));
@@ -2330,6 +2363,7 @@ impl Instance {
                 let max_new = options["max_new"].as_u64().map_or(self.cfg.max_new, |n| n as usize);
                 let opts = GenOptions {
                     sampling: options["sampling"].clone(),
+                    extra_body: options["extra_body"].clone(),
                     tag: options["tag"].as_str().map(str::to_owned),
                     priority: options["priority"].as_bool().unwrap_or(false),
                     abortable: self.open.get(&(id, i)).is_some_and(|o| o.signal.is_some()),
@@ -2560,6 +2594,12 @@ impl Instance {
         }
         // Signals it aborted stop their calls, including ones it just made.
         out.extend(self.take_aborts(enc));
+        // Active timeout signals (listening or bound to open calls) schedule their timers.
+        if !std::mem::take(&mut self.signals.fresh_timers).is_empty() {
+            for at_ms in self.signals.active_timers(self.open.values().filter_map(|o| o.signal)) {
+                out.push(Command::Timer { at_ms });
+            }
+        }
         if !self.handlers.contains_key(&id) {
             return Ok(out);
         }

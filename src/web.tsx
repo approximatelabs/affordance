@@ -184,6 +184,12 @@ function abortError() {
   return error;
 }
 
+function timeoutError() {
+  const error = new Error("The operation timed out");
+  error.name = "TimeoutError";
+  return error;
+}
+
 class AbortSignal {
   constructor(id) {
     if (!Number.isInteger(id) || id < 0) throw new TypeError("Illegal constructor");
@@ -193,15 +199,55 @@ class AbortSignal {
   get reason() {
     const state = harness.signal.state(this.__signal);
     if (state === null) return undefined;
+    if (state.timeout) return timeoutError();
     return "reason" in state ? state.reason : abortError();
   }
   throwIfAborted() {
     if (this.aborted) throw this.reason;
   }
+  addEventListener(type, listener, options) {
+    if (type !== "abort" || typeof listener !== "function") return;
+    if (this.aborted) return;
+    if (options && typeof options === "object" && options.signal !== undefined) {
+      const optSig = options.signal;
+      if (!optSig || typeof optSig !== "object" || !Number.isInteger(optSig.__signal)) {
+        throw new TypeError("The signal option must be an AbortSignal");
+      }
+      if (optSig.aborted) return;
+      optSig.addEventListener("abort", () => this.removeEventListener("abort", listener));
+    }
+    const self = this;
+    harness.signal.listen(this.__signal, listener, () => {
+      listener.call(self, { type: "abort", target: self, currentTarget: self });
+    });
+  }
+  removeEventListener(type, listener) {
+    if (type !== "abort" || typeof listener !== "function") return;
+    harness.signal.unlisten(this.__signal, listener);
+  }
   static abort(reason) {
     const signal = new AbortSignal(harness.signal.create());
     harness.signal.abort(signal.__signal, reason);
     return signal;
+  }
+  static any(signals) {
+    if (signals == null || typeof signals !== "object") {
+      throw new TypeError("AbortSignal.any expects an iterable of AbortSignals");
+    }
+    const ids = [];
+    for (const s of signals) {
+      if (!s || typeof s !== "object" || !Number.isInteger(s.__signal)) {
+        throw new TypeError("AbortSignal.any expects AbortSignal values");
+      }
+      ids.push(s.__signal);
+    }
+    return new AbortSignal(harness.signal.any(ids));
+  }
+  static timeout(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+      throw new TypeError("AbortSignal.timeout expects a non-negative finite number of milliseconds");
+    }
+    return new AbortSignal(harness.signal.timeout(ms));
   }
 }
 

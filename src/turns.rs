@@ -509,8 +509,9 @@ pub fn template_input(
 ) -> Result<(Value, Rc<TurnPlan>), String> {
     let mut cap = Capture::default();
     emit_child(children, &mut cap)?;
+    let items = cap.into_items();
     let mut found = None;
-    for item in &cap.items {
+    for item in &items {
         match item {
             Item::Turns(plan) if found.is_none() => found = Some(plan),
             Item::Text(s) if s.is_empty() => (),
@@ -747,6 +748,38 @@ pub(crate) struct Laid {
     pub generation: Option<String>,
 }
 
+/// Prefix cache kept on `RunCache` across append-only turns so `laid_text` avoids re-scanning
+/// control tokens, counting code points, and decoding tokens on unchanged history items.
+pub(crate) struct LaidCache {
+    enc_id: String,
+    safe: bool,
+    window: Option<usize>,
+    with_controls: bool,
+    items: Rc<Vec<Item>>,
+    /// `(item_end_idx, out_byte_len, char_n, found_len)` at `open_depth == 0` where `out.run` is empty.
+    checkpoints: Vec<(usize, usize, usize, usize)>,
+    out: Rc<str>,
+    found: Vec<(usize, String)>,
+}
+
+#[inline]
+fn item_same_for_laid(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::Text(x), Item::Text(y)) => Rc::ptr_eq(x, y) || x == y,
+        (Item::Tok(x), Item::Tok(y)) => x == y,
+        (Item::Tokens(xa, sa), Item::Tokens(xb, sb)) => {
+            (Rc::ptr_eq(xa, xb) || xa == xb) && ((sa.is_empty() && sb.is_empty()) || Rc::ptr_eq(sa, sb))
+        }
+        (Item::Open(x), Item::Open(y)) => {
+            Rc::ptr_eq(x, y)
+                || (written_as_text(x) && written_as_text(y))
+                || (x.label == y.label && x.kind == y.kind && x.meta == y.meta)
+        }
+        (Item::Close, Item::Close) | (Item::Segment, Item::Segment) => true,
+        _ => false,
+    }
+}
+
 /// Content read as `textContent` reads it. With `controls` (a tokenizer's control tokens), their
 /// places in the text are found in the same pass.
 pub(crate) fn laid_text(
@@ -759,7 +792,7 @@ pub(crate) fn laid_text(
     controls: Option<&crate::publisher::Controls>,
 ) -> Result<Laid, String> {
     use crate::emit::{Live, Out};
-    let Value::Frag(_) = v else {
+    let Value::Frag(items) = v else {
         return Ok(Laid {
             text: v.clone(),
             controls: vec![],
@@ -767,21 +800,19 @@ pub(crate) fn laid_text(
             generation: None,
         });
     };
-    let mut cap = Capture::default();
-    emit_child(v, &mut cap)?;
     // The format's `generation` span: what it declares, and the text it holds.
     let (think, generation) = match controls.and(
-        cap.items
+        items
             .iter()
             .rposition(|i| matches!(i, crate::emit::Item::Open(s) if &*s.label == "generation")),
     ) {
         Some(at) => {
-            let crate::emit::Item::Open(spec) = &cap.items[at] else {
+            let crate::emit::Item::Open(spec) = &items[at] else {
                 unreachable!()
             };
             let (mut depth, mut end) = (1, at + 1);
-            while end < cap.items.len() && depth > 0 {
-                match &cap.items[end] {
+            while end < items.len() && depth > 0 {
+                match &items[end] {
                     crate::emit::Item::Open(_) => depth += 1,
                     crate::emit::Item::Close => depth -= 1,
                     _ => {}
@@ -789,7 +820,7 @@ pub(crate) fn laid_text(
                 end += 1;
             }
             let mut text = TextOut::new(enc, safe, None);
-            for item in &cap.items[at + 1..end.saturating_sub(1).max(at + 1)] {
+            for item in &items[at + 1..end.saturating_sub(1).max(at + 1)] {
                 match item {
                     crate::emit::Item::Text(t) => text.text(t)?,
                     crate::emit::Item::Tok(id) => text.ids(&[*id]),
@@ -801,14 +832,6 @@ pub(crate) fn laid_text(
         }
         None => (None, None),
     };
-    // Nothing in it is laid out differently from its text: the text as written, as a browser's
-    // Node.textContent reads it. Laying it out through the tokenizer and back would lose what the
-    // tokenizer cannot write (a private-use character a template app marks held content with),
-    // and the model's own template hands its tokenizer the raw string too.
-    // A box (a limit, a drop) is laid out on its own and the rest kept as written: a box is a hard
-    // tokenization boundary in layout, encoded on its own, so its ids are the same as in the
-    // whole. A conversation with one limited screen is not laid out whole. (Graded results count
-    // across a history's messages: with a position, a box is laid out with the whole.)
     let graded = position.is_some();
     let boxes = |sub: &[crate::emit::Item], cache: &mut crate::emit::RunCache| -> Result<Vec<u32>, String> {
         if graded {
@@ -825,27 +848,90 @@ pub(crate) fn laid_text(
         }
         Ok(ids)
     };
+    // Resume from the longest matching prefix checkpoint when the agent's RunCache is enabled.
     let mut out = TextOut::new(enc, safe, controls);
-    if written_text(&cap.items, &mut out, &mut |sub| boxes(sub, cache))? {
+    let mut checkpoints: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut start_at = 0usize;
+    if cache.enabled
+        && !graded
+        && let Some(prev) = cache.laid_cache.as_ref()
+        && prev.enc_id == enc.identity
+        && prev.safe == safe
+        && prev.window == window
+        && prev.with_controls == controls.is_some()
+        && !prev.checkpoints.is_empty()
+    {
+        let mut common = 0usize;
+        let limit = items.len().min(prev.items.len());
+        while common < limit && item_same_for_laid(&items[common], &prev.items[common]) {
+            common += 1;
+        }
+        if let Some(cp_pos) = prev.checkpoints.iter().rposition(|(idx, ..)| *idx <= common) {
+            let (item_idx, out_bytes, char_n, found_len) = prev.checkpoints[cp_pos];
+            out.out.reserve(out_bytes + 4096);
+            out.out.push_str(&prev.out[..out_bytes]);
+            out.n = char_n;
+            out.found.extend_from_slice(&prev.found[..found_len]);
+            checkpoints.extend_from_slice(&prev.checkpoints[..=cp_pos]);
+            start_at = item_idx;
+        }
+    }
+    let record_cps = cache.enabled && !graded;
+    if written_text(
+        &items[start_at..],
+        start_at,
+        &mut out,
+        &mut |sub| boxes(sub, cache),
+        record_cps.then_some(&mut checkpoints),
+    )? {
         let text = out.finish()?;
-        if *VERIFY_TEXT.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some())
-            && cap.items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance)))
-        {
-            let mut live = Live::new(enc, cache);
-            live.window = window;
-            live.safe = safe;
-            live.start_in_prompt();
-            live.replay(&cap.items)?;
-            let (ids, spans) = live.finish()?;
-            let whole = token_content(&ids, &spans, enc)?;
-            assert_eq!(
-                whole.as_str().map(|s| s.to_string()),
-                Some(text.clone()),
-                "textContent with its boxes laid out alone differs from the whole laid out"
-            );
+        if *VERIFY_TEXT.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some()) {
+            if start_at > 0 {
+                let mut ref_out = TextOut::new(enc, safe, controls);
+                assert!(written_text(
+                    items,
+                    0,
+                    &mut ref_out,
+                    &mut |sub| boxes(sub, cache),
+                    None
+                )?);
+                let ref_text = ref_out.finish()?;
+                assert_eq!(text, ref_text, "cached laid_text output differs from full pass");
+                assert_eq!(
+                    out.found, ref_out.found,
+                    "cached laid_text controls differ from full pass"
+                );
+            }
+            if items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance))) {
+                let mut live = Live::new(enc, cache);
+                live.window = window;
+                live.safe = safe;
+                live.start_in_prompt();
+                live.replay(items)?;
+                let (ids, spans) = live.finish()?;
+                let whole = token_content(&ids, &spans, enc)?;
+                assert_eq!(
+                    whole.as_str().map(|s| s.to_string()),
+                    Some(text.clone()),
+                    "textContent with its boxes laid out alone differs from the whole laid out"
+                );
+            }
+        }
+        let text_rc: Rc<str> = Rc::from(text);
+        if record_cps {
+            cache.laid_cache = Some(LaidCache {
+                enc_id: enc.identity.clone(),
+                safe,
+                window,
+                with_controls: controls.is_some(),
+                items: items.clone(),
+                checkpoints,
+                out: text_rc.clone(),
+                found: out.found.clone(),
+            });
         }
         return Ok(Laid {
-            text: Value::string(text),
+            text: Value::Str(text_rc.into()),
             controls: out.found,
             think,
             generation,
@@ -861,7 +947,7 @@ pub(crate) fn laid_text(
         live.positions.push(p);
     }
     live.start_in_prompt();
-    live.replay(&cap.items)?;
+    live.replay(items)?;
     if position.is_some() {
         *position = live.positions.pop();
     }
@@ -959,6 +1045,17 @@ impl<'a> TextOut<'a> {
         if self.run.is_empty() {
             return Ok(());
         }
+        if self.run.len() == 1
+            && let Some(names) = self.controls
+            && let Some(name) = names.get(&self.run[0])
+        {
+            let text = self.enc.decode(&self.run)?;
+            self.found.push((self.n, name.clone()));
+            self.n += text.chars().count();
+            self.out.push_str(&text);
+            self.run.clear();
+            return Ok(());
+        }
         let text = self.enc.decode(&self.run)?;
         if let Some(names) = self.controls {
             let (mut from, mut after, mut at) = (0, None, self.n);
@@ -1003,8 +1100,10 @@ pub(crate) fn written_as_text(spec: &crate::emit::SpanSpec) -> bool {
 /// ids; an error with no message: it holds something that is not text (a picture).
 fn written_text(
     items: &[crate::emit::Item],
+    base_idx: usize,
     out: &mut TextOut,
     boxes: &mut dyn FnMut(&[crate::emit::Item]) -> Result<Vec<u32>, String>,
+    mut checkpoints: Option<&mut Vec<(usize, usize, usize, usize)>>,
 ) -> Result<bool, String> {
     use crate::emit::{Item, SpanKind};
     let mut at = 0;
@@ -1013,7 +1112,14 @@ fn written_text(
         at += 1;
         match item {
             Item::Text(t) if t.is_empty() => {}
-            Item::Text(t) => out.text(t)?,
+            Item::Text(t) => {
+                out.text(t)?;
+                // `out.text` flushed `out.run`, and Box spans are handled atomically below, so
+                // every Text item boundary is a valid resume point even inside `<history>` / `<turn>`.
+                if let Some(cps) = checkpoints.as_deref_mut() {
+                    cps.push((base_idx + at, out.out.len(), out.n, out.found.len()));
+                }
+            }
             Item::Tok(id) => out.ids(&[*id]),
             Item::Open(spec) if matches!(spec.kind, SpanKind::Box { .. }) && spec.meta.get("img").is_none() => {
                 let start = at - 1;
