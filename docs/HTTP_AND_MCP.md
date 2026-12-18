@@ -84,10 +84,10 @@ combined as the Web API specifies. Global `Response` supports text/null construc
 `clone()` and `Response.json(data, init)` for tests and application-defined fetch functions.
 
 These are a documented subset, not a claim of full browser Fetch compatibility. Request,
-URL and Headers iterator APIs, ReadableStream, binary bodies, cookies and CORS are not
-implemented here. Accessing a non-null `response.body` stream fails explicitly; use
-`text()` or `json()`. Responses are buffered until complete, so headers and progress are not
-delivered before the body. Keep Response objects local to handlers; persist parsed data.
+URL and Headers iterator APIs, ReadableStream, raw `Uint8Array`/`Blob` bodies, cookies and CORS are
+not implemented here. Accessing a non-null `response.body` stream fails explicitly; use `text()`,
+`json()`, `base64()`, or `dataUrl()`. Responses are buffered until complete, so headers and progress
+are not delivered before the body. Keep Response objects local to handlers; persist parsed data.
 
 The standard-library implementation is readable JavaScript in `src/web.tsx`, embedded in the
 engine. Applications can shadow the public globals; its internal classes retain their own
@@ -191,7 +191,7 @@ errors over JSON and SSE to the Affordance app's global Fetch.
 
 **The full SDK does not run unchanged inside Affordance yet.** Its package imports and
 transitive dependencies need npm/ES-module loading. Its client also needs additional Web APIs,
-including URL, AbortController, streaming body readers and TextDecoderStream. The current
+including URL, streaming body readers and TextDecoderStream. The current
 work aligns the supported Fetch contract and protocol wire behavior; it does not substitute
 our smaller client for the complete SDK's API.
 
@@ -220,9 +220,10 @@ embedders can omit its HTTP/TLS dependencies with `--no-default-features`. The g
 standard library remains available without that host adapter.
 
 The lower-level executor contract remains available for host integrations: a machine call
-accepts `{path?, method?, headers?, body?, timeout_ms?}` and returns UTF-8
-`{status, statusText, url, headers, body}`, with lowercase header names and arrays of values.
-A raw call's timeout may shorten the deployment limit, never increase it.
+accepts `{path?, method?, headers?, body?, body_base64?, response_encoding?, timeout_ms?}` and
+returns `{status, statusText, url, headers, body, body_base64?, byte_length?}`, with lowercase
+header names and arrays of values. A raw call's timeout may shorten the deployment limit, never
+increase it.
 
 ```sh
 cargo test --release --test fetch --test http_connector --test mcp

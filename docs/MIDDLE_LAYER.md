@@ -19,8 +19,9 @@ export default function Main({ numbers, log }) {
 ```
 
 An app is one file for every model. `ModelContext` (`views/lib/model.tsx`) takes `system`,
-`log`, `strategy` and the screen as children, and writes the prompt with the template app the
-model binding names: `model.template` in a deployment, with its `template_options`. Outside a
+`log`, `strategy`, optional per-render `templateOptions`, and the screen as children, and writes
+the prompt with the template app the model binding names: `model.template` in a deployment, with
+its `template_options`. Outside a
 run, `affordance render APP.tsx --template NAME` (and `View::for_model` in Rust) makes the same
 choice. `views/demo/find_big_number.tsx` is this example in full; it renders for
 Qwen3-Instruct-2507, Qwen3 hybrid thinking, Qwen3.6, Nemotron 3 Nano, Llama 3.1, GLM-5.3 and
@@ -132,7 +133,7 @@ that implement another policy.
 The runtime and `useLog` library supply model/dispatch records, and the session app demonstrates
 folding. An app gives a model images, audio and video with `<img>`, `<audio>` and `<video>`
 (`docs/HARNESS_GUIDE.md`); resizing or re-encoding a file first is the integration's work. Experimental alternate engines
-belong to the separate research project; the shipped framework uses the Rust interpreter.
+belong to the separate research project; the shipped framework uses the Rust register bytecode VM.
 The portable queued Qwen3-4B integration adapter checks native/HF equality before
 each frozen model call. Its full-screen task does not measure scrolling ability
 or establish a learning advantage.

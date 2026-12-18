@@ -22,7 +22,9 @@ An app renders its state; the model's reply names a visible action (`<aff>`); it
 - [Writing and running agents](docs/RUNTIME.md): deployments, machines, capabilities, resume
 - [Model bindings](docs/MODEL_BINDINGS.md): SGLang, vLLM, OpenAI-compatible, Anthropic and OpenAI APIs
 - [Conversation and context libraries](docs/MIDDLE_LAYER.md): logs, turn strategies, folding
+- [Pictures, sound and video](docs/MEDIA.md): image, audio and video sizing in tokens
 - [Reply parsing](docs/REPLY_PARSING.md)
+- [Adding a model](docs/ADDING_A_MODEL.md): convert and register a Hugging Face model's chat template
 - [Fetch, HTTP and MCP](docs/HTTP_AND_MCP.md)
 - [Embedding the engine](docs/HARNESS_GUIDE.md): the Rust API for another host
 

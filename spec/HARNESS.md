@@ -155,8 +155,8 @@ the screen's) as token runs. `server` is what the call measured, as a fetch's Re
 reports none), the call's duration and time to its first token, and the reply's arrival in
 milliseconds since the Unix epoch. It is journaled with the reply, so a replay reads the same, and
 an app can render its own latency or cache reuse from it; it is null for a reply journaled before it
-existed. `cached_tokens` counts the prompt's prefix shared with the previous page prompt and its reply; an ad-hoc call is off that chain (`cached_tokens: 0`, `exact: false`). Hosted syntax also returns the screen content as sent, including image parts. Optional `provider_state` is opaque JSON text tagged by protocol/model, retained by useLog on model records and passed through logTurns. Deliberate edits must clear it. Hosted log records retain fields instead of a second copy of JSON reply IDs. `opts`: `max_new`, `sampling` (merged over the binding's), `tag`,
-`priority`, and `signal` (below). A prompt that does not fit the binding's `context` with its reply is not sent:
+existed. `cached_tokens` counts the prompt's prefix shared with the previous page prompt and its reply; an ad-hoc call is off that chain (`cached_tokens: 0`, `exact: false`). Hosted syntax also returns the screen content as sent, including image parts. Optional `provider_state` is opaque JSON text tagged by protocol/model, retained by useLog on model records and passed through logTurns. Deliberate edits must clear it. Hosted log records retain fields instead of a second copy of JSON reply IDs. `opts`: `max_new`, `sampling` (merged over the binding's), `extra_body` (top-level JSON fields merged into the request body, subject to host-owned field protection), `tag`,
+`priority`, `retry`, `pipe`, and `signal` (below). A prompt that does not fit the binding's `context` with its reply is not sent:
 the call fails with `ContextError: ...` naming the largest boxes. A page that fails to render (a
 component or template that throws, an image without a data source) rejects the call with that
 error, as `fetch` rejects: the app catches it and the instance goes on. A page over `max_prompt` stops
@@ -174,11 +174,16 @@ normally (`aborted` absent): the journal decides the race. A machine call (and s
 cancelled and rejects with `AbortError`. A call given a signal already aborted is never issued; it
 rejects with `AbortError` at once. A model call aborted and not yet answered when the host stops is
 stopped again on restore (it answers at once with what it has) rather than issued whole. Signals are
-the instance's: whether one is aborted, and why (`signal.aborted`, `signal.reason`,
-`signal.throwIfAborted()`), is kept with the instance (journal, images), so a controller kept in
-state, which is frozen, still aborts. They are read and aborted in handlers. `AbortSignal.abort()`
-makes one already aborted; `addEventListener("abort")`, `AbortSignal.timeout` and `AbortSignal.any`
-are not supported.
+the instance's: whether one is aborted, why (`signal.aborted`, `signal.reason`,
+`signal.throwIfAborted()`), derived links from `AbortSignal.any(signals)`, and active deadlines from
+`AbortSignal.timeout(ms)` are kept with the instance (journal, images), so a controller kept in
+state, which is frozen, still aborts. They are read and aborted in handlers. `AbortSignal.abort(reason?)`
+makes one already aborted. `AbortSignal.any(signals)` returns a signal that aborts with the first
+source signal's reason when any input aborts. `AbortSignal.timeout(ms)` returns a signal that aborts
+on the instance's logical clock after `ms` milliseconds with a `TimeoutError`, so replay reproduces
+the same abort timing. `signal.addEventListener("abort", fn, {signal}?)` and
+`signal.removeEventListener("abort", fn)` register and remove `"abort"` listeners that run when the
+signal aborts (with `{type: "abort", target, currentTarget}`).
 
 `sampling` is an object of provider sampling parameters (for example `temperature`, `top_p`
 and `seed`). Prompt/input IDs, messages, tools, model identity, native-token/stream protocol,
@@ -308,7 +313,8 @@ In a render, frozen `harness.model` is `{name, template, template_options}`, or 
 an instance without a model. An unconfigured native template is null. These are presentation
 facts; endpoints, credentials and provider settings are not exposed through this object.
 `views/lib/model.tsx` exports `ModelContext`: it selects the binding's registered template,
-passes its options, and composes `TurnStrategy` through `log`, `strategy` and `callable` props.
+passes its options (merged with optional per-render `templateOptions` props), and composes
+`TurnStrategy` through `log`, `strategy` and `callable` props.
 The app supplies `system` and children. Missing templates fail explicitly. Hosted histories
 render from fields instead of JSON reply IDs. A passive (`callable:false`) render keeps tool
 definitions but disables provider calls in all hosted adapters, after merging request settings.
@@ -340,6 +346,7 @@ before inference. Each binding config is an object with these fields:
 | `headers` | Chat | Optional object of non-secret string values. HTTP token names, valid header values, case-insensitive uniqueness; Authorization and Content-Type are client-owned. |
 | `stream` | Chat | Only false is supported; omitted means false. |
 | `max_tokens_field` | Chat | The request field the output limit is sent in: `max_tokens` (default) or `max_completion_tokens` (OpenAI's chat completions, which newer OpenAI models require). |
+| `extra_body` | Chat | Optional object of extra top-level JSON fields merged into every chat completions request body (for server-specific fields such as `chat_template_kwargs`), subject to host-owned field protection. Part of binding identity. |
 | `model`, `headers`, `stream` | Anthropic | As for chat; `url` defaults to `https://api.anthropic.com`; `x-api-key` and `anthropic-version` are also client-owned headers. |
 | `model`, `headers`, `stream` | Responses | As for chat; `url` defaults to `https://api.openai.com/v1`; bearer auth. |
 | `stall_s` | Chat, Anthropic, Responses | The longest a streamed reply may go without data, in seconds; the call then fails as `interrupted`. Unset: only `request_timeout_s` bounds it. |
@@ -365,7 +372,8 @@ replay without another request; outstanding work retains the existing at-least-o
 See [model binding examples and transport details](../docs/MODEL_BINDINGS.md).
 
 A `chat` binding renders through `MessagesApp`, whose JSON turns the client sends. It writes the
-reply back as `{reasoning, content, tool_calls}` (`syntax="chat"`). Its key is read at call time
+reply back as `{reasoning, content, tool_calls}` (`syntax="chat"`, or `"chat:lumine"` when
+`template_options: {syntax: "lumine"}` parses Lumine 2 actions from chat content). Its key is read at call time
 and never logged. Credentials stay file-only because agent tools inherit environment variables.
 Optional `headers` supplies fixed non-secret request headers (for example `HTTP-Referer` and
 `X-Title`); these are sent as request headers and included in request captures.
@@ -733,6 +741,6 @@ its lexical environment.
 ## 11. Not built
 
 - **A parent showing a child's screen** inside its own render (a window in a window).
-- **Live network streams and app-facing AbortSignal.** Buffered global Fetch exists over
-  a bound HTTP executor; it does not expose sockets or streaming bodies.
+- **Live network streams.** Buffered global Fetch exists over a bound HTTP executor; it does not
+  expose raw sockets or `ReadableStream` response bodies.
 - **Readout model bindings, human bindings, storage quotas, call rates** (§6, §9).

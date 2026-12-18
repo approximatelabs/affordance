@@ -4,6 +4,26 @@
 
 ### Added
 
+- `AbortSignal.addEventListener("abort", fn, { signal? })`, `removeEventListener("abort", fn)`,
+  `AbortSignal.any(signals)`, and deterministic `AbortSignal.timeout(ms)` (aborting on the
+  instance's logical clock with `TimeoutError`, journaled and preserved across checkpoints).
+- Per-render `templateOptions` prop on `ModelContext`, shallowly overriding fields of the
+  binding's `harness.model.template_options`.
+- Optional `extra_body` on `kind: chat` bindings (part of binding identity) and per-call
+  `model(view?, { extra_body })` on any binding, merged into the top-level request body with
+  host-owned field protection.
+- `syntax: "lumine"` (`chat:lumine`) on `MessagesApp` for parsing Lumine 2 actions returned over
+  an OpenAI-compatible `chat` endpoint, and Qwen3.5-9B `media_metrics` on
+  `LumineResearch/Lumine2` in `views/index.json`.
+- Persistence modes (`full`, `compact`, `ephemeral`) at deployment, instance, and `<Mount>` level
+  (contract version 10), rolling generational compaction (`compact.every_inputs`,
+  `compact.max_journal_bytes`), `harness.store.delete`, trace rotation (`max_trace_bytes`), and
+  online mark-and-sweep blob garbage collection (`Control::gc_blobs`).
+- Priority and coalesced events (`{ priority: "immediate", coalesce }`) on `harness.send`,
+  `Control::post_with`, and the control protocol; buffered durability (`fsync: false`); binary
+  HTTP `fetch` (`bodyBase64`, `responseEncoding`, `base64()`, `dataUrl()`) and binary `affordance
+  serve` requests/responses (`body_base64`, `chunk_base64`, `res.bytes`, `out.writeBase64`); and
+  persistent long-lived streaming `command` machines (`persistent: true`, `events_target`).
 - `max_tokens_field: max_completion_tokens` on a `chat` binding sends the output limit in the
   field OpenAI's chat completions require for its newer models. The default stays `max_tokens`.
 - Lumine 2 (`"template": "LumineResearch/Lumine2"`), a game-playing model on Qwen3.5-9B. Its
@@ -34,11 +54,17 @@
 
 ### Changed
 
+- All TSX evaluation now compiles to and executes on the register bytecode VM (`src/regvm/`),
+  removing the previous AST tree-walking interpreter. Converted Jinja templates run through native
+  fast paths (`src/jinja_fast.rs`) and fused dict/namespace register instructions, alongside
+  incremental prefix caches for `laidText` and `publisherCheck` and linear `Capture` buffering.
+  A 100k-token DeepSeek-V4.1-Flash-1214 turn runs in 7.0 ms (down from 251.8 ms before the
+  register VM), and a 200k-token turn runs in 11.4 ms.
 - In a program with `"use safe_text"`, a registered model's prompt is its publisher's prompt,
   token for token, and nothing in the conversation can become one of its control tokens (a special
   token, or one shaped like `<think>`, `[INST]`, `<｜User｜>`, `<dsml:`, `<function=`, `/nothink`,
-  `]<]minimax[>[`, `**NOW STOP THINKING**`, or `|||PHONE_NUMBER|||`). This holds for all 981
-  registered formats. A format converted from a Jinja template tracks which text came from the
+  `]<]minimax[>[`, `**NOW STOP THINKING**`, or `|||PHONE_NUMBER|||`). This holds for all 986
+  registered models. A format converted from a Jinja template tracks which text came from the
   conversation (`J.data`): messages, call arguments and their keys, tool text, and caller options
   stay data (tool parameter names and schema words stay the app's), and join, slice, split,
   replace, strip, and case keep character origins. Hand-written formats get the registry's
