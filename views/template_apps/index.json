@@ -51,7 +51,9 @@
   "messages": {
     "app": "MessagesApp",
     "model": "Qwen__Qwen3-4B-Instruct-2507",
-    "options": []
+    "options": [
+      "syntax"
+    ]
   },
   "qwen3_base": {
     "app": "Qwen3BaseApp",

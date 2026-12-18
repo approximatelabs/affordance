@@ -179,6 +179,9 @@ pub struct GenOptions {
     /// Merged over the model binding's sampling, e.g. `{"temperature": 0.2}`.
     #[serde(default)]
     pub sampling: J,
+    /// Extra top-level JSON fields merged into the model request body (e.g. `{cursor_xy, action_only}`).
+    #[serde(default, skip_serializing_if = "J::is_null")]
+    pub extra_body: J,
     /// Recorded with the request's capture and trace, e.g. `"summary"`.
     #[serde(default)]
     pub tag: Option<String>,
@@ -2360,6 +2363,7 @@ impl Instance {
                 let max_new = options["max_new"].as_u64().map_or(self.cfg.max_new, |n| n as usize);
                 let opts = GenOptions {
                     sampling: options["sampling"].clone(),
+                    extra_body: options["extra_body"].clone(),
                     tag: options["tag"].as_str().map(str::to_owned),
                     priority: options["priority"].as_bool().unwrap_or(false),
                     abortable: self.open.get(&(id, i)).is_some_and(|o| o.signal.is_some()),

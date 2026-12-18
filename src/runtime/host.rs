@@ -3752,6 +3752,7 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
         .or_else(|| (ranks > 1).then(|| (stable_hash(&id) % ranks as u64) as usize));
     let req = GenRequest {
         sampling: opts.sampling,
+        extra_body: opts.extra_body,
         tag: opts.tag,
         images,
         media,
