@@ -709,10 +709,13 @@ fn sglang_abort_signal_interrupts_ttft_silent_stream_and_voluntary_stop_with_abo
     let partial_ids: Vec<u32> = enc.tok.encode("</think>Hello ", false).unwrap().get_ids().to_vec();
     let token_a = enc.tok.encode("a", false).unwrap().get_ids()[0];
 
+    // Run `VoluntaryMidStream` first: it waits for the server to stream a chunk before posting
+    // `stop`, which is immune to cold TLS/HTTP client startup latency (e.g. macOS Keychain roots)
+    // and warms the shared HTTP client before the `AbortSignal.timeout(400)` stall modes run.
     for (mode_name, mode) in [
+        ("voluntary_mid_stream", Mode::VoluntaryMidStream),
         ("ttft_stall", Mode::TtftStall),
         ("silent_mid_stream", Mode::SilentMidStream),
-        ("voluntary_mid_stream", Mode::VoluntaryMidStream),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -826,7 +829,7 @@ function Ask(){{
 export default function Main(){{
   const [out,setOut]=useState(null,'out');
   useEvent('go',async()=>{{
-    const sig=AbortSignal.timeout(150);
+    const sig=AbortSignal.timeout(400);
     const o=await model(<Ask/>,{{signal:sig}});
     setOut({{text:o.text,aborted:!!o.aborted,cut_off:o.cut_off,reason:sig.reason?sig.reason.name:null}});
   }});
@@ -944,6 +947,50 @@ fn chat_abort_signal_interrupts_ttft_and_silent_mid_stream_and_stream_true_works
     use std::time::{Duration, Instant};
 
     let enc = Arc::new(tokenizer::encoder());
+    // Verify `stream: true` on `kind: chat` streams on plain `generate()` (no signal/observer),
+    // and warm the shared HTTP client before the `AbortSignal.timeout` stall checks below.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut stream).unwrap();
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        let c1 = json!({"id":"c2","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Streamed ok"},"finish_reason":"stop"}]});
+        let _ = write!(stream, "data: {c1}\n\ndata: [DONE]\n\n");
+    });
+    let model = from_config(
+        &json!({
+            "kind": "chat",
+            "url": format!("http://{addr}/v1"),
+            "model": "m",
+            "context": "none",
+            "stream": true
+        }),
+        enc.clone(),
+    )
+    .unwrap();
+    let mut req = affordance::runtime::GenRequest::new(
+        "c",
+        enc.tok
+            .encode(r#"{"messages":[{"role":"user","content":"hi"}]}"#, false)
+            .unwrap()
+            .get_ids()
+            .to_vec(),
+        16,
+        vec![],
+        None,
+        affordance::runtime::CancelToken::new(),
+    );
+    req.extra_body = json!({"chat_template_kwargs": {"enable_thinking": false}});
+    let reply = model.generate(&req).unwrap();
+    let _ = server.join();
+    let wire: J = serde_json::from_str(&enc.decode(&reply.ids).unwrap()).unwrap();
+    assert_eq!(wire["content"], "Streamed ok");
+    assert!(!reply.aborted);
+
     for (mode_name, mid_stream) in [("chat_ttft_stall", false), ("chat_silent_mid_stream", true)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -999,7 +1046,7 @@ import {ModelContext} from '@affordance/lib/model.tsx';
 export default function Main(){
   const [out,setOut]=useState(null,'out');
   useEvent('go',async()=>{
-    const sig=AbortSignal.timeout(150);
+    const sig=AbortSignal.timeout(400);
     const o=await model({signal:sig});
     setOut({text:o.text,aborted:!!o.aborted,cut_off:o.cut_off,reason:sig.reason?sig.reason.name:null});
   });
@@ -1056,47 +1103,4 @@ export default function Main(){
             "{mode_name}: {out}"
         );
     }
-
-    // Verify `stream: true` on `kind: chat` streams on plain `generate()` (no signal/observer).
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let (path, body) = read_http_request(&mut stream).unwrap();
-        assert_eq!(path, "/v1/chat/completions");
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["stream_options"], json!({"include_usage": true}));
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
-        let c1 = json!({"id":"c2","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Streamed ok"},"finish_reason":"stop"}]});
-        let _ = write!(stream, "data: {c1}\n\ndata: [DONE]\n\n");
-    });
-    let model = from_config(
-        &json!({
-            "kind": "chat",
-            "url": format!("http://{addr}/v1"),
-            "model": "m",
-            "context": "none",
-            "stream": true
-        }),
-        enc.clone(),
-    )
-    .unwrap();
-    let mut req = affordance::runtime::GenRequest::new(
-        "c",
-        enc.tok
-            .encode(r#"{"messages":[{"role":"user","content":"hi"}]}"#, false)
-            .unwrap()
-            .get_ids()
-            .to_vec(),
-        16,
-        vec![],
-        None,
-        affordance::runtime::CancelToken::new(),
-    );
-    req.extra_body = json!({"chat_template_kwargs": {"enable_thinking": false}});
-    let reply = model.generate(&req).unwrap();
-    let _ = server.join();
-    let wire: J = serde_json::from_str(&enc.decode(&reply.ids).unwrap()).unwrap();
-    assert_eq!(wire["content"], "Streamed ok");
-    assert!(!reply.aborted);
 }
