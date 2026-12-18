@@ -1122,6 +1122,117 @@ impl Interp<'_> {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_jinja_dict_get_slow(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        mod_sym: u16,
+        obj_reg: u16,
+        key_reg: u16,
+        def_reg: u16,
+        ic: u16,
+        observing: bool,
+    ) -> RResult<()> {
+        let ic_id = frames[fi].ic_id;
+        self.sync_frame(&frames[fi]);
+        let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
+        let env_ref = frames[fi].env.as_ref();
+        let recv = self.regvm_load_global(m_ref, env_ref, observing)?;
+        let is_fast_j = matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()
+            && matches!(m.read().get("attr"), Some(Value::Native(a)) if a.owner.is_none() && &**a == "\0jinja_attr")
+            && matches!(m.read().get("call"), Some(Value::Native(c)) if c.owner.is_none() && &**c == "\0jinja_call"));
+        if is_fast_j && ic_id != usize::MAX && self.initializing == 0 && !env_has(env_ref, m_ref) {
+            self.ic_store.arena[ic_id][ic as usize] = IcEntry::FastNative(FastNative::JinjaCall);
+            if self.exec_jinja_dict_get_fast(base, dst, obj_reg, key_reg, def_reg) {
+                return Ok(());
+            }
+        }
+        let attr_fn = self.get_prop(&recv, "attr")?;
+        let call_fn = self.get_prop(&recv, "call")?;
+        let obj = self.reg_stack[base + obj_reg as usize].clone();
+        let key = self.reg_stack[base + key_reg as usize].clone();
+        let get_fn = self.call_with_receiver(&attr_fn, recv.clone(), vec![obj, Value::str("get")])?;
+        let mut call_args = vec![get_fn, key];
+        if def_reg != u16::MAX {
+            call_args.push(self.reg_stack[base + def_reg as usize].clone());
+        }
+        let val = self.call_with_receiver(&call_fn, recv, call_args)?;
+        self.reg_stack[base + dst as usize] = val;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_jinja_ns_append(
+        &mut self,
+        frames: &[VmFrame],
+        fi: usize,
+        base: usize,
+        dst: u16,
+        mod_sym: u16,
+        ns_reg: u16,
+        key_sym: u16,
+        rhs_reg: u16,
+        replace_last: u8,
+        observing: bool,
+    ) -> RResult<()> {
+        let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
+        let k_ref = &frames[fi].chunk.syms[key_sym as usize];
+        let env_ref = frames[fi].env.as_ref();
+        if !env_has(env_ref, m_ref) {
+            let is_fast_j = |v: &Value| {
+                matches!(v, Value::Map(m) if m.ext().is_none()
+                    && m.is_frozen()
+                    && matches!(m.read().get("setattr"), Some(Value::Native(n)) if &**n == "\0jinja_setattr")
+                    && matches!(m.read().get("add"), Some(Value::Native(n)) if &**n == "\0jinja_add"))
+            };
+            let j_ok = frames[fi]
+                .module
+                .bindings
+                .borrow()
+                .get(m_ref)
+                .is_some_and(|cell| match cell {
+                    crate::modules::Cell::Ready(v) => is_fast_j(v),
+                    crate::modules::Cell::Alias(inst, target) => inst
+                        .bindings
+                        .borrow()
+                        .get(target)
+                        .is_some_and(|c| matches!(c, crate::modules::Cell::Ready(v) if is_fast_j(v))),
+                    _ => false,
+                });
+            if j_ok && self.try_jinja_ns_append_in_place(base, dst, ns_reg, k_ref, rhs_reg, replace_last)? {
+                return Ok(());
+            }
+        }
+        self.sync_frame(&frames[fi]);
+        let m_ref = frames[fi].chunk.syms[mod_sym as usize].clone();
+        let k_ref = frames[fi].chunk.syms[key_sym as usize].clone();
+        let recv = self.regvm_load_global(&m_ref, frames[fi].env.as_ref(), observing)?;
+        let ns = self.reg_stack[base + ns_reg as usize].clone();
+        let rhs = self.reg_stack[base + rhs_reg as usize].clone();
+        let attr_fn = self.get_prop(&recv, "attr")?;
+        let mut cur =
+            self.call_with_receiver(&attr_fn, recv.clone(), vec![ns.clone(), Value::Str(k_ref.clone().into())])?;
+        if replace_last != 0 {
+            let slice_fn = self.get_prop(&recv, "slice")?;
+            cur = self.call_with_receiver(
+                &slice_fn,
+                recv.clone(),
+                vec![cur, Value::Undef, Value::Int(-1), Value::Undef],
+            )?;
+        }
+        let add_fn = self.get_prop(&recv, "add")?;
+        let next = self.call_with_receiver(&add_fn, recv.clone(), vec![cur, rhs])?;
+        let setattr_fn = self.get_prop(&recv, "setattr")?;
+        let out = self.call_with_receiver(&setattr_fn, recv, vec![ns, Value::Str(k_ref.into()), next])?;
+        self.reg_stack[base + dst as usize] = out;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn exec_typeof_global(
         &mut self,
         frames: &[VmFrame],
@@ -1931,8 +2042,11 @@ impl Interp<'_> {
             if let Some((ic_id, ic)) = ic_slot {
                 let entry = if let Some(compiled) = self.compiled_func_ic(&lv, true, None) {
                     compiled
-                } else if matches!(&lv, Value::Native(n) if n.owner.is_none() && &**n == "isPlainObject") {
-                    IcEntry::FastNative(FastNative::IsPlainObject)
+                } else if let Value::Native(n) = &lv
+                    && n.owner.is_none()
+                    && let Some(nat) = FastNative::from_name(n)
+                {
+                    IcEntry::FastNative(nat)
                 } else {
                     IcEntry::Val(lv.clone())
                 };

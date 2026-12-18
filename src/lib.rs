@@ -38,6 +38,7 @@ mod adapter;
 mod ast;
 pub mod chat_render;
 pub mod connectors;
+mod jinja_fast;
 pub mod console;
 pub mod effects;
 pub mod emit;
