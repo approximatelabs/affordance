@@ -21,7 +21,7 @@ export default function Hello({name = "world"}) {
 ## What it gives you
 
 - **Exact token IDs.** A render is the token sequence the model sees, with the chat template
-  applied by a TSX template app. For 985 models it matches the official template's IDs
+  applied by a TSX template app. For 986 models it matches the official template's IDs
   (`affordance check` compares every case and prints the first divergence), and
   [one command adds a model](docs/ADDING_A_MODEL.md) that is not among them.
 - **Images, audio and video.** `<img>`, `<audio>` and `<video>` put a model's placeholder tokens
@@ -30,16 +30,18 @@ export default function Hello({name = "world"}) {
 - **Layout for a token budget.** Token style sheets bound boxes, drop old history in steps and
   elide old tool results, so a long session stays inside the window and its prompt prefix stays
   stable for the server's cache.
-- **Deterministic replay.** Each agent's inputs are journaled. Replaying a journal rebuilds the
-  agent exactly: restore after a crash, or step through a run turn by turn. A command that was
-  still running when the process died is sent again on restore, so a tool that writes to the
-  outside world should be safe to repeat.
+- **Deterministic replay and bounded persistence.** Each durable agent's inputs are journaled so
+  a crash restores cleanly or a run replays turn by turn. Long-running instances can compact old
+  journals automatically (`persistence: compact`) with online blob garbage collection, and
+  high-rate stream ingesters can run in memory (`persistence: ephemeral`). A command that was still
+  running when the process died is sent again on restore, so a tool that writes to the outside
+  world should be safe to repeat.
 - **Stateful agents.** Many agents in one process, each an event loop with timers, child
-  instances, messages, machines to run commands on, and model calls it makes when its code
-  decides to.
+  instances, priority and coalesced messages, persistent streaming machines, `AbortSignal`
+  composition and deadlines, and model calls it makes when its code decides to.
 
-Affordance is not React, Node or a prompt builder. TSX is a documented subset interpreted in
-Rust; there is no npm resolver. See [public contracts and known limits](spec/CONTRACTS.md).
+Affordance is not React, Node or a prompt builder. TSX is a documented subset compiled to register
+bytecode and run in Rust; there is no npm resolver. See [public contracts and known limits](spec/CONTRACTS.md).
 
 ## Try it
 

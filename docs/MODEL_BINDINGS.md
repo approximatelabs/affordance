@@ -18,7 +18,8 @@ A native binding names its model's format as `"template"`, in one of two ways:
 
 - **A template app's key** from `views/template_apps/index.json`: `"template":"glm53"`, with
   `"template_options":{"reasoning_effort":"high"}` (each app's options are declared in the
-  registry; another is refused). These nine are written by hand for the formats we tune.
+  registry; another is refused). These ten are written by hand for the formats we tune, plus
+  `messages` for hosted chat APIs and `d1` for decision models.
 
 No model-name heuristics select a format.
 
@@ -60,9 +61,11 @@ export default function Main() {
 ```
 
 `harness.model` exposes only the binding's name, template key and template options. It is null
-for a coordinator without a model. Explicitly imported template apps remain useful for
-standalone renderers and custom compositions. Native bindings without a configured template
-can still use them; `ModelContext` requires explicit configuration.
+for a coordinator without a model. Pass `templateOptions={{ enable_thinking: false }}` on
+`<ModelContext>` to override specific fields of the binding's `template_options` for one render
+(for example toggling reasoning on a single turn or ad-hoc call). Explicitly imported template apps
+remain useful for standalone renderers and custom compositions. Native bindings without a configured
+template can still use them; `ModelContext` requires explicit configuration.
 
 Presentation is pinned with the binding; strict recovery rejects changed template/options.
 Template source changes use the existing app source pin. Supply host instructions through
@@ -163,6 +166,19 @@ only goes into the error), and 1 MiB read ahead of the caller. A reply over a li
 error, not retried.
 Base URLs cannot contain credentials, queries or fragments. Paths such as `/api/v1` are valid.
 Do not include the final `/generate`, `/v1/completions` or `/chat/completions` suffix.
+
+## Extra request fields (`extra_body`) and Lumine over chat
+
+A `chat` binding accepts an optional `extra_body` object whose fields are merged into the top level
+of every `/chat/completions` JSON request body (for server-specific fields such as
+`chat_template_kwargs` on vLLM or SGLang). `extra_body` is part of the binding's replay identity
+and cannot override host-owned fields (`model`, `messages`, `tools`, `stream`, `max_tokens`,
+`max_completion_tokens`, or authentication). Any binding also accepts per-call
+`model(view?, { extra_body: { ... } })` with the same host-owned field protection.
+
+To run Lumine 2 over an OpenAI-compatible `chat` endpoint, set `template_options: { syntax: "lumine" }`
+on the `messages` template. `MessagesApp` then emits protocol syntax `chat:lumine`, parsing
+Lumine 2 thought and mouse/key action tags from the chat completion's text content.
 
 ## The output limit on chat completions
 

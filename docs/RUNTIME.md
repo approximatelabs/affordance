@@ -166,7 +166,7 @@ tool call is never run.
 | `model(opts?)` | an output: `{text, reasoning, calls, problems, cut_off, ids, screen, usage}` | the instance's model: the page's own view, laid out once, at the call. |
 | `model(<App .../>, opts?)` | an output (no `screen`; not dispatchable) | the instance's model, through the harness: the component is laid out to exact ids and run once; its `protocol` span reads the reply. |
 | `dispatch(output, {calls?})` | `[{name, id, result, error?, ...meta}]` | instance: runs a page output's calls (or those at the indices in `calls`) on the view the model saw; each call runs once, and a later dispatch of it gives its result again. `log.dispatch(out, {order, stop_on_error})` runs them one after another by default. |
-| `harness.send(to, payload, {event?})` | `{to, delivered}` | runtime: event `message` (or `event`) to instance `to`, with `payload.from` set by the runtime. |
+| `harness.send(to, payload, {event?, priority?, coalesce?})` | `{to, delivered}` | runtime: event `message` (or `event`) to instance `to`, with `payload.from` set by the runtime. `priority: "immediate"` jumps ahead of non-urgent queued inputs; `coalesce` replaces older undelivered events with the same key. |
 | `harness.wait({ms?, events?})` | `{woke: "timeout"}` or `{woke: "event", event, payload}` | instance: parks the handler (no model calls) until `ms` passes or an event in `events` arrives. |
 | `harness.store.put/get/delete/search/list(args)` | `{key}`; `{text, total}`; `{key, deleted}`; `{hits}`; `{keys}` | runtime: per-instance storage (persisted with `dir` for durable instances, in memory for `ephemeral`). |
 
@@ -184,7 +184,7 @@ machine.
 | `ssh` | `target`, `key?`, `control_dir?`, `known_hosts?` | `bash` on a VM over a shared SSH connection. A host's key is accepted the first time it is seen and checked from then on. The known-hosts file and the connection sockets are kept in `~/.config/affordance/ssh`, which only this user can enter, unless the deployment names other places. |
 | `docker` | `image`, `name?` (default `aff`) | `bash` in a container per instance, `<name>-<instance id>`, started on first use and kept. |
 | `bwrap` | `home`, `per_instance?`, `network?` (default false), `read?` | `bash` in a bubblewrap sandbox. The command sees the system's programs and libraries read-only (`/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt`), its `home` writable and a private /tmp. No other file on the host is there for it: not a home directory, not mounted data. `read` lists more paths to show read-only (`{client}` in one is the calling instance's id). Linux, where the kernel lets an ordinary user make a sandbox. |
-| `command` | `argv` | An external executor: each call runs `argv` with `{client: {id, name}, call, env, args}` as JSON on stdin and reads a JSON result from stdout. `client` is the calling instance (its id and its name, `root/alice`) and `call` the call's number within it. |
+| `command` | `argv`, `max_reply_bytes?`, `persistent?`, `events_target?` | An external executor. By default each call runs `argv` with `{client: {id, name}, call, env, args}` as JSON on stdin and reads a JSON result from stdout. With `persistent: true`, one long-lived process handles JSON-line calls and cancellations over stdin/stdout and may push unsolicited events into the runtime (defaulting to `events_target` or the first instance). |
 | `http` | `url`, `headers?`, `timeout_ms?`, byte limits | HTTP requests on a bound origin. Grant the role `http` for global `fetch(input, init)`. See [Fetch and MCP](HTTP_AND_MCP.md). |
 
 An instance's place on a machine is named by the id the runtime gave it, never by its name. An
@@ -598,6 +598,10 @@ useEvent("abort", () => turn()?.abort());
   finished first is kept whole.
 - A machine call or `fetch` is cancelled as below and rejects with `AbortError`.
 - A call given a signal already aborted is not issued.
+- `AbortSignal.any([sigA, sigB])` combines signals into one that aborts when any input aborts, and
+  `AbortSignal.timeout(ms)` aborts deterministically on the instance's logical clock with
+  `TimeoutError`. `signal.addEventListener("abort", fn, {signal}?)` and `removeEventListener`
+  register and remove listeners that run when the signal aborts.
 
 The rules are in `spec/HARNESS.md` §3. Under them, every model and machine call carries a host
 cancel token (`runtime::CancelToken`):

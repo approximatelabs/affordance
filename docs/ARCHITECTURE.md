@@ -8,16 +8,18 @@ functions and closures retain their defining scope during calls and replay. Runt
 loading (`loadModule` from `affordance:compiler`) uses those same owned lexical environments
 and the same executor; apps supply dependency namespaces and own revision selection.
 
-The renderer loads an app and its imports, evaluates it against state, lays out its token
-fragments, and returns exact token IDs plus the actions still visible in the final layout.
-Adapters project those actions into each model's protocol. Cropping never leaves an invisible
-action callable by the model.
+The renderer loads an app and its imports, compiles them to register bytecode (`src/regvm/`),
+evaluates the app against state, lays out its token fragments, and returns exact token IDs plus the
+actions still visible in the final layout. Adapters project those actions into each model's
+protocol. Cropping never leaves an invisible action callable by the model.
 
 An instance's state machine takes one input and returns commands. The host runs model requests,
 machine calls, timers, and message delivery, then feeds their results back as journaled inputs.
 Each instance owns its state and children. The host owns external I/O, permissions, and durable
-storage. Replaying the journal reconstructs the instance. Eligible idle/stopped data states
-can use a verified checkpoint plus the newer journal inputs; full history stays on disk.
+storage. Replaying the journal reconstructs the instance. Eligible idle or step-boundary data states
+can restore from a verified checkpoint plus newer journal inputs, and instances may run in `full`,
+`compact` (rolling generational compaction with online blob garbage collection), or `ephemeral`
+(in-memory) persistence modes.
 
 Conversation logs, folding, agent loops, and task-specific tools are TSX library or app code.
 The core provides the operations these policies need; it does not choose a task or training

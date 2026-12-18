@@ -48,9 +48,9 @@ export default function Hello({name = "world"}) {
 }
 ```
 
-This is Affordance's TypeScript/JSX subset, interpreted in Rust (not React or Node). A render
-evaluates the app against its state, then layout decides its exact token IDs and the actions that
-survive. An action's handler changes the state; the next render shows it. See
+This is Affordance's TypeScript/JSX subset, compiled to bytecode and run in Rust (not React or
+Node). A render evaluates the app against its state, then layout decides its exact token IDs and the
+actions that survive. An action's handler changes the state; the next render shows it. See
 [the language](../spec/LANGUAGE.md).
 
 ## Your first agent

@@ -162,8 +162,9 @@ How a model turns a picture into tokens is recorded for each model, beside its p
 (`views/index.json`, `agent.media_metrics`). `tools/add_model.py` records it when a model is
 added, from the model's own processor configuration.
 
-- Pictures: 218 registered models. Each rule was checked against the model's own processor
-  code, and most also against a hosted server's prompt token count.
+- Pictures: 312 registered models with processor sizing rules (out of 396 registered models that
+  take pictures). Each rule was checked against the model's own processor code, and most also
+  against a hosted server's prompt token count.
   - Qwen's vision models and the models built on them, and GLM's vision models, cut a picture
     into a grid of cells.
   - Kimi-VL counts 14-pixel patches, pads each side to 28 pixels, and gives one token for each
@@ -189,8 +190,10 @@ added, from the model's own processor configuration.
     Ovis, SmolVLM2, Granite Docling, Molmo2 and MiniCPM-V.
   - MiniCPM-V numbers its pictures (`<image_id>0</image_id>` before the first). Each picture
     gets its number from its place in the prompt.
-- Sound: the 7 Gemma 4 models.
-- A video file in the model's own format: 85 models, Qwen3-VL and after.
+- Sound: 15 registered models (the Gemma 4 family and its fine-tunes, plus Nemotron Bolt E4B and
+  omni models with rate metrics).
+- A video file in the model's own format: 157 registered models (Qwen3-VL, Qwen3.5, Lumine 2 and
+  other models using timed-frame metrics).
 - Any other model, for that kind of file: the alt text.
 
 A model whose format was written by hand for Affordance (Qwen 3.5 and 3.6, Llama, Mistral,

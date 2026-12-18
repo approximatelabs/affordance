@@ -25,7 +25,7 @@ the generation prompt ends inside an open thinking block. The parsers live in `s
 | `atem` | Muse Glimmer | `<|start|>assistant to=x<|message|><atem:function_calls>…` | `to=self` messages |
 | `xtml` | Kimi K3, K3.1 | `<|open|>call tool="x" index="1"<|sep|><|open|>argument key="k" type="string"<|sep|>v<|close|>argument<|sep|>…<|close|>call<|sep|>` inside a `tools` tag (a non-string argument is its JSON literal) | the `think` tag, then the `response` tag |
 | `ernie` | ERNIE 5.5 | `<ernie:tool_call>\n<invoke name="x"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>` | `<ernie:think>…</ernie:think>` |
-| `lumine` | Lumine 2 | one action, `<|action_start|>dx dy wheel<|action_sep|> W Shift<|action_sep|>…<|action_end|>`, calling the render's one action with `{dx, dy, wheel, keys}` (`keys`: the keys held in each chunk) | `<|thought_start|>…<|thought_end|>` |
+| `lumine` | Lumine 2 (and `chat:lumine` on `MessagesApp` with `template_options: { syntax: "lumine" }`) | one action, `<|action_start|>dx dy wheel<|action_sep|> W Shift<|action_sep|>…<|action_end|>`, calling the render's one action with `{dx, dy, wheel, keys}` (`keys`: the keys held in each chunk) | `<|thought_start|>…<|thought_end|>` |
 | none | DeepSeek LLM, Llama 2, Llama 3, Qwen2 (no tools); GLM-4 classic (`glm-4-9b-chat`, GLM-4-0414, GLM-Z1-0414: the model's call format is not confirmed from the references) | | |
 
 A model bound by name whose format has no way to write a tool call gets the syntax `text`: its

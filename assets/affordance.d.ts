@@ -89,6 +89,8 @@ declare function Mount(props: {
   /** The parent's machine the child is bound to, by role (`machine="home"`), or several. */
   machine?: string;
   machines?: string[];
+  /** Persistence mode for the child; cannot exceed its parent's durability (`full >= compact >= ephemeral`). */
+  persistence?: "full" | "compact" | "ephemeral";
   onStop?: (value: any) => any;
   /** The child: one component element; its props are the child's props. */
   children?: JSX.Element;
@@ -132,6 +134,8 @@ interface ModelOptions {
   /** This call's retry policy over its binding's; `false`: the first failure is the app's. */
   retry?: RetryPolicy | false;
   sampling?: object;
+  /** Extra top-level JSON fields merged into the model request body (cannot override host-owned fields). */
+  extra_body?: Record<string, any>;
   tag?: string;
   priority?: boolean;
   /** Aborting it stops the call; the output is what was generated, with `aborted: true`. */
@@ -198,11 +202,16 @@ declare const harness: {
     /** `key` may be left out: the store then names the entry itself. */
     put(args: { key?: string; text: string }): Promise<any>;
     get(args: { key: string }): Promise<any>;
+    delete(args: { key: string }): Promise<{ key: string; deleted: boolean }>;
     search(args: object): Promise<any>;
     list(args?: object): Promise<any>;
   };
   /** An event (`message` by default) to another instance; resolves when it has journaled it. */
-  send(to: string | string[], payload: any, options?: { event?: string }): Promise<any>;
+  send(
+    to: string | string[],
+    payload: any,
+    options?: { event?: string; priority?: "immediate" | "normal"; coalesce?: string },
+  ): Promise<any>;
   /** Park this task until `ms` pass or one of `events` arrives. */
   wait(args: { ms?: number; events?: string[] }): Promise<{ woke: "timeout" } | { woke: "event"; event: string; payload: any }>;
   /** A read-only copy of other instances' state (needs the deployment's `inspect` grant). */
@@ -220,7 +229,18 @@ declare class AbortSignal {
   readonly aborted: boolean;
   readonly reason: any;
   throwIfAborted(): void;
+  addEventListener(
+    type: "abort",
+    listener: (event: { type: "abort"; target: AbortSignal; currentTarget: AbortSignal }) => void,
+    options?: { signal?: AbortSignal },
+  ): void;
+  removeEventListener(
+    type: "abort",
+    listener: (event: { type: "abort"; target: AbortSignal; currentTarget: AbortSignal }) => void,
+  ): void;
   static abort(reason?: any): AbortSignal;
+  static any(signals: Iterable<AbortSignal>): AbortSignal;
+  static timeout(ms: number): AbortSignal;
 }
 declare class AbortController {
   readonly signal: AbortSignal;
@@ -240,14 +260,29 @@ declare class Response {
   readonly status: number;
   readonly statusText: string;
   readonly url: string;
+  readonly redirected: boolean;
+  readonly type: string;
+  readonly bodyUsed: boolean;
   readonly headers: Headers;
   text(): Promise<string>;
   json(): Promise<any>;
+  base64(): Promise<string>;
+  dataUrl(): Promise<string>;
+  clone(): Response;
+  static json(data: any, init?: { status?: number; statusText?: string; headers?: Record<string, string> | [string, string][] | Headers }): Response;
 }
 /** Fetch over the machine role `http` the deployment binds; it grants no network access by itself. */
 declare function fetch(
   input: string,
-  init?: { method?: string; headers?: Record<string, string> | Headers; body?: string; redirect?: "follow" | "error" | "manual"; signal?: AbortSignal },
+  init?: {
+    method?: string;
+    headers?: Record<string, string> | [string, string][] | Headers;
+    body?: string;
+    bodyBase64?: string;
+    responseEncoding?: "utf8" | "base64" | "data_url";
+    redirect?: "follow" | "error" | "manual";
+    signal?: AbortSignal;
+  },
 ): Promise<Response>;
 
 /** Lines for whoever watches the app (its trace); never state, never journaled. */
@@ -348,6 +383,8 @@ declare module "@affordance/lib/model.tsx" {
     log?: any[];
     strategy?: string;
     callable?: boolean;
+    /** Overrides fields of the binding's `template_options` for this render. */
+    templateOptions?: Record<string, any> | null;
     children?: AffordanceNode;
   }): JSX.Element;
   /** The template apps by registry key (`views/template_apps/index.json`). */
@@ -362,9 +399,11 @@ declare module "@affordance/lib/http_server.tsx" {
     query: string;
     headers: { [name: string]: string };
     body: string;
+    body_base64?: string;
   }
   export interface ResponseStream {
     write(chunk: string): Promise<any>;
+    writeBase64(chunk_base64: string): Promise<any>;
     /** The `pipe` option of a model call: its pieces, framed, are written to this response. */
     pipe(frames: { text?: string; reasoning?: string; tool_call?: string }): object;
     end(): Promise<any>;
@@ -374,6 +413,7 @@ declare module "@affordance/lib/http_server.tsx" {
     isStreaming(): boolean;
     json(body: any, status?: number, headers?: object): Promise<any>;
     text(body: string, status?: number, headers?: object): Promise<any>;
+    bytes(body_base64: string, status?: number, headers?: object): Promise<any>;
     stream(status?: number, headers?: object): Promise<ResponseStream>;
   }
   /** Where a piece goes in a pipe's frame. */
