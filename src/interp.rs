@@ -1781,7 +1781,7 @@ impl<'p> Interp<'p> {
                     Value::List(_) => {
                         let mut cap = crate::emit::Capture::default();
                         emit_child(&a0, &mut cap)?;
-                        Value::Frag(Rc::new(cap.items))
+                        Value::Frag(Rc::new(cap.into_items()))
                     }
                     v => v.clone(),
                 };
@@ -1856,13 +1856,28 @@ impl<'p> Interp<'p> {
                     Some(v) => iterate(v)?,
                 };
                 let splice = a.get(3).is_some_and(crate::jsvalue::truthy);
-                crate::publisher::check(
-                    &parts,
-                    a.get(1).unwrap_or(&Value::None),
-                    &replies,
-                    splice,
-                    &self.publisher_cx(enc),
-                )?
+                let cx = self.publisher_cx(enc);
+                match self.projection_cache {
+                    Some((cache, enabled)) if enabled => {
+                        let mut cache = cache.borrow_mut();
+                        crate::publisher::check(
+                            &parts,
+                            a.get(1).unwrap_or(&Value::None),
+                            &replies,
+                            splice,
+                            &cx,
+                            Some(&mut cache.publisher_cache),
+                        )?
+                    }
+                    _ => crate::publisher::check(
+                        &parts,
+                        a.get(1).unwrap_or(&Value::None),
+                        &replies,
+                        splice,
+                        &cx,
+                        None,
+                    )?,
+                }
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {

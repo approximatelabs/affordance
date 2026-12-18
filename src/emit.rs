@@ -798,6 +798,10 @@ pub struct RunCache {
     /// Overflow markers (`more`, filled in) as encoded, by text and safe-text mode: a clipped
     /// box's marker is the same text every render.
     markers: HashMap<(Box<str>, bool), Rc<[u32]>, ahash::RandomState>,
+    /// Prefix cache for `laidText` across append-only turns.
+    pub(crate) laid_cache: Option<crate::turns::LaidCache>,
+    /// Prefix + decoded-reply cache for `publisherCheck` across append-only turns.
+    pub(crate) publisher_cache: Option<crate::publisher::PublisherCache>,
 }
 
 impl RunCache {
@@ -863,45 +867,75 @@ pub(crate) trait Out {
 #[derive(Default)]
 pub(crate) struct Capture {
     pub items: Vec<Item>,
+    pending_rc: Option<Rc<str>>,
+    pending_buf: String,
+}
+
+impl Capture {
+    #[inline]
+    pub(crate) fn flush_text(&mut self) {
+        if let Some(rc) = self.pending_rc.take() {
+            self.items.push(Item::Text(rc));
+        } else if !self.pending_buf.is_empty() {
+            let s = std::mem::take(&mut self.pending_buf);
+            self.items.push(Item::Text(Rc::from(s)));
+        }
+    }
+    #[inline]
+    pub(crate) fn into_items(mut self) -> Vec<Item> {
+        self.flush_text();
+        self.items
+    }
 }
 
 impl Out for Capture {
     fn turns(&mut self, plan: &Rc<crate::turns::TurnPlan>) -> Result<(), String> {
+        self.flush_text();
         self.items.push(Item::Turns(plan.clone()));
         Ok(())
     }
     fn tokens(&mut self, ids: &Rc<[u32]>, spans: &Rc<[Span]>) -> Result<(), String> {
+        self.flush_text();
         self.items.push(Item::Tokens(ids.clone(), spans.clone()));
         Ok(())
     }
     fn text(&mut self, s: &str) {
-        if let Some(Item::Text(prev)) = self.items.last_mut() {
-            let mut n = String::with_capacity(prev.len() + s.len());
-            n.push_str(prev);
-            n.push_str(s);
-            *prev = Rc::from(n);
+        if s.is_empty() {
+            return;
+        }
+        if let Some(rc) = self.pending_rc.take() {
+            self.pending_buf.reserve(rc.len() + s.len());
+            self.pending_buf.push_str(&rc);
+            self.pending_buf.push_str(s);
         } else {
-            self.items.push(Item::Text(Rc::from(s)));
+            self.pending_buf.push_str(s);
         }
     }
     fn text_rc(&mut self, s: &Rc<str>) {
-        if matches!(self.items.last(), Some(Item::Text(_))) {
-            self.text(s)
+        if s.is_empty() {
+            return;
+        }
+        if self.pending_rc.is_none() && self.pending_buf.is_empty() {
+            self.pending_rc = Some(s.clone());
         } else {
-            self.items.push(Item::Text(s.clone()))
+            self.text(s);
         }
     }
     fn tok(&mut self, id: u32) {
+        self.flush_text();
         self.items.push(Item::Tok(id))
     }
     fn open(&mut self, spec: Rc<SpanSpec>) {
+        self.flush_text();
         self.items.push(Item::Open(spec))
     }
     fn close(&mut self) -> Result<(), String> {
+        self.flush_text();
         self.items.push(Item::Close);
         Ok(())
     }
     fn segment(&mut self) {
+        self.flush_text();
         self.items.push(Item::Segment);
     }
 }

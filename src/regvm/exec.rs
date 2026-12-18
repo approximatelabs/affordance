@@ -2022,7 +2022,7 @@ impl Interp<'_> {
                         let frag = frames[fi].extra.as_mut().unwrap().frags[slot as usize].take().unwrap();
                         set_reg(
                             &mut self.reg_stack[base + dst as usize],
-                            Value::Frag(Rc::new(frag.cap.items)),
+                            Value::Frag(Rc::new(frag.cap.into_items())),
                         );
                     }
                     RegOp::ResolveComponent(dst, name_sym, base_reg) => {

@@ -49,11 +49,12 @@ pub fn project(
 ) -> Result<Value, String> {
     let mut capture = Capture::default();
     emit_child(children, &mut capture)?;
+    let items = capture.into_items();
     let mut live = Live::new(enc, cache);
     live.window = window;
     live.start_in_prompt();
     live.safe = safe;
-    live.replay(&capture.items)?;
+    live.replay(&items)?;
     let (ids, mut spans) = live.finish()?;
     let mut tools = vec![];
     let mut used = HashSet::new();
