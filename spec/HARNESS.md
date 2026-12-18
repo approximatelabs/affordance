@@ -344,7 +344,7 @@ before inference. Each binding config is an object with these fields:
 | `name` | Completions | Nonempty provider model selector, default `"default"`. |
 | `model` | Chat | Required nonempty provider model selector. |
 | `headers` | Chat | Optional object of non-secret string values. HTTP token names, valid header values, case-insensitive uniqueness; Authorization and Content-Type are client-owned. |
-| `stream` | Chat | Only false is supported; omitted means false. |
+| `stream` | Chat | Boolean (default false); hosted bindings stream automatically when observed, piped, or given an `AbortSignal`. |
 | `max_tokens_field` | Chat | The request field the output limit is sent in: `max_tokens` (default) or `max_completion_tokens` (OpenAI's chat completions, which newer OpenAI models require). |
 | `extra_body` | Chat | Optional object of extra top-level JSON fields merged into every chat completions request body (for server-specific fields such as `chat_template_kwargs`), subject to host-owned field protection. Part of binding identity. |
 | `model`, `headers`, `stream` | Anthropic | As for chat; `url` defaults to `https://api.anthropic.com`; `x-api-key` and `anthropic-version` are also client-owned headers. |

@@ -670,7 +670,7 @@ impl Interp<'_> {
                 };
                 if !matches!(opts, J::Null | J::Object(_)) {
                     return Err(
-                        "model(view?, opts?): opts is an object {max_new, sampling, tag, priority, budget, signal}"
+                        "model(view?, opts?): opts is an object {max_new, sampling, extra_body, tag, priority, retry, pipe, signal}"
                             .into(),
                     );
                 }
@@ -745,7 +745,10 @@ impl Interp<'_> {
                     .collect();
                 let options = args.get(1).map(Value::to_wire).unwrap_or(J::Null);
                 if !matches!(options, J::Null | J::Object(_)) {
-                    return Err("model(<View/>, opts): opts is an object {max_new, sampling, tag, priority}".into());
+                    return Err(
+                        "model(<View/>, opts): opts is an object {max_new, sampling, extra_body, tag, priority, retry, pipe, signal}"
+                            .into(),
+                    );
                 }
                 Request::Render {
                     ids,

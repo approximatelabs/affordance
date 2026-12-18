@@ -480,7 +480,7 @@ fn configuration_defaults_identity_and_protected_fields() {
     );
     for (key, value) in [
         ("cache_ttl", json!("10m")),
-        ("stream", json!(true)),
+        ("stream", json!("true")),
         ("template", json!("glm53")),
         ("headers", json!({"anthropic-version": "2024-01-01"})),
         ("headers", json!({"X-Api-Key": "secret"})),
@@ -586,7 +586,7 @@ fn responses_configuration_and_terminal_states_are_explicit() {
     assert_eq!(identity["client"]["kind"], "responses");
     for (key, value) in [
         ("strict_tools", json!("true")),
-        ("stream", json!(true)),
+        ("stream", json!("true")),
         ("template", json!("glm53")),
         ("provider_options", json!({"store":true})),
         ("provider_options", json!({"input":[]})),
@@ -597,6 +597,9 @@ fn responses_configuration_and_terminal_states_are_explicit() {
         config[key] = value;
         assert!(from_config(&config, f.enc.clone()).is_err(), "{config}");
     }
+    let mut stream_ok = base.clone();
+    stream_ok["stream"] = json!(true);
+    assert!(from_config(&stream_ok, f.enc.clone()).is_ok());
     let mut changed = base.clone();
     changed["provider_options"]["reasoning"]["effort"] = json!("low");
     assert_ne!(

@@ -3678,14 +3678,15 @@ fn dispatch_now(
                 live.token.cancel("the agent no longer needs it");
             }
         }
-        // The model call stops at its next tokens and answers with what it has. A call already
-        // answered is not found: its whole reply is journaled.
+        // The model call stops immediately (even during prefill or a silent mid-stream stall)
+        // and answers with what it generated so far. A call already answered is not found: its
+        // whole reply is journaled.
         Command::Abort { task } => {
-            if let Some(flag) = lock(&shared.cancels)
-                .get(&(id.clone(), incarnation, task))
-                .and_then(|live| live.abort.as_ref())
-            {
-                flag.store(true, Ordering::SeqCst);
+            if let Some(live) = lock(&shared.cancels).get(&(id.clone(), incarnation, task)) {
+                if let Some(flag) = &live.abort {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                live.token.cancel_by_signal("aborted by signal");
             }
         }
         cmd @ Command::Generate { .. } => dispatch_generate(shared, w, slot, cmd, local),
@@ -3784,6 +3785,16 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
                 ),
             );
         };
+        // Cancel the pipe only on task cancel or host close, not on an app `AbortSignal`: already
+        // emitted deltas still drain cleanly to the sink before the aborted reply resolves.
+        let pipe_cancel = CancelToken::new();
+        let req_cancel = req.cancel.clone();
+        let pc = pipe_cancel.clone();
+        req.cancel.on_cancel(move || {
+            if !req_cancel.cancelled_by_signal() {
+                pc.cancel(&req_cancel.reason());
+            }
+        });
         let ctx = CallContext {
             client: Client {
                 id: shared.instance_key(&id),
@@ -3791,8 +3802,7 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
             },
             call: task,
             env: slot.agent.cfg.env.clone(),
-            // The call's own token: cancelling the call stops the generation and the pipe.
-            cancel: req.cancel.clone(),
+            cancel: pipe_cancel,
             blobs: None,
             output: None,
         };
@@ -3857,6 +3867,7 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
             }
             let kind = match result {
                 Ok(r) => {
+                    aborted = aborted || r.aborted;
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
                     let stats = json!({"t": "generate", "task": task, "at_ms": at_ms, "prompt_tokens": req.ids.len(), "tokens": r.ids.len(), "ms": ms, "harness_queue_ms": queue_ms,
                     "first_token_ms": r.first_token_ms, "tokens_per_s": r.ids.len() as f64 / (ms / 1000.0).max(1e-9),
