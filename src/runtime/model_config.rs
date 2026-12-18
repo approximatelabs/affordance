@@ -558,9 +558,6 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
         Some(J::Bool(b)) => *b,
         _ => return Err("model.stream must be a boolean".into()),
     };
-    if hosted && stream {
-        return Err("chat does not support streaming".into());
-    }
     if m.get("tokenizer").is_some() {
         string("tokenizer")?;
     }
@@ -714,6 +711,7 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
             if let Some(t) = timeout {
                 c.timeout = t
             }
+            c.stream = stream;
             c.stall = stall;
             c.window = window;
             c.retry = retry.clone();

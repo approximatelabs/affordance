@@ -653,3 +653,454 @@ fn abort_signal_timeout_rejects_machine_call_with_timeout_error_and_fires_listen
     assert!(rig2.agent.quiescent());
     assert_eq!(rig2.restored().0.state(), rig2.agent.state());
 }
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, J)> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let path = head.lines().next()?.split_whitespace().nth(1)?.to_string();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())?
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + len {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(J::Null);
+    Some((path, body))
+}
+
+#[test]
+fn sglang_abort_signal_interrupts_ttft_silent_stream_and_voluntary_stop_with_abort_request() {
+    use affordance::runtime::model::Sglang;
+    use affordance::runtime::{InstanceSpec, Runtime, RuntimeConfig};
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        TtftStall,
+        SilentMidStream,
+        VoluntaryMidStream,
+    }
+
+    let enc = Arc::new(tokenizer::encoder());
+    let partial_ids: Vec<u32> = enc.tok.encode("</think>Hello ", false).unwrap().get_ids().to_vec();
+    let token_a = enc.tok.encode("a", false).unwrap().get_ids()[0];
+
+    // Run `VoluntaryMidStream` first: it waits for the server to stream a chunk before posting
+    // `stop`, which is immune to cold TLS/HTTP client startup latency (e.g. macOS Keychain roots)
+    // and warms the shared HTTP client before the `AbortSignal.timeout(400)` stall modes run.
+    for (mode_name, mode) in [
+        ("voluntary_mid_stream", Mode::VoluntaryMidStream),
+        ("ttft_stall", Mode::TtftStall),
+        ("silent_mid_stream", Mode::SilentMidStream),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_gen_rid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_aborts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_chunk_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let srv_gen = seen_gen_rid.clone();
+        let srv_aborts = seen_aborts.clone();
+        let srv_done = done.clone();
+        let srv_first = first_chunk_sent.clone();
+        let srv_partial = partial_ids.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut workers = vec![];
+            while !srv_done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let srv_gen = srv_gen.clone();
+                        let srv_aborts = srv_aborts.clone();
+                        let srv_done = srv_done.clone();
+                        let srv_first = srv_first.clone();
+                        let srv_partial = srv_partial.clone();
+                        workers.push(std::thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let Some((path, body)) = read_http_request(&mut stream) else {
+                                return;
+                            };
+                            if path == "/abort_request" {
+                                if let Some(rid) = body["rid"].as_str() {
+                                    srv_aborts.lock().unwrap().push(rid.to_string());
+                                }
+                                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                                return;
+                            }
+                            if path != "/generate" {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                return;
+                            }
+                            assert_eq!(body["stream"], true, "{mode_name}: expected streaming /generate");
+                            if let Some(rid) = body["rid"].as_str() {
+                                *srv_gen.lock().unwrap() = Some(rid.to_string());
+                            }
+                            match mode {
+                                Mode::TtftStall => {
+                                    // Hold connection open without sending response headers.
+                                    let deadline = Instant::now() + Duration::from_secs(10);
+                                    while Instant::now() < deadline && !srv_done.load(Ordering::SeqCst) {
+                                        std::thread::sleep(Duration::from_millis(20));
+                                    }
+                                }
+                                Mode::SilentMidStream => {
+                                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                                    let chunk = json!({
+                                        "output_ids": srv_partial,
+                                        "meta_info": {"prompt_tokens": 10, "completion_tokens": srv_partial.len(), "finish_reason": null}
+                                    });
+                                    let _ = write!(stream, "data: {chunk}\n\n");
+                                    let _ = stream.flush();
+                                    // Go silent for 10 seconds mid-stream.
+                                    let deadline = Instant::now() + Duration::from_secs(10);
+                                    while Instant::now() < deadline && !srv_done.load(Ordering::SeqCst) {
+                                        std::thread::sleep(Duration::from_millis(20));
+                                    }
+                                }
+                                Mode::VoluntaryMidStream => {
+                                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                                    let mut ids = srv_partial;
+                                    for i in 0..200 {
+                                        if i > 0 {
+                                            ids.push(token_a);
+                                        }
+                                        let chunk = json!({
+                                            "output_ids": ids,
+                                            "meta_info": {"prompt_tokens": 10, "completion_tokens": ids.len(), "finish_reason": null}
+                                        });
+                                        if write!(stream, "data: {chunk}\n\n").is_err() || stream.flush().is_err() {
+                                            break;
+                                        }
+                                        srv_first.store(true, Ordering::SeqCst);
+                                        std::thread::sleep(Duration::from_millis(20));
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("aff-sglang-abort-{mode_name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_src = match mode {
+            Mode::TtftStall | Mode::SilentMidStream => format!(
+                r#"
+import {{GLM53App}} from '{root}/views/template_apps/glm53.tsx';
+import {{TurnStrategy}} from '{root}/views/strategies/turn_strategy.tsx';
+function Ask(){{
+  return <GLM53App><TurnStrategy strategy='unrolled' log={{[{{kind:'input',content:'Hi'}}]}}/></GLM53App>;
+}}
+export default function Main(){{
+  const [out,setOut]=useState(null,'out');
+  useEvent('go',async()=>{{
+    const sig=AbortSignal.timeout(400);
+    const o=await model(<Ask/>,{{signal:sig}});
+    setOut({{text:o.text,aborted:!!o.aborted,cut_off:o.cut_off,reason:sig.reason?sig.reason.name:null}});
+  }});
+  return <GLM53App><TurnStrategy strategy='unrolled' log={{[]}}/></GLM53App>;
+}}
+"#,
+                root = env!("CARGO_MANIFEST_DIR")
+            ),
+            Mode::VoluntaryMidStream => format!(
+                r#"
+import {{GLM53App}} from '{root}/views/template_apps/glm53.tsx';
+import {{TurnStrategy}} from '{root}/views/strategies/turn_strategy.tsx';
+function Ask(){{
+  return <GLM53App><TurnStrategy strategy='unrolled' log={{[{{kind:'input',content:'Hi'}}]}}/></GLM53App>;
+}}
+export default function Main(){{
+  const [out,setOut]=useState(null,'out');
+  const [ctrl,setCtrl]=useRef(null,'ctrl');
+  useEvent('go',async()=>{{
+    const c=new AbortController();
+    setCtrl(c);
+    const o=await model(<Ask/>,{{signal:c.signal}});
+    setOut({{text:o.text,aborted:!!o.aborted,cut_off:o.cut_off}});
+  }});
+  useEvent('stop',()=>{{ctrl()?.abort();}});
+  return <GLM53App><TurnStrategy strategy='unrolled' log={{[]}}/></GLM53App>;
+}}
+"#,
+                root = env!("CARGO_MANIFEST_DIR")
+            ),
+        };
+        let app_path = dir.join("app.tsx");
+        std::fs::write(&app_path, app_src).unwrap();
+
+        let mut model = Sglang::new(&format!("http://{addr}"), 1);
+        model.stall = Duration::from_secs(30);
+        model.window = affordance::runtime::model::Window::Unbounded;
+        let mut cfg = RuntimeConfig::new(app_path);
+        cfg.library = Some(std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/views")));
+        cfg.max_wall = Some(Duration::from_secs(10));
+        let mut rt = Runtime::new(cfg, enc.clone(), Arc::new(model));
+        let control = rt.control();
+        let mut spec = InstanceSpec::new("a", json!({}));
+        spec.machines = Some(vec![]);
+        rt.add_instance(spec).unwrap();
+        drop(control.post("a", "go", json!({}), None));
+
+        let stopper = if matches!(mode, Mode::VoluntaryMidStream) {
+            let c = control.clone();
+            let flag = first_chunk_sent.clone();
+            Some(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                drop(c.post("a", "stop", json!({}), None));
+            }))
+        } else {
+            None
+        };
+
+        let started = Instant::now();
+        let report = rt.run().unwrap();
+        let elapsed = started.elapsed();
+        if let Some(s) = stopper {
+            let _ = s.join();
+        }
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let a = &report.instances[0];
+        assert_eq!(a.error, None, "{mode_name}: instance error");
+        let out = &a.state["__ui"]["@out"];
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "{mode_name}: abort took {elapsed:?} instead of interrupting immediately"
+        );
+        assert_eq!(out["aborted"], true, "{mode_name}: {out}");
+        assert_eq!(out["cut_off"], true, "{mode_name}: {out}");
+        match mode {
+            Mode::TtftStall => {
+                assert_eq!(out["text"], "", "{mode_name}: {out}");
+                assert_eq!(out["reason"], "TimeoutError", "{mode_name}: {out}");
+            }
+            Mode::SilentMidStream => {
+                assert_eq!(out["text"], "Hello", "{mode_name}: {out}");
+                assert_eq!(out["reason"], "TimeoutError", "{mode_name}: {out}");
+            }
+            Mode::VoluntaryMidStream => {
+                assert!(out["text"].as_str().unwrap().starts_with("Hello"), "{mode_name}: {out}");
+            }
+        }
+        let gen_rid = seen_gen_rid
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("server should have seen /generate rid");
+        let aborts = seen_aborts.lock().unwrap().clone();
+        assert!(
+            aborts.iter().any(|r| r == &gen_rid),
+            "{mode_name}: expected POST /abort_request for rid {gen_rid}, got {aborts:?}"
+        );
+    }
+}
+
+#[test]
+fn chat_abort_signal_interrupts_ttft_and_silent_mid_stream_and_stream_true_works() {
+    use affordance::runtime::model::from_config;
+    use affordance::runtime::{InstanceSpec, Runtime, RuntimeConfig};
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let enc = Arc::new(tokenizer::encoder());
+    // Verify `stream: true` on `kind: chat` streams on plain `generate()` (no signal/observer),
+    // and warm the shared HTTP client before the `AbortSignal.timeout` stall checks below.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body) = read_http_request(&mut stream).unwrap();
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({"include_usage": true}));
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+        let c1 = json!({"id":"c2","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Streamed ok"},"finish_reason":"stop"}]});
+        let _ = write!(stream, "data: {c1}\n\ndata: [DONE]\n\n");
+    });
+    let model = from_config(
+        &json!({
+            "kind": "chat",
+            "url": format!("http://{addr}/v1"),
+            "model": "m",
+            "context": "none",
+            "stream": true
+        }),
+        enc.clone(),
+    )
+    .unwrap();
+    let mut req = affordance::runtime::GenRequest::new(
+        "c",
+        enc.tok
+            .encode(r#"{"messages":[{"role":"user","content":"hi"}]}"#, false)
+            .unwrap()
+            .get_ids()
+            .to_vec(),
+        16,
+        vec![],
+        None,
+        affordance::runtime::CancelToken::new(),
+    );
+    req.extra_body = json!({"chat_template_kwargs": {"enable_thinking": false}});
+    let reply = model.generate(&req).unwrap();
+    let _ = server.join();
+    let wire: J = serde_json::from_str(&enc.decode(&reply.ids).unwrap()).unwrap();
+    assert_eq!(wire["content"], "Streamed ok");
+    assert!(!reply.aborted);
+
+    for (mode_name, mid_stream) in [("chat_ttft_stall", false), ("chat_silent_mid_stream", true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let srv_done = done.clone();
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut workers = vec![];
+            while !srv_done.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let srv_done = srv_done.clone();
+                        workers.push(std::thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let Some((path, body)) = read_http_request(&mut stream) else {
+                                return;
+                            };
+                            assert_eq!(path, "/v1/chat/completions");
+                            assert_eq!(body["stream"], true, "{mode_name}: expected stream: true");
+                            if mid_stream {
+                                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                                let c1 = json!({"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello "},"finish_reason":null}]});
+                                let c2 = json!({"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"world"},"finish_reason":null}]});
+                                let _ = write!(stream, "data: {c1}\n\ndata: {c2}\n\n");
+                                let _ = stream.flush();
+                            }
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            while Instant::now() < deadline && !srv_done.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("aff-chat-abort-{mode_name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app_path = dir.join("app.tsx");
+        std::fs::write(
+            &app_path,
+            r#"
+import {ModelContext} from '@affordance/lib/model.tsx';
+export default function Main(){
+  const [out,setOut]=useState(null,'out');
+  useEvent('go',async()=>{
+    const sig=AbortSignal.timeout(400);
+    const o=await model({signal:sig});
+    setOut({text:o.text,aborted:!!o.aborted,cut_off:o.cut_off,reason:sig.reason?sig.reason.name:null});
+  });
+  return <ModelContext strategy='unrolled' log={[{kind:'input',content:'Hi'}]}>Ready</ModelContext>;
+}
+"#,
+        )
+        .unwrap();
+
+        // Also verifies `stream: true` is accepted by `from_config` on `kind: chat`.
+        let model = from_config(
+            &json!({
+                "kind": "chat",
+                "url": format!("http://{addr}/v1"),
+                "model": "m",
+                "context": "none",
+                "stream": true,
+                "stall_s": 30
+            }),
+            enc.clone(),
+        )
+        .unwrap();
+
+        let mut cfg = RuntimeConfig::new(app_path);
+        cfg.library = Some(std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/views")));
+        cfg.max_wall = Some(Duration::from_secs(10));
+        let mut rt = Runtime::new(cfg, enc.clone(), model);
+        let control = rt.control();
+        let mut spec = InstanceSpec::new("a", json!({}));
+        spec.machines = Some(vec![]);
+        rt.add_instance(spec).unwrap();
+        drop(control.post("a", "go", json!({}), None));
+
+        let started = Instant::now();
+        let report = rt.run().unwrap();
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let a = &report.instances[0];
+        assert_eq!(a.error, None, "{mode_name}: instance error");
+        let out = &a.state["__ui"]["@out"];
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "{mode_name}: abort took {elapsed:?} instead of interrupting immediately"
+        );
+        assert_eq!(out["aborted"], true, "{mode_name}: {out}");
+        assert_eq!(out["cut_off"], true, "{mode_name}: {out}");
+        assert_eq!(out["reason"], "TimeoutError", "{mode_name}: {out}");
+        assert_eq!(
+            out["text"],
+            if mid_stream { "Hello world" } else { "" },
+            "{mode_name}: {out}"
+        );
+    }
+}

@@ -313,6 +313,8 @@ pub struct GenReply {
     pub ids: Vec<u32>,
     /// Generation stopped at `max_new` tokens.
     pub cut_off: bool,
+    /// Generation was stopped early by an app `AbortSignal` (`CancelToken::cancel_by_signal`).
+    pub aborted: bool,
     /// Prompt tokens the server reports as served from its prefix cache.
     pub cached_tokens: Option<u64>,
     /// Milliseconds until the first generated token arrived (streaming clients).
@@ -1333,6 +1335,7 @@ impl Model for Sglang {
         Ok(GenReply {
             ids: with_stop(ids, matched),
             cut_off: finish["type"] == "length",
+            aborted: false,
             cached_tokens: resp["meta_info"]["cached_tokens"].as_u64(),
             first_token_ms: None,
             model_meta: resp.get("meta_info").cloned().map(|v| private_metadata(v, &headers)),
@@ -1355,73 +1358,137 @@ impl Model for Sglang {
         let mut reply = GenReply::default();
         let mut finish = J::Null;
         let mut stopped = false;
-        attempt(&req.cancel, |attempt| self.abort(&format!("{base}-{attempt}"), &headers), |attempt| {
-            // A retry starts the reply over, under a fresh rid (the failed attempt is aborted
-            // above, by `attempt`'s rid, before the next one starts).
-            reply = GenReply::default();
-            reply.request_id = Some(format!("{base}-{attempt}"));
-            reply.attempts = attempt + 1;
-            finish = J::Null;
-            let rid = format!("{base}-{attempt}");
-            let attempt_started = std::time::Instant::now();
-            let mut wire = self.wire(req, &headers);
-            let mut prompt_tokens = None;
-            let mut checked = false;
-            let mut event_index = 0usize;
-            let sent = loop {
-                let body = self.request(req, true, &rid, &wire);
-                capture(req,&rid,"request",|| request_capture(&body, &headers));
-                let result = post_sse(&format!("{}/generate", self.url), &body, &headers, self.stall, &req.cancel, |ev| {
-                capture(req,&rid,&format!("event-{event_index}"),|| private_metadata(ev.clone(),&headers).to_string().into_bytes());
-                event_index += 1;
-                stream_error(&ev)?;
-                // A session's sequence is checked before any token is passed on.
-                if !checked {
-                    if let Some(n) = ev["meta_info"]["prompt_tokens"].as_u64() { if !checked { prompt_counted(req, Some(n)); } prompt_tokens = Some(n); checked = true; self.answered(req, &wire, &rid, prompt_tokens, &headers)?; }
-                    else if ev["meta_info"]["finish_reason"]["type"] == "abort" { finish = ev["meta_info"]["finish_reason"].clone(); return Ok(false) }
+        let attempted = attempt(
+            &req.cancel,
+            |attempt| self.abort(&format!("{base}-{attempt}"), &headers),
+            |attempt| {
+                // A retry starts the reply over, under a fresh rid (the failed attempt is aborted
+                // above, by `attempt`'s rid, before the next one starts).
+                reply = GenReply::default();
+                reply.request_id = Some(format!("{base}-{attempt}"));
+                reply.attempts = attempt + 1;
+                finish = J::Null;
+                let rid = format!("{base}-{attempt}");
+                let attempt_started = std::time::Instant::now();
+                let mut wire = self.wire(req, &headers);
+                let mut prompt_tokens = None;
+                let mut checked = false;
+                let mut event_index = 0usize;
+                let sent = loop {
+                    let body = self.request(req, true, &rid, &wire);
+                    capture(req, &rid, "request", || request_capture(&body, &headers));
+                    let result = post_sse(
+                        &format!("{}/generate", self.url),
+                        &body,
+                        &headers,
+                        self.stall,
+                        &req.cancel,
+                        |ev| {
+                            capture(req, &rid, &format!("event-{event_index}"), || {
+                                private_metadata(ev.clone(), &headers).to_string().into_bytes()
+                            });
+                            event_index += 1;
+                            stream_error(&ev)?;
+                            // A session's sequence is checked before any token is passed on.
+                            if !checked {
+                                if let Some(n) = ev["meta_info"]["prompt_tokens"].as_u64() {
+                                    if !checked {
+                                        prompt_counted(req, Some(n));
+                                    }
+                                    prompt_tokens = Some(n);
+                                    checked = true;
+                                    self.answered(req, &wire, &rid, prompt_tokens, &headers)?;
+                                } else if ev["meta_info"]["finish_reason"]["type"] == "abort" {
+                                    finish = ev["meta_info"]["finish_reason"].clone();
+                                    return Ok(false);
+                                }
+                            }
+                            let ids = token_ids(&ev["output_ids"], false).map_err(HttpError::protocol)?;
+                            // Chunks carry either all ids so far or only the new ones; the count says which.
+                            let total = ev["meta_info"]["completion_tokens"].as_u64().map(|n| n as usize);
+                            let new: &[u32] = if total == Some(ids.len()) && ids.len() >= reply.ids.len() {
+                                &ids[reply.ids.len()..]
+                            } else {
+                                &ids
+                            };
+                            if !new.is_empty() {
+                                reply
+                                    .first_token_ms
+                                    .get_or_insert(started.elapsed().as_secs_f64() * 1000.0);
+                                reply.ids.extend_from_slice(new);
+                            }
+                            if let Some(c) = ev["meta_info"]["cached_tokens"].as_u64() {
+                                reply.cached_tokens = Some(c);
+                            }
+                            if let Some(meta) = ev.get("meta_info") {
+                                reply.model_meta = Some(private_metadata(meta.clone(), &headers));
+                            }
+                            if !ev["meta_info"]["finish_reason"].is_null() {
+                                finish = ev["meta_info"]["finish_reason"].clone();
+                            }
+                            stopped =
+                                req.cancel.cancelled_by_signal() || (!new.is_empty() && !on_tokens(Delta::Ids(new)));
+                            Ok(!stopped)
+                        },
+                    );
+                    // A session the server lost or refused (HTTP 400, an abort before any token): resend the whole prompt.
+                    let refused = matches!(&result, Err(e) if e.status() == Some(400))
+                        || (finish["type"] == "abort" && reply.ids.is_empty());
+                    if wire != Wire::Plain && refused && !req.cancel.cancelled_by_signal() {
+                        self.lost(req, &wire, &headers);
+                        wire = Wire::Plain;
+                        finish = J::Null;
+                        continue;
+                    }
+                    break result;
+                };
+                if stopped || req.cancel.cancelled_by_signal() {
+                    if wire != Wire::Plain {
+                        self.lost(req, &wire, &headers);
+                    }
+                    // `attempt` only invokes `on_fail` when `sent` is `Err`; a voluntary stop via
+                    // `on_tokens` returning false leaves `sent == Ok(())`, so notify SGLang explicitly.
+                    if sent.is_ok() && finish.is_null() {
+                        self.abort(&rid, &headers);
+                    }
                 }
-                let ids = token_ids(&ev["output_ids"], false).map_err(HttpError::protocol)?;
-                // Chunks carry either all ids so far or only the new ones; the count says which.
-                let total = ev["meta_info"]["completion_tokens"].as_u64().map(|n| n as usize);
-                let new: &[u32] = if total == Some(ids.len()) && ids.len() >= reply.ids.len() { &ids[reply.ids.len()..] } else { &ids };
-                if !new.is_empty() {
-                    reply.first_token_ms.get_or_insert(started.elapsed().as_secs_f64() * 1000.0);
-                    reply.ids.extend_from_slice(new);
-                }
-                if let Some(c) = ev["meta_info"]["cached_tokens"].as_u64() { reply.cached_tokens = Some(c); }
-                if let Some(meta) = ev.get("meta_info") { reply.model_meta = Some(private_metadata(meta.clone(),&headers)); }
-                if !ev["meta_info"]["finish_reason"].is_null() { finish = ev["meta_info"]["finish_reason"].clone(); }
-                stopped = !new.is_empty() && !on_tokens(Delta::Ids(new));
-                Ok(!stopped)
+                let result = sent.and_then(|_| {
+                    if !checked && wire != Wire::Plain && !stopped {
+                        self.answered(req, &wire, &rid, prompt_tokens, &headers)?;
+                    }
+                    // A stream that ends without a finish reason was cut by the server or the network.
+                    if finish.is_null() && !stopped {
+                        return Err(HttpError::transport("stream ended without a finish reason"));
+                    }
+                    Ok(())
                 });
-                // A session the server lost or refused (HTTP 400, an abort before any token): resend the whole prompt.
-                let refused = matches!(&result, Err(e) if e.status() == Some(400)) || (finish["type"] == "abort" && reply.ids.is_empty());
-                if wire != Wire::Plain && refused {
-                    self.lost(req, &wire, &headers);
-                    wire = Wire::Plain;
-                    finish = J::Null;
-                    continue;
-                }
-                break result;
-            };
-            let result = sent.and_then(|_| {
-                if !checked && wire != Wire::Plain { self.answered(req, &wire, &rid, prompt_tokens, &headers)?; }
-                // A stream that ends without a finish reason was cut by the server or the network.
-                if finish.is_null() && !stopped { return Err(HttpError::transport("stream ended without a finish reason")) }
-                Ok(())
-            });
-            capture(req,&rid,"response",|| private_metadata(json!({"result":result,"finish_reason":finish,"seconds":attempt_started.elapsed().as_secs_f64()}),&headers).to_string().into_bytes());
-            result
-        }).map_err(|error|ModelError::transport_of("sglang /generate", error.map(|m| redact_credentials(m, &headers)), &self.url))?;
-        if finish["type"] == "abort" {
+                capture(req, &rid, "response", || {
+                    private_metadata(json!({"result":result,"finish_reason":finish,"seconds":attempt_started.elapsed().as_secs_f64()}),&headers).to_string().into_bytes()
+                });
+                result
+            },
+        );
+        if let Err(error) = attempted {
+            if req.cancel.cancelled_by_signal() {
+                stopped = true;
+            } else {
+                return Err(ModelError::transport_of(
+                    "sglang /generate",
+                    error.map(|m| redact_credentials(m, &headers)),
+                    &self.url,
+                ));
+            }
+        }
+        if !stopped && finish["type"] == "abort" {
             return Err(self.aborted(&finish, &headers));
         }
-        let matched = if finish["type"] == "stop" {
+        let matched = if !stopped && finish["type"] == "stop" {
             stop_id(&finish["matched"]).map_err(ModelError::fatal)?
         } else {
             None
         };
-        reply.cut_off = finish["type"] == "length";
+        reply.cut_off = finish["type"] == "length" || stopped;
+        reply.aborted = stopped;
         reply.ids = with_stop(std::mem::take(&mut reply.ids), matched);
         Ok(reply)
     }
@@ -1561,7 +1628,7 @@ impl Model for Completions {
         let mut stopped = false;
         // No abort endpoint in the generic OpenAI completions API to tell the server to drop a
         // failed attempt; a retry here still relies on the TCP close to signal cancellation.
-        attempt(
+        let attempted = attempt(
             &req.cancel,
             |_| {},
             |attempt| {
@@ -1593,7 +1660,7 @@ impl Model for Completions {
                         }
                         let choice = &ev["choices"][0];
                         if choice.is_null() {
-                            return Ok(true);
+                            return Ok(!req.cancel.cancelled_by_signal());
                         }
                         let new = token_ids(&choice["token_ids"], false).map_err(HttpError::protocol)?;
                         if !choice["finish_reason"].is_null() {
@@ -1601,13 +1668,17 @@ impl Model for Completions {
                             stop_reason = choice["stop_reason"].clone();
                         }
                         if new.is_empty() {
+                            if req.cancel.cancelled_by_signal() {
+                                stopped = true;
+                                return Ok(false);
+                            }
                             return Ok(true);
                         }
                         reply
                             .first_token_ms
                             .get_or_insert(started.elapsed().as_secs_f64() * 1000.0);
                         reply.ids.extend_from_slice(&new);
-                        stopped = !on_tokens(Delta::Ids(&new));
+                        stopped = req.cancel.cancelled_by_signal() || !on_tokens(Delta::Ids(&new));
                         Ok(!stopped)
                     },
                 )
@@ -1628,18 +1699,27 @@ impl Model for Completions {
                 });
                 result
             },
-        )
-        .map_err(|error| {
-            ModelError::transport_of(
-                "completions /v1/completions",
-                error.map(|m| redact_credentials(m, &headers)),
-                &self.url,
-            )
-        })?;
-        let matched = stop_id(&stop_reason)
-            .map_err(ModelError::fatal)?
-            .filter(|_| finish == "stop");
-        reply.cut_off = finish == "length";
+        );
+        if let Err(error) = attempted {
+            if req.cancel.cancelled_by_signal() {
+                stopped = true;
+            } else {
+                return Err(ModelError::transport_of(
+                    "completions /v1/completions",
+                    error.map(|m| redact_credentials(m, &headers)),
+                    &self.url,
+                ));
+            }
+        }
+        let matched = if stopped {
+            None
+        } else {
+            stop_id(&stop_reason)
+                .map_err(ModelError::fatal)?
+                .filter(|_| finish == "stop")
+        };
+        reply.cut_off = finish == "length" || stopped;
+        reply.aborted = stopped;
         reply.ids = with_stop(std::mem::take(&mut reply.ids), matched);
         Ok(reply)
     }
@@ -1709,6 +1789,7 @@ impl Model for Completions {
         Ok(GenReply {
             ids: with_stop(ids, matched),
             cut_off: choice["finish_reason"] == "length",
+            aborted: false,
             cached_tokens: resp["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(),
             first_token_ms: None,
             model_meta: resp.get("usage").cloned().map(|v| private_metadata(v, &headers)),
@@ -1759,6 +1840,9 @@ pub struct Chat {
     pub extra_body: J,
     /// The longest a request may take.
     pub timeout: Duration,
+    /// Stream replies over SSE by default (false by default; calls with an observer, pipe or
+    /// `AbortSignal` always stream).
+    pub stream: bool,
     /// The longest a streamed reply may go without data (`stall_s`); none: only `timeout` bounds it.
     pub stall: Option<Duration>,
     /// Fixed non-secret request headers. Credentials and Content-Type are client-owned.
@@ -1828,6 +1912,7 @@ impl Chat {
             provider_options: json!({}),
             extra_body: json!({}),
             timeout: Duration::from_secs(600),
+            stream: false,
             stall: None,
             headers: Default::default(),
             enc,
@@ -1954,6 +2039,9 @@ impl Model for Chat {
         Some(identity)
     }
     fn generate(&self, req: &GenRequest) -> Result<GenReply, ModelError> {
+        if self.stream {
+            return self.generate_stream(req, &mut |_| true);
+        }
         // A hosted error (a provider may echo its own address) without the address.
         self.call(req, None).map_err(|e| e.without_endpoint(&self.url))
     }
@@ -2035,7 +2123,9 @@ impl Chat {
     fn call(&self, req: &GenRequest, on: Option<&mut dyn FnMut(Delta<'_>) -> bool>) -> Result<GenReply, ModelError> {
         self.check()?;
         self.validate_hosted_options(&req.sampling, &req.extra_body)?;
-        req.cancel.check().map_err(ModelError::cancelled)?;
+        if !(on.is_some() && req.cancel.cancelled_by_signal()) {
+            req.cancel.check().map_err(ModelError::cancelled)?;
+        }
         let text = self.enc.decode(&req.ids)?;
         let mut doc: J = serde_json::from_str(text.lines().next().unwrap_or(""))
             .map_err(|e| format!("chat: the prompt is not MessagesApp JSON ({e})"))?;
@@ -2158,7 +2248,7 @@ impl Chat {
             .and_then(|(status, resp, delay, stopped)| match assembler {
                 Some(a) if (200..300).contains(&status) => a
                     .finish(stopped)
-                    .map(|resp| (status, resp, delay))
+                    .map(|resp| (status, resp, delay, stopped))
                     // A stream that ends before its finish reason was cut by the server or the
                     // network, as on the native bindings: tried again as an interruption.
                     .map_err(|e| {
@@ -2166,12 +2256,12 @@ impl Chat {
                         error.retry_after = delay;
                         error
                     }),
-                _ => Ok((status, resp, delay)),
+                _ => Ok((status, resp, delay, stopped)),
             })
             .map_err(|e| e.without_endpoint(&self.url));
         let shown = result
             .as_ref()
-            .map(|(status, resp, _)| (status, resp))
+            .map(|(status, resp, _, _)| (status, resp))
             .map_err(|e| &e.message);
         capture(req, &rid, "response", || {
             private_metadata(
@@ -2181,7 +2271,7 @@ impl Chat {
             .to_string()
             .into_bytes()
         });
-        let (status, resp, retry_after) = result?;
+        let (status, resp, retry_after, stopped) = result?;
         let attempts = 1;
         if !(200..300).contains(&status) {
             let mut error = ModelError::status(
@@ -2233,7 +2323,8 @@ impl Chat {
         }
         Ok(GenReply {
             ids,
-            cut_off,
+            cut_off: cut_off || stopped,
+            aborted: stopped,
             cached_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64(),
             first_token_ms: None,
             model_meta: Some(private_metadata(
@@ -2290,13 +2381,19 @@ impl Chat {
             body: bytes.to_vec(),
         };
         let timing = Timing::deadline(self.timeout).between(self.stall.filter(|_| stream.is_some()));
-        let response = exchange(request, timing, &req.cancel).map_err(|e| {
-            if req.cancel.is_cancelled() {
-                ModelError::cancelled(format!("cancelled: {}", req.cancel.reason()))
-            } else {
-                failed(e)
+        let response = match exchange(request, timing, &req.cancel) {
+            Ok(r) => r,
+            Err(_) if stream.is_some() && req.cancel.cancelled_by_signal() => {
+                return Ok((200, J::Null, None, true));
             }
-        })?;
+            Err(e) => {
+                return Err(if req.cancel.is_cancelled() {
+                    ModelError::cancelled(format!("cancelled: {}", req.cancel.reason()))
+                } else {
+                    failed(e)
+                });
+            }
+        };
         let status = response.status;
         let header = |name: &str| response.header(name).unwrap_or_default().trim().to_string();
         let resets = [
@@ -2324,6 +2421,9 @@ impl Chat {
                     Ok(false)
                 }
             });
+            if req.cancel.cancelled_by_signal() {
+                return Ok((status, J::Null, retry_after, true));
+            }
             req.cancel.check().map_err(ModelError::cancelled)?;
             // A malformed stream is a malformed reply, as it is without streaming. An error event
             // is the failure it names: an overloaded or failing server mid-stream is busy or failed,
