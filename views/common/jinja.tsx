@@ -663,7 +663,7 @@ export function attr(o, name) {
   // `dict.x`: the class has no attribute x, so Jinja reads `dict['x']`, which on Python 3.9 and
   // later is a generic alias of dict, and calling it calls dict (GigaChat 3.5 writes
   // `dict.from_keys(pairs)`). `dict.fromkeys` is the real class method.
-  if (o === dict) return name === "fromkeys" ? (keys, v) => dict(iter(keys).map(key => [key, v === undefined ? null : v])) : dict;
+  if (o === dict || o === J.dict) return name === "fromkeys" ? (keys, v) => dict(iter(keys).map(key => [key, v === undefined ? null : v])) : dict;
   return undefined;
 }
 // `o[key]` (Jinja tries an item, then an attribute).
