@@ -153,6 +153,9 @@ impl Model for Presented {
     fn ranks(&self) -> usize {
         self.client.ranks()
     }
+    fn quota_group(&self) -> Option<&str> {
+        self.client.quota_group()
+    }
     fn retry(&self) -> super::model::RetryPolicy {
         self.client.retry()
     }
@@ -503,6 +506,7 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
         "template_options",
         "context",
         "retry",
+        "quota_group",
     ];
     if let Some(key) = o
         .keys()
@@ -591,6 +595,10 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
     let retry = super::model::RetryPolicy::default()
         .with(m.get("retry").unwrap_or(&J::Null))
         .map_err(|e| format!("model.{e}"))?;
+    let quota_group = m
+        .get("quota_group")
+        .map(|_| string("quota_group").map(str::to_owned))
+        .transpose()?;
     let client: Arc<dyn Model> = match kind {
         "sglang" => {
             let mut s = Sglang::new(string("url")?, count("ranks", 1, true)?);
@@ -630,6 +638,7 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
             };
             s.window = window;
             s.retry = retry;
+            s.quota_group = quota_group.clone();
             s.check().map_err(|e| e.message)?;
             Arc::new(s)
         }
@@ -653,6 +662,7 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
             }
             c.window = window;
             c.retry = retry.clone();
+            c.quota_group = quota_group.clone();
             c.check().map_err(|e| e.message)?;
             Arc::new(c)
         }
@@ -715,6 +725,7 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
             c.stall = stall;
             c.window = window;
             c.retry = retry.clone();
+            c.quota_group = quota_group;
             // An OpenAI-compatible server may report its window: it is asked when the run starts
             // (`validate`), as a native server is, not while the configuration is read.
             if c.api == Api::Chat && window == Window::Server {

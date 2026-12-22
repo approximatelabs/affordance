@@ -152,6 +152,28 @@ There is no cumulative budget; `max_new` still bounds a single request's output.
 account limits belong to the embedding host. Remove `price_in`, `price_out` and `budget_usd`
 from older configurations; strict validation rejects them.
 
+## Shared cooldowns (`quota_group`) and host attempt hooks
+
+Bindings that share an upstream provider rate limit can set `"quota_group": "openrouter"` (or call
+`Runtime::set_quota_group` in Rust). The field is operational scheduling config and does not alter
+`replay_identity`. When any agent receives HTTP 429 or a stream `rate_limit_error` /
+`rate_limit_exceeded`, the model gate cools that quota group immediately at `response_head`. Other
+agents in the same group wait in the gate without starting HTTP calls or consuming retry attempts,
+and remain immediately cancellable or abortable. When the cooldown expires, a single probe tests the
+provider and reopens the group as soon as any non-429 HTTP response head arrives. Active cooldowns
+are reported under `cooldowns` in `Control::status` and persisted as advisory deadlines in
+`<dir>/cooldowns.json` across restarts.
+
+Rust embedders that implement spending ledgers or reconciliation can wrap a stock `Arc<dyn Model>`
+client without writing an HTTP client. The runtime sets `GenRequest.call` (`CallId`) on every call
+so `(instance, incarnation, handler, effect)` correlates retries and restores to one logical call.
+Wrapping `GenRequest::with_attempt_hook` receives `AttemptMeta` at `response_head`, when a provider
+`generation_id` first arrives over SSE, and on completion. Both `GenReply.attempt` and
+`ModelError.attempt` carry the final `AttemptMeta`, including `AttemptPhase`, HTTP status, redacted
+trace `request_id`, `generation_id`, `rate_limited`, and raw pre-normalization `usage`. A wrapper
+can return `FailureKind::Busy` with `retry_after` to defer reconciliation on Affordance's retry
+scheduler without cooling other agents in the same `quota_group`.
+
 Every binding uses Affordance's one HTTP client (`src/runtime/http.rs`), the one `fetch` uses
 too, including server-sent events and cancellation. URLs take `http://` or `https://`. Over
 `https://` the server's certificate must chain to a root the operating system trusts or to the

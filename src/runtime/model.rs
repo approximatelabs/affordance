@@ -3,7 +3,9 @@
 //! model for tests and scripted runs. The runtime pins each agent to a data-parallel rank so
 //! its prefix stays in one rank's cache.
 use super::cancel::CancelToken;
-use super::http::{Failure, HttpError, get_json, ids_body, post_json, post_sse};
+use super::http::{
+    Exchange, Failure, HttpError, get_json, ids_body, post_json, post_json_with_head, post_sse_with_head,
+};
 pub use super::model_config::{Credentials, ModelTemplate, from_config, with_context, with_template};
 use super::model_config::{auth_headers, fingerprint, validate_native, validate_options, validate_url};
 use serde_json::{Value as J, json};
@@ -242,6 +244,168 @@ fn new_rid() -> String {
     format!("{instance}-{}", RID_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Maximum byte length of provider trace or generation ids stored in [`AttemptMeta`].
+const MAX_ATTEMPT_ID_BYTES: usize = 256;
+/// Maximum serialized byte length of raw provider usage stored in [`AttemptMeta`].
+const MAX_ATTEMPT_USAGE_BYTES: usize = 16 * 1024;
+/// Standard provider trace response headers checked in priority order.
+const TRACE_HEADERS: [&str; 5] = [
+    "request-id",
+    "x-request-id",
+    "anthropic-request-id",
+    "x-amzn-requestid",
+    "cf-ray",
+];
+
+fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+fn sanitize_attempt_id(raw: &str, headers: &[(&str, String)]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = redact_credentials(trimmed.to_string(), headers);
+    Some(truncate_utf8(clean, MAX_ATTEMPT_ID_BYTES))
+}
+
+fn sanitize_attempt_usage(raw: &J, headers: &[(&str, String)]) -> Option<J> {
+    let obj = raw.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let clean = private_metadata(raw.clone(), headers);
+    let size = serde_json::to_vec(&clean).ok()?.len();
+    (size <= MAX_ATTEMPT_USAGE_BYTES).then_some(clean)
+}
+
+fn response_trace_id(response: &Exchange, headers: &[(&str, String)]) -> Option<String> {
+    for name in TRACE_HEADERS {
+        if let Some(value) = response.header(name).and_then(|v| sanitize_attempt_id(v, headers)) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn attempt_head_meta(response: &Exchange, headers: &[(&str, String)], retry_after: Option<Duration>) -> AttemptMeta {
+    let status = response.status;
+    AttemptMeta {
+        phase: AttemptPhase::ResponseHead,
+        status: Some(status),
+        request_id: response_trace_id(response, headers),
+        generation_id: None,
+        retry_after_ms: retry_after.map(|d| d.as_millis() as u64),
+        rate_limited: status == 429,
+        usage: None,
+    }
+}
+
+/// Identifies one logical model call across retries and crash restores, together with the
+/// specific scheduled attempt (`task`).
+///
+/// `(instance, incarnation, handler, effect)` stays identical across every retry and restore of
+/// the same `model(...)` effect; `task` increments on each scheduled attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CallId {
+    /// The instance that issued the call.
+    pub instance: String,
+    /// The instance's incarnation (distinguishes a replaced mount from a prior one with the same name).
+    pub incarnation: u64,
+    /// The handler that owns the `model(...)` effect.
+    pub handler: u64,
+    /// The effect slot within `handler`.
+    pub effect: usize,
+    /// The host task id for this scheduled attempt.
+    pub task: u64,
+}
+
+impl CallId {
+    /// Stable logical call key `(instance, incarnation, handler, effect)` shared across retries
+    /// and crash restores.
+    pub fn logical_key(&self) -> (&str, u64, u64, usize) {
+        (self.instance.as_str(), self.incarnation, self.handler, self.effect)
+    }
+}
+
+/// How far one HTTP model attempt progressed before succeeding or failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptPhase {
+    /// Failed before any request bytes were handed to the network (config/validation error,
+    /// local cancellation before send, or connection refused/DNS failure).
+    Unsent,
+    /// The transport began sending the request, or failed before response headers arrived;
+    /// the provider may or may not have received and started billing the request.
+    PossiblySent,
+    /// HTTP status and response headers arrived from the provider.
+    ResponseHead,
+    /// Response headers were 2xx and the body or SSE event stream began arriving.
+    Streaming,
+    /// The response body or stream finished cleanly.
+    Complete,
+}
+
+/// Structured provider metadata for one HTTP model attempt.
+///
+/// Host-side only: never placed in journals, traces, or app-visible values.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AttemptMeta {
+    /// Furthest lifecycle phase reached by this attempt.
+    pub phase: AttemptPhase,
+    /// HTTP status code once response headers arrived.
+    pub status: Option<u16>,
+    /// Provider trace header (`request-id`, `x-request-id`, `anthropic-request-id`,
+    /// `x-amzn-requestid`, or `cf-ray`), redacted and bounded.
+    pub request_id: Option<String>,
+    /// Provider generation/message/response id from the response body or SSE stream,
+    /// redacted and bounded. `None` when the protocol has no provider-assigned id (e.g. SGLang).
+    pub generation_id: Option<String>,
+    /// Server-requested wait in milliseconds (`Retry-After` or rate-limit reset headers).
+    pub retry_after_ms: Option<u64>,
+    /// True when the provider explicitly rate-limited this attempt (HTTP 429 or stream
+    /// `rate_limit_error` / `rate_limit_exceeded`). Distinct from `FailureKind::Busy`, which
+    /// also covers 503/529 or wrapper-synthesized retry deferrals.
+    pub rate_limited: bool,
+    /// Raw provider usage object before client normalization, redacted and bounded.
+    pub usage: Option<J>,
+}
+
+impl AttemptMeta {
+    /// Metadata for an attempt that failed or was stopped before any bytes reached the wire.
+    pub fn unsent() -> Self {
+        AttemptMeta {
+            phase: AttemptPhase::Unsent,
+            status: None,
+            request_id: None,
+            generation_id: None,
+            retry_after_ms: None,
+            rate_limited: false,
+            usage: None,
+        }
+    }
+}
+
+/// Host-side callback invoked on attempt lifecycle transitions (`ResponseHead`, first
+/// `generation_id`, raw `usage`, mid-stream rate limit, or completion).
+#[derive(Clone)]
+pub struct AttemptHook(pub std::sync::Arc<dyn Fn(&AttemptMeta) + Send + Sync>);
+
+impl std::fmt::Debug for AttemptHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AttemptHook")
+    }
+}
+
 #[derive(Debug, Clone)]
 /// One model call: a prompt's token ids and how to generate from them.
 pub struct GenRequest {
@@ -270,6 +434,10 @@ pub struct GenRequest {
     pub media: Vec<(usize, usize, u32)>,
     /// The run's counters and capture directory.
     pub diagnostics: Diagnostics,
+    /// Logical call and attempt identity populated by the runtime host.
+    pub call: Option<CallId>,
+    /// Host-side attempt lifecycle observer; chain multiple hooks via [`GenRequest::with_attempt_hook`].
+    pub on_attempt: Option<AttemptHook>,
 }
 
 impl GenRequest {
@@ -295,6 +463,33 @@ impl GenRequest {
             images: vec![],
             media: vec![],
             diagnostics: Diagnostics::default(),
+            call: None,
+            on_attempt: None,
+        }
+    }
+
+    /// Attach an attempt lifecycle observer. If one is already installed (for example by the
+    /// runtime's quota gate), both hooks are invoked in order on every observation.
+    pub fn with_attempt_hook<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn(&AttemptMeta) + Send + Sync + 'static,
+    {
+        let next: std::sync::Arc<dyn Fn(&AttemptMeta) + Send + Sync> = std::sync::Arc::new(f);
+        self.on_attempt = Some(match self.on_attempt.take() {
+            Some(prev) => AttemptHook(std::sync::Arc::new(move |meta| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (prev.0)(meta)));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (next)(meta)));
+            })),
+            None => AttemptHook(next),
+        });
+        self
+    }
+
+    /// Notify the installed attempt lifecycle hook, catching panics so an observer bug never
+    /// discards an in-flight or completed reply.
+    pub fn observe_attempt(&self, meta: &AttemptMeta) {
+        if let Some(hook) = &self.on_attempt {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (hook.0)(meta)));
         }
     }
 }
@@ -326,6 +521,8 @@ pub struct GenReply {
     pub request_id: Option<String>,
     /// Number of transport attempts made for this logical call.
     pub attempts: usize,
+    /// Structured host-side metadata for the HTTP attempt that produced this reply.
+    pub attempt: Option<AttemptMeta>,
 }
 
 /// One failed attempt at a model call: what failed, and what kind of failure it was. The
@@ -338,6 +535,8 @@ pub struct ModelError {
     pub kind: FailureKind,
     /// How long the server asked the caller to wait before trying again (`Retry-After`).
     pub retry_after: Option<Duration>,
+    /// Structured host-side metadata for the failed HTTP attempt, when known.
+    pub attempt: Option<Box<AttemptMeta>>,
 }
 
 /// The kinds of failure a model call can end in. A client makes one attempt and reports one of
@@ -555,7 +754,13 @@ impl ModelError {
             message: message.into(),
             kind,
             retry_after: None,
+            attempt: None,
         }
+    }
+    /// Attach structured attempt lifecycle metadata to this error.
+    pub fn with_attempt(mut self, attempt: AttemptMeta) -> Self {
+        self.attempt = Some(Box::new(attempt));
+        self
     }
     /// The call was stopped by this side.
     pub fn cancelled(message: impl Into<String>) -> Self {
@@ -706,6 +911,13 @@ pub trait Model: Send + Sync {
     /// How many data-parallel ranks to pin agents across (1: no pinning).
     fn ranks(&self) -> usize {
         1
+    }
+    /// Shared rate-limit / quota bucket name for this binding, if any.
+    ///
+    /// Bindings sharing a `quota_group` coordinate provider cooldowns in the host's model gate.
+    /// Non-secret operational configuration: excluded from replay identity.
+    fn quota_group(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -920,6 +1132,8 @@ pub struct Sglang {
     pub window: Window,
     /// What happens after a call fails (the binding's `retry`).
     pub retry: RetryPolicy,
+    /// Optional shared rate-limit / quota bucket name (`quota_group`).
+    pub quota_group: Option<String>,
     established: Established,
 }
 
@@ -1006,6 +1220,7 @@ impl Sglang {
             auth: None,
             window: Window::Server,
             retry: RetryPolicy::default(),
+            quota_group: None,
             established: Established::new(),
         }
     }
@@ -1242,6 +1457,9 @@ impl Model for Sglang {
     fn retry(&self) -> RetryPolicy {
         self.retry.clone()
     }
+    fn quota_group(&self) -> Option<&str> {
+        self.quota_group.as_deref()
+    }
     fn window_source(&self) -> Option<String> {
         self.window.source(&self.established)
     }
@@ -1255,16 +1473,19 @@ impl Model for Sglang {
         self.ranks
     }
     fn generate(&self, req: &GenRequest) -> Result<GenReply, ModelError> {
-        self.check()?;
-        validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
-        super::model_config::validate_extra_body(&req.extra_body, &[])?;
+        self.check().map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        validate_options(&self.provider_options, &self.sampling, &req.sampling)
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
         if self.stream {
             return self.generate_stream(req, &mut |_| true);
         }
-        let headers = self.headers(req)?;
+        let headers = self.headers(req).map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
         let base = new_rid();
         let mut completed_rid = None;
         let mut attempts = 0;
+        let mut meta = AttemptMeta::unsent();
         let (status, resp) = attempt(
             &req.cancel,
             |attempt| self.abort(&format!("{base}-{attempt}"), &headers),
@@ -1274,15 +1495,21 @@ impl Model for Sglang {
                 attempts = attempt + 1;
                 let mut wire = self.wire(req, &headers);
                 loop {
+                    meta = AttemptMeta::unsent();
                     let body = self.request(req, false, &rid, &wire);
                     capture(req, &rid, "request", || request_capture(&body, &headers));
                     let started = std::time::Instant::now();
-                    let (result, retry_after) = asked(super::http::post_json_asked(
+                    let (result, retry_after) = asked(post_json_with_head(
                         &format!("{}/generate", self.url),
                         &body,
                         &headers,
                         self.timeout,
                         &req.cancel,
+                        |response| {
+                            let delay = response.header("retry-after").and_then(|v| hosted::retry_delay(v, &[]));
+                            meta = attempt_head_meta(response, &headers, delay);
+                            req.observe_attempt(&meta);
+                        },
                     ));
                     capture(req, &rid, "response", || {
                         private_metadata(
@@ -1309,29 +1536,39 @@ impl Model for Sglang {
             },
         )
         .map_err(|error| {
+            if meta.phase == AttemptPhase::Unsent && error.failure != Failure::Unsent && !req.cancel.is_cancelled() {
+                meta.phase = AttemptPhase::PossiblySent;
+            }
             ModelError::transport_of(
                 "sglang /generate",
                 error.map(|m| redact_credentials(m, &headers)),
                 &self.url,
             )
+            .with_attempt(meta.clone())
         })?;
         if status != 200 {
             return Err(ModelError::status(
                 status,
                 redact_credentials(format!("sglang HTTP {status}: {resp}"), &headers),
             )
-            .without_endpoint(&self.url));
+            .without_endpoint(&self.url)
+            .with_attempt(meta));
         }
         let finish = &resp["meta_info"]["finish_reason"];
         if finish["type"] == "abort" {
-            return Err(self.aborted(finish, &headers));
+            return Err(self.aborted(finish, &headers).with_attempt(meta));
         }
-        let ids = token_ids(&resp["output_ids"], true).map_err(ModelError::fatal)?;
+        let ids = token_ids(&resp["output_ids"], true).map_err(|e| ModelError::fatal(e).with_attempt(meta.clone()))?;
         let matched = if finish["type"] == "stop" {
-            stop_id(&finish["matched"]).map_err(ModelError::fatal)?
+            stop_id(&finish["matched"]).map_err(|e| ModelError::fatal(e).with_attempt(meta.clone()))?
         } else {
             None
         };
+        if let Some(usage) = sanitize_attempt_usage(&resp["meta_info"], &headers) {
+            meta.usage = Some(usage);
+        }
+        meta.phase = AttemptPhase::Complete;
+        req.observe_attempt(&meta);
         Ok(GenReply {
             ids: with_stop(ids, matched),
             cut_off: finish["type"] == "length",
@@ -1341,6 +1578,7 @@ impl Model for Sglang {
             model_meta: resp.get("meta_info").cloned().map(|v| private_metadata(v, &headers)),
             request_id: completed_rid,
             attempts,
+            attempt: Some(meta),
         })
     }
 
@@ -1349,15 +1587,18 @@ impl Model for Sglang {
         req: &GenRequest,
         on_tokens: &mut dyn FnMut(Delta<'_>) -> bool,
     ) -> Result<GenReply, ModelError> {
-        self.check()?;
-        validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
-        super::model_config::validate_extra_body(&req.extra_body, &[])?;
-        let headers = self.headers(req)?;
+        self.check().map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        validate_options(&self.provider_options, &self.sampling, &req.sampling)
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        let headers = self.headers(req).map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
         let base = new_rid();
         let started = std::time::Instant::now();
         let mut reply = GenReply::default();
         let mut finish = J::Null;
         let mut stopped = false;
+        let mut meta = AttemptMeta::unsent();
         let attempted = attempt(
             &req.cancel,
             |attempt| self.abort(&format!("{base}-{attempt}"), &headers),
@@ -1375,14 +1616,24 @@ impl Model for Sglang {
                 let mut checked = false;
                 let mut event_index = 0usize;
                 let sent = loop {
+                    let meta_cell = std::cell::RefCell::new(AttemptMeta::unsent());
                     let body = self.request(req, true, &rid, &wire);
                     capture(req, &rid, "request", || request_capture(&body, &headers));
-                    let result = post_sse(
+                    let result = post_sse_with_head(
                         &format!("{}/generate", self.url),
                         &body,
                         &headers,
                         self.stall,
                         &req.cancel,
+                        |response| {
+                            let delay = response.header("retry-after").and_then(|v| hosted::retry_delay(v, &[]));
+                            let mut m = attempt_head_meta(response, &headers, delay);
+                            req.observe_attempt(&m);
+                            if (200..300).contains(&response.status) {
+                                m.phase = AttemptPhase::Streaming;
+                            }
+                            *meta_cell.borrow_mut() = m;
+                        },
                         |ev| {
                             capture(req, &rid, &format!("event-{event_index}"), || {
                                 private_metadata(ev.clone(), &headers).to_string().into_bytes()
@@ -1420,8 +1671,11 @@ impl Model for Sglang {
                             if let Some(c) = ev["meta_info"]["cached_tokens"].as_u64() {
                                 reply.cached_tokens = Some(c);
                             }
-                            if let Some(meta) = ev.get("meta_info") {
-                                reply.model_meta = Some(private_metadata(meta.clone(), &headers));
+                            if let Some(m) = ev.get("meta_info") {
+                                reply.model_meta = Some(private_metadata(m.clone(), &headers));
+                                if let Some(usage) = sanitize_attempt_usage(m, &headers) {
+                                    meta_cell.borrow_mut().usage = Some(usage);
+                                }
                             }
                             if !ev["meta_info"]["finish_reason"].is_null() {
                                 finish = ev["meta_info"]["finish_reason"].clone();
@@ -1431,6 +1685,7 @@ impl Model for Sglang {
                             Ok(!stopped)
                         },
                     );
+                    meta = meta_cell.into_inner();
                     // A session the server lost or refused (HTTP 400, an abort before any token): resend the whole prompt.
                     let refused = matches!(&result, Err(e) if e.status() == Some(400))
                         || (finish["type"] == "abort" && reply.ids.is_empty());
@@ -1469,6 +1724,9 @@ impl Model for Sglang {
             },
         );
         if let Err(error) = attempted {
+            if meta.phase == AttemptPhase::Unsent && error.failure != Failure::Unsent && !req.cancel.is_cancelled() {
+                meta.phase = AttemptPhase::PossiblySent;
+            }
             if req.cancel.cancelled_by_signal() {
                 stopped = true;
             } else {
@@ -1476,20 +1734,26 @@ impl Model for Sglang {
                     "sglang /generate",
                     error.map(|m| redact_credentials(m, &headers)),
                     &self.url,
-                ));
+                )
+                .with_attempt(meta));
             }
         }
         if !stopped && finish["type"] == "abort" {
-            return Err(self.aborted(&finish, &headers));
+            return Err(self.aborted(&finish, &headers).with_attempt(meta));
         }
         let matched = if !stopped && finish["type"] == "stop" {
-            stop_id(&finish["matched"]).map_err(ModelError::fatal)?
+            stop_id(&finish["matched"]).map_err(|e| ModelError::fatal(e).with_attempt(meta.clone()))?
         } else {
             None
         };
+        if !stopped {
+            meta.phase = AttemptPhase::Complete;
+            req.observe_attempt(&meta);
+        }
         reply.cut_off = finish["type"] == "length" || stopped;
         reply.aborted = stopped;
         reply.ids = with_stop(std::mem::take(&mut reply.ids), matched);
+        reply.attempt = Some(meta);
         Ok(reply)
     }
 }
@@ -1523,6 +1787,8 @@ pub struct Completions {
     pub window: Window,
     /// What happens after a call fails (the binding's `retry`).
     pub retry: RetryPolicy,
+    /// Optional shared rate-limit / quota bucket name (`quota_group`).
+    pub quota_group: Option<String>,
     established: Established,
 }
 
@@ -1541,6 +1807,7 @@ impl Completions {
             auth: None,
             window: Window::Server,
             retry: RetryPolicy::default(),
+            quota_group: None,
             established: Established::new(),
         }
     }
@@ -1593,6 +1860,9 @@ impl Model for Completions {
     fn retry(&self) -> RetryPolicy {
         self.retry.clone()
     }
+    fn quota_group(&self) -> Option<&str> {
+        self.quota_group.as_deref()
+    }
     fn window_source(&self) -> Option<String> {
         self.window.source(&self.established)
     }
@@ -1611,21 +1881,25 @@ impl Model for Completions {
         req: &GenRequest,
         on_tokens: &mut dyn FnMut(Delta<'_>) -> bool,
     ) -> Result<GenReply, ModelError> {
-        self.check()?;
-        validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
-        super::model_config::validate_extra_body(&req.extra_body, &[])?;
+        self.check().map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        validate_options(&self.provider_options, &self.sampling, &req.sampling)
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
         if !req.images.is_empty() {
             return Err(ModelError::fatal(
                 "this binding sends token ids to a completions endpoint, which takes no images, audio or video (an <img>, <audio> or <video> in the prompt); bind the model with kind \"chat\" and the server will apply its own template to them",
-            ));
+            )
+            .with_attempt(AttemptMeta::unsent()));
         }
-        let headers = self.headers(req)?;
+        let headers = self.headers(req).map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
         let body = self.request(req, true);
         let base = new_rid();
         let started = std::time::Instant::now();
         let mut reply = GenReply::default();
         let (mut finish, mut stop_reason) = (J::Null, J::Null);
         let mut stopped = false;
+        let mut meta = AttemptMeta::unsent();
         // No abort endpoint in the generic OpenAI completions API to tell the server to drop a
         // failed attempt; a retry here still relies on the TCP close to signal cancellation.
         let attempted = attempt(
@@ -1635,20 +1909,56 @@ impl Model for Completions {
                 reply = GenReply::default();
                 reply.attempts = attempt + 1;
                 finish = J::Null;
+                let meta_cell = std::cell::RefCell::new(AttemptMeta::unsent());
                 let rid = format!("{base}-{attempt}");
                 let mut event_index = 0usize;
                 capture(req, &rid, "request", || request_capture(&body, &headers));
                 let attempt_started = std::time::Instant::now();
-                let result = post_sse(
+                let result = post_sse_with_head(
                     &format!("{}/v1/completions", self.url),
                     &body,
                     &headers,
                     self.stall,
                     &req.cancel,
+                    |response| {
+                        let delay = response.header("retry-after").and_then(|v| hosted::retry_delay(v, &[]));
+                        let mut m = attempt_head_meta(response, &headers, delay);
+                        req.observe_attempt(&m);
+                        if (200..300).contains(&response.status) {
+                            m.phase = AttemptPhase::Streaming;
+                        }
+                        *meta_cell.borrow_mut() = m;
+                    },
                     |ev| {
                         capture(req, &rid, &format!("event-{event_index}"), || {
                             private_metadata(ev.clone(), &headers).to_string().into_bytes()
                         });
+                        let mut changed = false;
+                        {
+                            let mut m = meta_cell.borrow_mut();
+                            if m.generation_id.is_none()
+                                && let Some(id) = ev["id"].as_str().and_then(|s| sanitize_attempt_id(s, &headers))
+                            {
+                                m.generation_id = Some(id);
+                                changed = true;
+                            }
+                            if let Some(usage) = ev.get("usage").and_then(|u| sanitize_attempt_usage(u, &headers))
+                                && m.usage.as_ref() != Some(&usage)
+                            {
+                                m.usage = Some(usage);
+                                changed = true;
+                            }
+                            if ev.get("error").is_some_and(|e| !e.is_null())
+                                && hosted_stream::is_rate_limit_of(&ev)
+                                && !m.rate_limited
+                            {
+                                m.rate_limited = true;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            req.observe_attempt(&meta_cell.borrow());
+                        }
                         stream_error(&ev)?;
                         event_index += 1;
                         if let Some(usage) = ev.get("usage").filter(|v| !v.is_null()) {
@@ -1689,6 +1999,7 @@ impl Model for Completions {
                         Ok(())
                     }
                 });
+                meta = meta_cell.into_inner();
                 capture(req, &rid, "response", || {
                     private_metadata(
                         json!({"result":result,"seconds":attempt_started.elapsed().as_secs_f64()}),
@@ -1701,6 +2012,9 @@ impl Model for Completions {
             },
         );
         if let Err(error) = attempted {
+            if meta.phase == AttemptPhase::Unsent && error.failure != Failure::Unsent && !req.cancel.is_cancelled() {
+                meta.phase = AttemptPhase::PossiblySent;
+            }
             if req.cancel.cancelled_by_signal() {
                 stopped = true;
             } else {
@@ -1708,52 +2022,68 @@ impl Model for Completions {
                     "completions /v1/completions",
                     error.map(|m| redact_credentials(m, &headers)),
                     &self.url,
-                ));
+                )
+                .with_attempt(meta));
             }
         }
         let matched = if stopped {
             None
         } else {
             stop_id(&stop_reason)
-                .map_err(ModelError::fatal)?
+                .map_err(|e| ModelError::fatal(e).with_attempt(meta.clone()))?
                 .filter(|_| finish == "stop")
         };
+        if !stopped {
+            meta.phase = AttemptPhase::Complete;
+            req.observe_attempt(&meta);
+        }
         reply.cut_off = finish == "length" || stopped;
         reply.aborted = stopped;
         reply.ids = with_stop(std::mem::take(&mut reply.ids), matched);
+        reply.attempt = Some(meta);
         Ok(reply)
     }
 
     fn generate(&self, req: &GenRequest) -> Result<GenReply, ModelError> {
-        self.check()?;
-        validate_options(&self.provider_options, &self.sampling, &req.sampling)?;
-        super::model_config::validate_extra_body(&req.extra_body, &[])?;
+        self.check().map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        validate_options(&self.provider_options, &self.sampling, &req.sampling)
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
+        super::model_config::validate_extra_body(&req.extra_body, &[])
+            .map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
         if !req.images.is_empty() {
             return Err(ModelError::fatal(
                 "this binding sends token ids to a completions endpoint, which takes no images, audio or video (an <img>, <audio> or <video> in the prompt); bind the model with kind \"chat\" and the server will apply its own template to them",
-            ));
+            )
+            .with_attempt(AttemptMeta::unsent()));
         }
         if self.stream {
             return self.generate_stream(req, &mut |_| true);
         }
-        let headers = self.headers(req)?;
+        let headers = self.headers(req).map_err(|e| e.with_attempt(AttemptMeta::unsent()))?;
         let body = self.request(req, false);
         let base = new_rid();
         let mut attempts = 0;
+        let mut meta = AttemptMeta::unsent();
         let (status, resp) = attempt(
             &req.cancel,
             |_| {},
             |attempt| {
                 attempts = attempt + 1;
+                meta = AttemptMeta::unsent();
                 let rid = format!("{base}-{attempt}");
                 capture(req, &rid, "request", || request_capture(&body, &headers));
                 let started = std::time::Instant::now();
-                let (result, retry_after) = asked(super::http::post_json_asked(
+                let (result, retry_after) = asked(post_json_with_head(
                     &format!("{}/v1/completions", self.url),
                     &body,
                     &headers,
                     self.timeout,
                     &req.cancel,
+                    |response| {
+                        let delay = response.header("retry-after").and_then(|v| hosted::retry_delay(v, &[]));
+                        meta = attempt_head_meta(response, &headers, delay);
+                        req.observe_attempt(&meta);
+                    },
                 ));
                 capture(req, &rid, "response", || {
                     private_metadata(
@@ -1767,25 +2097,38 @@ impl Model for Completions {
             },
         )
         .map_err(|error| {
+            if meta.phase == AttemptPhase::Unsent && error.failure != Failure::Unsent && !req.cancel.is_cancelled() {
+                meta.phase = AttemptPhase::PossiblySent;
+            }
             ModelError::transport_of(
                 "completions /v1/completions",
                 error.map(|m| redact_credentials(m, &headers)),
                 &self.url,
             )
+            .with_attempt(meta.clone())
         })?;
         if status != 200 {
             return Err(ModelError::status(
                 status,
                 redact_credentials(format!("completions HTTP {status}: {resp}"), &headers),
             )
-            .without_endpoint(&self.url));
+            .without_endpoint(&self.url)
+            .with_attempt(meta));
+        }
+        if let Some(id) = resp["id"].as_str().and_then(|s| sanitize_attempt_id(s, &headers)) {
+            meta.generation_id = Some(id);
+        }
+        if let Some(usage) = resp.get("usage").and_then(|u| sanitize_attempt_usage(u, &headers)) {
+            meta.usage = Some(usage);
         }
         prompt_counted(req, resp["usage"]["prompt_tokens"].as_u64());
         let choice = &resp["choices"][0];
-        let ids = token_ids(&choice["token_ids"], true).map_err(ModelError::fatal)?;
+        let ids = token_ids(&choice["token_ids"], true).map_err(|e| ModelError::fatal(e).with_attempt(meta.clone()))?;
         let matched = stop_id(&choice["stop_reason"])
-            .map_err(ModelError::fatal)?
+            .map_err(|e| ModelError::fatal(e).with_attempt(meta.clone()))?
             .filter(|_| choice["finish_reason"] == "stop");
+        meta.phase = AttemptPhase::Complete;
+        req.observe_attempt(&meta);
         Ok(GenReply {
             ids: with_stop(ids, matched),
             cut_off: choice["finish_reason"] == "length",
@@ -1795,6 +2138,7 @@ impl Model for Completions {
             model_meta: resp.get("usage").cloned().map(|v| private_metadata(v, &headers)),
             request_id: None,
             attempts,
+            attempt: Some(meta),
         })
     }
 }
@@ -1859,6 +2203,8 @@ pub struct Chat {
     pub retry: RetryPolicy,
     /// The request field a chat completions call sends its output limit in (`max_tokens_field`).
     pub limit_field: LimitField,
+    /// Optional shared rate-limit / quota bucket name (`quota_group`).
+    pub quota_group: Option<String>,
     established: Established,
 }
 
@@ -1920,6 +2266,7 @@ impl Chat {
             window: Window::Server,
             retry: RetryPolicy::default(),
             limit_field: LimitField::default(),
+            quota_group: None,
             established: Established::new(),
         }
     }
@@ -2012,6 +2359,9 @@ impl Model for Chat {
     }
     fn retry(&self) -> RetryPolicy {
         self.retry.clone()
+    }
+    fn quota_group(&self) -> Option<&str> {
+        self.quota_group.as_deref()
     }
     fn window_source(&self) -> Option<String> {
         self.window.source(&self.established)
@@ -2121,22 +2471,26 @@ impl Chat {
     }
 
     fn call(&self, req: &GenRequest, on: Option<&mut dyn FnMut(Delta<'_>) -> bool>) -> Result<GenReply, ModelError> {
-        self.check()?;
-        self.validate_hosted_options(&req.sampling, &req.extra_body)?;
+        let unsent = |e: ModelError| e.with_attempt(AttemptMeta::unsent());
+        self.check().map_err(unsent)?;
+        self.validate_hosted_options(&req.sampling, &req.extra_body)
+            .map_err(unsent)?;
         if !(on.is_some() && req.cancel.cancelled_by_signal()) {
-            req.cancel.check().map_err(ModelError::cancelled)?;
+            req.cancel.check().map_err(ModelError::cancelled).map_err(unsent)?;
         }
-        let text = self.enc.decode(&req.ids)?;
+        let text = self.enc.decode(&req.ids).map_err(|e| unsent(e.into()))?;
         let mut doc: J = serde_json::from_str(text.lines().next().unwrap_or(""))
-            .map_err(|e| format!("chat: the prompt is not MessagesApp JSON ({e})"))?;
+            .map_err(|e| unsent(format!("chat: the prompt is not MessagesApp JSON ({e})").into()))?;
         if !doc["messages"].is_array() {
-            return Err(ModelError::fatal("chat: MessagesApp must contain a messages array"));
+            return Err(unsent(ModelError::fatal(
+                "chat: MessagesApp must contain a messages array",
+            )));
         }
-        hosted::images(&mut doc).map_err(ModelError::fatal)?;
+        hosted::images(&mut doc).map_err(|e| unsent(ModelError::fatal(e)))?;
         let callable = match doc.get("callable") {
             None => true,
             Some(J::Bool(b)) => *b,
-            _ => return Err(ModelError::fatal("MessagesApp callable must be a boolean")),
+            _ => return Err(unsent(ModelError::fatal("MessagesApp callable must be a boolean"))),
         };
         let mut body = match &self.api {
             Api::Chat => {
@@ -2146,8 +2500,12 @@ impl Chat {
                 }
                 body
             }
-            Api::Anthropic { cache_ttl } => hosted::anthropic_messages(&doc, cache_ttl, &self.model)?,
-            Api::Responses { strict_tools } => hosted::responses_messages(&doc, &self.model, *strict_tools)?,
+            Api::Anthropic { cache_ttl } => {
+                hosted::anthropic_messages(&doc, cache_ttl, &self.model).map_err(|e| unsent(e.into()))?
+            }
+            Api::Responses { strict_tools } => {
+                hosted::responses_messages(&doc, &self.model, *strict_tools).map_err(|e| unsent(e.into()))?
+            }
         };
         body["model"] = json!(self.model);
         let limit = match self.api {
@@ -2184,14 +2542,14 @@ impl Chat {
             .into_iter()
             .find(|f| *f != limit && body.get(*f).is_some());
         if body.get("n").is_some_and(|n| n != &json!(1)) || body["stream"] == true || other.is_some() {
-            return Err(ModelError::fatal(format!(
+            return Err(unsent(ModelError::fatal(format!(
                 "chat: use one non-streaming choice, with the output limit in {limit}"
-            )));
+            ))));
         }
         body[limit]
             .as_u64()
             .filter(|n| *n > 0)
-            .ok_or("hosted output limit must be positive")?;
+            .ok_or_else(|| unsent("hosted output limit must be positive".into()))?;
         if matches!(self.api, Api::Responses { .. }) {
             body["store"] = json!(false);
             body["include"] = json!(["reasoning.encrypted_content"]);
@@ -2207,12 +2565,12 @@ impl Chat {
                 .as_u64()
                 .is_some_and(|n| n >= req.max_new as u64)
         {
-            return Err(ModelError::fatal(
+            return Err(unsent(ModelError::fatal(
                 "anthropic: thinking.budget_tokens must be less than max_new",
-            ));
+            )));
         }
         if matches!(self.api, Api::Anthropic { .. }) && body["thinking"]["type"] == "enabled" {
-            hosted::validate_anthropic_history(&doc, &self.model)?;
+            hosted::validate_anthropic_history(&doc, &self.model).map_err(|e| unsent(e.into()))?;
         }
         if on.is_some() {
             body["stream"] = json!(true);
@@ -2226,7 +2584,7 @@ impl Chat {
             Api::Responses { .. } => "responses",
             Api::Anthropic { .. } => "v1/messages",
         };
-        let headers = self.request_headers(true)?;
+        let headers = self.request_headers(true).map_err(unsent)?;
         // One attempt. Whether a failed call is made again, and when, is the retry policy's: the
         // failure says what kind it was and how long the server asked the caller to wait.
         let rid = format!("{}-0", new_rid());
@@ -2243,10 +2601,11 @@ impl Chat {
             (Some(a), Some(on)) => Some((a, on)),
             _ => None,
         };
+        let mut meta = AttemptMeta::unsent();
         let result = self
-            .post(req, endpoint, bytes.as_bytes(), &headers, stream)
+            .post(req, endpoint, bytes.as_bytes(), &headers, stream, &mut meta)
             .and_then(|(status, resp, delay, stopped)| match assembler {
-                Some(a) if (200..300).contains(&status) => a
+                Some(a) if status.is_some_and(|s| (200..300).contains(&s)) || (status.is_none() && stopped) => a
                     .finish(stopped)
                     .map(|resp| (status, resp, delay, stopped))
                     // A stream that ends before its finish reason was cut by the server or the
@@ -2254,7 +2613,7 @@ impl Chat {
                     .map_err(|e| {
                         let mut error = ModelError::of(FailureKind::Interrupted, format!("{}: {e}", self.kind()));
                         error.retry_after = delay;
-                        error
+                        error.with_attempt(meta.clone())
                     }),
                 _ => Ok((status, resp, delay, stopped)),
             })
@@ -2273,7 +2632,9 @@ impl Chat {
         });
         let (status, resp, retry_after, stopped) = result?;
         let attempts = 1;
-        if !(200..300).contains(&status) {
+        if let Some(status) = status
+            && !(200..300).contains(&status)
+        {
             let mut error = ModelError::status(
                 status,
                 redact_credentials(format!("{} HTTP {status}: {resp}", self.kind()), &headers)
@@ -2282,11 +2643,31 @@ impl Chat {
                     .collect::<String>(),
             );
             error.retry_after = retry_after;
-            return Err(error);
+            return Err(error.with_attempt(meta));
         }
         // A reply that carries an error (a Responses stream's `response.failed`, a provider's
         // error in a 200) is the failure it names: an overloaded or failing provider is tried again.
         if resp.get("error").is_some_and(|e| !e.is_null()) {
+            let mut changed = false;
+            if meta.generation_id.is_none()
+                && let Some(id) = resp["id"].as_str().and_then(|s| sanitize_attempt_id(s, &headers))
+            {
+                meta.generation_id = Some(id);
+                changed = true;
+            }
+            if let Some(usage) = resp.get("usage").and_then(|u| sanitize_attempt_usage(u, &headers))
+                && meta.usage.as_ref() != Some(&usage)
+            {
+                meta.usage = Some(usage);
+                changed = true;
+            }
+            if hosted_stream::is_rate_limit_of(&resp) && !meta.rate_limited {
+                meta.rate_limited = true;
+                changed = true;
+            }
+            if changed {
+                req.observe_attempt(&meta);
+            }
             let mut error = ModelError::of(
                 hosted_stream::error_kind_of(&resp),
                 redact_credentials(
@@ -2295,31 +2676,52 @@ impl Chat {
                 ),
             );
             error.retry_after = retry_after;
-            return Err(error);
+            return Err(error.with_attempt(meta));
+        }
+        if meta.generation_id.is_none()
+            && let Some(id) = resp["id"].as_str().and_then(|s| sanitize_attempt_id(s, &headers))
+        {
+            meta.generation_id = Some(id);
+        }
+        // Preserve raw provider usage before `anthropic_reply` normalizes/zero-fills fields.
+        if let Some(usage) = resp.get("usage").and_then(|u| sanitize_attempt_usage(u, &headers)) {
+            meta.usage = Some(usage);
         }
         if !callable && hosted::has_tool_call(&resp, &self.api) {
             return Err(ModelError::fatal(format!(
                 "{}: provider returned a tool call for a non-callable render",
                 self.kind()
-            )));
+            ))
+            .with_attempt(meta));
         }
         let (reply, cut_off, usage) = match self.api {
             Api::Chat => hosted::chat_reply(&resp),
             Api::Anthropic { .. } => hosted::anthropic_reply(&resp, &self.model),
             Api::Responses { .. } => hosted::responses_reply(&resp, &self.model),
-        }?;
+        }
+        .map_err(|e| ModelError::from(e).with_attempt(meta.clone()))?;
         let wire = reply.to_string();
         let ids = self
             .enc
             .tok
             .encode(wire.as_str(), false)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| ModelError::from(e.to_string()).with_attempt(meta.clone()))?
             .get_ids()
             .to_vec();
-        if self.enc.decode(&ids)? != wire {
+        if self
+            .enc
+            .decode(&ids)
+            .map_err(|e| ModelError::from(e).with_attempt(meta.clone()))?
+            != wire
+        {
             return Err(ModelError::fatal(
                 "hosted reply tokenizer is lossy; use a tokenizer with an exact text roundtrip to preserve provider state",
-            ));
+            )
+            .with_attempt(meta));
+        }
+        if !stopped {
+            meta.phase = AttemptPhase::Complete;
+            req.observe_attempt(&meta);
         }
         Ok(GenReply {
             ids,
@@ -2335,6 +2737,7 @@ impl Chat {
                 .as_str()
                 .map(|id| redact_credentials(id.to_string(), &headers)),
             attempts,
+            attempt: Some(meta),
         })
     }
 
@@ -2346,10 +2749,11 @@ impl Chat {
         }
     }
 
-    /// POST the body; the HTTP status, the reply, the delay a rate-limited answer asks for, and
-    /// whether the caller stopped the stream. A stream's events go to its assembler as they
-    /// arrive; its reply is the assembler's, so the reply here is null. `request_timeout_s`
-    /// bounds the whole exchange, streamed or not.
+    /// POST the body; the HTTP status (`None` only when aborted by signal before response headers
+    /// arrived), the reply, the delay a rate-limited answer asks for, and whether the caller
+    /// stopped the stream. A stream's events go to its assembler as they arrive; its reply is the
+    /// assembler's, so the reply here is null. `request_timeout_s` bounds the whole exchange,
+    /// streamed or not.
     #[allow(clippy::type_complexity)]
     fn post<'f>(
         &self,
@@ -2358,7 +2762,8 @@ impl Chat {
         bytes: &[u8],
         headers: &[(&str, String)],
         stream: Option<(&mut hosted_stream::Assembler, &mut (dyn FnMut(Delta<'_>) -> bool + 'f))>,
-    ) -> Result<(u16, J, Option<Duration>, bool), ModelError> {
+        meta: &mut AttemptMeta,
+    ) -> Result<(Option<u16>, J, Option<Duration>, bool), ModelError> {
         use super::http::{ERROR_BODY_MAX, Request, Timing, exchange};
         // Classified as the native bindings' are (a refused connection is `unreachable`), and
         // named by the binding, the key never in the message.
@@ -2368,6 +2773,12 @@ impl Chat {
             error.message = message;
             error
         };
+        if req.cancel.is_cancelled() {
+            if stream.is_some() && req.cancel.cancelled_by_signal() {
+                return Ok((None, J::Null, None, true));
+            }
+            return Err(ModelError::cancelled(format!("cancelled: {}", req.cancel.reason())).with_attempt(meta.clone()));
+        }
         // `headers` is the whole list the caller built (and the capture records), Content-Type included.
         let mut fields: Vec<(&str, String)> = headers.to_vec();
         if stream.is_some() && !fields.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) {
@@ -2383,14 +2794,19 @@ impl Chat {
         let timing = Timing::deadline(self.timeout).between(self.stall.filter(|_| stream.is_some()));
         let response = match exchange(request, timing, &req.cancel) {
             Ok(r) => r,
-            Err(_) if stream.is_some() && req.cancel.cancelled_by_signal() => {
-                return Ok((200, J::Null, None, true));
-            }
             Err(e) => {
-                return Err(if req.cancel.is_cancelled() {
-                    ModelError::cancelled(format!("cancelled: {}", req.cancel.reason()))
+                meta.phase = if e.failure == Failure::Unsent {
+                    AttemptPhase::Unsent
                 } else {
-                    failed(e)
+                    AttemptPhase::PossiblySent
+                };
+                if stream.is_some() && req.cancel.cancelled_by_signal() {
+                    return Ok((None, J::Null, None, true));
+                }
+                return Err(if req.cancel.is_cancelled() {
+                    ModelError::cancelled(format!("cancelled: {}", req.cancel.reason())).with_attempt(meta.clone())
+                } else {
+                    failed(e).with_attempt(meta.clone())
                 });
             }
         };
@@ -2406,45 +2822,76 @@ impl Chat {
         .map(header);
         let resets: Vec<&str> = resets.iter().map(String::as_str).collect();
         let retry_after = hosted::retry_delay(&header("retry-after"), if status == 429 { &resets } else { &[] });
+        *meta = attempt_head_meta(&response, headers, retry_after);
+        // Fire immediately at ResponseHead, before reading an error body or SSE stream.
+        req.observe_attempt(meta);
         let success = (200..300).contains(&status);
         if let (Some((assembler, on)), true) = (stream, success) {
+            meta.phase = AttemptPhase::Streaming;
             let mut stopped = false;
             let mut problem = None;
-            let read = response.events(|name, data| match assembler.event(name, data, on) {
-                Ok(true) => Ok(true),
-                Ok(false) => {
-                    stopped = true;
-                    Ok(false)
+            let read = response.events(|name, data| {
+                let res = assembler.event(name, data, on);
+                let mut changed = false;
+                if meta.generation_id.is_none()
+                    && let Some(id) = assembler.generation_id().and_then(|s| sanitize_attempt_id(s, headers))
+                {
+                    meta.generation_id = Some(id);
+                    changed = true;
                 }
-                Err(e) => {
-                    problem = Some((e, hosted_stream::error_kind(data)));
-                    Ok(false)
+                if let Some(usage) = assembler.raw_usage().and_then(|u| sanitize_attempt_usage(u, headers))
+                    && meta.usage.as_ref() != Some(&usage)
+                {
+                    meta.usage = Some(usage);
+                    changed = true;
+                }
+                if res.is_err() && hosted_stream::is_rate_limit(data) && !meta.rate_limited {
+                    meta.rate_limited = true;
+                    changed = true;
+                }
+                if changed {
+                    req.observe_attempt(meta);
+                }
+                match res {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        stopped = true;
+                        Ok(false)
+                    }
+                    Err(e) => {
+                        problem = Some((e, hosted_stream::error_kind(data)));
+                        Ok(false)
+                    }
                 }
             });
             if req.cancel.cancelled_by_signal() {
-                return Ok((status, J::Null, retry_after, true));
+                return Ok((Some(status), J::Null, retry_after, true));
             }
-            req.cancel.check().map_err(ModelError::cancelled)?;
+            req.cancel
+                .check()
+                .map_err(|m| ModelError::cancelled(m).with_attempt(meta.clone()))?;
             // A malformed stream is a malformed reply, as it is without streaming. An error event
             // is the failure it names: an overloaded or failing server mid-stream is busy or failed,
             // as its status would say before the stream began.
             if let Some((e, kind)) = problem {
                 let mut error = ModelError::of(kind, redact_credentials(format!("{}: {e}", self.kind()), headers));
                 error.retry_after = retry_after;
-                return Err(error);
+                return Err(error.with_attempt(meta.clone()));
             }
             read.map_err(|e| {
                 let mut error = failed(e);
                 error.retry_after = error.retry_after.or(retry_after);
-                error
+                error.with_attempt(meta.clone())
             })?;
             // Stopped by its caller: what arrived is the reply (the connection is closed).
-            return Ok((status, J::Null, retry_after, stopped));
+            return Ok((Some(status), J::Null, retry_after, stopped));
         }
         let data = response
             .body(if success { super::http::BODY_MAX } else { ERROR_BODY_MAX })
-            .map_err(failed)?;
-        req.cancel.check().map_err(ModelError::cancelled)?;
+            .map_err(|e| failed(e).with_attempt(meta.clone()))?;
+        req.cancel
+            .check()
+            .map_err(|m| ModelError::cancelled(m).with_attempt(meta.clone()))?;
         let resp: J = match serde_json::from_slice(&data) {
             Ok(value) => value,
             Err(_) if !success => J::String(String::from_utf8_lossy(&data).into_owned()),
@@ -2459,13 +2906,13 @@ impl Chat {
                 } else {
                     FailureKind::Refused
                 };
-                return Err(ModelError::of(
-                    kind,
-                    format!("{}: reply is not JSON ({e})", self.kind()),
-                ));
+                return Err(
+                    ModelError::of(kind, format!("{}: reply is not JSON ({e})", self.kind()))
+                        .with_attempt(meta.clone()),
+                );
             }
         };
-        Ok((status, resp, retry_after, false))
+        Ok((Some(status), resp, retry_after, false))
     }
 }
 

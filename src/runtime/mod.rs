@@ -24,12 +24,13 @@ pub use blobs::GcStats;
 pub use cancel::CancelToken;
 pub use exec::{CallContext, Client, CommandMachine, Exec, Executor, Output, PersistentCommandMachine, Target};
 pub use host::{
-    CompactConfig, Control, Delivery, Ended, InstanceReport, InstanceSpec, Observed, Observer, PostOptions, Report,
-    Runtime, RuntimeConfig,
+    CompactConfig, Control, Delivery, Ended, InstanceReport, InstanceSpec, LocalQuotaCoordinator, Observed, Observer,
+    PostOptions, QuotaAdmission, QuotaCoordinator, QuotaLease, QuotaOutcome, QuotaStatus, Report, Runtime,
+    RuntimeConfig,
 };
 pub use model::{
-    Api, Chat, Completions, Credentials, Delta, FnModel, GenReply, GenRequest, LimitField, Model, Sessions, Sglang,
-    Window,
+    Api, AttemptHook, AttemptMeta, AttemptPhase, CallId, Chat, Completions, Credentials, Delta, FnModel, GenReply,
+    GenRequest, LimitField, Model, Sessions, Sglang, Window,
 };
 
 mod checkpoint;

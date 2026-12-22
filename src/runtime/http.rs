@@ -491,7 +491,20 @@ pub fn post_json_asked(
     timeout: Duration,
     cancel: &CancelToken,
 ) -> Result<(u16, J, Option<String>), HttpError> {
-    json_request("POST", url, payload.to_vec(), headers, timeout, cancel)
+    json_request_with_head("POST", url, payload.to_vec(), headers, timeout, cancel, |_| {})
+}
+
+/// `post_json_asked`, invoking `on_head` as soon as HTTP status and headers arrive (before
+/// reading the body, so response metadata and 429 cooldowns are recorded even on body failure).
+pub(crate) fn post_json_with_head(
+    url: &str,
+    payload: &[u8],
+    headers: &[(&str, String)],
+    timeout: Duration,
+    cancel: &CancelToken,
+    on_head: impl FnMut(&Exchange),
+) -> Result<(u16, J, Option<String>), HttpError> {
+    json_request_with_head("POST", url, payload.to_vec(), headers, timeout, cancel, on_head)
 }
 
 /// GET a JSON resource (a server's `/v1/models`); the answer is read as `post_json` reads it.
@@ -501,16 +514,17 @@ pub fn get_json(
     timeout: Duration,
     cancel: &CancelToken,
 ) -> Result<(u16, J), HttpError> {
-    json_request("GET", url, vec![], headers, timeout, cancel).map(|(status, json, _)| (status, json))
+    json_request_with_head("GET", url, vec![], headers, timeout, cancel, |_| {}).map(|(status, json, _)| (status, json))
 }
 
-fn json_request(
+fn json_request_with_head(
     method: &str,
     url: &str,
     body: Vec<u8>,
     headers: &[(&str, String)],
     timeout: Duration,
     cancel: &CancelToken,
+    mut on_head: impl FnMut(&Exchange),
 ) -> Result<(u16, J, Option<String>), HttpError> {
     let mut fields: Vec<(&str, String)> = vec![];
     if method == "POST" {
@@ -524,6 +538,7 @@ fn json_request(
         body,
     };
     let response = exchange(request, Timing::deadline(timeout), cancel)?;
+    on_head(&response);
     let status = response.status;
     let retry_after = response.header("retry-after").map(str::to_string);
     let data = response.body(if status == 200 { BODY_MAX } else { ERROR_BODY_MAX })?;
@@ -559,6 +574,20 @@ pub fn post_sse(
     headers: &[(&str, String)],
     stall: Duration,
     cancel: &CancelToken,
+    on_event: impl FnMut(J) -> Result<bool, HttpError>,
+) -> Result<(), HttpError> {
+    post_sse_with_head(url, payload, headers, stall, cancel, |_| {}, on_event)
+}
+
+/// `post_sse`, invoking `on_head` as soon as HTTP status and headers arrive (before reading
+/// an error body or the SSE stream).
+pub(crate) fn post_sse_with_head(
+    url: &str,
+    payload: &[u8],
+    headers: &[(&str, String)],
+    stall: Duration,
+    cancel: &CancelToken,
+    mut on_head: impl FnMut(&Exchange),
     mut on_event: impl FnMut(J) -> Result<bool, HttpError>,
 ) -> Result<(), HttpError> {
     let mut fields: Vec<(&str, String)> = vec![
@@ -573,6 +602,7 @@ pub fn post_sse(
         body: payload.to_vec(),
     };
     let response = exchange(request, Timing::stall(stall), cancel)?;
+    on_head(&response);
     let status = response.status;
     if status != 200 {
         let retry_after = response.header("retry-after").map(str::to_string);

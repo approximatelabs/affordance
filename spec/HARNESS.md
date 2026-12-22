@@ -352,6 +352,7 @@ before inference. Each binding config is an object with these fields:
 | `stall_s` | Chat, Anthropic, Responses | The longest a streamed reply may go without data, in seconds; the call then fails as `interrupted`. Unset: only `request_timeout_s` bounds it. |
 | `strict_tools` | Responses | Boolean tool-schema strictness (false). |
 | `cache_ttl` | Anthropic | `"5m"` (default) or `"1h"`. |
+| `quota_group` | All | Optional nonempty string naming a shared provider rate-limit bucket. Excluded from binding and replay identity. |
 
 Provider options cannot replace prompts/IDs/messages/tools, images, model selectors,
 request/session/routing IDs, authentication/destinations, stops, limits or stream controls.
@@ -393,6 +394,37 @@ Per-request logs retain local prompt/output token counts and provider cached-tok
 fields) without interpreting it, subject to credential redaction. Provider token counts describe
 the provider's framing/tokenizer; local counts describe the IDs Affordance rendered/received.
 A valid response does not require a usage object or provider cost report.
+
+### Host attempt metadata and shared quota cooldowns
+
+The runtime supplies host-side lifecycle metadata so an embedder can wrap a built-in `Model` client
+for accounting, budget reservations and reconciliation without replacing Affordance's HTTP client.
+Every runtime-dispatched `GenRequest` carries a `CallId` (`instance`, `incarnation`, `handler`,
+`effect`, `task`). The `(instance, incarnation, handler, effect)` tuple identifies one logical
+`model(...)` call across retries and crash restores, while `task` distinguishes each scheduled
+attempt.
+
+Built-in clients (`Chat`, `Sglang`, `Completions`) attach an `AttemptMeta` to both `GenReply` and
+`ModelError` and invoke chained `GenRequest.on_attempt` callbacks (`GenRequest::with_attempt_hook`)
+as each attempt progresses through `AttemptPhase` (`unsent`, `possibly_sent`, `response_head`,
+`streaming`, `complete`). Each observation carries HTTP `status`, a redacted and bounded trace
+header `request_id`, a provider-assigned `generation_id` as soon as the first response or SSE chunk
+supplies one, `retry_after_ms`, `rate_limited` (true only on explicit provider HTTP 429 or stream
+`rate_limit_error` / `rate_limit_exceeded`), and raw pre-normalization `usage`. Callback panics are
+caught so an observer error never drops a reply. `CallId` and `AttemptMeta` stay host-side and never
+enter journals, traces, or app-visible values.
+
+Bindings that share a `quota_group` (configured on the binding or via `Runtime::set_quota_group`)
+share provider cooldown state in the host's model gate through a `QuotaCoordinator`
+(`LocalQuotaCoordinator` by default). An explicit provider rate limit cools the group immediately
+at `response_head`, holding waiting calls in the gate without occupying worker threads or consuming
+app retry attempts. Waiting calls remain immediately cancellable and abortable. When a cooldown
+expires, one call probes the group; any non-429 HTTP `response_head` reopens the group while
+streaming continues, another 429 extends the cooldown, and an inconclusive probe hands the probe to
+the next waiting call. Local `FailureKind::Busy` errors returned by a wrapper without
+`rate_limited: true` do not cool peer agents. With a run directory, `LocalQuotaCoordinator` saves
+active deadlines in advisory `cooldowns.json` for live calls after restore; deterministic journal
+replay ignores cooldown state. Active cooldowns appear under `cooldowns` in `Control::status`.
 
 ### Model call failures and retries
 

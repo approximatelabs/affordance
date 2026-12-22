@@ -115,6 +115,10 @@ pub struct RuntimeConfig {
     /// streamed; without (`Runtime::observe_traces`), the observer sees trace records and command
     /// output only, and a call goes out as its binding says.
     pub observe_deltas: bool,
+    /// Shared provider cooldown coordinator for bindings that declare a `quota_group`.
+    /// `None` uses an in-process [`LocalQuotaCoordinator`] (persisting advisory deadlines under
+    /// `dir` when set).
+    pub quota: Option<Arc<dyn QuotaCoordinator>>,
 }
 
 /// What an observer sees of one call (`RuntimeConfig.observer`), as it arrives.
@@ -208,6 +212,7 @@ impl RuntimeConfig {
             call_timeout: Duration::from_secs(3600),
             observer: None,
             observe_deltas: true,
+            quota: None,
         }
     }
 }

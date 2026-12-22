@@ -40,6 +40,7 @@ pub(crate) mod durable;
 mod gc;
 mod model_gate;
 mod pipe;
+mod quota;
 mod status;
 use alloc::*;
 pub use alloc::{pad_heaps, tune_allocator};
@@ -49,6 +50,7 @@ use durable::{Durable, Journal, Ready};
 use gc::{BlobGc, BlobRootGather};
 use model_gate::*;
 use pipe::Pipe;
+pub use quota::{LocalQuotaCoordinator, QuotaAdmission, QuotaCoordinator, QuotaLease, QuotaOutcome, QuotaStatus};
 use status::*;
 
 /// How an instance started or restored its state.
@@ -420,6 +422,10 @@ struct Shared {
     boot_failed: AtomicBool,
     /// Model bindings by name; "default" is the one the runtime was created with.
     models: BTreeMap<String, ModelBinding>,
+    /// Resolved `quota_group` per model binding name (explicit `Runtime::set_quota_group` or `Model::quota_group`).
+    quota_groups: BTreeMap<String, String>,
+    /// Shared provider cooldown coordinator for grouped bindings.
+    quota: Arc<dyn QuotaCoordinator>,
     machines: BTreeMap<String, Arc<dyn Executor>>,
     store: Store,
     /// The worker each instance lives on (children live with their parent).
@@ -663,6 +669,7 @@ impl Shared {
 pub struct Runtime {
     cfg: RuntimeConfig,
     models: BTreeMap<String, ModelBinding>,
+    quota_groups: BTreeMap<String, String>,
     machines: BTreeMap<String, Arc<dyn Executor>>,
     specs: Vec<InstanceSpec>,
     /// The agents `restore` found journals for, with each journal's last clock (journals are
@@ -811,6 +818,7 @@ impl Runtime {
         Runtime {
             cfg,
             models: BTreeMap::from([("default".to_string(), (enc, model))]),
+            quota_groups: BTreeMap::new(),
             machines: BTreeMap::new(),
             specs: vec![],
             journals: HashMap::new(),
@@ -858,6 +866,14 @@ impl Runtime {
     /// names the model it runs on; its prompts are rendered with `enc`.
     pub fn bind_model(&mut self, name: &str, enc: Arc<Encoder>, model: Arc<dyn Model>) -> &mut Self {
         self.models.insert(name.into(), (enc, model));
+        self
+    }
+
+    /// Assign model binding `binding` to a shared rate-limit `quota_group` (`"default"` for the
+    /// primary binding). Overrides any group reported by [`Model::quota_group`], so wrappers that
+    /// do not forward `quota_group()` still share provider cooldowns.
+    pub fn set_quota_group(&mut self, binding: &str, group: impl Into<String>) -> &mut Self {
+        self.quota_groups.insert(binding.into(), group.into());
         self
     }
 
@@ -1014,8 +1030,30 @@ impl Runtime {
         if !(1..=super::instance::MAX_INPUT_BATCH).contains(&self.cfg.input_batch) {
             return Err("input_batch must be an integer from 1 to 64".into());
         }
+        for (binding, group) in &self.quota_groups {
+            if group.is_empty() {
+                return Err(format!("model binding {binding:?}: quota_group must be nonempty"));
+            }
+            if !self.models.contains_key(binding) {
+                return Err(format!("quota_group references unknown model binding {binding:?}"));
+            }
+        }
         for (name, (_, model)) in &self.models {
             model.validate().map_err(|e| format!("model binding {name:?}: {e}"))?;
+        }
+        let mut resolved_quota_groups = BTreeMap::new();
+        for (name, (_, model)) in &self.models {
+            if let Some(group) = self
+                .quota_groups
+                .get(name)
+                .map(String::as_str)
+                .or_else(|| model.quota_group())
+            {
+                if group.is_empty() {
+                    return Err(format!("model binding {name:?}: quota_group must be nonempty"));
+                }
+                resolved_quota_groups.insert(name.clone(), group.to_string());
+            }
         }
         // Each binding's window, as validating established it: logged once, and in the status.
         let windows: serde_json::Map<String, J> = self
@@ -1131,11 +1169,17 @@ impl Runtime {
             _ => None,
         };
         let durable = Arc::new(Durable::new());
+        let quota: Arc<dyn QuotaCoordinator> = self.cfg.quota.clone().unwrap_or_else(|| match &self.cfg.dir {
+            Some(dir) => Arc::new(LocalQuotaCoordinator::with_dir(dir, Instant::now())),
+            None => Arc::new(LocalQuotaCoordinator::new()),
+        });
         let shared = Arc::new(Shared {
             model_pool: Pool::new(self.cfg.model_threads, "model"),
             exec_pool: Pool::new(self.cfg.exec_threads, "exec"),
             cfg: self.cfg.clone(),
             models: self.models.clone(),
+            quota_groups: resolved_quota_groups,
+            quota,
             machines: self.machines.clone(),
             store,
             route: std::sync::RwLock::new(route),
@@ -1360,6 +1404,12 @@ impl Runtime {
                 last_trim = Instant::now();
                 trim_heap();
             }
+            if shared.model_gate.has_queued() {
+                let now = Instant::now();
+                if shared.quota.next_wake(now).is_some_and(|at| at <= now) {
+                    pump_model(&shared);
+                }
+            }
             // A failed boot never counts as booted: the run ends as a lost worker, not as stopped.
             let booted = shared.released.load(Ordering::SeqCst) && !shared.boot_failed.load(Ordering::SeqCst);
             if last_status.elapsed() >= Duration::from_millis(100) || (booted && !was_booted) {
@@ -1472,6 +1522,7 @@ impl Runtime {
         if let Some(dir) = &self.cfg.dir {
             atomic_value(&dir.join("clock.json"), &json!({"clock_ms": shared.clock_ms()}))?;
         }
+        shared.quota.flush(Instant::now());
         if let Some(control) = &control {
             let mut status = status_value(&shared, "closed", &windows);
             status["ended"] = json!(ended);
@@ -1518,7 +1569,8 @@ fn status_value(shared: &Shared, state: &str, windows: &serde_json::Map<String, 
         })
         .collect();
     json!({"state": state, "clock_ms": shared.clock_ms(), "wall_ms": now, "instances": agents, "models": windows,
-        "model_active": model_active, "model_queued": model_queued, "capture_errors": shared.diagnostics.capture_errors(),
+        "model_active": model_active, "model_queued": model_queued, "cooldowns": shared.quota.status(Instant::now()),
+        "capture_errors": shared.diagnostics.capture_errors(),
         "workers": workers, "commits": shared.durable.commit_times()})
 }
 
@@ -3070,6 +3122,7 @@ fn feed(
                 for token in tokens {
                     token.cancel("unmounted");
                 }
+                evict_queued_agent_models(shared, &k);
                 timers.forget(&k);
                 let entry = slot.spec.entry.as_deref().unwrap_or(&shared.cfg.entry);
                 if let Ok((view, _)) = views.get(shared, &slot.app, entry, slot.agent.cfg.model.as_deref()) {
@@ -3677,17 +3730,23 @@ fn dispatch_now(
             if let Some(live) = live {
                 live.token.cancel("the agent no longer needs it");
             }
+            evict_queued_model(shared, &id, incarnation, task, false);
         }
-        // The model call stops immediately (even during prefill or a silent mid-stream stall)
-        // and answers with what it generated so far. A call already answered is not found: its
-        // whole reply is journaled.
+        // The model call stops immediately (even during prefill, a silent mid-stream stall, or
+        // while parked in the model gate) and answers with what it generated so far. A call
+        // already answered is not found: its whole reply is journaled.
         Command::Abort { task } => {
-            if let Some(live) = lock(&shared.cancels).get(&(id.clone(), incarnation, task)) {
-                if let Some(flag) = &live.abort {
+            // Clone handles and release `cancels` before invoking cancel callbacks or evicting.
+            let target = lock(&shared.cancels)
+                .get(&(id.clone(), incarnation, task))
+                .map(|live| (live.token.clone(), live.abort.clone()));
+            if let Some((token, abort)) = target {
+                if let Some(flag) = abort {
                     flag.store(true, Ordering::SeqCst);
                 }
-                live.token.cancel_by_signal("aborted by signal");
+                token.cancel_by_signal("aborted by signal");
             }
+            evict_queued_model(shared, &id, incarnation, task, true);
         }
         cmd @ Command::Generate { .. } => dispatch_generate(shared, w, slot, cmd, local),
         Command::Call { task, name, args } => dispatch_call(shared, w, slot, task, name, args, local),
@@ -3715,6 +3774,22 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
     if shared.closing.load(Ordering::SeqCst) {
         return;
     }
+    // Restore race: if `outstanding` already marked this task as aborting before dispatch, answer
+    // immediately with an empty aborted reply without touching the model gate or network.
+    if slot.agent.is_aborting(task) {
+        let reply = InputKind::Reply {
+            task,
+            ids: vec![],
+            cut_off: false,
+            aborted: true,
+            stats: json!({"t": "generate", "task": task, "tokens": 0, "aborted": true}),
+            prompt: prompt_hash.unwrap_or_else(|| super::instance::prompt_hash(&ids)),
+            in_think,
+            publisher: publisher.map(Box::new),
+        };
+        return push_local(shared, local, (id, reply));
+    }
+    let binding_name = slot.agent.cfg.model.as_deref().unwrap_or("default").to_string();
     let Some((binding_enc, model)) = slot
         .agent
         .cfg
@@ -3738,6 +3813,7 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
             ),
         );
     };
+    let quota_group = shared.quota_groups.get(&binding_name).cloned();
     // The call is live from here: one record, with its token and its abort flag.
     let (cancel, abort) = shared.model_token(&id, incarnation, task);
     // Listed, then checked: the run's close either sees this call or this call sees the
@@ -3751,18 +3827,29 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
         .spec
         .rank
         .or_else(|| (ranks > 1).then(|| (stable_hash(&id) % ranks as u64) as usize));
-    let req = GenRequest {
+    let call = slot
+        .agent
+        .task_owner(task)
+        .map(|(handler, effect)| super::model::CallId {
+            instance: id.clone(),
+            incarnation,
+            handler,
+            effect,
+            task,
+        });
+    let mut req = GenRequest {
         sampling: opts.sampling,
         extra_body: opts.extra_body,
         tag: opts.tag,
         images,
         media,
         diagnostics: shared.diagnostics.clone(),
-        ..GenRequest::new(&id, ids, max_new, stop, rank, cancel)
+        call,
+        ..GenRequest::new(&id, ids, max_new, stop, rank, cancel.clone())
     };
-    // A pipe: the machine its pieces are written to, which the agent must be bound to (the
-    // host holds the authority, as for any machine call), and the call's context.
-    let pipe = if let Some(options) = opts.pipe.as_deref() {
+    // A pipe: validate the bound machine role up front, but defer spawning its writer thread
+    // until this call is admitted by the model gate so parked calls hold no OS threads.
+    let pipe_spec = if let Some(options) = opts.pipe.as_deref() {
         let role = options["machine"].as_str().unwrap_or_default();
         let exec = shared
             .machines
@@ -3806,129 +3893,233 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
             blobs: None,
             output: None,
         };
-        Some(Pipe::new(exec, ctx, options, Some(binding_enc.clone())))
+        Some((exec, ctx, options.clone(), binding_enc.clone()))
     } else {
         None
     };
-    let stream = opts.abortable || pipe.is_some();
+    let stream = opts.abortable || pipe_spec.is_some();
     // The job's inflight unit is released when the worker consumes the reply it posts.
     shared.inflight.fetch_add(1, Ordering::SeqCst);
     let job_shared = shared.clone();
     let queued_at = Instant::now();
+    let abort_shared = shared.clone();
+    let abort_id = id.clone();
+    let abort_prompt = prompt_hash
+        .clone()
+        .unwrap_or_else(|| super::instance::prompt_hash(&req.ids));
+    let abort_publisher = publisher.clone();
+    let on_abort: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let kind = InputKind::Reply {
+            task,
+            ids: vec![],
+            cut_off: false,
+            aborted: true,
+            stats: json!({"t": "generate", "task": task, "tokens": 0, "aborted": true}),
+            prompt: abort_prompt,
+            in_think,
+            publisher: abort_publisher.map(Box::new),
+        };
+        abort_shared.answer(
+            w,
+            Msg::Input(
+                abort_id,
+                InputKind::Completion {
+                    incarnation,
+                    input: Box::new(kind),
+                },
+                Instant::now(),
+            ),
+        );
+    });
+    let job_group = quota_group.clone();
     submit_model(
         shared,
-        shared.lane_of(slot.agent.cfg.model.as_deref().unwrap_or("default"), rank.unwrap_or(0)),
-        id.clone(),
-        incarnation,
-        task,
-        opts.priority,
-        Box::new(move || {
-            let (started, at_ms) = (Instant::now(), job_shared.clock_ms());
-            let queue_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
-            let observer = job_shared
-                .cfg
-                .observer
-                .clone()
-                .filter(|_| job_shared.cfg.observe_deltas);
-            let mut pipe = pipe;
-            // Stopped by its signal: what was generated before is the reply.
-            let mut aborted = abort.load(Ordering::SeqCst);
-            // A client that panics fails this call, which the agent hears as a model error.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if aborted {
-                    return Ok(super::model::GenReply::default());
+        shared.lane_of(&binding_name, rank.unwrap_or(0)),
+        QueuedModel {
+            agent: id,
+            incarnation,
+            task,
+            priority: opts.priority,
+            quota_group,
+            cancel,
+            on_abort: Some(on_abort),
+            job: Box::new(move |lease| {
+                // RAII guard ensures a probe lease is always finished (even on panic or early
+                // return) and at most once.
+                struct QuotaGuard {
+                    shared: Arc<Shared>,
+                    lease: Mutex<Option<QuotaLease>>,
                 }
-                if observer.is_none() && !stream {
-                    return model.generate(&req);
-                }
-                model.generate_stream(&req, &mut |delta| {
-                    if let Some(pipe) = &mut pipe {
-                        pipe.write(delta);
-                    }
-                    if let Some(f) = &observer {
-                        (f.0)(&req.client, task, delta.into());
-                    }
-                    aborted = abort.load(Ordering::SeqCst);
-                    !aborted
-                })
-            }))
-            .unwrap_or_else(|panic| {
-                Err(super::model::ModelError::fatal(format!(
-                    "the model client {}",
-                    panicked(panic)
-                )))
-            });
-            // A call the host cancelled (the run closing) is not the model's failure:
-            // nothing is journaled, the call stays outstanding, and a restore issues it again.
-            if result.is_err() && req.cancel.cancelled_by_host() {
-                job_shared.done(&req.client, incarnation, task);
-                job_shared.inflight.fetch_sub(1, Ordering::SeqCst);
-                return;
-            }
-            let kind = match result {
-                Ok(r) => {
-                    aborted = aborted || r.aborted;
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    let stats = json!({"t": "generate", "task": task, "at_ms": at_ms, "prompt_tokens": req.ids.len(), "tokens": r.ids.len(), "ms": ms, "harness_queue_ms": queue_ms,
-                    "first_token_ms": r.first_token_ms, "tokens_per_s": r.ids.len() as f64 / (ms / 1000.0).max(1e-9),
-                    "cached_tokens": r.cached_tokens, "cut_off": r.cut_off, "aborted": aborted, "rank": req.rank, "tag": req.tag,
-                    "model_meta": r.model_meta, "request_id": r.request_id, "attempts": r.attempts});
-                    InputKind::Reply {
-                        task,
-                        ids: r.ids,
-                        cut_off: r.cut_off,
-                        aborted,
-                        stats,
-                        prompt: prompt_hash.unwrap_or_else(|| super::instance::prompt_hash(&req.ids)),
-                        in_think,
-                        publisher: publisher.map(Box::new),
+                impl QuotaGuard {
+                    fn finish(&self, outcome: QuotaOutcome) {
+                        if let Some(lease) = lock(&self.lease).take() {
+                            self.shared.quota.finish(&lease, outcome, Instant::now());
+                            if lease.is_probe {
+                                pump_model(&self.shared);
+                            }
+                        }
                     }
                 }
-                // A reply partly written to a pipe cannot be started again: whoever reads
-                // the pipe would get its beginning twice. The app gets the error.
-                Err(e) if pipe.as_ref().is_some_and(|p| p.wrote) => InputKind::ModelError {
-                    task,
-                    kind: super::model::FailureKind::Partial,
-                    retry_after_ms: None,
-                    error: format!(
-                        "{e}, after part of the reply was written to its pipe ({}ms)",
-                        started.elapsed().as_millis()
-                    ),
-                },
-                Err(e) => InputKind::ModelError {
-                    task,
-                    kind: e.kind,
-                    retry_after_ms: e.retry_after.map(|d| d.as_millis() as u64),
-                    error: format!("{e} ({}ms)", started.elapsed().as_millis()),
-                },
-            };
-            job_shared.done(&req.client, incarnation, task);
-            let post = move || {
-                job_shared.answer(
-                    w,
-                    Msg::Input(
-                        req.client,
-                        InputKind::Completion {
-                            incarnation,
-                            input: Box::new(kind),
-                        },
-                        Instant::now(),
-                    ),
-                )
-            };
-            // The reply reaches the app after every piece piped before it reached its sink
-            // (what the app writes next comes after them), on the pipe's own time: this
-            // model thread is free for the next call.
-            match pipe {
-                Some(pipe) => {
-                    std::thread::spawn(move || {
-                        pipe.finish();
-                        post();
+                impl Drop for QuotaGuard {
+                    fn drop(&mut self) {
+                        self.finish(QuotaOutcome::Inconclusive);
+                    }
+                }
+                let guard = lease.map(|lease| {
+                    Arc::new(QuotaGuard {
+                        shared: job_shared.clone(),
+                        lease: Mutex::new(Some(lease)),
+                    })
+                });
+                if let (Some(group), Some(guard)) = (&job_group, &guard) {
+                    let hook_shared = job_shared.clone();
+                    let hook_group = group.clone();
+                    let hook_guard = guard.clone();
+                    req.with_attempt_hook(move |meta| {
+                        if meta.rate_limited {
+                            let wait = meta.retry_after_ms.map(Duration::from_millis);
+                            hook_shared.quota.record_rate_limit(&hook_group, Instant::now(), wait);
+                            hook_guard.finish(QuotaOutcome::RateLimited);
+                        } else if meta.phase >= super::model::AttemptPhase::ResponseHead && meta.status.is_some() {
+                            hook_guard.finish(QuotaOutcome::Recovered);
+                        }
                     });
                 }
-                None => post(),
-            }
-        }),
+                let (started, at_ms) = (Instant::now(), job_shared.clock_ms());
+                let queue_ms = queued_at.elapsed().as_secs_f64() * 1000.0;
+                let observer = job_shared
+                    .cfg
+                    .observer
+                    .clone()
+                    .filter(|_| job_shared.cfg.observe_deltas);
+                // Stopped by its signal: what was generated before is the reply.
+                let mut aborted = abort.load(Ordering::SeqCst);
+                let mut pipe = (!aborted)
+                    .then(|| pipe_spec.map(|(exec, ctx, options, enc)| Pipe::new(exec, ctx, &options, Some(enc))))
+                    .flatten();
+                // A client that panics fails this call, which the agent hears as a model error.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if aborted {
+                        return Ok(super::model::GenReply::default());
+                    }
+                    if observer.is_none() && !stream {
+                        return model.generate(&req);
+                    }
+                    model.generate_stream(&req, &mut |delta| {
+                        if let Some(pipe) = &mut pipe {
+                            pipe.write(delta);
+                        }
+                        if let Some(f) = &observer {
+                            (f.0)(&req.client, task, delta.into());
+                        }
+                        aborted = abort.load(Ordering::SeqCst);
+                        !aborted
+                    })
+                }))
+                .unwrap_or_else(|panic| {
+                    Err(super::model::ModelError::fatal(format!(
+                        "the model client {}",
+                        panicked(panic)
+                    )))
+                });
+                // Fallback quota settlement for custom `Model` implementations that return
+                // `AttemptMeta` without invoking `req.observe_attempt`.
+                if let (Some(group), Some(guard)) = (&job_group, &guard) {
+                    match &result {
+                        Ok(r) => match &r.attempt {
+                            Some(meta) if meta.rate_limited => {
+                                let wait = meta.retry_after_ms.map(Duration::from_millis);
+                                job_shared.quota.record_rate_limit(group, Instant::now(), wait);
+                                guard.finish(QuotaOutcome::RateLimited);
+                            }
+                            Some(meta) if meta.status.is_some() => guard.finish(QuotaOutcome::Recovered),
+                            Some(_) => guard.finish(QuotaOutcome::Inconclusive),
+                            None if !aborted && !r.aborted => guard.finish(QuotaOutcome::Recovered),
+                            None => guard.finish(QuotaOutcome::Inconclusive),
+                        },
+                        Err(e) => match e.attempt.as_deref() {
+                            Some(meta) if meta.rate_limited => {
+                                let wait = meta.retry_after_ms.map(Duration::from_millis).or(e.retry_after);
+                                job_shared.quota.record_rate_limit(group, Instant::now(), wait);
+                                guard.finish(QuotaOutcome::RateLimited);
+                            }
+                            Some(meta) if meta.status.is_some() => guard.finish(QuotaOutcome::Recovered),
+                            _ => guard.finish(QuotaOutcome::Inconclusive),
+                        },
+                    }
+                }
+                // A call the host cancelled (the run closing) is not the model's failure:
+                // nothing is journaled, the call stays outstanding, and a restore issues it again.
+                if result.is_err() && req.cancel.cancelled_by_host() {
+                    job_shared.done(&req.client, incarnation, task);
+                    job_shared.inflight.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                let kind = match result {
+                    Ok(r) => {
+                        aborted = aborted || r.aborted;
+                        let ms = started.elapsed().as_secs_f64() * 1000.0;
+                        let stats = json!({"t": "generate", "task": task, "at_ms": at_ms, "prompt_tokens": req.ids.len(), "tokens": r.ids.len(), "ms": ms, "harness_queue_ms": queue_ms,
+                        "first_token_ms": r.first_token_ms, "tokens_per_s": r.ids.len() as f64 / (ms / 1000.0).max(1e-9),
+                        "cached_tokens": r.cached_tokens, "cut_off": r.cut_off, "aborted": aborted, "rank": req.rank, "tag": req.tag,
+                        "model_meta": r.model_meta, "request_id": r.request_id, "attempts": r.attempts});
+                        InputKind::Reply {
+                            task,
+                            ids: r.ids,
+                            cut_off: r.cut_off,
+                            aborted,
+                            stats,
+                            prompt: prompt_hash.unwrap_or_else(|| super::instance::prompt_hash(&req.ids)),
+                            in_think,
+                            publisher: publisher.map(Box::new),
+                        }
+                    }
+                    // A reply partly written to a pipe cannot be started again: whoever reads
+                    // the pipe would get its beginning twice. The app gets the error.
+                    Err(e) if pipe.as_ref().is_some_and(|p| p.wrote) => InputKind::ModelError {
+                        task,
+                        kind: super::model::FailureKind::Partial,
+                        retry_after_ms: None,
+                        error: format!(
+                            "{e}, after part of the reply was written to its pipe ({}ms)",
+                            started.elapsed().as_millis()
+                        ),
+                    },
+                    Err(e) => InputKind::ModelError {
+                        task,
+                        kind: e.kind,
+                        retry_after_ms: e.retry_after.map(|d| d.as_millis() as u64),
+                        error: format!("{e} ({}ms)", started.elapsed().as_millis()),
+                    },
+                };
+                job_shared.done(&req.client, incarnation, task);
+                let post = move || {
+                    job_shared.answer(
+                        w,
+                        Msg::Input(
+                            req.client,
+                            InputKind::Completion {
+                                incarnation,
+                                input: Box::new(kind),
+                            },
+                            Instant::now(),
+                        ),
+                    )
+                };
+                // The reply reaches the app after every piece piped before it reached its sink
+                // (what the app writes next comes after them), on the pipe's own time: this
+                // model thread is free for the next call.
+                match pipe {
+                    Some(pipe) => {
+                        std::thread::spawn(move || {
+                            pipe.finish();
+                            post();
+                        });
+                    }
+                    None => post(),
+                }
+            }),
+        },
     );
 }
 
