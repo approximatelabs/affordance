@@ -844,6 +844,17 @@ impl Instance {
         })
     }
 
+    /// The `(handler, effect)` slot that owns an outstanding host task, if any.
+    /// Stable across retries and crash restores of the same logical effect.
+    pub(crate) fn task_owner(&self, task: u64) -> Option<(u64, usize)> {
+        self.tasks.get(&task).and_then(|(owner, _)| *owner)
+    }
+
+    /// Whether `task` has already been told to stop via an app `AbortSignal`.
+    pub(crate) fn is_aborting(&self, task: u64) -> bool {
+        self.aborting.contains(&task)
+    }
+
     /// Rebuild an agent from its journal: every input is applied again, deterministically.
     /// Returns the agent and the commands still outstanding (the host submits them again;
     /// durable external work must be deduplicated by agent and task id).

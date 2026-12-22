@@ -256,6 +256,10 @@ to run it.
 - **One `Encoder` per model binding.** Render workers each own the views they load and a set of
   instances (children live with their parent).
 - **Pools.** Model and machine calls run on thread pools (`model_threads`, `exec_threads`).
+- **Shared quota cooldowns.** Bindings with the same `quota_group` share provider rate-limit
+  cooldowns in the model gate through `RuntimeConfig.quota` (`LocalQuotaCoordinator` by default).
+  Active cooldowns appear under `cooldowns` in `Control::status` and persist as advisory
+  `<dir>/cooldowns.json` for restored live calls while journal replay ignores them.
 - **No polling.** An instance waiting on a slow command, a `wait` or a message costs no model calls.
 - **DP-rank pinning.** Model calls are pinned to a data-parallel rank (`rank` per instance, or a
   stable hash), so each instance's prefix stays in one rank's cache.

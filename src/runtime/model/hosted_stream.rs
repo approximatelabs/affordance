@@ -71,6 +71,31 @@ impl Assembler {
             return Ok(true);
         }
         let ev: J = serde_json::from_str(data).map_err(|e| format!("stream event is not JSON ({e})"))?;
+        // Capture provider generation id and raw usage before rejecting an error event so the
+        // host's attempt metadata preserves them on mid-stream provider errors.
+        match self {
+            Assembler::Chat(s) => {
+                if s.id.is_null() && ev["id"].is_string() {
+                    s.id = ev["id"].clone();
+                }
+                if s.model.is_null() && ev["model"].is_string() {
+                    s.model = ev["model"].clone();
+                }
+                if ev["usage"].is_object() {
+                    s.usage = ev["usage"].clone();
+                }
+            }
+            Assembler::Anthropic(s) => {
+                if !s.message.contains_key("id") && ev["message"]["id"].is_string() {
+                    s.message.insert("id".into(), ev["message"]["id"].clone());
+                }
+            }
+            Assembler::Responses(s) => {
+                if s.id.is_null() && ev["response"]["id"].is_string() {
+                    s.id = ev["response"]["id"].clone();
+                }
+            }
+        }
         if ev.get("error").is_some_and(|e| !e.is_null()) && !matches!(self, Assembler::Responses(_)) {
             return Err(format!("stream error: {}", super::brief(&ev["error"].to_string())));
         }
@@ -280,6 +305,9 @@ impl Assembler {
                         .push((ev["output_index"].as_u64().unwrap_or(0), ev["item"].clone()));
                 }
                 "response.completed" | "response.incomplete" | "response.failed" => {
+                    if s.id.is_null() && ev["response"]["id"].is_string() {
+                        s.id = ev["response"]["id"].clone();
+                    }
                     s.done = Some(ev["response"].clone());
                 }
                 "error" => {
@@ -292,6 +320,26 @@ impl Assembler {
             },
         }
         Ok(go)
+    }
+
+    /// Provider generation/message/response id observed so far on the stream, if any.
+    pub(super) fn generation_id(&self) -> Option<&str> {
+        match self {
+            Assembler::Chat(s) => s.id.as_str(),
+            Assembler::Anthropic(s) => s.message.get("id").and_then(J::as_str),
+            Assembler::Responses(s) => s.done.as_ref().and_then(|d| d["id"].as_str()).or_else(|| s.id.as_str()),
+        }
+        .filter(|id| !id.is_empty())
+    }
+
+    /// Raw provider usage object observed so far on the stream, before client normalization.
+    pub(super) fn raw_usage(&self) -> Option<&J> {
+        match self {
+            Assembler::Chat(s) => s.usage.is_object().then_some(&s.usage),
+            Assembler::Anthropic(s) => s.message.get("usage").filter(|u| u.is_object()),
+            Assembler::Responses(s) => s.done.as_ref().and_then(|d| d.get("usage")).filter(|u| u.is_object()),
+        }
+        .filter(|u| u.as_object().is_some_and(|o| !o.is_empty()))
     }
 
     /// The response as the provider sends it unstreamed. `stopped`: the caller stopped the stream,
@@ -356,6 +404,24 @@ impl Assembler {
 /// again as its HTTP status would be); anything else, and a malformed event, is `Refused`.
 pub(super) fn error_kind(data: &str) -> super::FailureKind {
     error_kind_of(&serde_json::from_str(data).unwrap_or(J::Null))
+}
+
+/// Whether a stream error event explicitly reports provider rate limiting (as opposed to
+/// general overload or other busy errors).
+pub(super) fn is_rate_limit(data: &str) -> bool {
+    is_rate_limit_of(&serde_json::from_str(data).unwrap_or(J::Null))
+}
+
+/// `is_rate_limit` for an already-parsed event or response JSON.
+pub(super) fn is_rate_limit_of(ev: &J) -> bool {
+    let error = match ev.get("error") {
+        Some(e) if !e.is_null() => e,
+        _ => ev,
+    };
+    let named = |key: &str| error.get(key).and_then(J::as_str).unwrap_or("");
+    [named("type"), named("code")]
+        .iter()
+        .any(|n| matches!(*n, "rate_limit_error" | "rate_limit_exceeded"))
 }
 
 /// `error_kind` of an event or a reply, read: its `error` object, or the event itself.

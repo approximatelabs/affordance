@@ -67,6 +67,7 @@ mod modules;
 mod page;
 mod pause_latency;
 mod promises;
+mod quota_and_attempts;
 mod realtime_primitives;
 mod regex_async;
 mod regvm_migration;

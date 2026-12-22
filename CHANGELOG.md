@@ -4,6 +4,16 @@
 
 ### Added
 
+- Shared per-`quota_group` provider cooldowns in the model gate (`Model::quota_group`,
+  `quota_group` config field, `Runtime::set_quota_group`, `QuotaCoordinator` trait, and default
+  `LocalQuotaCoordinator`) with immediate `ResponseHead` cooldown recording, single-probe recovery,
+  epoch fencing, immediate cancel/abort eviction of parked calls, `Control::status` cooldown
+  reporting, and advisory `<dir>/cooldowns.json` persistence across restarts.
+- Host-side model attempt lifecycle metadata (`CallId`, `AttemptPhase`, `AttemptMeta`,
+  `AttemptHook`, `GenRequest::with_attempt_hook`, `GenReply.attempt`, `ModelError.attempt`) on
+  built-in `Chat`, `Sglang`, and `Completions` clients, allowing Rust embedders to wrap stock
+  clients for reservations, `generation_id` capture before disconnect, and reconciliation without
+  replacing the HTTP transport.
 - `AbortSignal.addEventListener("abort", fn, { signal? })`, `removeEventListener("abort", fn)`,
   `AbortSignal.any(signals)`, and deterministic `AbortSignal.timeout(ms)` (aborting on the
   instance's logical clock with `TimeoutError`, journaled and preserved across checkpoints).
