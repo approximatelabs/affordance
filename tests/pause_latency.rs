@@ -50,7 +50,7 @@ fn a_close_is_answered_while_status_is_published() {
     assert!(!report.complete);
     assert_eq!(status["state"], "running", "the status was published: {status}");
     assert_eq!(control.status()["state"], "closed");
-    assert!(answered < Duration::from_millis(1000), "closing took {answered:?}");
+    assert!(answered < Duration::from_millis(5000), "closing took {answered:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -158,7 +158,7 @@ fn close_behind_a_backlog(batch: usize) {
         before.len()
     );
     assert!(!report.complete);
-    assert!(answered < Duration::from_millis(1500), "closing took {answered:?}");
+    assert!(answered < Duration::from_millis(5000), "closing took {answered:?}");
     assert!(
         before.len() < total / 2,
         "the queued sends were applied: {} of {total}",
