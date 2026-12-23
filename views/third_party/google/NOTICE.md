@@ -8,8 +8,13 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `gemma-2-2b-it.tsx`: [ATH-MaaS/Ovis1.6-Gemma2-9B](https://huggingface.co/ATH-MaaS/Ovis1.6-Gemma2-9B/tree/12bef7aa2034) at revision `12bef7aa2034`. License: [apache-2.0](https://huggingface.co/ATH-MaaS/Ovis1.6-Gemma2-9B).
+- `gemma-4-31B-it.tsx`: [EldanRing/Winnow-12B](https://huggingface.co/EldanRing/Winnow-12B/tree/0b5b7f98e718) at revision `0b5b7f98e718`. License: [apache-2.0](https://huggingface.co/EldanRing/Winnow-12B).
+- `gemma-4-31B-it.tsx`: [MachinePulseAI/karpo-decision-31B](https://huggingface.co/MachinePulseAI/karpo-decision-31B/tree/1058445af377) at revision `1058445af377`. License: [apache-2.0](https://huggingface.co/MachinePulseAI/karpo-decision-31B).
 - `gemma-4-31B-it.tsx`: [ReadyArt/Wicked-Tutu-31B-Final](https://huggingface.co/ReadyArt/Wicked-Tutu-31B-Final/tree/3c56ee43301e) at revision `3c56ee43301e`. License: [apache-2.0](https://huggingface.co/ReadyArt/Wicked-Tutu-31B-Final).
 - `gemma-4-31B-it.tsx`: [Remek/basal-omni-1.0-ultra](https://huggingface.co/Remek/basal-omni-1.0-ultra/tree/6588ab163e3e) at revision `6588ab163e3e`. License: [apache-2.0](https://huggingface.co/Remek/basal-omni-1.0-ultra).
+- `gemma-4-31B-it.tsx`: [akhilaaa3/Jev-Omni](https://huggingface.co/akhilaaa3/Jev-Omni/tree/fee89b076e22) at revision `fee89b076e22`. License: [apache-2.0](https://huggingface.co/akhilaaa3/Jev-Omni).
+- `gemma-4-31B-it.tsx`: [autotrust/GEV-26B-Decide](https://huggingface.co/autotrust/GEV-26B-Decide/tree/eea849038e79) at revision `eea849038e79`. License: [apache-2.0](https://ai.google.dev/gemma/docs/gemma_4_license).
+- `gemma-4-31B-it.tsx`: [baselabs/bison-1](https://huggingface.co/baselabs/bison-1/tree/c76ff8c16830) at revision `c76ff8c16830`. License: [mit-and-apache-2.0](https://huggingface.co/baselabs/bison-1).
 - `gemma-4-31B-it.tsx`: [bottlecapai/ThinkingCap-gemma-4-26B-A4B-it](https://huggingface.co/bottlecapai/ThinkingCap-gemma-4-26B-A4B-it/tree/92b53c9b065d) at revision `92b53c9b065d`. License: [apache-2.0](https://ai.google.dev/gemma/docs/gemma_4_license).
 - `gemma-2-2b-it.tsx`: [google/codegemma-7b-it](https://huggingface.co/google/codegemma-7b-it/tree/078cdc510705) at revision `078cdc510705`. License: [gemma](https://ai.google.dev/gemma/terms).
 - `diffusiongemma-26B-A4B-it.tsx`: [google/diffusiongemma-26B-A4B-it](https://huggingface.co/google/diffusiongemma-26B-A4B-it/tree/cd40195554d3) at revision `cd40195554d3`. License: [apache-2.0](https://ai.google.dev/gemma/docs/gemma_4_license).

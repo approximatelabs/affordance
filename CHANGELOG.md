@@ -40,10 +40,17 @@
   reply (an optional thought, then one mouse-and-keys action) calls the app's one action with
   `{dx, dy, wheel, keys}`. Its past replies stay the tokens it generated, and its prompt has no
   tool list, as in its training.
-- 244 more models, 986 in all, each matching its official output on every case set
-  (`ref/models.txt` lists them). Among them: DeepSeek-V4.1-Flash-1214, Qwen4-35B-A3B, Kimi K3 and
-  K3.1-Pro, ERNIE 5.5 Flash, Inkling-2-Mini, MiniCPM5, GigaChat 4 and 3.5 Omni, Hy4, Molmo3,
-  Ling-3.2-air, granite-vision-5.0, LongCat-2.5 and Amazon's Ergo.
+- 316 more models, 1,058 in all (1,018,854 exact reference conversations), each matching its
+  official output on every case set (`ref/models.txt` lists them). Among them: DeepSeek-V4.1-Flash-1214,
+  Qwen4-35B-A3B, Kimi K3 and K3.1-Pro, ERNIE 5.5 Flash, Muse-Glimmer-1.5-30B,
+  Nemotron-Labs-Cascade-3-30B-A3B, Nanbeige4.3-3B, Devstral-2 and Ministral-3, Leanstral-1.5,
+  hydra-1-flash, Relic-Y2K-20B-Chat, SmolSwarm-9B, Matilda-Quokka-1-40B, Inkling-2-Mini, MiniCPM5,
+  GigaChat 4 (708B and 37B) and 3.5 Omni, Hy4, Molmo3, Ling-3.2-air and Ling-3.2-flash,
+  granite-vision-5.0, LongCat-2.5, Amazon's Ergo, and 46 open-weight decision models including
+  Cloudflare/clef-2, NVIDIA-Nemotron-3.5-Decision-8B-BF16, LiquidAI/d1-Omni-2B, vllm-sr/d3 and
+  Decision-2.0, perplexity-ai/pplx-decider, autotrust Decider, internlm/Intern-Decision, baselabs,
+  Jev-Omni, Qwen-Audio-3.1-Jev, and THX-02. Twelve previously registered models were also refreshed
+  to match updated publisher templates.
 - Qwen4, Kimi K3 and ERNIE 5.5 render their prompts with a Python encoder, not a Jinja template.
   Their views are ports of those encoders, checked against the publisher's own code run in the
   sandbox: a user who types a control token such as `<think>` gets text, as with the encoder.
@@ -73,7 +80,7 @@
 - In a program with `"use safe_text"`, a registered model's prompt is its publisher's prompt,
   token for token, and nothing in the conversation can become one of its control tokens (a special
   token, or one shaped like `<think>`, `[INST]`, `<｜User｜>`, `<dsml:`, `<function=`, `/nothink`,
-  `]<]minimax[>[`, `**NOW STOP THINKING**`, or `|||PHONE_NUMBER|||`). This holds for all 986
+  `]<]minimax[>[`, `**NOW STOP THINKING**`, or `|||PHONE_NUMBER|||`). This holds for all 1,058
   registered models. A format converted from a Jinja template tracks which text came from the
   conversation (`J.data`): messages, call arguments and their keys, tool text, and caller options
   stay data (tool parameter names and schema words stay the app's), and join, slice, split,

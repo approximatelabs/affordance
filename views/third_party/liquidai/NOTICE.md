@@ -41,6 +41,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `LFM3-1.7B.tsx`: [LiquidAI/LFM3-VL-2B](https://huggingface.co/LiquidAI/LFM3-VL-2B/tree/23387beda43c) at revision `23387beda43c`. License: [lfm1.0](https://huggingface.co/LiquidAI/LFM3-VL-2B).
 - `d1-2B.tsx`: [LiquidAI/d1-2B](https://huggingface.co/LiquidAI/d1-2B/tree/a6bce774e6dd) at revision `a6bce774e6dd`. License: [lfm1.0](https://huggingface.co/LiquidAI/d1-2B).
 - `d1-3B.tsx`: [LiquidAI/d1-3B](https://huggingface.co/LiquidAI/d1-3B/tree/05b80faf5553) at revision `05b80faf5553`. License: [lfm1.0](https://huggingface.co/LiquidAI/d1-3B).
+- `d1-Omni-2B.tsx`: [LiquidAI/d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B/tree/a0b7ef8eb06a) at revision `a0b7ef8eb06a`. License: [lfm1.0](https://huggingface.co/LiquidAI/d1-Omni-2B).
 - `LFM3-Omni-2B.tsx`: [OpenIntelligenceNet/LFM3-Omni-2B-Uncensored](https://huggingface.co/OpenIntelligenceNet/LFM3-Omni-2B-Uncensored/tree/23b95a548729) at revision `23b95a548729`. License: [not stated](https://huggingface.co/OpenIntelligenceNet/LFM3-Omni-2B-Uncensored).
 - `LFM3-1.7B.tsx`: [Xa-AI/xaai-NEO-matrix-PRO](https://huggingface.co/Xa-AI/xaai-NEO-matrix-PRO/tree/05bdad14ecc5) at revision `05bdad14ecc5`. License: [lfm1.0](https://huggingface.co/Xa-AI/xaai-NEO-matrix-PRO).
 - `LFM3-1.7B.tsx`: [fabriciocarraro/LFM3-1.7B-BR](https://huggingface.co/fabriciocarraro/LFM3-1.7B-BR/tree/713d41863eda) at revision `713d41863eda`. License: [lfm1.0](https://huggingface.co/fabriciocarraro/LFM3-1.7B-BR).

@@ -92,12 +92,13 @@ export default function Main(ctx) {
       if (J.t((J.eq(J.attr(message_3, "role"), "user")))) {
         out.push(J.str(J.add(J.add(J.add(J.add("<|im_start|>", J.attr(message_3, "role")), "\n"), content_4), "<|im_end|>\n")));
       } else if (J.t((J.eq(J.attr(message_3, "role"), "assistant")))) {
+        if (J.t((J.eq(reasoning_mode_0, "/think")))) {
+          out.push(J.str("<|im_start|>assistant\n"));
+        } else {
+          out.push(J.str(J.add("<|im_start|>assistant\n", "<think>\n\n</think>\n")));
+        }
         {
-          if (J.t((J.eq(reasoning_mode_0, "/think")))) {
-            out.push(J.str(J.add(J.add("<|im_start|>assistant\n", J.call(J.attr(content_4, "lstrip"), "\n")), "<|im_end|>\n")));
-          } else {
-            out.push(J.str(J.add(J.add(J.add("<|im_start|>assistant\n", "<think>\n\n</think>\n"), J.call(J.attr(content_4, "lstrip"), "\n")), "<|im_end|>\n")));
-          }
+          out.push(J.str(J.add(J.call(J.attr(content_4, "lstrip"), "\n"), "<|im_end|>\n")));
         }
       } else if (J.t((J.eq(J.attr(message_3, "role"), "tool")))) {
         out.push(J.str(J.add(J.add(J.add("<|im_start|>", "user\n"), content_4), "<|im_end|>\n")));

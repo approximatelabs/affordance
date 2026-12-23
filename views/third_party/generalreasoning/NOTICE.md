@@ -8,6 +8,7 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `Avalon-M1-Mini.tsx`: [GeneralReasoning/Avalon-M1-Mini](https://huggingface.co/GeneralReasoning/Avalon-M1-Mini/tree/e6cc4cbca23e) at revision `e6cc4cbca23e`. License: [mit](https://huggingface.co/GeneralReasoning/Avalon-M1-Mini).
+- `Relic-Y2K-20B-Chat.tsx`: [GeneralReasoning/Relic-Y2K-20B-Chat](https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat/tree/1a4170aab71b) at revision `1a4170aab71b`. License: [apache-2.0](https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

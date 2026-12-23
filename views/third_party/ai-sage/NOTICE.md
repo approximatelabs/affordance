@@ -8,7 +8,9 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `GigaChat3.5-Omni-432B-A28B.tsx`: [ai-sage/GigaChat3.5-Omni-432B-A28B](https://huggingface.co/ai-sage/GigaChat3.5-Omni-432B-A28B/tree/1baee77b6686) at revision `1baee77b6686`. License: [mit](https://huggingface.co/ai-sage/GigaChat3.5-Omni-432B-A28B).
+- `GigaChat4-37B-A4B-bf16.tsx`: [ai-sage/GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B/tree/1b4ca599016a) at revision `1b4ca599016a`. License: [noncommercial-license-1.0](https://huggingface.co/ai-sage/GigaChat4-37B-A4B/blob/main/LICENSE.txt).
 - `GigaChat4-37B-A4B-bf16.tsx`: [ai-sage/GigaChat4-37B-A4B-bf16](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/tree/1d0e8225215d) at revision `1d0e8225215d`. License: [noncommercial-license-1.0](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/blob/main/LICENSE.txt).
+- `GigaChat4-37B-A4B-bf16.tsx`: [ai-sage/GigaChat4-708B-A41B](https://huggingface.co/ai-sage/GigaChat4-708B-A41B/tree/4606462222c9) at revision `4606462222c9`. License: [mit](https://huggingface.co/ai-sage/GigaChat4-708B-A41B/blob/main/LICENSE.txt).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

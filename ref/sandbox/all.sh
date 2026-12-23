@@ -14,7 +14,7 @@ Qwen__Qwen4-35B-A3B Gryphe__Qwen4-35B-A3B-StyleTune synthetic0x__Qwen4-35B-A3B-H
 OpenUncensored__Qwen4-35B-A3B-Uncensored kitaniai__Qwen4-35B-A3B-Uncensored Blackfrost-AI__Cyber-Frost-35B
 ScarletKc__ScarletKc-3.0-Flash moonshotai__Kimi-K3 moonshotai__Kimi-K3.1-Pro vllm__Kimi-K3.1-Pro-pruned75
 nota-ai__Kimi-K3.1-Pro-Global-Pruned-30 nota-ai__Kimi-K3.1-Pro-Global-Pruned-37 Grawnch__Kimi-K3.1-Pro-Coder
-baidu__ERNIE-5.5-Flash-Preview"
+baidu__ERNIE-5.5-Flash-Preview Cloudflare__clef-2 ukisai__Swift-Qwen4-35B-A3B"
 for m in $models; do
   echo "$m: $(ref/sandbox/run.sh "$m" 2>&1 | grep '^done' || echo 'the class did not load')"
 done

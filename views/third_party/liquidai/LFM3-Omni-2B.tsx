@@ -29,13 +29,14 @@ export default function Main(ctx) {
   let _merge_0 = ctx["_merge"];
   let _items_0 = ctx["_items"];
   let _c_0 = ctx["_c"];
-  let _at_0 = ctx["_at"];
-  let _src_0 = ctx["_src"];
   let thinking_0 = ctx["thinking"];
   let keep_thinking_0 = ctx["keep_thinking"];
   let _cfm_tag_0 = ctx["_cfm_tag"];
   let _has_cfm_0 = ctx["_has_cfm"];
   let content_0 = ctx["content"];
+  let prefill_0 = ctx["prefill"];
+  let _at_0 = ctx["_at"];
+  let _src_0 = ctx["_src"];
   let _trunc_len_0 = ctx["_trunc_len"];
   let add_generation_prompt_0 = ctx["add_generation_prompt"];
   out.push(J.str(bos_token_0));
@@ -315,8 +316,14 @@ export default function Main(ctx) {
       let _merge_38 = _merge_0;
       let _items_39 = _items_0;
       let _c_40 = _c_0;
-      let _at_41 = _at_0;
-      let _src_42 = _src_0;
+      let thinking_41 = thinking_0;
+      let keep_thinking_42 = keep_thinking_0;
+      let _cfm_tag_43 = _cfm_tag_0;
+      let _has_cfm_44 = _has_cfm_0;
+      let content_45 = content_0;
+      let prefill_46 = prefill_0;
+      let _at_47 = _at_0;
+      let _src_48 = _src_0;
       _next_37 = (J.t(!J.t(J.attr(_loop10, "last"))) ? J.item(messages_0, J.add(J.attr(_loop10, "index0"), 1)) : null);
       _merge_38 = ((v) => J.t(v) ? (J.eq(J.call(J.attr(_next_37, "get"), "tool_call_id"), J.call(J.attr(message_36, "get"), "tool_call_id"))) : v)(((v) => J.t(v) ? J.call(J.attr(message_36, "get"), "tool_call_id") : v)(((v) => J.t(v) ? !J.t(J.call(J.attr(_next_37, "get"), "additional_tools")) : v)(((v) => J.t(v) ? (J.eq(J.attr(_next_37, "role"), "tool")) : v)(((v) => J.t(v) ? !J.t((_next_37 === null)) : v)(((v) => J.t(v) ? !J.t(J.call(J.attr(message_36, "get"), "additional_tools")) : v)((J.eq(J.attr(message_36, "role"), "tool"))))))));
       _items_39 = [];
@@ -335,68 +342,73 @@ export default function Main(ctx) {
       } else {
         out.push(J.str(J.add(J.add("<|im_start|>", J.attr(message_36, "role")), "\n")));
         if (J.t((J.eq(J.attr(message_36, "role"), "assistant")))) {
+          thinking_41 = (J.t((J.attr(message_36, "thinking") !== undefined)) ? J.attr(message_36, "thinking") : (J.t((J.attr(message_36, "reasoning") !== undefined)) ? J.attr(message_36, "reasoning") : J.attr(message_36, "reasoning_content")));
+          keep_thinking_42 = ((v) => J.t(v) ? v : (J.gt(J.attr(_loop10, "index0"), J.attr(ns_0, "last_user_index"))))(preserve_thinking_0);
+          _cfm_tag_43 = "CONTINUE_FINAL_MESSAGE_TAG ";
+          _has_cfm_44 = false;
+          content_45 = "";
+          if (J.t(J.call(J.attr(message_36, "get"), "content"))) {
+            content_45 = J.call(parse_content_0, J.attr(message_36, "content"));
+          }
+          if (J.t(!J.t(keep_thinking_42))) {
+            if (J.t((J.has("</think>", content_45)))) {
+              content_45 = J.filter("trim", J.item(J.call(J.attr(content_45, "split"), "</think>"), J.neg(1)));
+            }
+            content_45 = J.add("<think></think>", content_45);
+          }
+          if (J.t(((v) => J.t(v) ? keep_thinking_42 : v)((thinking_41 !== undefined)))) {
+            content_45 = J.add(J.add(J.add("<think>", ((v) => J.t(v) ? v : "")(thinking_41)), "</think>"), content_45);
+          } else if (J.t(((v) => J.t(v) ? (!J.has("</think>", (J.t(J.test("string", J.call(J.attr(message_36, "get"), "content"))) ? J.call(J.attr(message_36, "get"), "content") : ""))) : v)(keep_thinking_42))) {
+            content_45 = J.add("<think></think>", content_45);
+          }
+          prefill_46 = (J.t(((v) => J.t(v) ? J.call(J.attr(content_45, "startswith"), "<think></think>") : v)(!J.t(enable_thinking_0))) ? "<think></think>" : "<think>");
+          if (J.t(J.call(J.attr(content_45, "startswith"), prefill_46))) {
+            out.push(J.str(prefill_46));
+            content_45 = J.slice(content_45, J.filter("length", prefill_46), undefined, undefined);
+          }
           {
-            thinking_0 = (J.t((J.attr(message_36, "thinking") !== undefined)) ? J.attr(message_36, "thinking") : (J.t((J.attr(message_36, "reasoning") !== undefined)) ? J.attr(message_36, "reasoning") : J.attr(message_36, "reasoning_content")));
-            keep_thinking_0 = ((v) => J.t(v) ? v : (J.gt(J.attr(_loop10, "index0"), J.attr(ns_0, "last_user_index"))))(preserve_thinking_0);
-            if (J.t(((v) => J.t(v) ? keep_thinking_0 : v)((thinking_0 !== undefined)))) {
-              out.push(J.str(J.add(J.add("<think>", ((v) => J.t(v) ? v : "")(thinking_0)), "</think>")));
-            } else if (J.t(((v) => J.t(v) ? (!J.has("</think>", (J.t(J.test("string", J.call(J.attr(message_36, "get"), "content"))) ? J.call(J.attr(message_36, "get"), "content") : ""))) : v)(keep_thinking_0))) {
-              out.push(J.str("<think></think>"));
+            if (J.t(J.call(J.attr(content_45, "endswith"), _cfm_tag_43))) {
+              _has_cfm_44 = true;
+              _trunc_len_0 = J.sub(J.filter("length", content_45), J.filter("length", _cfm_tag_43));
+              content_45 = J.slice(content_45, undefined, _trunc_len_0, undefined);
             }
-            _cfm_tag_0 = "CONTINUE_FINAL_MESSAGE_TAG ";
-            _has_cfm_0 = false;
-            content_0 = "";
-            if (J.t(J.call(J.attr(message_36, "get"), "content"))) {
-              content_0 = J.call(parse_content_0, J.attr(message_36, "content"));
-            }
-            if (J.t(!J.t(keep_thinking_0))) {
-              if (J.t((J.has("</think>", content_0)))) {
-                content_0 = J.filter("trim", J.item(J.call(J.attr(content_0, "split"), "</think>"), J.neg(1)));
-              }
-              content_0 = J.add("<think></think>", content_0);
-            }
-            if (J.t(J.call(J.attr(content_0, "endswith"), _cfm_tag_0))) {
-              _has_cfm_0 = true;
-              _trunc_len_0 = J.sub(J.filter("length", content_0), J.filter("length", _cfm_tag_0));
-              content_0 = J.slice(content_0, undefined, _trunc_len_0, undefined);
-            }
-            out.push(J.str(content_0));
+            out.push(J.str(content_45));
             if (J.t(J.attr(message_36, "tool_calls"))) {
               out.push(J.str(J.call(render_tool_calls_0, J.attr(message_36, "tool_calls"))));
             }
-            if (J.t(_has_cfm_0)) {
-              out.push(J.str(_cfm_tag_0));
+            if (J.t(_has_cfm_44)) {
+              out.push(J.str(_cfm_tag_43));
             }
             out.push(J.str("<|im_end|>\n"));
           }
         } else if (J.t((J.eq(J.attr(message_36, "role"), "tool")))) {
           if (J.t(J.call(J.attr(message_36, "get"), "additional_tools"))) {
-            _at_41 = J.item(message_36, "additional_tools");
-            if (J.t(((v) => J.t(v) ? v : ((v) => J.t(v) ? !J.t(J.test("string", _at_41)) : v)(J.test("sequence", _at_41)))(J.test("mapping", _at_41)))) {
-              _src_42 = _at_41;
+            _at_47 = J.item(message_36, "additional_tools");
+            if (J.t(((v) => J.t(v) ? v : ((v) => J.t(v) ? !J.t(J.test("string", _at_47)) : v)(J.test("sequence", _at_47)))(J.test("mapping", _at_47)))) {
+              _src_48 = _at_47;
             } else {
-              _src_42 = J.call(J.attr(message_36, "get"), "content");
+              _src_48 = J.call(J.attr(message_36, "get"), "content");
             }
-            if (J.t(((v) => J.t(v) ? (J.has("<tool_response>", _src_42)) : v)(J.test("string", _src_42)))) {
-              out.push(J.str(_src_42));
-            } else if (J.t(((v) => J.t(v) ? (J.has("<additional_tools>", _src_42)) : v)(J.test("string", _src_42)))) {
-              out.push(J.str(J.add(J.add("<tool_response>\n", _src_42), "\n</tool_response>")));
-            } else if (J.t(_src_42)) {
+            if (J.t(((v) => J.t(v) ? (J.has("<tool_response>", _src_48)) : v)(J.test("string", _src_48)))) {
+              out.push(J.str(_src_48));
+            } else if (J.t(((v) => J.t(v) ? (J.has("<additional_tools>", _src_48)) : v)(J.test("string", _src_48)))) {
+              out.push(J.str(J.add(J.add("<tool_response>\n", _src_48), "\n</tool_response>")));
+            } else if (J.t(_src_48)) {
               out.push(J.str("<tool_response>\n<additional_tools>\n"));
-              if (J.t(J.test("string", _src_42))) {
-                out.push(J.str(_src_42));
-              } else if (J.t(J.test("mapping", _src_42))) {
-                out.push(J.str(J.call(tool_to_json_0, _src_42)));
+              if (J.t(J.test("string", _src_48))) {
+                out.push(J.str(_src_48));
+              } else if (J.t(J.test("mapping", _src_48))) {
+                out.push(J.str(J.call(tool_to_json_0, _src_48)));
               } else {
                 {
-                  let _items11 = J.iter(_src_42);
+                  let _items11 = J.iter(_src_48);
                   const _loop11 = J.loop(_items11);
                   for (let _i11 = 0; _i11 < _items11.length; _i11++) {
-                    _loop11.index0 = _i11; const _it11 = _items11[_i11]; let t_43 = _it11;
+                    _loop11.index0 = _i11; const _it11 = _items11[_i11]; let t_49 = _it11;
                     if (J.t(!J.t(J.attr(_loop11, "first")))) {
                       out.push(J.str("\n"));
                     }
-                    out.push(J.str(J.call(tool_to_json_0, t_43)));
+                    out.push(J.str(J.call(tool_to_json_0, t_49)));
                   }
                 }
               }

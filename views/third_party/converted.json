@@ -274,6 +274,11 @@
   "license_link": null,
   "revision": "b4ae174d7722"
  },
+ "EldanRing/Winnow-12B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "0b5b7f98e718"
+ },
  "EssentialAI/rnj-1-instruct": {
   "license": "apache-2.0",
   "license_link": null,
@@ -308,6 +313,11 @@
   "license": "mit",
   "license_link": null,
   "revision": "e6cc4cbca23e"
+ },
+ "GeneralReasoning/Relic-Y2K-20B-Chat": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "1a4170aab71b"
  },
  "GritLM/GritLM-7B": {
   "license": "apache-2.0",
@@ -699,6 +709,11 @@
   "license_link": "LICENSE",
   "revision": "05b80faf5553"
  },
+ "LiquidAI/d1-Omni-2B": {
+  "license": "lfm1.0",
+  "license_link": "LICENSE",
+  "revision": "a0b7ef8eb06a"
+ },
  "LumineResearch/Lumine2": {
   "license": "apache-2.0",
   "license_link": null,
@@ -718,6 +733,21 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "d694e39051cb"
+ },
+ "MachinePulseAI/karpo-decision-31B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "1058445af377"
+ },
+ "Maincode/Matilda-Quokka-1-40B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "5d529b8956d5"
+ },
+ "Mapika/decider-2b": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "7614a6c7ea5a"
  },
  "MemTensor/MemT-1.0-Nano": {
   "license": "apache-2.0",
@@ -833,6 +863,11 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "e061adde974f"
+ },
+ "Nanbeige/Nanbeige4.3-3B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "2840e39d4ab7"
  },
  "NousResearch/Arete-27B": {
   "license": "apache-2.0",
@@ -959,6 +994,11 @@
   "license_link": null,
   "revision": "6d739e25c56e"
  },
+ "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "fd9ada7b1790"
+ },
  "OpenUncensored/Ergo-Uncensored": {
   "license": "amazon-ergo-open-weight-license",
   "license_link": "LICENSE.md",
@@ -968,6 +1008,11 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "4e5f06d72b5a"
+ },
+ "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "c3dfca9ffb81"
  },
  "OsaurusAI/Qwen4-35B-A3B-JANGHT3.0": {
   "license": "apache-2.0",
@@ -1269,6 +1314,11 @@
   "license_link": "https://huggingface.co/Qwen/Qwen3Guard-Gen-8B/blob/main/LICENSE",
   "revision": "4505cb1a6f18"
  },
+ "RBDash-Team/Xing-VL2.0-Decision": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "c06b80503337"
+ },
  "RL-MIND/UHR-BAT2": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1304,6 +1354,11 @@
   "license_link": null,
   "revision": "d1671a178705"
  },
+ "Sandflow/dust-research-v1-9b": {
+  "license": "cc-by-nc-4.0",
+  "license_link": null,
+  "revision": "a27c8b917269"
+ },
  "ScarletKc/ScarletKc-2.0": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1333,6 +1388,11 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "2aa81615c583"
+ },
+ "StrandsAgents/strands-decider-2B-hobson-v19": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "d8b5ad779514"
  },
  "SupraLabs/Supra2.1-Ultra": {
   "license": "apache-2.0",
@@ -1409,10 +1469,25 @@
   "license_link": null,
   "revision": "1f09ddcc1a0e"
  },
+ "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "a4e75e0c97f4"
+ },
+ "XiaomiMiMo/MiMo-V2.6-Pro-MOPD": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "e94b6b4e3b4f"
+ },
  "XiaomiMiMo/MiMo-V2.6-Pro-RL": {
   "license": "mit",
   "license_link": null,
   "revision": "a066ba005719"
+ },
+ "XiaomiMiMo/MiMo-VL-7B-RL": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "a0dffcfa3284"
  },
  "XiaomiMiMo/MiMo-VL-7B-RL-2508": {
   "license": "mit",
@@ -1469,6 +1544,16 @@
   "license_link": null,
   "revision": "e3f524ce413a"
  },
+ "ai-forever/FRIDA-Decisions-V2-1.8B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "4686b774bab8"
+ },
+ "ai-forever/FRIDA-Decisions-V2-28B-A2.5B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "877bbc0d3d42"
+ },
  "ai-forever/OrbitLM-1.8B-Thinking": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1479,15 +1564,30 @@
   "license_link": null,
   "revision": "1baee77b6686"
  },
+ "ai-sage/GigaChat4-37B-A4B": {
+  "license": "noncommercial-license-1.0",
+  "license_link": "https://huggingface.co/ai-sage/GigaChat4-37B-A4B/blob/main/LICENSE.txt",
+  "revision": "1b4ca599016a"
+ },
  "ai-sage/GigaChat4-37B-A4B-bf16": {
   "license": "noncommercial-license-1.0",
   "license_link": "https://huggingface.co/ai-sage/GigaChat4-37B-A4B-bf16/blob/main/LICENSE.txt",
   "revision": "1d0e8225215d"
  },
+ "ai-sage/GigaChat4-708B-A41B": {
+  "license": "mit",
+  "license_link": "https://huggingface.co/ai-sage/GigaChat4-708B-A41B/blob/main/LICENSE.txt",
+  "revision": "4606462222c9"
+ },
  "ai21labs/AI21-Jamba-Reasoning-3B": {
   "license": "jamba-open-model-license",
   "license_link": "https://www.ai21.com/licenses/jamba-open-model-license",
   "revision": "752437041425"
+ },
+ "akhilaaa3/Jev-Omni": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "fee89b076e22"
  },
  "allenai/Llama-3.1-Tulu-3-8B": {
   "license": "llama3.1",
@@ -1569,6 +1669,11 @@
   "license_link": null,
   "revision": "661fa9dcdb48"
  },
+ "antdigital-ai/LingDT-Decision-Fast-1.0": {
+  "license": "not stated",
+  "license_link": null,
+  "revision": "681e6eed82c9"
+ },
  "arcee-ai/AFM-4.5B": {
   "license": "apache-2.0",
   "license_link": null,
@@ -1593,6 +1698,21 @@
   "license": "openmdw-1.1",
   "license_link": "LICENSE",
   "revision": "cdb81e813081"
+ },
+ "autotrust/AutoTrust-Decider-Pro-27B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "14b425269ed2"
+ },
+ "autotrust/AutoTrust-Decider-Pro-Vision-27B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "9e53b8a809d2"
+ },
+ "autotrust/GEV-26B-Decide": {
+  "license": "apache-2.0",
+  "license_link": "https://ai.google.dev/gemma/docs/gemma_4_license",
+  "revision": "eea849038e79"
  },
  "autotrust/Qwen3.8-27B-NVFP4-DGX-SPARK-V2": {
   "license": "apache-2.0",
@@ -1638,6 +1758,11 @@
   "license": "mit",
   "license_link": null,
   "revision": "8249d20b2822"
+ },
+ "baselabs/bison-1": {
+  "license": "mit-and-apache-2.0",
+  "license_link": "LICENSE",
+  "revision": "c76ff8c16830"
  },
  "beipo-ai/NorthCUA-Mini": {
   "license": "apache-2.0",
@@ -2324,6 +2449,11 @@
   "license_link": null,
   "revision": "ff099487f6f5"
  },
+ "inclusionAI/Ling-3.2-flash": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "e3042e5f03c6"
+ },
  "inclusionAI/Ling-flash-2.0": {
   "license": "mit",
   "license_link": null,
@@ -2373,6 +2503,16 @@
   "license": "not stated",
   "license_link": null,
   "revision": "c254c2247d89"
+ },
+ "internlm/Intern-Decision-0.8B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "42457fafd13d"
+ },
+ "internlm/Intern-Decision-2B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "85c5657708a0"
  },
  "internlm/Intern-S1": {
   "license": "apache-2.0",
@@ -2564,6 +2704,11 @@
   "license_link": null,
   "revision": "7d257f3c1a0e"
  },
+ "meta-models/Muse-Glimmer-1.5-30B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "4bc2b4050e6e"
+ },
  "microsoft/Aion-1.0-Instruct-2.3B": {
   "license": "mit",
   "license_link": "https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B/blob/main/LICENSE",
@@ -2723,6 +2868,31 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "c2756cbbb942"
+ },
+ "mistralai/Devstral-2-123B-Instruct-2512": {
+  "license": "other",
+  "license_link": null,
+  "revision": "9e1ea36ef022"
+ },
+ "mistralai/Devstral-Small-2-24B-Instruct-2512": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "d9ff3a2e073c"
+ },
+ "mistralai/Leanstral-1.5-119B-A6B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "bd2ed6eadc8d"
+ },
+ "mistralai/Ministral-3-14B-Instruct-2512": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "d5c22c88d8d8"
+ },
+ "mistralai/Ministral-3-3B-Instruct-2512": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "d07744a1b69c"
  },
  "mistralai/Mistral-7B-Instruct-v0.1": {
   "license": "apache-2.0",
@@ -2969,6 +3139,11 @@
   "license_link": "https://openmdw.ai/license/1-1/",
   "revision": "45cdd367821c"
  },
+ "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16": {
+  "license": "openmdw-1.1",
+  "license_link": null,
+  "revision": "cb83b363e8cb"
+ },
  "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16": {
   "license": "openmdw-1.1",
   "license_link": "https://openmdw.ai/license/1-1/",
@@ -2993,6 +3168,11 @@
   "license": "openmdw-1.1",
   "license_link": "https://openmdw.ai/license/1-1/",
   "revision": "ee517dd388a9"
+ },
+ "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16": {
+  "license": "openmdw-1.1",
+  "license_link": "https://openmdw.ai/license/1-1/",
+  "revision": "d6a003a0790b"
  },
  "nvidia/NVIDIA-Nemotron-Nano-12B-v2": {
   "license": "nvidia-open-model-license",
@@ -3038,6 +3218,11 @@
   "license": "nvidia-open-model-license",
   "license_link": "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/",
   "revision": "6327cdbcf907"
+ },
+ "nvidia/Nemotron-Labs-Cascade-3-30B-A3B": {
+  "license": "openmdw-1.1",
+  "license_link": "https://openmdw.ai/license/1-1/",
+  "revision": "23c98627bbd8"
  },
  "nvidia/Nemotron-Labs-Diffusion-14B": {
   "license": "nvidia-nemotron-open-model-license",
@@ -3209,6 +3394,11 @@
   "license_link": null,
   "revision": "08aaea840498"
  },
+ "openjev/openjev": {
+  "license": "cc-by-nc-4.0",
+  "license_link": null,
+  "revision": "b4a89f5884f3"
+ },
  "orcarouter/Flint-v1.1-abliterated": {
   "license": "apache-2.0",
   "license_link": "LICENSE",
@@ -3258,6 +3448,26 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "19569666aca3"
+ },
+ "perplexity-ai/hydra-1-flash": {
+  "license": "mit",
+  "license_link": null,
+  "revision": "02cce39a617f"
+ },
+ "perplexity-ai/pplx-decider-v1.1-27b": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "61eca6f0005b"
+ },
+ "perplexity-ai/pplx-decider-v1.2": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "9ae201ab9bf1"
+ },
+ "perplexity-ai/pplx-decider-v1.3": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "1e8da83870a3"
  },
  "poolside/Laguna-M.1": {
   "license": "apache-2.0",
@@ -3339,6 +3549,11 @@
   "license_link": null,
   "revision": "2908c2d59081"
  },
+ "sabicap/sabi-noema-1.5": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "5124b31c9d04"
+ },
  "sabicap/sabi-noema-mla": {
   "license": "apache-2.0",
   "license_link": null,
@@ -3418,6 +3633,11 @@
   "license": "other",
   "license_link": null,
   "revision": "fe1fd5e36ccb"
+ },
+ "startlux-models/StartLux-Decision-v1.1-27B-Instant": {
+  "license": "cc-by-nc-4.0",
+  "license_link": null,
+  "revision": "32e7d35d74db"
  },
  "stepfun-ai/GELab-Zero-4B-preview": {
   "license": "apache-2.0",
@@ -3589,6 +3809,11 @@
   "license_link": "https://www.apache.org/licenses/LICENSE-2.0",
   "revision": "422ff4f8301c"
  },
+ "third-intelligence/edama-petit-0.1-31b-a3b": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "acb8d1a0f250"
+ },
  "tiiuae/Falcon-H1R-7B": {
   "license": "falcon-llm-license",
   "license_link": "https://falconllm.tii.ae/falcon-terms-and-conditions.html",
@@ -3673,6 +3898,36 @@
   "license": "apache-2.0",
   "license_link": null,
   "revision": "a25c7fa65fc2"
+ },
+ "vllm-sr/Decision-2.0-Kai-0.6B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "cc7f30cda9e7"
+ },
+ "vllm-sr/Decision-2.0-Sol-2B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "df30237f9c1c"
+ },
+ "vllm-sr/Decision-2.0-Vega-27B": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "71d6ae1db4a7"
+ },
+ "vllm-sr/d3": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "62f07e54c6c3"
+ },
+ "vllm-sr/d3-turbo": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "ada23d21fa08"
+ },
+ "vllm-sr/d3-ultra": {
+  "license": "apache-2.0",
+  "license_link": null,
+  "revision": "3ac9ff15579c"
  },
  "webbrain-one/WebBrain-RingLoop-16B-A1.4B": {
   "license": "mit",

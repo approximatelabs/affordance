@@ -12,6 +12,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Nanbeige4.2-3B.tsx`: [Nanbeige/Nanbeige4.2-3B](https://huggingface.co/Nanbeige/Nanbeige4.2-3B/tree/b82e54bd6097) at revision `b82e54bd6097`. License: [apache-2.0](https://huggingface.co/Nanbeige/Nanbeige4.2-3B).
 - `Nanbeige4.3-33B.tsx`: [Nanbeige/Nanbeige4.3-33B](https://huggingface.co/Nanbeige/Nanbeige4.3-33B/tree/df919e1e2cf0) at revision `df919e1e2cf0`. License: [apache-2.0](https://huggingface.co/Nanbeige/Nanbeige4.3-33B).
 - `Nanbeige4.3-33B-Base.tsx`: [Nanbeige/Nanbeige4.3-33B-Base](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-Base/tree/e061adde974f) at revision `e061adde974f`. License: [apache-2.0](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-Base).
+- `Nanbeige4.3-33B.tsx`: [Nanbeige/Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B/tree/2840e39d4ab7) at revision `2840e39d4ab7`. License: [apache-2.0](https://huggingface.co/Nanbeige/Nanbeige4.3-3B).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.
