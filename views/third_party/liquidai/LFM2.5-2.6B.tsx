@@ -153,35 +153,44 @@ export default function Main(ctx) {
     const _loop6 = J.loop(_items6);
     for (let _i6 = 0; _i6 < _items6.length; _i6++) {
       _loop6.index0 = _i6; const _it6 = _items6[_i6]; let message_19 = _it6;
+      let keep_thinking_20 = keep_thinking_0;
+      let thinking_21 = thinking_0;
+      let _cfm_tag_22 = _cfm_tag_0;
+      let _has_cfm_23 = _has_cfm_0;
+      let content_24 = content_0;
       out.push(J.str(J.add(J.add("<|im_start|>", J.attr(message_19, "role")), "\n")));
       if (J.t((J.eq(J.attr(message_19, "role"), "assistant")))) {
+        keep_thinking_20 = ((v) => J.t(v) ? v : (J.gt(J.attr(_loop6, "index0"), J.attr(ns_0, "last_user_index"))))(preserve_thinking_0);
+        thinking_21 = ((v) => J.t(v) ? v : J.attr(message_19, "reasoning_content"))(((v) => J.t(v) ? v : J.attr(message_19, "reasoning"))(J.attr(message_19, "thinking")));
+        thinking_21 = (J.t(J.test("string", thinking_21)) ? thinking_21 : "");
+        _cfm_tag_22 = "CONTINUE_FINAL_MESSAGE_TAG ";
+        _has_cfm_23 = false;
+        content_24 = "";
+        if (J.t(J.call(J.attr(message_19, "get"), "content"))) {
+          content_24 = J.call(parse_content_0, J.attr(message_19, "content"));
+        }
+        if (J.t(((v) => J.t(v) ? (J.has("</think>", content_24)) : v)(!J.t(keep_thinking_20)))) {
+          content_24 = J.filter("trim", J.item(J.call(J.attr(content_24, "split"), "</think>"), J.neg(1)));
+        }
+        if (J.t(((v) => J.t(v) ? keep_thinking_20 : v)(thinking_21))) {
+          content_24 = J.add(J.add(J.add("<think>", thinking_21), "</think>"), content_24);
+        }
+        if (J.t(J.call(J.attr(content_24, "startswith"), "<think>"))) {
+          out.push(J.str("<think>"));
+          content_24 = J.slice(content_24, 7, undefined, undefined);
+        }
         {
-          keep_thinking_0 = ((v) => J.t(v) ? v : (J.gt(J.attr(_loop6, "index0"), J.attr(ns_0, "last_user_index"))))(preserve_thinking_0);
-          thinking_0 = ((v) => J.t(v) ? v : J.attr(message_19, "reasoning_content"))(((v) => J.t(v) ? v : J.attr(message_19, "reasoning"))(J.attr(message_19, "thinking")));
-          thinking_0 = (J.t(J.test("string", thinking_0)) ? thinking_0 : "");
-          if (J.t(((v) => J.t(v) ? keep_thinking_0 : v)(thinking_0))) {
-            out.push(J.str(J.add(J.add("<think>", thinking_0), "</think>")));
+          if (J.t(J.call(J.attr(content_24, "endswith"), _cfm_tag_22))) {
+            _has_cfm_23 = true;
+            _trunc_len_0 = J.sub(J.filter("length", content_24), J.filter("length", _cfm_tag_22));
+            content_24 = J.slice(content_24, undefined, _trunc_len_0, undefined);
           }
-          _cfm_tag_0 = "CONTINUE_FINAL_MESSAGE_TAG ";
-          _has_cfm_0 = false;
-          content_0 = "";
-          if (J.t(J.call(J.attr(message_19, "get"), "content"))) {
-            content_0 = J.call(parse_content_0, J.attr(message_19, "content"));
-          }
-          if (J.t(((v) => J.t(v) ? (J.has("</think>", content_0)) : v)(!J.t(keep_thinking_0)))) {
-            content_0 = J.filter("trim", J.item(J.call(J.attr(content_0, "split"), "</think>"), J.neg(1)));
-          }
-          if (J.t(J.call(J.attr(content_0, "endswith"), _cfm_tag_0))) {
-            _has_cfm_0 = true;
-            _trunc_len_0 = J.sub(J.filter("length", content_0), J.filter("length", _cfm_tag_0));
-            content_0 = J.slice(content_0, undefined, _trunc_len_0, undefined);
-          }
-          out.push(J.str(content_0));
+          out.push(J.str(content_24));
           if (J.t(J.attr(message_19, "tool_calls"))) {
             out.push(J.str(J.call(render_tool_calls_0, J.attr(message_19, "tool_calls"))));
           }
-          if (J.t(_has_cfm_0)) {
-            out.push(J.str(_cfm_tag_0));
+          if (J.t(_has_cfm_23)) {
+            out.push(J.str(_cfm_tag_22));
           }
           out.push(J.str("<|im_end|>\n"));
         }

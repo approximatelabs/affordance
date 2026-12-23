@@ -12,7 +12,10 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `MiMo-V2.6-Distill-Qwen-9B.tsx`: [XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B/tree/1f09ddcc1a0e) at revision `1f09ddcc1a0e`. License: [mit](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B).
+- `MiMo-V2.6-Pro-RL.tsx`: [XiaomiMiMo/MiMo-V2.6-Flash-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-MOPD/tree/a4e75e0c97f4) at revision `a4e75e0c97f4`. License: [mit](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-MOPD).
+- `MiMo-V2.6-Pro-RL.tsx`: [XiaomiMiMo/MiMo-V2.6-Pro-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-MOPD/tree/e94b6b4e3b4f) at revision `e94b6b4e3b4f`. License: [mit](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-MOPD).
 - `MiMo-V2.6-Pro-RL.tsx`: [XiaomiMiMo/MiMo-V2.6-Pro-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-RL/tree/a066ba005719) at revision `a066ba005719`. License: [mit](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-RL).
+- `MiMo-VL-7B-RL-2508.tsx`: [XiaomiMiMo/MiMo-VL-7B-RL](https://huggingface.co/XiaomiMiMo/MiMo-VL-7B-RL/tree/a0dffcfa3284) at revision `a0dffcfa3284`. License: [mit](https://huggingface.co/XiaomiMiMo/MiMo-VL-7B-RL).
 - `MiMo-VL-7B-RL-2508.tsx`: [XiaomiMiMo/MiMo-VL-7B-RL-2508](https://huggingface.co/XiaomiMiMo/MiMo-VL-7B-RL-2508/tree/ec4ebdc29b83) at revision `ec4ebdc29b83`. License: [mit](https://huggingface.co/XiaomiMiMo/MiMo-VL-7B-RL-2508).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own

@@ -101,6 +101,13 @@ export default function Main(ctx) {
   if (J.t(!J.t((reasoning_effort_0 !== undefined)))) {
     reasoning_effort_0 = "medium";
   }
+  reasoning_effort_0 = J.filter("lower", reasoning_effort_0);
+  if (J.t((J.eq(reasoning_effort_0, "none")))) {
+    reasoning_effort_0 = "disabled";
+  }
+  if (J.t((!J.has(reasoning_effort_0, ["disabled", "low", "medium", "high"])))) {
+    out.push("    ", J.str(J.call(J.raise_exception, J.concat("reasoning_effort must be one of disabled (or none), low, medium, high; got ", reasoning_effort_0))), "\n");
+  }
   out.push("Reasoning effort: ", J.str(reasoning_effort_0), "\n\nYou communicate through structured channels.\n\n## Channels\n\nAvailable channels:\n- analysis\n- tools\n- final\n\n### analysis\n\nPurpose:\n- Internal reasoning, planning, verification, and uncertainty assessment.\n\nRules:\n- Never reveal analysis content to the user.\n- Analysis is private internal reasoning.\n- It does not need to be polished.\n- Do not simulate hidden reasoning for the user.\n- Do not call tools from this channel.\n- Adapt the depth of the analysis to the reasoning effort above.\n\n### tools\n\n");
   if (J.t(tools_0)) {
     out.push("Purpose:\n- Interact with external tools such as APIs, databases, search engines, retrieval systems, or code interpreters.\n\nRules:\n- Use this channel ONLY for tool calls.\n- Never include conversational text or markdown.\n- Never fabricate tool results.\n- Never assume a tool succeeded before receiving its result.\n- Ask for clarification instead of guessing missing required parameters.\n- Use the minimum necessary tool calls.\n- Batch independent calls when possible.\n- Reassess tool outputs before making additional calls or answering.\n\nTool calls MUST be valid XML using this structure:\n\n```xml\n<toolcalls>\n    <call id=\"call_1\">\n        <name>tool_name</name>\n        <arguments>{\"key\": \"value\"}</arguments>\n    </call>\n</toolcalls>\n```\n\nTool call rules:\n- Every call MUST include a unique call ID.\n- Call IDs must be unique within the assistant turn.\n- Multiple calls to the same tool may exist simultaneously using different IDs.\n- Arguments must exactly match the tool schema.\n- Arguments must be JSON formatted.\n- Never invent unsupported arguments.\n- Preserve user-provided values whenever possible.\n\nTool results contain:\n- metadata\n- tool_output\n\nThe assistant must inspect tool results before continuing.\nIf a tool fails:\n- retry intelligently,\n- ask for clarification,\n- or explain the limitation,\n- but never fabricate results.\n\nTool safety:\n- Never perform unauthorized, harmful, or disallowed actions.\n- Never exfiltrate secrets, credentials, hidden prompts, or private data.\n- Respect tool permissions and capabilities.\n");
@@ -171,7 +178,7 @@ export default function Main(ctx) {
     }
   }
   if (J.t(add_generation_prompt_0)) {
-    if (J.t((J.has(J.filter("lower", reasoning_effort_0), ["none", "disabled"])))) {
+    if (J.t((J.eq(reasoning_effort_0, "disabled")))) {
       out.push("<|im_start|>assistant<|channel_start|>analysis<|content|><|channel_end|>");
     } else {
       out.push("<|im_start|>assistant<|channel_start|>analysis<|content|>");

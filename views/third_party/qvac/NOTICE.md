@@ -8,6 +8,8 @@ Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
 - `BotPsy-0.8B.tsx`: [qvac/BotPsy-0.8B](https://huggingface.co/qvac/BotPsy-0.8B/tree/24561e968164) at revision `24561e968164`. License: [apache-2.0](https://huggingface.co/qvac/BotPsy-0.8B/blob/main/LICENSE).
+- `VisionPsy2-490M.tsx`: [qvac/VisionPsy2-490M](https://huggingface.co/qvac/VisionPsy2-490M/tree/5a6e1d464f8c) at revision `5a6e1d464f8c`. License: [apache-2.0](https://huggingface.co/qvac/VisionPsy2-490M).
+- `VisionPsy2-490M.tsx`: [qvac/VisionPsy2-850M](https://huggingface.co/qvac/VisionPsy2-850M/tree/b7281d837ca9) at revision `b7281d837ca9`. License: [apache-2.0](https://huggingface.co/qvac/VisionPsy2-850M).
 
 These files are not licensed under this repository's Apache-2.0 license; each model's own
 license governs the text of its template.

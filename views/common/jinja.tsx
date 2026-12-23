@@ -489,9 +489,16 @@ function stripText(v, chars, left, right) {
 // the replacing text's, or data where it replaced data.
 function replaceText(v, a, b, n) {
   const s = plain(v), from = plain(a);
+  const limit = n === undefined || n === null || n < 0 ? Infinity : n;
+  if (from !== "" && limit === Infinity) {
+    if (typeof v === "string" && typeof b === "string") return s.split(from).join(b);
+    if (v instanceof Data && v.pieces.length === 1 && v.pieces[0][1]) {
+      const res = s.split(from).join(plain(b));
+      return mkData(res === "" ? [] : [[res, true]]);
+    }
+  }
   const out = [];
   let at = 0, done = 0;
-  const limit = n === undefined || n === null || n < 0 ? Infinity : n;
   while (done < limit) {
     const j = from === "" ? (at <= s.length ? at : -1) : s.indexOf(from, at);
     if (j < 0) break;

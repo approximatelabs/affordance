@@ -2,10 +2,10 @@
 //! is imaged at its step boundaries, a run stopped in the middle of a step leaves an image of
 //! the last boundary, and restoring from it replays only that step's inputs and reaches exactly the
 //! state a full replay of the same journal reaches.
-use affordance::runtime::{FnModel, GenReply, GenRequest, InstanceSpec, Runtime, RuntimeConfig};
+use affordance::runtime::{Control, FnModel, GenReply, GenRequest, InstanceSpec, Runtime, RuntimeConfig};
 use serde_json::{Value as J, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::shared;
@@ -21,26 +21,26 @@ fn glm_call(think: &str, name: &str, args: &[(&str, &str)]) -> String {
     format!("{think}</think><tool_call>{name}{a}</tool_call>")
 }
 
-/// Run session.tsx in `dir`. `hang_at`: the model call that never answers (the run then stops at
-/// `max_wall`, in the middle of a step).
+/// Run session.tsx in `dir`. `hang_at`: the model call that hangs until the run closes (so the
+/// run stops cleanly in the middle of that step, without racing startup against a wall-clock cap).
 fn run(dir: &Path, restore: bool, hang_at: Option<usize>) -> affordance::runtime::Report {
     let enc = shared::tokenizer(&root().join("ref/tokenizers/zai-org__GLM-5.3.json"));
     let mut cfg = RuntimeConfig::new(root().join("views/agents/session.tsx"));
     cfg.workers = 1;
     cfg.dir = Some(dir.to_path_buf());
-    // A hung run stops at this limit; the steps before the hang take milliseconds.
-    cfg.max_wall = Some(if hang_at.is_some() {
-        Duration::from_millis(1500)
-    } else {
-        Duration::from_secs(60)
-    });
+    cfg.max_wall = Some(Duration::from_secs(60));
     let model_enc = enc.clone();
+    let closer: Arc<OnceLock<Control>> = Arc::new(OnceLock::new());
+    let model_closer = closer.clone();
     let model = Arc::new(FnModel(move |req: &GenRequest| {
         let asst = model_enc.token_id("<|assistant|>").unwrap();
         let n = req.ids.iter().filter(|&&t| t == asst).count();
-        // A hung server: no answer until the call is cancelled (the run closing at max_wall),
-        // as a real model call is.
+        // A hung server: close the run once this call is in flight and wait until cancellation
+        // arrives, as a real model call does.
         if hang_at == Some(n) {
+            if let Some(control) = model_closer.get() {
+                control.close(Duration::ZERO);
+            }
             let until = std::time::Instant::now() + Duration::from_secs(30);
             while !req.cancel.is_cancelled() && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
@@ -70,6 +70,7 @@ fn run(dir: &Path, restore: bool, hang_at: Option<usize>) -> affordance::runtime
     } else {
         Runtime::new(cfg, enc, model)
     };
+    let _ = closer.set(rt.control());
     // A machine whose results do not depend on the wall clock, so two resumes can be compared.
     rt.bind_machine("home", Arc::new(|_: &affordance::runtime::CallContext, args: &J| {
         let cmd = args["cmd"].as_str().unwrap_or("");
@@ -113,7 +114,7 @@ fn a_loop_agent_stopped_mid_step_resumes_from_its_last_step_boundary() {
     let (a, b) = (base.join("image"), base.join("full"));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&a).unwrap();
-    // The model hangs on its 8th call: the run stops at max_wall in the middle of that step.
+    // The model hangs on its 8th call: the run closes in the middle of that step.
     let first = run(&a, false, Some(8));
     assert!(
         !first.complete,

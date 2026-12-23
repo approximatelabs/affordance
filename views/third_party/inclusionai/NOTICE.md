@@ -7,6 +7,7 @@
 Each file below is the chat template of the model named, converted to TSX by
 `tools/jinja2tsx.py`. Its text is the template's own.
 
+- `Ling-3.0-tiny.tsx`: [antdigital-ai/LingDT-Decision-Fast-1.0](https://huggingface.co/antdigital-ai/LingDT-Decision-Fast-1.0/tree/681e6eed82c9) at revision `681e6eed82c9`. License: [not stated](https://huggingface.co/antdigital-ai/LingDT-Decision-Fast-1.0).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/LLaDA2.0-Uni](https://huggingface.co/inclusionAI/LLaDA2.0-Uni/tree/dc2cde43e008) at revision `dc2cde43e008`. License: [apache-2.0](https://huggingface.co/inclusionAI/LLaDA2.0-Uni).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/LLaDA2.1-flash](https://huggingface.co/inclusionAI/LLaDA2.1-flash/tree/2bf95e86ade3) at revision `2bf95e86ade3`. License: [apache-2.0](https://huggingface.co/inclusionAI/LLaDA2.1-flash).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/LLaDA2.1-mini](https://huggingface.co/inclusionAI/LLaDA2.1-mini/tree/20e64e2ad216) at revision `20e64e2ad216`. License: [apache-2.0](https://huggingface.co/inclusionAI/LLaDA2.1-mini).
@@ -21,6 +22,7 @@ Each file below is the chat template of the model named, converted to TSX by
 - `Ling-3.1-flash.tsx`: [inclusionAI/Ling-3.1-flash](https://huggingface.co/inclusionAI/Ling-3.1-flash/tree/dde57b1c6a36) at revision `dde57b1c6a36`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.1-flash).
 - `Ling-3.1-flash.tsx`: [inclusionAI/Ling-3.1-flash-1019](https://huggingface.co/inclusionAI/Ling-3.1-flash-1019/tree/2109a6863fb1) at revision `2109a6863fb1`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.1-flash-1019).
 - `Ling-3.2-air.tsx`: [inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air/tree/ff099487f6f5) at revision `ff099487f6f5`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.2-air).
+- `Ling-3.2-flash.tsx`: [inclusionAI/Ling-3.2-flash](https://huggingface.co/inclusionAI/Ling-3.2-flash/tree/e3042e5f03c6) at revision `e3042e5f03c6`. License: [mit](https://huggingface.co/inclusionAI/Ling-3.2-flash).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/Ling-flash-2.0](https://huggingface.co/inclusionAI/Ling-flash-2.0/tree/96f9b7a73e53) at revision `96f9b7a73e53`. License: [mit](https://huggingface.co/inclusionAI/Ling-flash-2.0).
 - `LLaDA2.1-mini.tsx`: [inclusionAI/Ling-mini-2.0](https://huggingface.co/inclusionAI/Ling-mini-2.0/tree/a810f6416bc4) at revision `a810f6416bc4`. License: [mit](https://huggingface.co/inclusionAI/Ling-mini-2.0).
 - `Ling-3.0-flash-VL.tsx`: [inclusionAI/LingSante-3.1-air-VL](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL/tree/1f398c937d60) at revision `1f398c937d60`. License: [mit](https://huggingface.co/inclusionAI/LingSante-3.1-air-VL).
