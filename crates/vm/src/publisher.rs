@@ -13,11 +13,12 @@
 //! in the format's text does not matter. Lengths count code points, as the language's strings do.
 
 use crate::emit::{Encoder, Item, SpanKind};
-use crate::value::{Map, Value};
+use crate::value::{Map, Value, char_start, count_chars};
 use affordance_library::sha256::Sha256;
 use affordance_tok::{Added, Pattern, Strings, Tokenizer};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// What hashing a held value needs: the tokenizer, its control tokens by id, and whether the
 /// program has `"use safe_text"` (without it, text holding a control token's text is that token).
@@ -361,13 +362,20 @@ fn hex(hasher: &Sha256) -> String {
     affordance_library::sha256::hex(&hasher.finalize())
 }
 
+/// A control token in text: where it starts, in code points (or units of a prompt's parts), and
+/// its text.
+pub(crate) type Mark = (usize, Arc<str>);
+
 /// A tokenizer's control tokens: its added tokens that are `special`, or delimited (`<...>`,
 /// `[...]`, `｜...｜`). Other added tokens (a run of newlines, a normalized word) are text. The
 /// same set is found in ids and in text.
 pub(crate) struct Controls {
-    names: crate::hash::HashMap<u32, String>,
+    names: crate::hash::HashMap<u32, Arc<str>>,
+    /// A bit for each id, set for theirs: a prompt's ids are asked about one by one, and nearly
+    /// all of them are text.
+    is_control: Vec<u64>,
     /// Their ids, by text.
-    by_text: crate::hash::HashMap<String, u32>,
+    by_text: crate::hash::HashMap<Arc<str>, u32>,
     /// The tokenizer's added tokens as it finds them in text: those read before normalizing, then
     /// in what is left those read after (each leftmost-longest). An added token that is not a
     /// control can take a control's text (Surya's `.<` takes the `<` of `<|im_end|>` after a full
@@ -406,14 +414,52 @@ impl Patterns {
     }
 }
 
+/// The ids that `Controls` has a bit for. A tokenizer numbers its tokens from 0, but nothing keeps
+/// its file from giving one a number of any size.
+const BITS: u32 = 1 << 22;
+
 impl Controls {
+    fn new(names: impl IntoIterator<Item = (u32, String)>, passes: Vec<Pass>) -> Self {
+        let names: crate::hash::HashMap<u32, Arc<str>> =
+            names.into_iter().map(|(id, name)| (id, name.into())).collect();
+        let last = names.keys().copied().filter(|id| *id < BITS).max();
+        let mut is_control = vec![0u64; last.map_or(0, |id| id as usize / 64 + 1)];
+        for id in names.keys().filter(|id| **id < BITS) {
+            is_control[*id as usize / 64] |= 1 << (id % 64);
+        }
+        Controls {
+            by_text: names.iter().map(|(id, t)| (t.clone(), *id)).collect(),
+            is_control,
+            names,
+            passes,
+        }
+    }
     /// The text of control token `id`, if it is one.
     #[inline]
-    pub(crate) fn get(&self, id: &u32) -> Option<&String> {
-        self.names.get(id)
+    pub(crate) fn get(&self, id: &u32) -> Option<&str> {
+        if !self.contains(id) {
+            return None;
+        }
+        self.names.get(id).map(|name| &**name)
     }
+    /// The same, shared: a conversation writes the same few tokens many times.
+    pub(crate) fn name(&self, id: u32) -> Option<Arc<str>> {
+        if !self.contains(&id) {
+            return None;
+        }
+        self.names.get(&id).cloned()
+    }
+    /// The text itself, shared when it is one of theirs.
+    fn shared(&self, text: &str) -> Arc<str> {
+        let own = self.by_text.get_key_value(text);
+        own.map_or_else(|| text.into(), |(name, _)| name.clone())
+    }
+    #[inline]
     pub(crate) fn contains(&self, id: &u32) -> bool {
-        self.names.contains_key(id)
+        match self.is_control.get(*id as usize / 64) {
+            Some(bits) => bits >> (id % 64) & 1 != 0,
+            None => *id >= BITS && self.names.contains_key(id),
+        }
     }
     /// Their ids, in order.
     pub(crate) fn ids(&self) -> Vec<u32> {
@@ -498,12 +544,11 @@ impl Controls {
     }
     /// The control tokens the tokenizer reads in `text` (`own`: as `matches`), at their offsets in
     /// code points, with their text.
-    pub(crate) fn in_text(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<(usize, String)> {
-        let count_chars = |s: &str| if s.is_ascii() { s.len() } else { s.chars().count() };
+    pub(crate) fn in_text(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<Mark> {
         let (mut byte, mut at, mut out) = (0usize, 0usize, vec![]);
         for (start, len, id) in self.matches(text, own) {
             at += count_chars(&text[byte..start]);
-            out.push((at, self.names[&id].clone()));
+            out.push((at, self.name(id).expect("a match is one of its tokens")));
             at += count_chars(&text[start..start + len]);
             byte = start + len;
         }
@@ -662,7 +707,7 @@ pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
         .get_or_init(|| {
             let added = added_with_named(enc.tok.inner());
             let controls = added.values().filter(|t| is_control(t));
-            let mut names: crate::hash::HashMap<u32, String> = controls.map(|t| (t.id, t.content.clone())).collect();
+            let mut names: HashMap<u32, String> = controls.map(|t| (t.id, t.content.clone())).collect();
             for (id, piece) in unlisted_ignore_merges_controls(enc.tok.inner()) {
                 names.entry(id).or_insert(piece);
             }
@@ -676,8 +721,7 @@ pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
                     })
                 })
                 .collect();
-            let by_text = names.iter().map(|(id, t)| (t.clone(), *id)).collect();
-            std::sync::Arc::new(Controls { names, by_text, passes })
+            std::sync::Arc::new(Controls::new(names, passes))
         })
         .clone()
 }
@@ -698,7 +742,7 @@ fn reply_text(
     controls: &Controls,
     ids: &[u32],
     stops: &[u32],
-) -> Result<Option<(String, Vec<(usize, String)>)>, String> {
+) -> Result<Option<(String, Vec<Mark>)>, String> {
     let Some((stop, body)) = ids.split_last().filter(|(id, _)| stops.contains(id)) else {
         return Ok(None);
     };
@@ -715,7 +759,7 @@ fn reply_text(
         match controls.get(id) {
             Some(name) => {
                 flush(&mut text, &mut n, &mut run)?;
-                found.push((n, name.clone()));
+                found.push((n, controls.name(*id).expect("it has a text")));
                 text.push_str(name);
                 n += name.chars().count();
             }
@@ -726,7 +770,7 @@ fn reply_text(
     // Its stop token, the publisher's own where it writes the turn's end.
     match controls.get(stop) {
         Some(name) => {
-            found.push((n, name.clone()));
+            found.push((n, controls.name(*stop).expect("it has a text")));
             text.push_str(name);
         }
         None => text.push_str(&enc.decode(&[*stop])?),
@@ -736,7 +780,10 @@ fn reply_text(
 
 /// Offsets in the format's text (where a held part is its marker, `raw` code points, one when it
 /// says none) as offsets in the parts (a held part one unit).
-fn to_units(parts: &[Value], raw: Vec<(usize, String)>) -> Vec<(usize, String)> {
+fn to_units(parts: &[Value], raw: Vec<Mark>) -> Vec<Mark> {
+    if parts.iter().all(|p| matches!(p, Value::Str(_))) {
+        return raw;
+    }
     // (raw start, raw length) of each held part, in order.
     let mut held = vec![];
     let mut r = 0usize;
@@ -775,19 +822,28 @@ fn to_units(parts: &[Value], raw: Vec<(usize, String)>) -> Vec<(usize, String)> 
 
 /// A reply to check: where its prompt ended (`len`, `digest`, as `check` gave them; none for a reply
 /// that recorded none), its ids, and the stop tokens that may end it.
+#[derive(Clone)]
 struct Reply {
-    at: Option<(usize, String)>,
-    ids: Vec<u32>,
-    stops: Vec<u32>,
+    at: Option<(usize, Rc<str>)>,
+    ids: Rc<[u32]>,
+    stops: Rc<[u32]>,
     /// Tokens a kept reply may not hold (the model's media placeholders: a kept one would reach
     /// the model with no file).
-    refuse: Vec<u32>,
+    refuse: Rc<[u32]>,
 }
 
-fn ids_of(v: Option<&Value>) -> Vec<u32> {
-    let Some(v) = v else { return vec![] };
+impl Reply {
+    /// Whether the two say the same but for where their prompts ended.
+    fn same_ids(&self, other: &Reply) -> bool {
+        let same = |a: &Rc<[u32]>, b: &Rc<[u32]>| Rc::ptr_eq(a, b) || a == b;
+        same(&self.ids, &other.ids) && same(&self.stops, &other.stops) && same(&self.refuse, &other.refuse)
+    }
+}
+
+fn ids_of(v: Option<&Value>) -> Rc<[u32]> {
+    let Some(v) = v else { return Rc::from([]) };
     if let Some(run) = crate::interp::token_run(v) {
-        return run.to_vec();
+        return run.clone();
     }
     match v {
         Value::List(l) => l
@@ -798,7 +854,7 @@ fn ids_of(v: Option<&Value>) -> Vec<u32> {
                 _ => None,
             })
             .collect(),
-        _ => vec![],
+        _ => Rc::from([]),
     }
 }
 
@@ -813,7 +869,7 @@ fn reply_of(v: &Value) -> Result<Reply, String> {
         _ => None,
     };
     let digest = match m.get("digest") {
-        Some(Value::Str(s)) => Some(s.to_string()),
+        Some(Value::Str(s)) => Some(s.to_rc()),
         _ => None,
     };
     Ok(Reply {
@@ -829,7 +885,7 @@ struct Walk<'a> {
     cx: &'a Cx<'a>,
     parts: &'a [Value],
     /// The control tokens, in order, and the next not yet passed.
-    marks: &'a [(usize, String)],
+    marks: &'a [Mark],
     mark: usize,
     /// Code points left in the current text part, once counted.
     left_in_part: Option<usize>,
@@ -842,7 +898,7 @@ struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     /// A walk from the start of `parts`, with their control tokens (`marks`, in order).
-    fn new(cx: &'a Cx<'a>, parts: &'a [Value], marks: &'a [(usize, String)]) -> Self {
+    fn new(cx: &'a Cx<'a>, parts: &'a [Value], marks: &'a [Mark]) -> Self {
         Walk {
             cx,
             parts,
@@ -885,7 +941,7 @@ impl<'a> Walk<'a> {
                     let (taken, end) = if all <= until {
                         (all, rest.len())
                     } else {
-                        (until, rest.char_indices().nth(until).map_or(rest.len(), |(i, _)| i))
+                        (until, char_start(rest, until))
                     };
                     self.hasher.update(&rest.as_bytes()[..end]);
                     self.byte += end;
@@ -914,7 +970,7 @@ impl<'a> Walk<'a> {
 /// The publisher's control tokens in `parts` (offsets in units): `controls`, the format's own
 /// tokens in its text (`laidText`'s `controls`, offsets in its text), or, when it gives none, those its text
 /// reads as.
-fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> {
+fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<Mark> {
     match controls {
         Value::List(l) => to_units(
             parts,
@@ -924,7 +980,7 @@ fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> 
                     Value::List(pair) => {
                         let pair = pair.read();
                         match (pair.first(), pair.get(1)) {
-                            (Some(Value::Int(at)), Some(Value::Str(s))) => Some((*at as usize, s.to_string())),
+                            (Some(Value::Int(at)), Some(Value::Str(s))) => Some((*at as usize, cx.names.shared(s))),
                             _ => None,
                         }
                     }
@@ -947,10 +1003,22 @@ fn marks_of(parts: &[Value], controls: &Value, cx: &Cx) -> Vec<(usize, String)> 
     }
 }
 
+/// Control tokens as the language has them: a list of `[offset, text]`, each a new one that the app
+/// may write to.
+pub(crate) fn mark_pairs(marks: &[Mark]) -> Value {
+    // The marks of one token share its text, and so do their pairs.
+    let mut texts: crate::hash::HashMap<*const u8, Value> = Default::default();
+    let pair = |(at, name): &Mark| {
+        let text = texts.entry(name.as_ptr()).or_insert_with(|| Value::str(name));
+        Value::list(vec![Value::Int(*at as i64), text.clone()])
+    };
+    Value::list(marks.iter().map(pair).collect())
+}
+
 /// Text whose first code point is unit `start` of the prompt, with the control tokens `marks` puts
 /// in it written as tokens: a list of its text and the tokens (each a token value), or the text
 /// when there are none.
-fn with_tokens(s: &str, start: usize, marks: &[(usize, String)], cx: &Cx) -> Value {
+fn with_tokens(s: &str, start: usize, marks: &[Mark], cx: &Cx) -> Value {
     let from = marks.partition_point(|(at, _)| *at < start);
     let end = start + s.chars().count();
     let to = marks.partition_point(|(at, _)| *at < end);
@@ -969,7 +1037,7 @@ fn with_tokens(s: &str, start: usize, marks: &[(usize, String)], cx: &Cx) -> Val
     };
     let (mut items, mut byte) = (vec![], 0usize);
     for (unit, name) in &marks[from..to] {
-        let Some(&id) = cx.names.by_text.get(name) else {
+        let Some(&id) = cx.names.by_text.get(&**name) else {
             continue;
         };
         let (b0, b1) = (byte_at(unit - start), byte_at(unit - start + name.chars().count()));
@@ -988,7 +1056,7 @@ fn with_tokens(s: &str, start: usize, marks: &[(usize, String)], cx: &Cx) -> Val
 /// A format's pieces (`[text, data]` pairs, `J.join`'s) as the control tokens its own pieces
 /// hold: offsets in code points over their text, as `laidText` gives them; a message's text has
 /// none.
-pub(crate) fn piece_controls(pieces: &[Value], enc: &Encoder) -> Vec<(usize, String)> {
+pub(crate) fn piece_controls(pieces: &[Value], enc: &Encoder) -> Vec<Mark> {
     // The tokenizer reads the whole text (a token may start in data and take a control's text);
     // the control tokens it reads are those wholly in the format's own pieces.
     let mut cap = 0usize;
@@ -1020,72 +1088,137 @@ struct WalkCheckpoint {
     byte: usize,
     mark: usize,
     hasher: Sha256,
-    hex: String,
+    hex: Rc<str>,
 }
 
-type DecodedReply = Option<(String, Vec<(usize, String)>)>;
-type ReplyTextCache = crate::hash::HashMap<(Vec<u32>, Vec<u32>), DecodedReply>;
+impl WalkCheckpoint {
+    fn at(walk: &Walk) -> Self {
+        WalkCheckpoint {
+            pos: walk.pos,
+            part: walk.part,
+            byte: walk.byte,
+            mark: walk.mark,
+            hasher: walk.hasher.clone(),
+            hex: hex(&walk.hasher).into(),
+        }
+    }
 
-/// Prefix + decoded-reply cache kept on `RunCache` across turns for `publisher::check`.
+    /// Where a walk from the start stands at its place in `parts`: at a text part's end, before
+    /// the next part.
+    fn stands(&self, parts: &[Value]) -> (usize, usize) {
+        let ended = self.byte > 0 && matches!(&parts[self.part], Value::Str(s) if s.len() == self.byte);
+        if ended {
+            (self.part + 1, 0)
+        } else {
+            (self.part, self.byte)
+        }
+    }
+}
+
+/// What `check` found last in an agent's renders. Its next prompt mostly starts as this one did, so
+/// the walk goes on where they part and only the replies past that are checked.
 pub(crate) struct PublisherCache {
     enc_id: String,
     safe: bool,
     window: Option<usize>,
     media: HashMap<(&'static str, bool), Vec<u8>>,
     parts: Vec<Value>,
-    marks: Vec<(usize, String)>,
+    marks: Vec<Mark>,
     checkpoints: Vec<WalkCheckpoint>,
-    /// Cached `reply_text` by `(ids, stops)` so past replies are decoded once per agent session.
-    reply_texts: ReplyTextCache,
+    replies: Vec<Checked>,
 }
 
+/// A reply as it was checked.
+struct Checked {
+    reply: Reply,
+    /// What it wrote, once asked (`Wrote::of`).
+    text: Option<Option<Rc<Wrote>>>,
+    span: Option<ReplySpan>,
+}
+
+/// A reply's text, its length in code points, and its control tokens.
+struct Wrote {
+    text: String,
+    chars: usize,
+    marks: Vec<Mark>,
+}
+
+impl Wrote {
+    /// None when a publisher cannot write the reply as generated: it does not end as a reply does,
+    /// or holds a token it may not.
+    fn of(reply: &Reply, cx: &Cx) -> Result<Option<Rc<Wrote>>, String> {
+        if reply.ids.iter().any(|id| reply.refuse.contains(id)) {
+            return Ok(None);
+        }
+        let read = reply_text(cx.enc, &cx.names, &reply.ids, &reply.stops)?;
+        Ok(read.map(|(text, marks)| {
+            Rc::new(Wrote {
+                chars: text.chars().count(),
+                text,
+                marks,
+            })
+        }))
+    }
+}
+
+/// Where the prompt writes a reply as generated: from unit `len`, for `chars` units, in one part
+/// from byte `from` to `to`.
+#[derive(Clone, Copy)]
+struct ReplySpan {
+    len: usize,
+    chars: usize,
+    part: usize,
+    from: usize,
+    to: usize,
+}
+
+/// Whether two parts read the same. (The chat app wraps held content in a new object in every
+/// render; the content is the conversation's own, which stays.)
 fn part_same(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Str(x), Value::Str(y)) => **x == **y,
-        (Value::Frag(x), Value::Frag(y)) => Rc::ptr_eq(x, y),
-        (Value::Map(x), Value::Map(y)) => Rc::ptr_eq(x, y),
-        (Value::List(x), Value::List(y)) => Rc::ptr_eq(x, y),
+        (Value::Map(x), Value::Map(y)) if !Rc::ptr_eq(x, y) => {
+            let (x, y) = (x.read(), y.read());
+            x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|((name, v), (other, w))| {
+                    name == other && crate::heap::is_frozen_value(v) && crate::memo::same(v, w)
+                })
+        }
         _ => crate::memo::same(a, b),
     }
 }
 
-fn checkpoint_matches(
-    cp: &WalkCheckpoint,
-    prev_parts: &[Value],
-    cur_parts: &[Value],
-    prev_marks: &[(usize, String)],
-    cur_marks: &[(usize, String)],
-) -> bool {
-    if cp.byte == 0 {
-        if cp.part > cur_parts.len() || cp.part > prev_parts.len() {
-            return false;
-        }
-    } else if cp.part >= cur_parts.len() || cp.part >= prev_parts.len() {
-        return false;
-    }
-    if cur_marks.len() < cp.mark || prev_marks.len() < cp.mark {
-        return false;
-    }
-    if cur_marks[..cp.mark] != prev_marks[..cp.mark] {
-        return false;
-    }
-    if cp.mark < cur_marks.len() && cur_marks[cp.mark].0 < cp.pos {
-        return false;
-    }
-    for i in 0..cp.part {
-        if !part_same(&prev_parts[i], &cur_parts[i]) {
-            return false;
-        }
-    }
-    if cp.byte > 0 {
-        let (Value::Str(ps), Value::Str(cs)) = (&prev_parts[cp.part], &cur_parts[cp.part]) else {
-            return false;
+/// How much of the last prompt the next one starts with.
+struct Shared {
+    /// Whole parts, then bytes of the text part after them.
+    parts: usize,
+    bytes: usize,
+    marks: usize,
+}
+
+impl Shared {
+    fn of(last: &PublisherCache, parts: &[Value], marks: &[Mark]) -> Self {
+        let whole = last
+            .parts
+            .iter()
+            .zip(parts)
+            .take_while(|(a, b)| part_same(a, b))
+            .count();
+        let bytes = match (last.parts.get(whole), parts.get(whole)) {
+            (Some(Value::Str(a)), Some(Value::Str(b))) => crate::emit::shared(a.as_bytes(), b.as_bytes()),
+            _ => 0,
         };
-        if cs.len() < cp.byte || ps.len() < cp.byte || cs.as_bytes()[..cp.byte] != ps.as_bytes()[..cp.byte] {
-            return false;
+        Shared {
+            parts: whole,
+            bytes,
+            marks: last.marks.iter().zip(marks).take_while(|(a, b)| a == b).count(),
         }
     }
-    true
+
+    /// Whether the last prompt up to `cp` is in it. (`marks`: the next prompt's.)
+    fn holds(&self, cp: &WalkCheckpoint, marks: &[Mark]) -> bool {
+        let text = cp.part < self.parts || (cp.part == self.parts && cp.byte <= self.bytes);
+        text && cp.mark <= self.marks && marks.get(cp.mark).is_none_or(|(at, _)| *at >= cp.pos)
+    }
 }
 
 static VERIFY_PUBLISHER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1106,37 +1239,38 @@ pub(crate) fn check(
     replies: &[Value],
     splice: bool,
     cx: &Cx,
-    mut cache_slot: Option<&mut Option<PublisherCache>>,
+    cache_slot: Option<&mut Option<PublisherCache>>,
 ) -> Result<Value, String> {
     let enc = cx.enc;
+    let given = replies;
     let replies: Vec<Reply> = replies.iter().map(reply_of).collect::<Result<_, _>>()?;
+    let keep = cache_slot.is_some();
+    let mut none = None;
+    let slot = cache_slot.unwrap_or(&mut none);
+    let last = slot
+        .take()
+        .filter(|last| last.enc_id == enc.identity && last.safe == cx.safe && !last.checkpoints.is_empty());
     let publisher = if matches!(controls, Value::None | Value::Undef)
         && !cx.safe
-        && parts.len() == 1
-        && let Value::Str(cs) = &parts[0]
-        && let Some(Some(prev)) = cache_slot.as_deref()
-        && prev.enc_id == enc.identity
-        && prev.safe == cx.safe
-        && prev.parts.len() == 1
-        && let Value::Str(ps) = &prev.parts[0]
+        && let [Value::Str(cs)] = parts
+        && let Some(last) = &last
+        && let [Value::Str(ps)] = &last.parts[..]
         && cs.len() >= ps.len()
         && cs.as_bytes()[..ps.len()] == ps.as_bytes()[..]
-        && !prev.checkpoints.is_empty()
     {
         // An incremental scan: reuse all marks strictly before the overlap margin at the end of
-        // `prev`, and only scan the new suffix (with a 128-byte overlap for any control token that
-        // could straddle the boundary).
+        // the last text, and only scan the new suffix (with a 128-byte overlap for any control token
+        // that could straddle the boundary).
         let overlap = 128usize;
         let mut resume_byte = ps.len().saturating_sub(overlap);
         while resume_byte > 0 && !cs.is_char_boundary(resume_byte) {
             resume_byte -= 1;
         }
-        let prev_total_chars = prev.checkpoints.last().unwrap().pos;
-        let tail_chars = ps[resume_byte..].chars().count();
-        let resume_char = prev_total_chars - tail_chars;
-        let keep_marks = prev.marks.partition_point(|(at, _)| *at < resume_char);
+        let last_chars = last.checkpoints.last().unwrap().pos;
+        let resume_char = last_chars - ps[resume_byte..].chars().count();
+        let keep_marks = last.marks.partition_point(|(at, _)| *at < resume_char);
         let mut marks = Vec::with_capacity(keep_marks + 16);
-        marks.extend_from_slice(&prev.marks[..keep_marks]);
+        marks.extend_from_slice(&last.marks[..keep_marks]);
         for (off, s) in cx.names.in_text(&cs[resume_byte..], None) {
             marks.push((resume_char + off, s));
         }
@@ -1145,95 +1279,46 @@ pub(crate) fn check(
         marks_of(parts, controls, cx)
     };
     // The walk: the digest and where it stands at each length a reply recorded, then at the end.
+    // It goes on from the last place in the last prompt that this one starts with, too.
     let mut lens: Vec<usize> = replies
         .iter()
         .filter_map(|r| r.at.as_ref().map(|(len, _)| *len))
         .collect();
     lens.sort_unstable();
     lens.dedup();
-    let mut at: HashMap<usize, (String, usize, usize)> = HashMap::new();
-    let mut new_checkpoints: Vec<WalkCheckpoint> = Vec::with_capacity(lens.len() + 1);
+    let (mut checkpoints, mut checked) = match last {
+        Some(last) if last.window == cx.window && last.media == cx.media => {
+            let shared = Shared::of(&last, parts, &publisher);
+            let mut checkpoints = last.checkpoints;
+            checkpoints.truncate(checkpoints.partition_point(|cp| shared.holds(cp, &publisher)));
+            // A length asked for before that must have been stopped at: the walk goes on before the
+            // first that was not.
+            let end = checkpoints.last().map_or(0, |cp| cp.pos);
+            let missed = lens
+                .iter()
+                .take_while(|len| **len <= end)
+                .find(|len| checkpoints.binary_search_by_key(*len, |cp| cp.pos).is_err());
+            if let Some(len) = missed {
+                checkpoints.truncate(checkpoints.partition_point(|cp| cp.pos < *len));
+            }
+            (checkpoints, last.replies)
+        }
+        // What a reply wrote does not depend on the window or the media.
+        Some(last) => (vec![], last.replies),
+        None => (vec![], vec![]),
+    };
     let mut walk = Walk::new(cx, parts, &publisher);
-    let mut resumed_from: usize = 0;
-    if let Some(Some(prev)) = cache_slot.as_deref()
-        && prev.enc_id == enc.identity
-        && prev.safe == cx.safe
-        && prev.window == cx.window
-        && prev.media == cx.media
-        && !prev.checkpoints.is_empty()
-    {
-        // Fast O(1) check on the last checkpoint first (the 99% append-only case), then binary
-        // search if the tail changed (e.g. drop_thinking rewrote the previous turn).
-        let last_idx = prev.checkpoints.len() - 1;
-        let best_idx = if checkpoint_matches(&prev.checkpoints[last_idx], &prev.parts, parts, &prev.marks, &publisher) {
-            Some(last_idx)
-        } else {
-            let p = prev
-                .checkpoints
-                .partition_point(|cp| checkpoint_matches(cp, &prev.parts, parts, &prev.marks, &publisher));
-            p.checked_sub(1)
-        };
-        if let Some(best_idx) = best_idx {
-            for cp in &prev.checkpoints[..=best_idx] {
-                // At a text part's end a walk from the start stands before the next part.
-                let ended = cp.byte > 0 && matches!(&parts[cp.part], Value::Str(s) if s.len() == cp.byte);
-                let (part, byte) = if ended { (cp.part + 1, 0) } else { (cp.part, cp.byte) };
-                at.insert(cp.pos, (cp.hex.clone(), part, byte));
-                new_checkpoints.push(cp.clone());
-            }
-            let best = &prev.checkpoints[best_idx];
-            walk.pos = best.pos;
-            walk.part = best.part;
-            walk.byte = best.byte;
-            walk.mark = best.mark;
-            walk.hasher = best.hasher.clone();
-            resumed_from = best.pos;
-        }
+    if let Some(cp) = checkpoints.last() {
+        (walk.pos, walk.part, walk.byte, walk.mark) = (cp.pos, cp.part, cp.byte, cp.mark);
+        walk.hasher = cp.hasher.clone();
     }
-    let mut missed_len = false;
-    for &len in &lens {
-        if len <= resumed_from {
-            if at.contains_key(&len) {
-                continue;
-            }
-            // A requested length lies strictly before our resumed checkpoint and wasn't cached:
-            // restart the walk from 0 to keep exact semantics.
-            missed_len = true;
-            break;
-        }
+    // Every length asked for up to here has been stopped at.
+    let resumed = checkpoints.last().map(|cp| cp.pos);
+    for &len in lens.iter().skip_while(|len| resumed.is_some_and(|pos| **len <= pos)) {
         if !walk.advance(len - walk.pos) {
             break;
         }
-        let digest = hex(&walk.hasher);
-        at.insert(len, (digest.clone(), walk.part, walk.byte));
-        new_checkpoints.push(WalkCheckpoint {
-            pos: walk.pos,
-            part: walk.part,
-            byte: walk.byte,
-            mark: walk.mark,
-            hasher: walk.hasher.clone(),
-            hex: digest,
-        });
-    }
-    if missed_len {
-        at.clear();
-        new_checkpoints.clear();
-        walk = Walk::new(cx, parts, &publisher);
-        for &len in &lens {
-            if !walk.advance(len - walk.pos) {
-                break;
-            }
-            let digest = hex(&walk.hasher);
-            at.insert(len, (digest.clone(), walk.part, walk.byte));
-            new_checkpoints.push(WalkCheckpoint {
-                pos: walk.pos,
-                part: walk.part,
-                byte: walk.byte,
-                mark: walk.mark,
-                hasher: walk.hasher.clone(),
-                hex: digest,
-            });
-        }
+        checkpoints.push(WalkCheckpoint::at(&walk));
     }
     let total: usize = if walk.part < parts.len() {
         let mut tail = 0usize;
@@ -1255,190 +1340,372 @@ pub(crate) fn check(
     if total > walk.pos {
         walk.advance(total - walk.pos);
     }
-    let end_hex = hex(&walk.hasher);
-    if new_checkpoints.last().is_none_or(|c| c.pos < walk.pos) {
+    let mut end = WalkCheckpoint::at(&walk);
+    let digest = end.hex.clone();
+    if checkpoints.last().is_none_or(|c| c.pos < walk.pos) {
         // When the walk ended right at the end of a trailing string part, normalize `(part = len, byte = 0)`
         // to `(part = len - 1, byte = last_str.len())` so an append to that string matches on the next turn!
         // Empty texts at the end hold nothing of it: the prompt ends where its last unit does.
-        let (mut end_part, mut end_byte) = (walk.part, walk.byte);
-        if end_byte == 0 && end_part == parts.len() {
-            while end_part > 0 && matches!(&parts[end_part - 1], Value::Str(s) if s.is_empty()) {
-                end_part -= 1;
+        if end.byte == 0 && end.part == parts.len() {
+            while end.part > 0 && matches!(&parts[end.part - 1], Value::Str(s) if s.is_empty()) {
+                end.part -= 1;
             }
-            if end_part > 0
-                && let Value::Str(last) = &parts[end_part - 1]
+            if end.part > 0
+                && let Value::Str(last) = &parts[end.part - 1]
             {
-                (end_part, end_byte) = (end_part - 1, last.len());
+                (end.part, end.byte) = (end.part - 1, last.len());
             }
         }
-        new_checkpoints.push(WalkCheckpoint {
-            pos: walk.pos,
-            part: end_part,
-            byte: end_byte,
-            mark: walk.mark,
-            hasher: walk.hasher.clone(),
-            hex: end_hex.clone(),
-        });
+        checkpoints.push(end);
     }
-    // Each reply: where its span is (its part, and the bytes it takes from where its prompt ends).
-    let mut reply_texts = cache_slot
-        .as_deref_mut()
-        .and_then(|opt| opt.as_mut())
-        .filter(|prev| prev.enc_id == enc.identity)
-        .map(|prev| std::mem::take(&mut prev.reply_texts))
-        .unwrap_or_default();
-    let mut spans: Vec<Option<(usize, usize, usize, usize)>> = vec![];
-    for r in &replies {
-        let span = (|| -> Result<Option<(usize, usize, usize, usize)>, String> {
-            let Some((len, digest)) = &r.at else { return Ok(None) };
-            if r.ids.iter().any(|id| r.refuse.contains(id)) {
-                return Ok(None);
+    // Each reply, where its span is. The replies checked last come in the same order (a fold drops
+    // the first of them), and one before the place the walk went on from stands where it did.
+    let mut from = 0;
+    let mut results: Vec<Checked> = Vec::with_capacity(replies.len());
+    for reply in replies {
+        let before = checked[from..].iter().position(|c| c.reply.same_ids(&reply)).map(|i| {
+            from += i + 1;
+            &mut checked[from - 1]
+        });
+        let mut text = before.as_ref().and_then(|before| before.text.clone());
+        let stands = before
+            .filter(|before| before.reply.at == reply.at)
+            .and_then(|before| before.span)
+            .filter(|span| resumed.is_some_and(|pos| span.len + span.chars <= pos));
+        // The place its prompt ended at, if this prompt starts with that one.
+        let place = reply
+            .at
+            .as_ref()
+            .filter(|_| stands.is_none())
+            .and_then(|(len, digest)| {
+                let cp = &checkpoints[checkpoints.binary_search_by_key(len, |cp| cp.pos).ok()?];
+                (cp.hex == *digest).then_some(cp)
+            });
+        let span = match place {
+            None => stands,
+            Some(cp) => {
+                let wrote = match &text {
+                    Some(wrote) => wrote.clone(),
+                    None => text.insert(Wrote::of(&reply, cx)?).clone(),
+                };
+                wrote.and_then(|wrote| {
+                    let (part, byte) = cp.stands(parts);
+                    let here = match parts.get(part) {
+                        Some(Value::Str(s)) => &s[byte..],
+                        _ => "",
+                    };
+                    let first = publisher.partition_point(|(at, _)| *at < cp.pos);
+                    let theirs = publisher[first..]
+                        .iter()
+                        .take_while(|(at, _)| *at < cp.pos + wrote.chars)
+                        .map(|(at, s)| (at - cp.pos, s));
+                    (here.starts_with(wrote.text.as_str()) && theirs.eq(wrote.marks.iter().map(|(at, s)| (*at, s))))
+                        .then_some(ReplySpan {
+                            len: cp.pos,
+                            chars: wrote.chars,
+                            part,
+                            from: byte,
+                            to: byte + wrote.text.len(),
+                        })
+                })
             }
-            let Some((found, part, byte)) = at.get(len) else {
-                return Ok(None);
-            };
-            if found != digest {
-                return Ok(None);
-            }
-            let cached_rt = if cache_slot.is_some() {
-                let key = (r.ids.clone(), r.stops.clone());
-                if let Some(hit) = reply_texts.get(&key) {
-                    hit.clone()
-                } else {
-                    let computed = reply_text(enc, &cx.names, &r.ids, &r.stops)?;
-                    if reply_texts.len() < 4096 {
-                        reply_texts.insert(key, computed.clone());
-                    }
-                    computed
-                }
-            } else {
-                reply_text(enc, &cx.names, &r.ids, &r.stops)?
-            };
-            let Some((text, own)) = cached_rt else {
-                return Ok(None);
-            };
-            let here = match parts.get(*part) {
-                Some(Value::Str(s)) => &s[*byte..],
-                _ => "",
-            };
-            if !here.starts_with(text.as_str()) {
-                return Ok(None);
-            }
-            let n = text.chars().count();
-            let from = publisher.partition_point(|(at, _)| *at < *len);
-            let to = publisher.partition_point(|(at, _)| *at < len + n);
-            let theirs: Vec<(usize, String)> = publisher[from..to]
-                .iter()
-                .map(|(at, s)| (at - len, s.clone()))
-                .collect();
-            if theirs != own {
-                return Ok(None);
-            }
-            Ok(Some((*len, n, *part, *byte + text.len())))
-        })()?;
-        spans.push(span);
+        };
+        results.push(Checked { reply, text, span });
     }
     // The kept replies: those after the last that is not, each after the one before.
-    let mut first = spans.iter().rposition(Option::is_none).map_or(0, |i| i + 1);
+    let mut first = results.iter().rposition(|r| r.span.is_none()).map_or(0, |i| i + 1);
     let mut end = 0usize;
-    for (i, span) in spans.iter().enumerate().skip(first) {
-        let (len, n, ..) = span.unwrap();
-        if len < end {
+    for (i, span) in results
+        .iter()
+        .enumerate()
+        .skip(first)
+        .filter_map(|(i, r)| Some((i, r.span?)))
+    {
+        if span.len < end {
             first = i;
         }
-        end = len + n;
-    }
-    let kept: Vec<usize> = (first..spans.len()).collect();
-    if let Some(slot) = cache_slot {
-        *slot = Some(PublisherCache {
-            enc_id: enc.identity.clone(),
-            safe: cx.safe,
-            window: cx.window,
-            media: cx.media.clone(),
-            parts: parts.to_vec(),
-            marks: publisher.clone(),
-            checkpoints: new_checkpoints,
-            reply_texts,
-        });
-    }
-    if *VERIFY_PUBLISHER.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some()) && resumed_from > 0 {
-        let mut ref_walk = Walk::new(cx, parts, &publisher);
-        let ref_total: usize = parts
-            .iter()
-            .map(|p| match p {
-                Value::Str(s) => s.chars().count(),
-                _ => 1,
-            })
-            .sum();
-        ref_walk.advance(ref_total);
-        assert_eq!(total, ref_total, "cached publisher::check total differs");
-        assert_eq!(end_hex, hex(&ref_walk.hasher), "cached publisher::check digest differs");
+        end = span.len + span.chars;
     }
     let mut m = Map::default();
     m.insert(Rc::from("len"), Value::Int(total as i64));
-    m.insert(Rc::from("digest"), Value::str(&end_hex));
+    m.insert(Rc::from("digest"), Value::Str(digest.into()));
     m.insert(
         Rc::from("kept"),
-        Value::list(kept.iter().map(|i| Value::Int(*i as i64)).collect()),
+        Value::list((first..results.len()).map(|i| Value::Int(i as i64)).collect()),
     );
     if splice {
         // The parts cut around each kept reply's span (its text is in one text part). In a safe
         // program given the format's control tokens, each piece of text is written with them as
         // token values (`with_tokens`), the rest as text.
         let tokens = cx.safe && matches!(controls, Value::List(_));
-        let mut starts = vec![0usize; parts.len() + 1];
-        for (k, p) in parts.iter().enumerate() {
-            starts[k + 1] = starts[k]
-                + match p {
+        // The unit each part starts at.
+        let mut starts = vec![0usize; parts.len()];
+        for k in 1..parts.len() {
+            starts[k] = starts[k - 1]
+                + match &parts[k - 1] {
                     Value::Str(s) => s.chars().count(),
                     _ => 1,
                 };
         }
-        let text = |k: usize, from: usize, to: usize| -> Option<Value> {
+        // Part `k` from byte `from`, which is unit `unit`, to byte `to`.
+        let text = |k: usize, (unit, from): (usize, usize), to: usize| -> Option<Value> {
             let Value::Str(s) = &parts[k] else { return None };
+            debug_assert_eq!(
+                unit,
+                starts[k] + s[..from].chars().count(),
+                "a piece starts at another unit"
+            );
             (to > from).then(|| {
                 if tokens {
-                    with_tokens(&s[from..to], starts[k] + s[..from].chars().count(), &publisher, cx)
+                    with_tokens(&s[from..to], unit, &publisher, cx)
                 } else {
                     Value::str(&s[from..to])
                 }
             })
         };
         // (A part left whole keeps its place, empty or not: a caller indexes the parts.)
-        let whole = |k: usize, from: usize| match &parts[k] {
+        let whole = |k: usize, (unit, from): (usize, usize)| match &parts[k] {
             Value::Str(s) if from == 0 && s.is_empty() => Some(parts[k].clone()),
-            Value::Str(s) => text(k, from, s.len()),
+            Value::Str(s) => text(k, (unit, from), s.len()),
             p => Some(p.clone()),
         };
-        let (mut out, mut part, mut byte) = (vec![], 0usize, 0usize);
-        for i in &kept {
-            let (len, _, at_part, end) = spans[*i].unwrap();
-            let start = at[&len].2;
-            if at_part > part {
-                out.extend(whole(part, byte));
-                out.extend((part + 1..at_part).filter_map(|k| whole(k, 0)));
-                byte = 0;
+        let (mut out, mut part, mut at) = (vec![], 0usize, (0usize, 0usize));
+        for (i, span) in results
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter_map(|(i, r)| Some((i, r.span?)))
+        {
+            if span.part > part {
+                out.extend(whole(part, at));
+                out.extend((part + 1..span.part).filter_map(|k| whole(k, (starts[k], 0))));
+                at = (starts[span.part], 0);
             }
-            out.extend(text(at_part, byte, start));
+            out.extend(text(span.part, at, span.from));
             let mut r = Map::default();
-            r.insert(Rc::from("reply"), Value::Int(*i as i64));
+            r.insert(Rc::from("reply"), Value::Int(i as i64));
             out.push(Value::map(r));
-            (part, byte) = (at_part, end);
+            (part, at) = (span.part, (span.len + span.chars, span.to));
         }
         if part < parts.len() {
-            out.extend(whole(part, byte));
-            out.extend((part + 1..parts.len()).filter_map(|k| whole(k, 0)));
+            out.extend(whole(part, at));
+            out.extend((part + 1..parts.len()).filter_map(|k| whole(k, (starts[k], 0))));
         }
         m.insert(Rc::from("parts"), Value::list(out));
     }
-    Ok(Value::map(m))
+    if keep {
+        *slot = Some(PublisherCache {
+            enc_id: enc.identity.clone(),
+            safe: cx.safe,
+            window: cx.window,
+            media: cx.media.clone(),
+            parts: parts.to_vec(),
+            marks: publisher,
+            checkpoints,
+            replies: results,
+        });
+    }
+    let found = Value::map(m);
+    let verify = || std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some();
+    if keep && *VERIFY_PUBLISHER.get_or_init(verify) {
+        let whole = check(parts, controls, given, splice, cx, None)?;
+        assert_eq!(
+            found.to_wire(),
+            whole.to_wire(),
+            "a publisher check that went on from the last one differs from the whole one"
+        );
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::random::{Rng, merging_encoder, text};
     use crate::emit::{Graded, Size, Step};
     use crate::fit::{Clip, Drop};
+
+    /// A turn of a conversation: what its publisher writes before the reply, and the reply.
+    struct Turn {
+        before: Vec<Value>,
+        ids: Rc<[u32]>,
+        /// The prompt it answered, as `check` gave it.
+        prompt: Option<(Value, Value)>,
+        /// The publisher writes something else for it.
+        rewritten: bool,
+    }
+
+    /// A prompt's parts: text joined to the text before it, a held value a part of its own.
+    fn join(parts: &mut Vec<Value>, more: &[Value]) {
+        for part in more {
+            match (parts.last_mut(), part) {
+                (Some(Value::Str(last)), Value::Str(s)) => *last = format!("{}{}", &**last, &**s).as_str().into(),
+                _ => parts.push(part.clone()),
+            }
+        }
+    }
+
+    /// A part that is no text: a picture, or content that was held back from the format's text.
+    fn held(r: &mut Rng) -> Value {
+        let (raw, text) = (1 + r.next(3), text(r));
+        let content = match r.next(4) {
+            0 => return Value::from_json(&serde_json::json!({"type": "image", "raw": raw, "src": r.next(3)})),
+            1 => Value::Frag(Rc::new(vec![Item::Text(text), Item::Tok(274)])),
+            kind => {
+                let parts = Value::from_json(&serde_json::json!([{"type": "text", "text": &*text}]));
+                if kind == 2 {
+                    crate::value::freeze(&parts);
+                }
+                parts
+            }
+        };
+        let fields = [("held", content), ("raw", Value::Int(raw as i64))];
+        Value::map(fields.into_iter().map(|(name, v)| (name.into(), v)).collect())
+    }
+
+    /// Every part that is no text in an object of its own, as each render makes them.
+    fn wrap_again(parts: &mut [Value]) {
+        for part in parts {
+            if let Value::Map(m) = part {
+                let again = Value::map(m.read().clone());
+                *part = again;
+            }
+        }
+    }
+
+    /// Adds to the held content that can still change, as a program may between two renders.
+    fn change_held(parts: &[Value]) {
+        for part in parts {
+            if let Value::Map(m) = part
+                && let Some(Value::List(content)) = m.read().get("held")
+                && let Ok(mut content) = content.write()
+            {
+                content.push(Value::Int(1));
+            }
+        }
+    }
+
+    fn before(r: &mut Rng) -> Vec<Value> {
+        let mut parts = vec![Value::str("<|im_start|>user\n"), Value::str(&text(r))];
+        if r.next(4) == 0 {
+            parts.extend([held(r), Value::str(&text(r))]);
+        }
+        parts
+    }
+
+    #[test]
+    fn a_check_that_goes_on_from_the_last_finds_what_the_whole_one_does() {
+        let enc = merging_encoder();
+        let (mut kept, mut not_kept) = (0, 0);
+        for seed in 1..600 {
+            let mut r = Rng::new(seed);
+            let (safe, splice, given) = (r.next(2) == 0, r.next(2) == 0, r.next(2) == 0);
+            let mut last = None;
+            let mut turns: Vec<Turn> = vec![];
+            for step in 0..14 {
+                let cx = Cx::new(&enc, safe, (r.next(20) == 0).then_some(500), &[], &[]);
+                let mut parts = vec![Value::str("<|im_start|>system")];
+                for turn in &turns {
+                    join(&mut parts, &turn.before);
+                    let (wrote, _) = reply_text(&enc, &cx.names, &turn.ids, &[274]).unwrap().unwrap();
+                    join(
+                        &mut parts,
+                        &[Value::str(if turn.rewritten { "rewritten" } else { &wrote })],
+                    );
+                }
+                let next = before(&mut r);
+                join(&mut parts, &next);
+                wrap_again(&mut parts);
+                // The format's own tokens, when it gives them: here all that its text reads as. (A
+                // held part is its marker there, `raw` code points long.)
+                let controls = if given {
+                    let raw = |p: &Value| match p {
+                        Value::Str(s) => s.to_string(),
+                        Value::Map(held) => match held.read()["raw"] {
+                            Value::Int(raw) => "\u{FFFC}".repeat(raw as usize),
+                            _ => unreachable!("it is a number"),
+                        },
+                        _ => unreachable!("a part is text or an object"),
+                    };
+                    let whole: String = parts.iter().map(raw).collect();
+                    let found = cx.names.in_text(&whole, None).into_iter();
+                    // (Now and then one of them is a message's text, not the format's.)
+                    let own = found.filter(|_| r.next(200) > 0);
+                    Value::list(
+                        own.map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
+                            .collect(),
+                    )
+                } else {
+                    Value::None
+                };
+                let replies: Vec<Value> = turns
+                    .iter()
+                    .map(|turn| {
+                        let mut reply = Map::default();
+                        // (A reply may say what it answered in one render and not in another.)
+                        if let Some((len, digest)) = turn.prompt.as_ref().filter(|_| r.next(8) > 0) {
+                            reply.insert("len".into(), len.clone());
+                            reply.insert("digest".into(), digest.clone());
+                        }
+                        let ids = Item::Tokens(turn.ids.clone(), Rc::from([]));
+                        reply.insert("ids".into(), Value::Frag(Rc::new(vec![ids])));
+                        reply.insert("stops".into(), Value::list(vec![Value::Int(274)]));
+                        reply.insert("refuse".into(), Value::list(vec![Value::Int(265)]));
+                        Value::map(reply)
+                    })
+                    .collect();
+                let find = |last| {
+                    let found = check(&parts, &controls, &replies, splice, &cx, last);
+                    found.unwrap_or_else(|e| panic!("seed {seed} step {step}: {e}"))
+                };
+                let (found, whole) = (find(Some(&mut last)), find(None));
+                assert_eq!(found.to_wire(), whole.to_wire(), "seed {seed} step {step}");
+                let found = found.to_json();
+                let these = found["kept"].as_array().unwrap().len();
+                (kept, not_kept) = (kept + these, not_kept + replies.len() - these);
+                // The model answers; now and then the conversation changes behind the next prompt.
+                let mut ids = enc.encode_run(&text(&mut r), false, r.next(2) == 0);
+                ids.push(274);
+                turns.push(Turn {
+                    before: next,
+                    ids: ids.into(),
+                    prompt: (r.next(12) > 0)
+                        .then(|| (Value::from_json(&found["len"]), Value::from_json(&found["digest"]))),
+                    rewritten: false,
+                });
+                let at = r.next(turns.len());
+                match r.next(19) {
+                    0 => {
+                        turns.drain(..at);
+                    }
+                    1 => turns[at].before = before(&mut r),
+                    2 => turns[at].rewritten = !turns[at].rewritten,
+                    3 => turns.truncate(at),
+                    4 => turns[at].ids = turns[at].ids.to_vec().into(),
+                    5 | 6 => last = None,
+                    7 => turns.iter().for_each(|turn| change_held(&turn.before)),
+                    _ => {}
+                }
+            }
+        }
+        assert!(kept > 1000 && not_kept > 1000, "{kept} replies kept, {not_kept} not");
+    }
+
+    #[test]
+    fn a_control_token_is_found_by_its_id_whatever_the_ids_size() {
+        let ids = [0, 63, 64, 1000, BITS - 1, BITS, BITS + 64, u32::MAX];
+        for held in [&ids[..], &ids[..4], &ids[5..], &[]] {
+            let controls = Controls::new(held.iter().map(|id| (*id, format!("<|{id}|>"))), vec![]);
+            let near = ids
+                .iter()
+                .flat_map(|id| [id.saturating_sub(1), *id, id.saturating_add(1)]);
+            for id in near.chain([65, 999, 1 << 20]) {
+                let text = held.contains(&id).then(|| format!("<|{id}|>"));
+                assert_eq!(controls.contains(&id), text.is_some(), "{id} in {held:?}");
+                assert_eq!(controls.get(&id), text.as_deref(), "{id} in {held:?}");
+            }
+        }
+    }
 
     /// "The same clip digests alike however its fields were written."
     #[test]
@@ -1512,7 +1779,7 @@ mod tests {
         let action = Rc::new(crate::emit::SpanSpec {
             label: Rc::from("scroll"),
             kind: SpanKind::Affordance,
-            meta: serde_json::Value::Null,
+            meta: Default::default(),
         });
         let rest = |clip, drop, step| {
             bytes(&SpanKind::Box {

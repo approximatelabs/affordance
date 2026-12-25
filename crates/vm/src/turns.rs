@@ -3,9 +3,11 @@
 //! from turns and the laid-out screen (`turnPlan`). Which records, in what order, reduced how, is
 //! the strategy's, in TSX. Only template apps translate a plan into their compatibility
 //! `messages` input. Content remains a runtime value and may hold native token IDs and spans.
-use crate::emit::{Capture, Item, Span};
+use crate::emit::{Capture, Item, Span, shared};
 use crate::interp::emit_child;
-use crate::value::{Map, Value};
+use crate::publisher::Mark;
+use crate::value::{Map, Value, count_chars};
+use std::ops::Range;
 use std::rc::Rc;
 
 #[derive(Clone, Debug)]
@@ -200,9 +202,12 @@ fn field(m: &Map, key: &str) -> Value {
 /// callbacks belong to a past render and must never be callable now.
 fn snapshot(v: Value) -> Result<Value, String> {
     fn passive(meta: &mut serde_json::Value) {
-        if let Some(m) = meta.as_object_mut() {
-            m.remove("handler");
-            m.remove("projected_tool");
+        for key in ["handler", "projected_tool"] {
+            if meta.get(key).is_some()
+                && let Some(m) = meta.as_object_mut()
+            {
+                m.remove(key);
+            }
         }
     }
     Ok(match v {
@@ -728,7 +733,7 @@ fn drop_history(
     Ok(serde_json::Value::Array(messages))
 }
 
-pub(crate) fn flatten(
+fn flatten(
     v: &Value,
     enc: &crate::emit::Encoder,
     safe: bool,
@@ -736,7 +741,7 @@ pub(crate) fn flatten(
     position: &mut Option<(usize, usize)>,
     cache: &mut crate::emit::RunCache,
 ) -> Result<Value, String> {
-    Ok(laid_text(v, enc, safe, window, position, cache, None)?.text)
+    Ok(laid_text(v, enc, safe, window, position, cache, None, None)?.text)
 }
 
 /// What `textContent` reads in content, and, when asked, what else a template app needs of a
@@ -744,24 +749,52 @@ pub(crate) fn flatten(
 /// place) and whether it declares where the reply starts (`<span label="generation" think>`).
 pub(crate) struct Laid {
     pub text: Value,
-    pub controls: Vec<(usize, String)>,
+    pub controls: Vec<Mark>,
     pub think: Option<bool>,
     /// The text of the format's generation prompt, where it wraps it in a `generation` span.
     pub generation: Option<String>,
 }
 
-/// Prefix cache kept on `RunCache` across append-only turns so `laid_text` avoids re-scanning
-/// control tokens, counting code points, and decoding tokens on unchanged history items.
+/// What the last read of laid-out content was, kept for the agent's next (`LastReads`): a
+/// conversation grows at its end, so reading goes on where the new items start. Nothing that has
+/// not changed is decoded, counted or searched for control tokens again.
 pub(crate) struct LaidCache {
     enc_id: String,
     safe: bool,
     window: Option<usize>,
-    with_controls: bool,
     items: Rc<Vec<Item>>,
-    /// `(item_end_idx, out_byte_len, char_n, found_len)` at `open_depth == 0` where `out.run` is empty.
-    checkpoints: Vec<(usize, usize, usize, usize)>,
+    /// Where reading can go on: after each text outside a box.
+    checkpoints: Vec<Checkpoint>,
     out: Rc<str>,
-    found: Vec<(usize, String)>,
+    found: Vec<Mark>,
+    /// The long runs of ids decoded into `out`, in order.
+    long: Vec<LongRun>,
+    /// The long boxes laid out for it, in order.
+    boxes: Vec<crate::emit::KeptLayout>,
+}
+
+/// What had been read once `item` items were: bytes and code points of text, and control tokens.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    item: usize,
+    bytes: usize,
+    chars: usize,
+    found: usize,
+}
+
+/// A long run of ids in the text read, kept so that a run that goes on from it (a history laid
+/// out in a box is one run) is decoded only from there.
+#[derive(Default)]
+struct LongRun {
+    ids: Vec<u32>,
+    /// Where its text starts in `LaidCache::out`, in code points too, and its first control token
+    /// in `LaidCache::found`.
+    bytes: usize,
+    chars: usize,
+    found: usize,
+    /// What it holds up to and with each of its control tokens, counted from its own start: a run
+    /// can be decoded in parts around those (`Encoder::parting_text`). `item` counts its ids.
+    parts: Vec<Checkpoint>,
 }
 
 #[inline]
@@ -783,7 +816,9 @@ fn item_same_for_laid(a: &Item, b: &Item) -> bool {
 }
 
 /// Content read as `textContent` reads it. With `controls` (a tokenizer's control tokens), their
-/// places in the text are found in the same pass.
+/// places in the text are found in the same pass. `kept` is where an agent keeps its last read: this
+/// one goes on from it, and takes its place.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn laid_text(
     v: &Value,
     enc: &crate::emit::Encoder,
@@ -791,6 +826,7 @@ pub(crate) fn laid_text(
     window: Option<usize>,
     position: &mut Option<(usize, usize)>,
     cache: &mut crate::emit::RunCache,
+    kept: Option<&mut Option<LaidCache>>,
     controls: Option<&crate::publisher::Controls>,
 ) -> Result<Laid, String> {
     use crate::emit::{Live, Out};
@@ -835,7 +871,43 @@ pub(crate) fn laid_text(
         None => (None, None),
     };
     let graded = position.is_some();
-    let boxes = |sub: &[crate::emit::Item], cache: &mut crate::emit::RunCache| -> Result<Vec<u32>, String> {
+    // An agent's renders read on from what the last one read (`LaidCache`).
+    let kept = kept.filter(|_| cache.enabled && !graded);
+    let keep = kept.is_some();
+    let mut none = None;
+    let kept = kept.unwrap_or(&mut none);
+    let mut last = kept
+        .take()
+        .filter(|l| l.enc_id == enc.identity && l.safe == safe && l.window == window);
+    let mut out = TextOut::new(enc, safe, controls);
+    let mut checkpoints: Vec<Checkpoint> = Vec::new();
+    let mut start = Checkpoint {
+        item: 0,
+        bytes: 0,
+        chars: 0,
+        found: 0,
+    };
+    if let Some(last) = &last {
+        let common = items
+            .iter()
+            .zip(last.items.iter())
+            .take_while(|(a, b)| item_same_for_laid(a, b))
+            .count();
+        let places = last.checkpoints.partition_point(|c| c.item <= common);
+        if places > 0 {
+            start = last.checkpoints[places - 1];
+            out.out.reserve(last.out.len() + 4096);
+            out.out.push_str(&last.out[..start.bytes]);
+            out.n = start.chars;
+            out.found.extend_from_slice(&last.found[..start.found]);
+            checkpoints.extend_from_slice(&last.checkpoints[..places]);
+        }
+    }
+    // Lays out the box that `items[at]` is, going on from its layout in the last read. The boxes
+    // before `start` are not read again, and stay as they are.
+    let kept_boxes = last.as_mut().map(|l| std::mem::take(&mut l.boxes)).unwrap_or_default();
+    let (mut laid_boxes, mut before): (Vec<_>, Vec<_>) = kept_boxes.into_iter().partition(|b| b.from() < start.item);
+    let mut boxes = |at: Range<usize>, cache: &mut crate::emit::RunCache| -> Result<Rc<crate::Rendered>, String> {
         if graded {
             return Err(String::new());
         }
@@ -843,60 +915,31 @@ pub(crate) fn laid_text(
         live.window = window;
         live.safe = safe;
         live.start_in_prompt();
-        live.replay(sub)?;
-        let (ids, spans) = live.finish()?;
-        if spans.iter().any(|s| s.meta.get("img").is_some()) {
+        let sub = &items[at.clone()];
+        let same = before.iter().position(|b| b.starts_as(sub)).map(|i| before.remove(i));
+        let same = same.and_then(|b| b.shared(&live, sub));
+        let (laid, kept) = live.lay_out(items, at, &[], same)?;
+        if laid.spans.iter().any(|s| s.meta.get("img").is_some()) {
             return Err(String::new());
         }
-        Ok(ids)
+        laid_boxes.extend(kept);
+        Ok(laid)
     };
-    // Resume from the longest matching prefix checkpoint when the agent's RunCache is enabled.
-    let mut out = TextOut::new(enc, safe, controls);
-    let mut checkpoints: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut start_at = 0usize;
-    if cache.enabled
-        && !graded
-        && let Some(prev) = cache.laid_cache.as_ref()
-        && prev.enc_id == enc.identity
-        && prev.safe == safe
-        && prev.window == window
-        && prev.with_controls == controls.is_some()
-        && !prev.checkpoints.is_empty()
-    {
-        let mut common = 0usize;
-        let limit = items.len().min(prev.items.len());
-        while common < limit && item_same_for_laid(&items[common], &prev.items[common]) {
-            common += 1;
-        }
-        if let Some(cp_pos) = prev.checkpoints.iter().rposition(|(idx, ..)| *idx <= common) {
-            let (item_idx, out_bytes, char_n, found_len) = prev.checkpoints[cp_pos];
-            out.out.reserve(out_bytes + 4096);
-            out.out.push_str(&prev.out[..out_bytes]);
-            out.n = char_n;
-            out.found.extend_from_slice(&prev.found[..found_len]);
-            checkpoints.extend_from_slice(&prev.checkpoints[..=cp_pos]);
-            start_at = item_idx;
-        }
-    }
-    let record_cps = cache.enabled && !graded;
+    out.before = last.as_ref();
+    out.long = keep.then(Vec::new);
+    out.long_run = cache.lengths.run;
     if written_text(
-        &items[start_at..],
-        start_at,
+        items,
+        start.item,
         &mut out,
-        &mut |sub| boxes(sub, cache),
-        record_cps.then_some(&mut checkpoints),
+        &mut |at| boxes(at, cache),
+        keep.then_some(&mut checkpoints),
     )? {
         let text = out.finish()?;
         if *VERIFY_TEXT.get_or_init(|| std::env::var_os("AFFORDANCE_RENDER_VERIFY").is_some()) {
-            if start_at > 0 {
+            if last.is_some() {
                 let mut ref_out = TextOut::new(enc, safe, controls);
-                assert!(written_text(
-                    items,
-                    0,
-                    &mut ref_out,
-                    &mut |sub| boxes(sub, cache),
-                    None
-                )?);
+                assert!(written_text(items, 0, &mut ref_out, &mut |at| boxes(at, cache), None)?);
                 let ref_text = ref_out.finish()?;
                 assert_eq!(text, ref_text, "cached laid_text output differs from full pass");
                 assert_eq!(
@@ -904,7 +947,9 @@ pub(crate) fn laid_text(
                     "cached laid_text controls differ from full pass"
                 );
             }
-            if items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance))) {
+            let has_box = items.iter().any(|i| matches!(i, crate::emit::Item::Open(s) if !matches!(s.kind, crate::emit::SpanKind::Label | crate::emit::SpanKind::Affordance)));
+            // A token that takes the space beside it does so in a whole layout, and not in text read as written.
+            if has_box && enc.flags.is_empty() {
                 let mut live = Live::new(enc, cache);
                 live.window = window;
                 live.safe = safe;
@@ -919,22 +964,28 @@ pub(crate) fn laid_text(
                 );
             }
         }
-        let text_rc: Rc<str> = Rc::from(text);
-        if record_cps {
-            cache.laid_cache = Some(LaidCache {
+        let text: Rc<str> = Rc::from(text);
+        let TextOut { found, long, .. } = out;
+        if keep {
+            // The long runs in the text read before stand where they did.
+            let mut runs: Vec<LongRun> = last.map(|l| l.long).unwrap_or_default();
+            runs.truncate(runs.partition_point(|l| l.bytes < start.bytes));
+            runs.extend(long.into_iter().flatten());
+            *kept = Some(LaidCache {
                 enc_id: enc.identity.clone(),
                 safe,
                 window,
-                with_controls: controls.is_some(),
                 items: items.clone(),
                 checkpoints,
-                out: text_rc.clone(),
-                found: out.found.clone(),
+                out: text.clone(),
+                found: found.clone(),
+                long: runs,
+                boxes: laid_boxes,
             });
         }
         return Ok(Laid {
-            text: Value::Str(text_rc.into()),
-            controls: out.found,
+            text: Value::Str(text.into()),
+            controls: found,
             think,
             generation,
         });
@@ -1011,7 +1062,12 @@ struct TextOut<'a> {
     out: String,
     n: usize,
     run: Vec<u32>,
-    found: Vec<(usize, String)>,
+    found: Vec<Mark>,
+    /// The last read, whose long runs this one may go on from.
+    before: Option<&'a LaidCache>,
+    /// Its own long runs, when they are kept: those of so many ids or more.
+    long: Option<Vec<LongRun>>,
+    long_run: usize,
 }
 
 impl<'a> TextOut<'a> {
@@ -1024,6 +1080,9 @@ impl<'a> TextOut<'a> {
             n: 0,
             run: vec![],
             found: vec![],
+            before: None,
+            long: None,
+            long_run: 0,
         }
     }
     fn text(&mut self, t: &str) -> Result<(), String> {
@@ -1035,7 +1094,7 @@ impl<'a> TextOut<'a> {
                 self.found
                     .extend(names.in_text(t, None).into_iter().map(|(o, s)| (at + o, s)));
             }
-            self.n += t.chars().count();
+            self.n += count_chars(t);
         }
         self.out.push_str(t);
         Ok(())
@@ -1047,35 +1106,116 @@ impl<'a> TextOut<'a> {
         if self.run.is_empty() {
             return Ok(());
         }
-        if self.run.len() == 1
-            && let Some(names) = self.controls
-            && let Some(name) = names.get(&self.run[0])
+        let run = std::mem::take(&mut self.run);
+        if let Some(names) = self.controls
+            && self.flush_parts(names, &run)?
         {
-            let text = self.enc.decode(&self.run)?;
-            self.found.push((self.n, name.clone()));
-            self.n += text.chars().count();
-            self.out.push_str(&text);
-            self.run.clear();
+            self.keep_long(run);
             return Ok(());
         }
-        let text = self.enc.decode(&self.run)?;
+        let text = self.enc.decode(&run)?;
         if let Some(names) = self.controls {
             let (mut from, mut after, mut at) = (0, None, self.n);
-            for (k, id) in self.run.iter().enumerate() {
-                if let Some(name) = names.get(id) {
-                    at += crate::publisher::decode_after(self.enc, after, &self.run[from..k])
-                        .chars()
-                        .count();
-                    self.found.push((at, name.clone()));
-                    at += self.enc.decode(&[*id])?.chars().count();
+            for (k, id) in run.iter().enumerate() {
+                if let Some(name) = names.name(*id) {
+                    if from < k {
+                        at += count_chars(&crate::publisher::decode_after(self.enc, after, &run[from..k]));
+                    }
+                    self.found.push((at, name));
+                    at += count_chars(&self.enc.decode(&[*id])?);
                     (from, after) = (k + 1, Some(*id));
                 }
             }
-            self.n += text.chars().count();
+            self.n += count_chars(&text);
         }
         self.out.push_str(&text);
-        self.run.clear();
+        self.reuse(run);
         Ok(())
+    }
+    /// The buffer of a run that has been read, for the next.
+    fn reuse(&mut self, mut run: Vec<u32>) {
+        run.clear();
+        self.run = run;
+    }
+    /// Read `run` part by part, between its control tokens; false when a control token in it does
+    /// not part the text around it. A long run goes on from the last read's.
+    fn flush_parts(&mut self, names: &crate::publisher::Controls, run: &[u32]) -> Result<bool, String> {
+        let long = self.long.is_some() && run.len() >= self.long_run;
+        let before = self.before.filter(|_| long).and_then(|last| {
+            let (same, run) = (last.long.iter().map(|l| (shared(&l.ids, run), l))).max_by_key(|(same, _)| *same)?;
+            let parts = run.parts.partition_point(|p| p.item <= same);
+            (parts > 0).then_some((last, run, parts))
+        });
+        let from = before.map_or(0, |(_, l, parts)| l.parts[parts - 1].item);
+        let mut controls = vec![];
+        for (k, id) in run.iter().enumerate().skip(from) {
+            if names.contains(id) {
+                let Some(text) = self.enc.parting_text(*id) else {
+                    return Ok(false);
+                };
+                controls.push((k, text));
+            }
+        }
+        if controls.is_empty() && from == 0 {
+            return Ok(false);
+        }
+        let mut kept = LongRun {
+            ids: vec![],
+            bytes: self.out.len(),
+            chars: self.n,
+            found: self.found.len(),
+            parts: vec![],
+        };
+        if let Some((last, l, parts)) = before {
+            let p = l.parts[parts - 1];
+            self.out.push_str(&last.out[l.bytes..l.bytes + p.bytes]);
+            self.found.extend(
+                last.found[l.found..l.found + p.found]
+                    .iter()
+                    .map(|(at, name)| (at - l.chars + kept.chars, name.clone())),
+            );
+            self.n += p.chars;
+            kept.parts.extend_from_slice(&l.parts[..parts]);
+        }
+        let mut done = from;
+        for (k, text) in controls {
+            self.part(&run[done..k])?;
+            self.found
+                .push((self.n, names.name(run[k]).expect("it is a control token")));
+            self.out.push_str(text);
+            self.n += count_chars(text);
+            done = k + 1;
+            if long {
+                kept.parts.push(Checkpoint {
+                    item: done,
+                    bytes: self.out.len() - kept.bytes,
+                    chars: self.n - kept.chars,
+                    found: self.found.len() - kept.found,
+                });
+            }
+        }
+        self.part(&run[done..])?;
+        if long && let Some(runs) = &mut self.long {
+            runs.push(kept);
+        }
+        Ok(true)
+    }
+    /// The text of ids that hold no control token.
+    fn part(&mut self, ids: &[u32]) -> Result<(), String> {
+        if !ids.is_empty() {
+            let text = self.enc.decode(ids)?;
+            self.n += count_chars(&text);
+            self.out.push_str(&text);
+        }
+        Ok(())
+    }
+    /// `run` has been read in parts: a long one keeps its ids.
+    fn keep_long(&mut self, run: Vec<u32>) {
+        let long = run.len() >= self.long_run;
+        match self.long.as_mut().filter(|_| long).and_then(|l| l.last_mut()) {
+            Some(kept) => kept.ids = run,
+            None => self.reuse(run),
+        }
     }
     fn finish(&mut self) -> Result<String, String> {
         self.flush()?;
@@ -1097,18 +1237,18 @@ pub(crate) fn written_as_text(spec: &crate::emit::SpanSpec) -> bool {
         && !(&*spec.label == "history" && spec.meta["graded"] == true)
 }
 
-/// Content written into `out` as text (`true`), or `false` when something in it is laid out
-/// differently from its text. `boxes` lays out a box's items (its open to its close) and gives its
-/// ids; an error with no message: it holds something that is not text (a picture).
+/// Content from `items[from]` on written into `out` as text (`true`), or `false` when something in
+/// it is laid out differently from its text. `boxes` lays out a box, given where its items are (its
+/// open to its close); an error with no message: it holds something that is not text (a picture).
 fn written_text(
     items: &[crate::emit::Item],
-    base_idx: usize,
+    from: usize,
     out: &mut TextOut,
-    boxes: &mut dyn FnMut(&[crate::emit::Item]) -> Result<Vec<u32>, String>,
-    mut checkpoints: Option<&mut Vec<(usize, usize, usize, usize)>>,
+    boxes: &mut dyn FnMut(Range<usize>) -> Result<Rc<crate::Rendered>, String>,
+    mut checkpoints: Option<&mut Vec<Checkpoint>>,
 ) -> Result<bool, String> {
     use crate::emit::{Item, SpanKind};
-    let mut at = 0;
+    let mut at = from;
     while at < items.len() {
         let item = &items[at];
         at += 1;
@@ -1119,7 +1259,12 @@ fn written_text(
                 // `out.text` flushed `out.run`, and Box spans are handled atomically below, so
                 // every Text item boundary is a valid resume point even inside `<history>` / `<turn>`.
                 if let Some(cps) = checkpoints.as_deref_mut() {
-                    cps.push((base_idx + at, out.out.len(), out.n, out.found.len()));
+                    cps.push(Checkpoint {
+                        item: at,
+                        bytes: out.out.len(),
+                        chars: out.n,
+                        found: out.found.len(),
+                    });
                 }
             }
             Item::Tok(id) => out.ids(&[*id]),
@@ -1137,8 +1282,8 @@ fn written_text(
                 if depth > 0 {
                     return Ok(false);
                 }
-                match boxes(&items[start..at]) {
-                    Ok(laid) => out.ids(&laid),
+                match boxes(start..at) {
+                    Ok(laid) => out.ids(&laid.ids),
                     Err(e) if e.is_empty() => return Ok(false),
                     Err(e) => return Err(e),
                 }
@@ -1171,13 +1316,13 @@ pub(crate) fn screen_actions(plan: &TurnPlan) -> Vec<Span> {
 }
 
 /// The handler references of the affordances a value carries, laid out or not.
-pub(crate) fn handlers_in(v: &Value, out: &mut std::collections::HashSet<u64>) {
+pub(crate) fn handlers_in(v: &Value, out: &mut crate::hash::HashSet<u64>) {
     match v {
         Value::Frag(items) => {
             for item in items.iter() {
                 match item {
-                    Item::Tokens(_, spans) => out.extend(spans.iter().filter_map(|s| s.meta["handler"].as_u64())),
-                    Item::Open(spec) => out.extend(spec.meta["handler"].as_u64()),
+                    Item::Tokens(_, spans) => out.extend(spans.iter().filter_map(|s| s.meta.get("handler")?.as_u64())),
+                    Item::Open(spec) => out.extend(spec.meta.get("handler").and_then(|h| h.as_u64())),
                     _ => {}
                 }
             }
@@ -1280,18 +1425,52 @@ pub fn messages_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::random::{Document, Rng, merging_encoder};
+    use crate::emit::{Lengths, RunCache};
+
+    #[test]
+    fn text_read_on_from_the_last_read_is_the_whole_text() {
+        let enc = merging_encoder();
+        let names = crate::publisher::controls_of(&enc);
+        for seed in 1..1000 {
+            let mut r = Rng::new(seed);
+            let (mut safe, mut window) = (r.next(2) == 0, (r.next(3) > 0).then(|| r.next(400)));
+            let mut cache = RunCache::with_lengths(Lengths::SHORT);
+            let mut last = [None, None];
+            let mut document = Document::new(&mut r);
+            for step in 0..8 {
+                let content = Value::Frag(document.items());
+                for (controls, last) in [None, Some(&*names)].into_iter().zip(&mut last) {
+                    let read = |cache: &mut RunCache, last| {
+                        laid_text(&content, &enc, safe, window, &mut None, cache, last, controls).map(|laid| {
+                            let controls = crate::publisher::mark_pairs(&laid.controls).to_wire();
+                            (laid.text.to_wire(), controls, laid.think, laid.generation)
+                        })
+                    };
+                    let kept = read(&mut cache, Some(last));
+                    let whole = read(&mut RunCache::new(false), None);
+                    assert_eq!(kept, whole, "seed {seed} step {step}");
+                }
+                match r.next(20) {
+                    0 => safe = !safe,
+                    1 => window = Some(r.next(400)),
+                    _ => document.change(&mut r),
+                }
+            }
+        }
+    }
 
     #[test]
     fn laid_cache_distinguishes_label_from_affordance() {
         let label = Item::Open(Rc::new(crate::emit::SpanSpec {
             label: Rc::from("s"),
             kind: crate::emit::SpanKind::Label,
-            meta: serde_json::Value::Null,
+            meta: Default::default(),
         }));
         let aff = Item::Open(Rc::new(crate::emit::SpanSpec {
             label: Rc::from("s"),
             kind: crate::emit::SpanKind::Affordance,
-            meta: serde_json::Value::Null,
+            meta: Default::default(),
         }));
         assert!(!item_same_for_laid(&label, &aff));
         assert!(item_same_for_laid(&label, &label));

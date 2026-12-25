@@ -196,10 +196,8 @@ pub enum Expr {
     Assign(Box<Target>, AssignOp, Box<Expr>),
     /// `t++` / `++t` / `t--` / `--t`: (target, +1 or -1, prefix).
     Update(Box<Target>, i8, bool),
-    /// A mutating method on an assignable receiver (`xs.push(v)`, `xs.sort()`, `delete o.k`,
-    /// `Object.assign(o, ..)`): the receiver is rebound to the updated value (values are
-    /// immutable underneath) and the method's result is the expression's value.
-    Mutate(Box<Target>, Sym, Vec<Expr>),
+    /// `delete o.k`, `delete o[k]`: the object and the key.
+    Delete(Box<Target>, Box<Expr>),
     /// `(a, b)`: both, in order; the value is the last.
     Comma(Box<Expr>, Box<Expr>),
     /// `class A extends B { .. }`: a class value.
@@ -512,9 +510,9 @@ impl Expr {
                 f(Child::Expr(value));
             }
             Expr::Update(target, ..) => f(Child::Target(target)),
-            Expr::Mutate(target, _, args) => {
+            Expr::Delete(target, key) => {
                 f(Child::Target(target));
-                exprs(args, f);
+                f(Child::Expr(key));
             }
             Expr::Markup(nodes) => f(Child::Nodes(nodes)),
             Expr::Class(class) => {
@@ -526,16 +524,15 @@ impl Expr {
     }
 }
 
-/// Every name a piece of code mentions (variables, calls, assignment targets, component tags),
-/// for a closure's captures. Over-approximate: a name that is not an enclosing local is skipped
-/// when the closure is created.
-pub struct Names(pub Vec<Sym>);
+/// Visits every name a piece of code mentions (variables, calls, assignment targets, component
+/// tags), in order and as often as it is mentioned. For a closure inside the code these are its
+/// captures, which are over-approximate: a name that is not an enclosing local is skipped when
+/// the closure is created.
+pub struct Names<'f>(pub &'f mut dyn FnMut(&Sym));
 
-impl Names {
+impl Names<'_> {
     fn add(&mut self, n: &Sym) {
-        if !self.0.iter().any(|m| Rc::ptr_eq(m, n) || m == n) {
-            self.0.push(n.clone());
-        }
+        (self.0)(n)
     }
 
     pub fn exprs(&mut self, es: &[Expr]) {
@@ -608,14 +605,6 @@ impl Names {
                         self.expr(d);
                     }
                 }
-            }
-        }
-    }
-
-    pub fn params(&mut self, ps: &[Param]) {
-        for p in ps {
-            if let Some(d) = &p.default {
-                self.expr(d);
             }
         }
     }

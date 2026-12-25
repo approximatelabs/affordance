@@ -102,6 +102,8 @@ pub(crate) enum FastNative {
     JinjaNeg,
     JinjaFilter,
     JinjaUnpack,
+    JinjaArgs,
+    JinjaDeepSort,
     JinjaData,
 }
 
@@ -141,6 +143,8 @@ impl FastNative {
             "\0jinja_neg" => Some(Self::JinjaNeg),
             "\0jinja_filter" => Some(Self::JinjaFilter),
             "\0jinja_unpack" => Some(Self::JinjaUnpack),
+            "\0jinja_args" => Some(Self::JinjaArgs),
+            "\0jinja_deep_sort" => Some(Self::JinjaDeepSort),
             "\0jinja_data" => Some(Self::JinjaData),
             _ => None,
         }
@@ -179,6 +183,8 @@ impl FastNative {
             Self::JinjaNeg => "\0jinja_neg",
             Self::JinjaFilter => "\0jinja_filter",
             Self::JinjaUnpack => "\0jinja_unpack",
+            Self::JinjaArgs => "\0jinja_args",
+            Self::JinjaDeepSort => "\0jinja_deep_sort",
             Self::JinjaData => "\0jinja_data",
         }
     }
@@ -189,8 +195,10 @@ impl FastNative {
 pub(crate) enum IcEntry {
     #[default]
     Empty,
-    /// Frozen non-local value (`LoadGlobal`).
+    /// Frozen non-local value (`LoadGlobal`, `ResolveComponent`).
     Val(Value),
+    /// Where in the closure's environment the captured variable of this name is.
+    Captured(u16),
     /// Pre-resolved compiled non-`this` function for direct `CallGlobal` / `CallModMethod`.
     CompiledFunc {
         chunk: Rc<Chunk>,
@@ -202,15 +210,30 @@ pub(crate) enum IcEntry {
     ModFunc { func: Value, recv: Option<Value> },
     /// Pre-resolved ultra-hot native builtin (`Array.isArray`, `isPlainObject`, `Object.keys`, `Object.values`).
     FastNative(FastNative),
+    /// No declaration and no field of the state has the name: it is the platform's (`laidText`, `memoScan`).
+    Platform,
     /// Frozen `(recv, prop)` fallback pair.
     ModPair(Value, Value),
 }
 
-/// Per-run dense inline-cache arena shared by all `regvm` frames in one `Interp`.
-#[derive(Default)]
+/// What the call sites of a view's code have found, one list per compiled function and the module
+/// instance it runs in.
 pub(crate) struct IcStore {
-    pub(crate) arena: Vec<Vec<IcEntry>>,
-    pub(crate) map: crate::hash::HashMap<(u64, u64), usize>,
+    /// Which store this is, among all there have been.
+    id: u64,
+    arena: Vec<Vec<IcEntry>>,
+    map: crate::hash::HashMap<(u64, u64), usize>,
+}
+
+impl Default for IcStore {
+    fn default() -> Self {
+        static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            arena: Vec::new(),
+            map: crate::hash::HashMap::default(),
+        }
+    }
 }
 
 impl Clone for IcStore {
@@ -219,20 +242,33 @@ impl Clone for IcStore {
     }
 }
 
+/// Where a store keeps the call sites of a chunk that last ran: the store, the module instance,
+/// and the place in the store's arena.
+#[derive(Debug, Default)]
+pub(crate) struct LastPlace(std::cell::Cell<(u64, u64, usize)>);
+
 impl IcStore {
+    /// Where the call sites of `chunk` are in a frame of the module instance `module`, or
+    /// `usize::MAX` for a chunk that has none.
     #[inline]
-    pub(crate) fn get_or_alloc(&mut self, chunk_id: u64, scope_id: u64, num_ic: u16) -> usize {
-        if num_ic == 0 {
+    fn place(&mut self, chunk: &Chunk, module: u64) -> usize {
+        if chunk.num_ic == 0 {
             return usize::MAX;
         }
-        let key = (chunk_id, scope_id);
-        if let Some(&id) = self.map.get(&key) {
-            return id;
+        let (store, instance, at) = chunk.last_place.0.get();
+        if store == self.id && instance == module {
+            return at;
         }
-        let id = self.arena.len();
-        self.arena.push(vec![IcEntry::Empty; num_ic as usize]);
-        self.map.insert(key, id);
-        id
+        let at = self.find_place(chunk, module);
+        chunk.last_place.0.set((self.id, module, at));
+        at
+    }
+
+    fn find_place(&mut self, chunk: &Chunk, module: u64) -> usize {
+        *self.map.entry((chunk.id, module)).or_insert_with(|| {
+            self.arena.push(vec![IcEntry::Empty; chunk.num_ic as usize]);
+            self.arena.len() - 1
+        })
     }
 }
 
@@ -260,8 +296,12 @@ pub(crate) enum RegOp {
     CheckTdz(u16, u16),
     LoadCell(u16, u16, u16),
     StoreCell(u16, u16, u16),
+    /// Give a captured variable, whose cell exists, its first value.
     InitCell(u16, u16),
+    /// Make a captured variable's cell, uninitialized.
     InitCellTdz(u16),
+    /// Make a captured variable's cell with its first value.
+    NewCell(u16, u16),
     ForkCell(u16),
     LoadGlobal(u16, u16, u16),
     LoadModProp(u16, u16, u16, u16, u16),
@@ -322,12 +362,13 @@ pub(crate) enum RegOp {
     CallHarnessSpread(u16, u16, u16),
     FragNew(u16),
     FragPushStatic(u16, u16),
+    /// Both take the value out of its register, a temporary.
     FragPushChild(u16, u16),
     FragPushVal(u16, u16),
     FragPushDynSpecial(u16, u16),
     FragPushTokId(u16, u16),
     FragFinish(u16, u16),
-    ResolveComponent(u16, u16, u16),
+    ResolveComponent(u16, u16, u16, u16),
     ElemOpenCall(u16, u16, u16, u16, u16, u32),
     ElemOpenBuiltin(u16, u16, u16, u16, u32),
     ElemClose(u16, u16, u16),
@@ -355,7 +396,15 @@ pub(crate) enum RegOp {
     JinjaDictGet(u16, u16, u16, u16, u16, u16),
     /// Fused `J.setattr(ns, key, J.add([J.slice(]J.attr(ns, key)[, undef, -1, undef)], rhs))`.
     JinjaNsAppend(u16, u16, u16, u16, u16, u8),
+    /// `obj.name(args)` whose arguments cannot change what `obj.name` is.
     CallMethod(u16, u16, u16, u16, u16),
+    /// Look up `obj.name` before the arguments of its call. A built-in method leaves the register
+    /// `undefined`: `CallPrepared` finds it by name.
+    PrepMethod(u16, u16, u16),
+    /// `obj.name(args)` of what `PrepMethod` found: destination, callee, object, name, arguments.
+    CallPrepared(u16, u16, u16, u16, u16, u16),
+    /// `obj.push(item)`, with the callee's register, or `u16::MAX` where nothing was looked up.
+    Push(u16, u16, u16, u16, u16),
     CallWithRecv(u16, u16, u16, u16, u16),
     CallSpread(u16, u16, u16),
     CallMethodSpread(u16, u16, u16, u16),
@@ -368,12 +417,8 @@ pub(crate) enum RegOp {
     ArrayFillSpread(u16, u16, u16, u16, bool),
     New(u16, u16, u16, u16),
     NewSpread(u16, u16, u16),
-    ListPushReg(u16, u16, u16, u16),
-    ListPushCell(u16, u16, u16, u16),
-    PrepListPush(u16, u16),
-    ListPushOrCall(u16, u16, u16, u16, u16),
-    MutateVal(u16, u16, u16, u16, u16),
-    MutateValSpread(u16, u16, u16, u16),
+    /// `delete obj[key]`.
+    Delete(u16, u16, u16),
 
     // ---- Iteration & destructuring ----
     Keys(u16, u16),
@@ -390,7 +435,8 @@ pub(crate) enum RegOp {
 
     // ---- Control flow ----
     Jump(u32),
-    JumpBack(u32),
+    /// Back to where a loop starts, and the fuel an iteration costs.
+    JumpBack(u32, u32),
     JumpIfFalsy(u16, u32),
     JumpIfTruthy(u16, u32),
     JumpIfPresent(u16, u32),
@@ -402,13 +448,18 @@ pub(crate) enum RegOp {
     JumpIfNotType(u16, JsType, u32),
     JumpIfStrictEq(u16, u16, u32),
     JumpIfStrictNe(u16, u16, u32),
+    /// On whether a register is strictly equal to a constant: a string, a number or a boolean.
+    JumpIfConst(u16, u16, u32),
+    JumpIfNotConst(u16, u16, u32),
     JumpIfLt(u16, u16, u32),
     JumpIfNotLt(u16, u16, u32),
     JumpIfInstanceOf(u16, u16, u32),
     JumpIfNotInstanceOf(u16, u16, u32),
     JumpIfInstanceOfGlobal(u16, u16, u16, u32),
     JumpIfNotInstanceOfGlobal(u16, u16, u16, u32),
-    Return(u16),
+    /// Return a register's value. The second operand is how many of the frame's registers, from the
+    /// first, can have been written by then.
+    Return(u16, u16),
     Throw(u16),
     Rethrow(u16, u16),
     Await(u16, u16),
@@ -489,6 +540,8 @@ pub(crate) struct Chunk {
     pub ops: Vec<RegOp>,
     pub consts: Vec<Value>,
     pub syms: Vec<Sym>,
+    /// The built-in methods named by each of `syms`.
+    pub methods: Vec<Option<&'static crate::intrinsic::MethodName>>,
     pub lambdas: Vec<Rc<Lambda>>,
     pub classes: Vec<Rc<ClassDef>>,
     pub captures: Vec<CaptureSpec>,
@@ -510,11 +563,11 @@ pub(crate) struct Chunk {
     pub num_frags: u16,
     pub num_elems: u16,
     pub num_ic: u16,
-    /// True when every parameter is a plain non-captured register with no defaults and no `...rest`.
-    pub simple_params: bool,
+    pub last_place: LastPlace,
     /// True when `...rest` stays as a virtual `(rest_start, rest_len)` window on `reg_stack`.
     pub virtual_rest: bool,
-    /// True when `simple_params && num_cells == 0 && num_iters == 0 && !is_async && ...`.
+    /// True when a frame is registers only: every parameter is a plain register with no default,
+    /// and nothing is captured, iterated, built up as markup or awaited.
     pub fast_frame: bool,
     pub name: Option<Sym>,
     pub file: Option<Sym>,
@@ -524,6 +577,20 @@ pub(crate) struct Chunk {
 }
 
 impl Chunk {
+    /// What code that only returns a literal returns.
+    pub(crate) fn literal(&self) -> Option<Value> {
+        let [load, RegOp::Return(..)] = self.ops.as_slice() else {
+            return None;
+        };
+        match load {
+            RegOp::LoadConst(_, c) => Some(self.consts[*c as usize].clone()),
+            RegOp::LoadInt(_, i) => Some(Value::Int((*i).into())),
+            RegOp::LoadBool(_, b) => Some(Value::Bool(*b)),
+            RegOp::LoadNull(_) => Some(Value::None),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn line_at(&self, pc: usize) -> u32 {
         let target = pc as u32;
@@ -540,4 +607,4 @@ mod compile;
 mod exec;
 
 pub(crate) use compile::{compile_expr, compile_func, compile_lambda};
-pub(crate) use exec::{Activation, VmFramePool};
+pub(crate) use exec::{Activation, Callback, VmFramePool, room};

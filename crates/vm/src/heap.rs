@@ -1,9 +1,11 @@
 //! The runtime reference graph. Keep this match exhaustive when Value gains a new kind.
 //! Safe owning handles protect every discovered node while unreachable mutable edges are cleared.
-use crate::hash::{HashMap, HashSet};
+use crate::hash::HashMap;
 use crate::value::{Arr, Class, Coll, Env, Obj, Object, Value, VarCell};
 use std::{
     cell::RefCell,
+    collections::hash_map::Entry,
+    ops::Range,
     rc::{Rc, Weak},
 };
 
@@ -129,20 +131,27 @@ impl Node {
             Self::Module(v) => Rc::strong_count(v),
         }
     }
-    /// Visit every strong runtime reference, with multiplicity, without temporary `Vec` clones.
-    /// ASTs and token/text storage have no mutable runtime references. A failed borrow defers
-    /// collection rather than guessing roots.
-    pub(crate) fn for_each_child(&self, f: impl FnMut(Node)) -> Result<(), ()> {
+    /// Visit the runtime references that may lead to something not frozen yet.
+    pub(crate) fn for_each_unfrozen_child(&self, f: impl FnMut(Node)) -> Result<(), ()> {
         self.visit_children::<false>(f)
     }
-    /// Same as `for_each_child`, skipping already-acyclic/checked containers before cloning `Rc`.
+    /// Visit every strong runtime reference, with multiplicity, but those to already-acyclic/checked
+    /// containers. ASTs and token/text storage have no mutable runtime references. A failed borrow
+    /// defers collection rather than guessing roots.
     fn for_each_nonleaf_child(&self, f: impl FnMut(Node)) -> Result<(), ()> {
         self.visit_children::<true>(f)
     }
+    /// The references are looked at before `Rc`s are cloned and without temporary `Vec`s: most lead
+    /// to what is skipped (`SKIP_LEAVES`: the leaves of a cycle search, or else what is frozen).
     fn visit_children<const SKIP_LEAVES: bool>(&self, mut f: impl FnMut(Node)) -> Result<(), ()> {
         #[inline]
         fn emit<const SKIP_LEAVES: bool>(v: &Value, f: &mut impl FnMut(Node)) {
-            if SKIP_LEAVES && is_cycle_leaf_value(v) {
+            let skipped = if SKIP_LEAVES {
+                is_cycle_leaf_value(v)
+            } else {
+                is_frozen_value(v)
+            };
+            if skipped {
                 return;
             }
             if let Some(n) = Node::of(v) {
@@ -177,9 +186,13 @@ impl Node {
             }
             Self::Cell(v) => emit::<SKIP_LEAVES>(&*v.value.try_borrow().map_err(|_| ())?, &mut f),
             Self::Env(v) => {
-                f(Self::Module(v.module.clone()));
+                if SKIP_LEAVES || !v.module.frozen.get() {
+                    f(Self::Module(v.module.clone()));
+                }
                 for (_, c) in v.iter() {
-                    f(Self::Cell(c.clone()));
+                    if SKIP_LEAVES || !c.frozen.get() {
+                        f(Self::Cell(c.clone()));
+                    }
                 }
             }
             Self::Class(v) => {
@@ -224,7 +237,7 @@ impl Node {
             }
             Self::Func(v) => f(Self::Module(v.module.clone())),
             Self::Module(v) => {
-                for cell in v.bindings.try_borrow().map_err(|_| ())?.values() {
+                for cell in v.cells.try_borrow().map_err(|_| ())?.iter() {
                     match cell {
                         crate::modules::Cell::Ready(value) => emit::<SKIP_LEAVES>(value, &mut f),
                         crate::modules::Cell::Alias(module, _) => f(Self::Module(module.clone())),
@@ -240,6 +253,21 @@ impl Node {
             }
         }
         Ok(())
+    }
+    /// Whether it holds a mark that says it is frozen. The others cannot change themselves.
+    pub(crate) fn can_be_marked(&self) -> bool {
+        match self {
+            Self::Arr(_)
+            | Self::Object(_)
+            | Self::Collection(_)
+            | Self::Cell(_)
+            | Self::Regex(_)
+            | Self::Promise(_)
+            | Self::Module(_) => true,
+            Self::Env(_) | Self::Class(_) | Self::Method(_) | Self::Bound(_) | Self::Func(_) | Self::Fragment(_) => {
+                false
+            }
+        }
     }
     pub(crate) fn already_frozen(&self) -> bool {
         match self {
@@ -340,8 +368,8 @@ impl Node {
             }
             Self::Env(_) | Self::Class(_) | Self::Method(_) | Self::Bound(_) | Self::Regex(_) | Self::Promise(_) => {}
             Self::Module(v) => {
-                if let Ok(mut bindings) = v.bindings.try_borrow_mut() {
-                    bindings.clear();
+                if let Ok(mut cells) = v.cells.try_borrow_mut() {
+                    cells.clear();
                 }
             }
             Self::Func(_) | Self::Fragment(_) => {}
@@ -358,14 +386,31 @@ impl Candidate {
             Self::Module(v) => v.upgrade().map(Node::Module),
         }
     }
-    fn id(&self) -> usize {
-        match self {
-            Self::Arr(v) => v.as_ptr() as usize,
-            Self::Object(v) => v.as_ptr() as usize,
-            Self::Collection(v) => v.as_ptr() as usize,
-            Self::Cell(v) => v.as_ptr() as usize,
-            Self::Module(v) => v.as_ptr() as usize,
-        }
+}
+
+/// Whether all that `value` leads to is known to be frozen (or there is nothing).
+#[inline]
+pub(crate) fn is_frozen_value(value: &Value) -> bool {
+    match value {
+        Value::List(v) => v.is_deep(),
+        Value::Map(v) => v.is_deep(),
+        Value::Coll(v) => v.is_deep(),
+        Value::Regex(v) => v.frozen.get(),
+        Value::Promise(v) => v.frozen.get(),
+        Value::Func(v) => v.module.frozen.get(),
+        Value::Lambda(_, env) => env.module.frozen.get() && env.locals.iter().all(|(_, cell)| cell.frozen.get()),
+        Value::Class(_) | Value::Method(_) | Value::Bound(_) => false,
+        Value::Undef
+        | Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::BigInt(_)
+        | Value::Str(_)
+        | Value::Native(_)
+        | Value::Setter(_)
+        | Value::Token(..)
+        | Value::Frag(_) => true,
     }
 }
 
@@ -429,120 +474,141 @@ pub(crate) fn note_cell_write(cell: &Rc<VarCell>, value: &Value) {
     }
 }
 
+/// The values a sweep looks at: those written to, and all that is reached from them. Each is a
+/// node once, and refers to others by their places.
+#[derive(Default)]
+struct Graph {
+    nodes: Vec<Node>,
+    /// Where each node is, by its address.
+    places: HashMap<usize, u32>,
+    /// Every reference, those of a node together and the nodes in order.
+    edges: Vec<u32>,
+    /// Where each node's references start in `edges`, and the end of the last's.
+    starts: Vec<u32>,
+    /// How many references each node has from the others.
+    incoming: Vec<u32>,
+}
+
+impl Graph {
+    /// An empty one with room for `nodes`.
+    fn with_room(nodes: usize) -> Self {
+        Graph {
+            nodes: Vec::with_capacity(nodes),
+            places: HashMap::with_capacity_and_hasher(nodes, Default::default()),
+            edges: Vec::with_capacity(2 * nodes),
+            starts: Vec::with_capacity(nodes + 1),
+            incoming: Vec::with_capacity(nodes),
+        }
+    }
+    fn place(&mut self, node: Node) -> usize {
+        match self.places.entry(node.id()) {
+            Entry::Occupied(place) => *place.get() as usize,
+            Entry::Vacant(place) => {
+                place.insert(self.nodes.len() as u32);
+                self.nodes.push(node);
+                self.incoming.push(0);
+                self.nodes.len() - 1
+            }
+        }
+    }
+    /// Add what the nodes refer to until all of it is there. An error when one is in use.
+    fn close(&mut self) -> Result<(), ()> {
+        let mut next = 0;
+        while let Some(node) = self.nodes.get(next).cloned() {
+            self.starts.push(self.edges.len() as u32);
+            node.for_each_nonleaf_child(|child| {
+                if !child.is_cycle_leaf() {
+                    let at = self.place(child);
+                    self.incoming[at] += 1;
+                    self.edges.push(at as u32);
+                }
+            })?;
+            next += 1;
+        }
+        self.starts.push(self.edges.len() as u32);
+        Ok(())
+    }
+    /// Which of `edges` are those of the node at a place.
+    fn edges_of(&self, at: usize) -> Range<usize> {
+        self.starts[at] as usize..self.starts[at + 1] as usize
+    }
+}
+
 pub(crate) fn sweep() {
+    thread_local! {
+        /// How many nodes the last graph had: an agent's sweeps look at about as many each time.
+        static NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     let candidates = written(std::mem::take);
     if candidates.is_empty() {
         return;
     }
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut index: HashMap<usize, usize> = HashMap::default();
-    let mut edges: Vec<Vec<usize>> = Vec::new();
-    let insert = |node: Node, nodes: &mut Vec<Node>, index: &mut HashMap<usize, usize>, edges: &mut Vec<Vec<usize>>| {
-        let id = node.id();
-        if let Some(&i) = index.get(&id) {
-            return i;
-        }
-        let i = nodes.len();
-        index.insert(id, i);
-        nodes.push(node);
-        edges.push(Vec::new());
-        i
-    };
-    for candidate in &candidates {
-        if let Some(node) = candidate.node() {
+    let mut graph = Graph::with_room(NODES.get().min(1 << 12));
+    // Where each candidate is, for those that are alive and can be on a cycle.
+    let places: Vec<Option<usize>> = candidates
+        .iter()
+        .map(|candidate| {
+            let node = candidate.node()?;
             if node.is_cycle_leaf() {
                 node.clear_noted();
-            } else {
-                insert(node, &mut nodes, &mut index, &mut edges);
+                return None;
             }
-        }
-    }
-    if nodes.is_empty() {
+            Some(graph.place(node))
+        })
+        .collect();
+    if graph.nodes.is_empty() {
         return;
     }
-    let mut expanded = vec![false; nodes.len()];
-    let mut work: Vec<usize> = (0..nodes.len()).collect();
-    let mut child_buf = Vec::new();
-    while let Some(i) = work.pop() {
-        if expanded[i] {
-            continue;
-        }
-        expanded[i] = true;
-        child_buf.clear();
-        if nodes[i].for_each_nonleaf_child(|child| child_buf.push(child)).is_err() {
-            written(|w| w.extend(candidates));
-            return;
-        }
-        for child in child_buf.drain(..) {
-            if child.is_cycle_leaf() {
-                continue;
-            }
-            let j = insert(child, &mut nodes, &mut index, &mut edges);
-            if expanded.len() < nodes.len() {
-                expanded.resize(nodes.len(), false);
-            }
-            edges[i].push(j);
-            if !expanded[j] {
-                work.push(j);
-            }
-        }
-    }
-    let n = nodes.len();
-    let mut incoming = vec![0usize; n];
-    for children in &edges {
-        for &j in children {
-            incoming[j] += 1;
-        }
+    if graph.close().is_err() {
+        written(|w| w.extend(candidates));
+        return;
     }
     // Each node has exactly one collector-owned handle. Everything beyond it and the
     // graph's incoming edges is an external owner, including snapshots and frozen state.
+    let n = graph.nodes.len();
+    NODES.set(n);
     let mut live = vec![false; n];
     let mut work = Vec::new();
-    for (i, node) in nodes.iter().enumerate() {
-        if node.strong() > incoming[i] + 1 {
+    for (i, node) in graph.nodes.iter().enumerate() {
+        if node.strong() > graph.incoming[i] as usize + 1 {
             live[i] = true;
             work.push(i);
         }
     }
     while let Some(i) = work.pop() {
-        for &j in &edges[i] {
-            if !live[j] {
-                live[j] = true;
-                work.push(j);
+        for &j in &graph.edges[graph.edges_of(i)] {
+            if !live[j as usize] {
+                live[j as usize] = true;
+                work.push(j as usize);
             }
         }
     }
-    for (i, node) in nodes.iter().enumerate() {
+    for (i, node) in graph.nodes.iter().enumerate() {
         if !live[i] {
             node.clear();
         }
     }
     // Any live deep-frozen container that does not lie on any cycle and cannot reach a mutable
     // node can never join a cycle in the future: mark it acyclic so later sweeps skip it.
-    mark_frozen_acyclic(&nodes, &edges, &live);
-    let mut seen = HashSet::with_capacity_and_hasher(candidates.len(), Default::default());
-    let again = candidates
-        .into_iter()
-        .filter(|c| {
-            let Some(&i) = index.get(&c.id()) else {
-                return false;
-            };
-            if live[i] && !nodes[i].is_cycle_leaf() && seen.insert(c.id()) {
-                true
-            } else {
-                nodes[i].clear_noted();
-                false
-            }
-        })
-        .collect::<Vec<_>>();
+    mark_frozen_acyclic(&graph, &live);
+    let mut listed = vec![false; n];
+    let again = candidates.into_iter().zip(places).filter_map(|(candidate, place)| {
+        let i = place?;
+        if live[i] && !graph.nodes[i].is_cycle_leaf() && !std::mem::replace(&mut listed[i], true) {
+            return Some(candidate);
+        }
+        graph.nodes[i].clear_noted();
+        None
+    });
+    let again: Vec<Candidate> = again.collect();
     written(|w| w.extend(again));
-    drop(nodes);
 }
 
 /// Iterative Tarjan SCC + reachability of mutable nodes over `live` nodes.
 /// Marks any live deep-frozen container (`Arr`, `Object`, `Collection`) in a trivial SCC (size 1,
 /// no self-edge) that cannot reach any mutable node as `ACYCLIC`.
-fn mark_frozen_acyclic(nodes: &[Node], edges: &[Vec<usize>], live: &[bool]) {
+fn mark_frozen_acyclic(graph: &Graph, live: &[bool]) {
+    let Graph { nodes, edges, .. } = graph;
     let n = nodes.len();
     // Skip work if no live deep-frozen container is present.
     if !nodes.iter().enumerate().any(|(i, node)| {
@@ -559,11 +625,11 @@ fn mark_frozen_acyclic(nodes: &[Node], edges: &[Vec<usize>], live: &[bool]) {
     let mut disc = vec![0u32; n];
     let mut low = vec![0u32; n];
     let mut on_stack = vec![false; n];
+    let mut reaches_mutable = vec![false; n];
     let mut scc_stack: Vec<usize> = Vec::new();
+    // Each node on the way down, and its next reference to follow.
     let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
     let mut timer = 0u32;
-    let mut in_cycle = vec![false; n];
-    let mut scc_order: Vec<Vec<usize>> = Vec::new();
 
     for start in 0..n {
         if !live[start] || disc[start] != 0 {
@@ -574,16 +640,13 @@ fn mark_frozen_acyclic(nodes: &[Node], edges: &[Vec<usize>], live: &[bool]) {
         low[start] = timer;
         on_stack[start] = true;
         scc_stack.push(start);
-        dfs_stack.push((start, 0));
+        dfs_stack.push((start, graph.edges_of(start).start));
 
-        while let Some((u, ei)) = dfs_stack.last_mut() {
+        while let Some((u, next)) = dfs_stack.last_mut() {
             let u = *u;
-            if *ei < edges[u].len() {
-                let v = edges[u][*ei];
-                *ei += 1;
-                if v == u {
-                    in_cycle[u] = true;
-                }
+            if *next < graph.edges_of(u).end {
+                let v = edges[*next] as usize;
+                *next += 1;
                 if !live[v] {
                     continue;
                 }
@@ -593,65 +656,37 @@ fn mark_frozen_acyclic(nodes: &[Node], edges: &[Vec<usize>], live: &[bool]) {
                     low[v] = timer;
                     on_stack[v] = true;
                     scc_stack.push(v);
-                    dfs_stack.push((v, 0));
+                    dfs_stack.push((v, graph.edges_of(v).start));
                 } else if on_stack[v] && disc[v] < low[u] {
                     low[u] = disc[v];
                 }
-            } else {
-                dfs_stack.pop();
-                if let Some(&(p, _)) = dfs_stack.last()
-                    && low[u] < low[p]
-                {
-                    low[p] = low[u];
-                }
-                if low[u] == disc[u] {
-                    let mut comp = Vec::new();
-                    while let Some(w) = scc_stack.pop() {
-                        on_stack[w] = false;
-                        comp.push(w);
-                        if w == u {
-                            break;
-                        }
-                    }
-                    if comp.len() > 1 {
-                        for &w in &comp {
-                            in_cycle[w] = true;
-                        }
-                    }
-                    // Tarjan emits SCCs in reverse topological order (sinks first).
-                    scc_order.push(comp);
-                }
+                continue;
             }
-        }
-    }
-
-    let mut reaches_mutable = vec![false; n];
-    for comp in &scc_order {
-        let mut mut_here = false;
-        for &u in comp {
-            if nodes[u].is_mutable_edge_holder() {
-                mut_here = true;
-                break;
+            dfs_stack.pop();
+            if let Some(&(p, _)) = dfs_stack.last()
+                && low[u] < low[p]
+            {
+                low[p] = low[u];
             }
-            for &v in &edges[u] {
-                if reaches_mutable[v] {
-                    mut_here = true;
-                    break;
-                }
+            if low[u] != disc[u] {
+                continue;
             }
-            if mut_here {
-                break;
+            // The component `u` was reached first in. All that it reaches outside itself has been
+            // settled, since Tarjan emits SCCs in reverse topological order (sinks first).
+            let first = scc_stack.iter().rposition(|&w| w == u).expect("it is on the stack");
+            let component = &scc_stack[first..];
+            let mutable = component.iter().any(|&w| {
+                nodes[w].is_mutable_edge_holder()
+                    || edges[graph.edges_of(w)].iter().any(|&v| reaches_mutable[v as usize])
+            });
+            for &w in component {
+                on_stack[w] = false;
+                reaches_mutable[w] = mutable;
             }
-        }
-        if mut_here {
-            for &u in comp {
-                reaches_mutable[u] = true;
-            }
-        } else if comp.len() == 1 {
-            let u = comp[0];
-            if !in_cycle[u] {
+            if !mutable && component.len() == 1 && !edges[graph.edges_of(u)].contains(&(u as u32)) {
                 nodes[u].mark_acyclic();
             }
+            scc_stack.truncate(first);
         }
     }
 }

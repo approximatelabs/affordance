@@ -122,11 +122,8 @@ impl<'a> Parser<'a> {
                 let props_type = self.props_type.take().map(Rc::new);
                 self.skip_type_annotation()?;
                 let body = self.tsx_function_body(&params, &props, patterns, is_async)?;
-                let uses_this = {
-                    let mut n = crate::ast::Names(vec![]);
-                    n.stmts(&body);
-                    n.0.iter().any(|c| &**c == "this")
-                };
+                let mut uses_this = false;
+                crate::ast::Names(&mut |n| uses_this |= &**n == "this").stmts(&body);
                 m.funcs.insert(
                     name.clone(),
                     Rc::new(Func {
@@ -1166,17 +1163,20 @@ impl<'a> Parser<'a> {
             .chain(props.iter().flatten())
             .map(|p| p.name.clone())
             .collect();
-        let mut names = Names(vec![]);
-        names.params(&params);
-        if let Some(pp) = &props {
-            names.params(pp);
+        fn capture(captures: &mut Vec<Sym>, own: &[Sym], n: &Sym) {
+            if !captures.contains(n) && !own.contains(n) {
+                captures.push(n.clone())
+            }
         }
-        let mut captures: Vec<Sym> = names.0.into_iter().filter(|n| !own.contains(n)).collect();
-        let mut names = Names(vec![]);
+        let mut captures = vec![];
+        for p in params.iter().chain(props.iter().flatten()) {
+            if let Some(default) = &p.default {
+                Names(&mut |n| capture(&mut captures, &own, n)).expr(default);
+            }
+        }
         match &body {
-            LambdaBody::Expr(e) => names.expr(e),
+            LambdaBody::Expr(e) => Names(&mut |n| capture(&mut captures, &own, n)).expr(e),
             LambdaBody::Block(b) => {
-                names.stmts(b);
                 for s in b {
                     match s {
                         Stmt::Let(n, _) | Stmt::Init(n, _) => own.push(n.clone()),
@@ -1185,11 +1185,7 @@ impl<'a> Parser<'a> {
                         _ => {}
                     }
                 }
-            }
-        }
-        for n in names.0 {
-            if !own.contains(&n) && !captures.contains(&n) {
-                captures.push(n)
+                Names(&mut |n| capture(&mut captures, &own, n)).stmts(b);
             }
         }
         Lambda {

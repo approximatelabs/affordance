@@ -18,6 +18,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(test)]
+pub(crate) mod random;
+mod resume;
+pub(crate) use resume::{KeptLayout, Lengths, same_json, shared};
+
 /// Layout items: unnameable outside the crate, so `Value::Frag` stays opaque to embedders.
 pub(crate) mod items {
     use super::{Span, SpanSpec};
@@ -238,6 +243,14 @@ impl Encoder {
         Ok(self.tok.inner().decode(ids)?)
     }
 
+    /// The text of token `id` when a run of ids can be decoded in parts around it: every id then
+    /// decodes to its own bytes, and this one's are whole characters, so no character spans its
+    /// edges. None otherwise.
+    pub(crate) fn parting_text(&self, id: u32) -> Option<&str> {
+        let bytes = self.tok.inner().token_bytes(id)?;
+        std::str::from_utf8(bytes).ok().filter(|t| !t.is_empty())
+    }
+
     /// Load a `tokenizer.json`, and the size rules of the processor files beside it. The file can
     /// ask for texts to be cut to a length or padded to one (a training setting some repositories
     /// ship). A prompt is never cut or padded here: its length is the app's and the layout's.
@@ -326,6 +339,16 @@ impl Encoder {
             return None;
         }
         self.try_encode_run(s, true, false).ok()
+    }
+
+    /// Whether `s` alone gets the same ids at the start of the prompt and after it, as safe text and
+    /// not: no added token can be read in it, and safe text is read with the whole vocabulary.
+    fn reads_alike(&self, s: &str) -> bool {
+        let tok = self.tok.inner();
+        self.nonfirst_prefix.is_none()
+            && !tok.is_restricted()
+            && tok.added().len() == self.special_strings.len()
+            && !self.special_ac.as_ref().is_some_and(|all| all.is_match(s))
     }
 
     /// The token length of `s` as one safe run (`encode_run(s, true, true).len()`), counted
@@ -455,9 +478,9 @@ fn text_only(tok: &mut Tokenizer) -> Result<(), String> {
 #[derive(Default)]
 pub struct RunCache {
     /// [safe][first]
-    maps: [[crate::hash::HashMap<Box<str>, Rc<[u32]>>; 2]; 2],
+    maps: [[HashMap<Box<str>, Rc<[u32]>, crate::hash::RandomState>; 2]; 2],
     /// The previous generation: an entry found here moves to `maps`.
-    old: [[crate::hash::HashMap<Box<str>, Rc<[u32]>>; 2]; 2],
+    old: [[HashMap<Box<str>, Rc<[u32]>, crate::hash::RandomState>; 2]; 2],
     /// The bytes of the runs in `maps` (text and ids): past `RUN_CACHE_BYTES` a new generation
     /// starts, so a cache that is not rotated per layout (a view's, shared by a worker's agents
     /// for `textContent` and `messagesJson`) keeps the runs in use and drops the rest.
@@ -477,11 +500,72 @@ pub struct RunCache {
     pub tools: crate::adapter::KeptTools,
     /// Overflow markers (`more`, filled in) as encoded, by text and safe-text mode: a clipped
     /// box's marker is the same text every render.
-    markers: crate::hash::HashMap<(Box<str>, bool), Rc<[u32]>>,
-    /// Prefix cache for `laidText` across append-only turns.
-    pub(crate) laid_cache: Option<crate::turns::LaidCache>,
-    /// Prefix + decoded-reply cache for `publisherCheck` across append-only turns.
-    pub(crate) publisher_cache: Option<crate::publisher::PublisherCache>,
+    markers: HashMap<(Box<str>, bool), Rc<[u32]>, crate::hash::RandomState>,
+    /// What this agent's renders read last, for the next to go on from. Each agent keeps its own:
+    /// agents that share a view read different conversations.
+    pub(crate) reads: Rc<std::cell::RefCell<LastReads>>,
+    /// The last document laid out (`Live::document`), for the next to go on from.
+    layout: Option<KeptLayout>,
+    /// A new generation of runs is due at the next whole layout (`next_run_generation`).
+    due: bool,
+    /// The bytes of the runs in `maps` once the last whole layout was done.
+    settled: usize,
+    /// How many ids the last document came to: about the room the next one needs.
+    laid_ids: usize,
+    /// The buffer a layout gathers its run in, for the next layout to use.
+    run: String,
+    counted: Counted,
+    pub(crate) lengths: Lengths,
+}
+
+/// The texts an app counted the tokens of last (`RunCache::count`), with their ids. An agent
+/// counts a tool's output to decide how to show it, and mostly writes it in its next prompt.
+#[derive(Default)]
+struct Counted {
+    texts: std::collections::VecDeque<(Rc<str>, Rc<[u32]>)>,
+    /// The bytes of the texts and their ids.
+    bytes: usize,
+}
+
+impl Counted {
+    /// The lengths of the texts it keeps: a short one costs little to read again, and one of many
+    /// megabytes is counted without its ids ever being in memory.
+    const LENGTHS: std::ops::RangeInclusive<usize> = 128..=1 << 20;
+    /// How many it keeps, and their bytes, at most.
+    const TEXTS: usize = 16;
+    const BYTES: usize = 4 << 20;
+
+    fn get(&self, text: &str) -> Option<&Rc<[u32]>> {
+        let kept = self.texts.iter().find(|(t, _)| **t == *text)?;
+        Some(&kept.1)
+    }
+
+    fn keep(&mut self, text: Rc<str>, ids: Rc<[u32]>) {
+        let bytes = |text: &str, ids: &[u32]| text.len() + size_of_val(ids);
+        self.bytes += bytes(&text, &ids);
+        self.texts.push_back((text, ids));
+        while (self.texts.len() > Self::TEXTS || self.bytes > Self::BYTES)
+            && let Some((text, ids)) = self.texts.pop_front()
+        {
+            self.bytes -= bytes(&text, &ids);
+        }
+    }
+}
+
+/// What an agent's last render read and wrote, for the next to go on from (`RunCache::reads`).
+#[derive(Default)]
+pub(crate) struct LastReads {
+    /// By the builtins that read a whole conversation.
+    pub text_content: Option<crate::turns::LaidCache>,
+    pub laid_text: Option<crate::turns::LaidCache>,
+    pub publisher: Option<crate::publisher::PublisherCache>,
+    /// The table of its screen's tools, with the actions it was made of: the same ones are not
+    /// projected again.
+    pub table: Option<crate::adapter::Table>,
+    /// The spans of its actions, in the order it opened them (`Interp::action_span`).
+    pub actions: Vec<Rc<SpanSpec>>,
+    /// The last few spans of its turns and `<span>`s that differ (`Interp::label_span`).
+    pub labels: Vec<Rc<SpanSpec>>,
 }
 
 impl RunCache {
@@ -494,6 +578,15 @@ impl RunCache {
         }
     }
 
+    /// One that keeps things of other lengths than usual for the next render to go on from.
+    #[cfg(test)]
+    pub(crate) fn with_lengths(lengths: Lengths) -> Self {
+        RunCache {
+            lengths,
+            ..RunCache::new(true)
+        }
+    }
+
     /// Start a new generation; entries of the one before the last are dropped.
     pub fn next_generation(&mut self) {
         self.memo.borrow_mut().next_generation();
@@ -501,10 +594,63 @@ impl RunCache {
     }
 
     /// A new generation of token runs only: runs not used since the one before are dropped.
-    /// Advanced per layout, so an evaluation that is not laid out keeps the runs alive.
+    /// Advanced per layout, so an evaluation that is not laid out keeps the runs alive. It starts
+    /// with the next layout of a whole document: one that goes on from the last layout does not
+    /// look up the runs it keeps, and they are still in use.
     pub fn next_run_generation(&mut self) {
+        self.due = true;
+    }
+
+    /// The ids of a run it holds, for another cache to take.
+    fn peek(&self, safe: usize, first: usize, run: &str) -> Option<Rc<[u32]>> {
+        let held = |maps: &[[HashMap<_, Rc<[u32]>, _>; 2]; 2]| maps[safe][first].get(run).cloned();
+        held(&self.maps)
+            .or_else(|| held(&self.old))
+            .or_else(|| self.counted.get(run).cloned())
+    }
+
+    /// The tokens of `text` (`Encoder::try_count_run`). A layout that writes it takes its ids from
+    /// here, when they are the same in every run (`Encoder::reads_alike`).
+    pub(crate) fn count(&mut self, enc: &Encoder, text: &Rc<str>) -> Result<usize, String> {
+        if let Some(ids) = self.counted.get(text) {
+            return Ok(ids.len());
+        }
+        if !Counted::LENGTHS.contains(&text.len()) || !enc.reads_alike(text) {
+            return enc.try_count_run(text);
+        }
+        let ids = enc.try_encode_run(text, true, true)?;
+        let n = ids.len();
+        self.counted.keep(text.clone(), ids.into());
+        Ok(n)
+    }
+
+    fn rotate(&mut self) {
         self.old = std::mem::take(&mut self.maps);
         self.bytes = 0;
+        self.due = false;
+    }
+
+    /// A document is about to be laid out from its start: every run it uses is looked up.
+    fn whole_layout(&mut self) {
+        if self.due {
+            self.rotate();
+        }
+    }
+
+    /// The last document laid out, unless the runs kept have outgrown it. Runs that no document
+    /// uses any more gather while layouts go on from each other; a whole layout lets them go.
+    fn last_layout(&mut self) -> Option<KeptLayout> {
+        self.layout
+            .take()
+            .filter(|_| self.bytes <= 2 * self.settled + (1 << 20))
+    }
+
+    /// Keep a document's layout; `whole`: it was laid out from its start.
+    fn keep_layout(&mut self, layout: Option<KeptLayout>, whole: bool) {
+        self.layout = layout;
+        if whole {
+            self.settled = self.bytes;
+        }
     }
 }
 
@@ -528,114 +674,181 @@ pub(crate) trait Out {
     fn turns(&mut self, _plan: &Rc<crate::turns::TurnPlan>) -> Result<(), String> {
         Err("TurnStrategy must be a child of a model-template app".into())
     }
-    fn replay(&mut self, items: &[Item]) -> Result<(), String> {
-        for it in items {
-            match it {
-                Item::Text(s) => self.text_rc(s),
-                Item::Tok(t) => self.tok(*t),
-                Item::Open(s) => self.open(s.clone()),
-                Item::Close => self.close()?,
-                Item::Segment => self.segment(),
-                Item::Tokens(ids, spans) => self.tokens(ids, spans)?,
-                Item::Turns(plan) => self.turns(plan)?,
-            }
+    fn item(&mut self, item: &Item) -> Result<(), String> {
+        match item {
+            Item::Text(s) => self.text_rc(s),
+            Item::Tok(t) => self.tok(*t),
+            Item::Open(s) => self.open(s.clone()),
+            Item::Close => self.close()?,
+            Item::Segment => self.segment(),
+            Item::Tokens(ids, spans) => self.tokens(ids, spans)?,
+            Item::Turns(plan) => self.turns(plan)?,
         }
         Ok(())
     }
+    fn replay(&mut self, items: &[Item]) -> Result<(), String> {
+        items.iter().try_for_each(|item| self.item(item))
+    }
+    /// Replay the items of a fragment that nothing else holds.
+    fn take(&mut self, items: Vec<Item>) -> Result<(), String> {
+        self.replay(&items)
+    }
 }
 
+/// What a fragment or a component's children hold. Texts that meet are one item.
 #[derive(Default)]
 pub(crate) struct Capture {
-    pub items: Vec<Item>,
-    pending_rc: Option<Rc<str>>,
-    pending_buf: String,
+    items: Vec<Item>,
+    /// The text at the end, once it is joined from several.
+    joined: String,
 }
 
 impl Capture {
-    #[inline]
-    pub(crate) fn flush_text(&mut self) {
-        if let Some(rc) = self.pending_rc.take() {
-            self.items.push(Item::Text(rc));
-        } else if !self.pending_buf.is_empty() {
-            let s = std::mem::take(&mut self.pending_buf);
-            self.items.push(Item::Text(Rc::from(s)));
+    /// Add an item that is not text.
+    #[inline(always)]
+    fn push(&mut self, item: Item) {
+        if !self.joined.is_empty() {
+            self.end_text();
         }
+        self.items.push(item);
+    }
+    #[inline(never)]
+    fn end_text(&mut self) {
+        self.items.push(Item::Text(Rc::from(self.joined.as_str())));
+        self.joined.clear();
+    }
+    /// Whether what it holds ends in text.
+    #[inline]
+    fn ends_in_text(&self) -> bool {
+        !self.joined.is_empty() || matches!(self.items.last(), Some(Item::Text(_)))
     }
     #[inline]
     pub(crate) fn into_items(mut self) -> Vec<Item> {
-        self.flush_text();
+        if !self.joined.is_empty() {
+            self.end_text();
+        }
         self.items
     }
 }
 
 impl Out for Capture {
     fn turns(&mut self, plan: &Rc<crate::turns::TurnPlan>) -> Result<(), String> {
-        self.flush_text();
-        self.items.push(Item::Turns(plan.clone()));
+        self.push(Item::Turns(plan.clone()));
         Ok(())
     }
     fn tokens(&mut self, ids: &Rc<[u32]>, spans: &Rc<[Span]>) -> Result<(), String> {
-        self.flush_text();
-        self.items.push(Item::Tokens(ids.clone(), spans.clone()));
+        self.push(Item::Tokens(ids.clone(), spans.clone()));
         Ok(())
     }
     fn text(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
-        if let Some(rc) = self.pending_rc.take() {
-            self.pending_buf.reserve(rc.len() + s.len());
-            self.pending_buf.push_str(&rc);
-            self.pending_buf.push_str(s);
-        } else {
-            self.pending_buf.push_str(s);
+        if self.joined.is_empty()
+            && let Some(Item::Text(before)) = self.items.pop_if(|last| matches!(last, Item::Text(_)))
+        {
+            // (Room for a few short texts more: a tag often follows the text it closes.)
+            self.joined.reserve(before.len() + s.len() + 128);
+            self.joined.push_str(&before);
         }
+        self.joined.push_str(s);
     }
+    #[inline]
     fn text_rc(&mut self, s: &Rc<str>) {
         if s.is_empty() {
             return;
         }
-        if self.pending_rc.is_none() && self.pending_buf.is_empty() {
-            self.pending_rc = Some(s.clone());
-        } else {
+        if self.ends_in_text() {
             self.text(s);
+        } else {
+            self.items.push(Item::Text(s.clone()));
         }
     }
     fn tok(&mut self, id: u32) {
-        self.flush_text();
-        self.items.push(Item::Tok(id))
+        self.push(Item::Tok(id))
     }
     fn open(&mut self, spec: Rc<SpanSpec>) {
-        self.flush_text();
-        self.items.push(Item::Open(spec))
+        self.push(Item::Open(spec))
     }
     fn close(&mut self) -> Result<(), String> {
-        self.flush_text();
-        self.items.push(Item::Close);
+        self.push(Item::Close);
         Ok(())
     }
     fn segment(&mut self) {
-        self.flush_text();
-        self.items.push(Item::Segment);
+        self.push(Item::Segment);
+    }
+    /// As item by item: a conversation passes through one capture for each component around it.
+    fn replay(&mut self, items: &[Item]) -> Result<(), String> {
+        self.items.reserve(items.len());
+        for item in items {
+            match item {
+                Item::Text(s) => self.text_rc(s),
+                Item::Tok(id) => self.push(Item::Tok(*id)),
+                Item::Open(spec) => self.push(Item::Open(spec.clone())),
+                Item::Close => self.push(Item::Close),
+                item => self.push(item.clone()),
+            }
+        }
+        Ok(())
+    }
+    /// The items move here whole when their texts are joined as they would be here.
+    fn take(&mut self, items: Vec<Item>) -> Result<(), String> {
+        let mut after_text = false;
+        let joined = items.iter().all(|item| match item {
+            Item::Text(s) => !std::mem::replace(&mut after_text, true) && !s.is_empty(),
+            _ => {
+                after_text = false;
+                true
+            }
+        });
+        if !joined {
+            return self.replay(&items);
+        }
+        let mut items = items.into_iter();
+        if let Some(Item::Text(first)) = items.as_slice().first()
+            && self.ends_in_text()
+        {
+            self.text(first);
+            items.next();
+        }
+        if !self.joined.is_empty() && items.len() > 0 {
+            self.end_text();
+        }
+        if self.items.is_empty() {
+            self.items = items.collect();
+        } else {
+            self.items.extend(items);
+        }
+        Ok(())
     }
 }
 
+#[derive(Clone)]
 struct OpenSpan {
     spec: Rc<SpanSpec>,
     start: usize,
     start_mark: Option<usize>,
-    /// Item boundaries inside a drop box, as mark ids: the box's content is encoded as one run
-    /// (as the template wrote it), so a boundary is resolved like a span's.
-    segments: Vec<usize>,
     child_spans_start: usize,
-    /// Tokens a graded child (an elided result) took off this drop box's content, so far; with
-    /// each segment mark, the amount before it. A drop measures undegraded lengths: grading never
-    /// moves the cut.
+    /// Its item boundaries are in `Live::segs` from here on, among those of boxes inside it.
+    segs_start: usize,
+    /// The places layout can go on from (`Live::places`) inside it start here.
+    places_start: usize,
+    /// Tokens a graded child (an elided result) took off this drop box's content, so far. A drop
+    /// measures undegraded lengths: grading never moves the cut.
     inflation: i64,
-    seg_inflation: Vec<i64>,
     /// A result box that took its graded style: its limit under the static style (None: no cap),
     /// for the undegraded length its drop box measures.
     undegraded: Option<Option<usize>>,
+}
+
+/// An item boundary inside a drop box, as a mark: the box's content is encoded as one run (as the
+/// template wrote it), so a boundary is resolved like a span's.
+struct Seg {
+    /// How many spans are open around the box.
+    depth: usize,
+    mark: usize,
+    /// The box's `OpenSpan::inflation` before it.
+    inflation: i64,
 }
 
 pub(crate) struct Live<'e> {
@@ -649,6 +862,7 @@ pub(crate) struct Live<'e> {
     pending_marks: Vec<(usize, usize)>,
     /// mark id -> (token index, straddle)
     marks: Vec<(usize, bool)>,
+    segs: Vec<Seg>,
     open: Vec<OpenSpan>,
     pub spans: Vec<Span>,
     /// Ids produced so far count as "the prompt has started" for Metaspace-first.
@@ -673,6 +887,11 @@ pub(crate) struct Live<'e> {
     pub positions: Vec<(usize, usize)>,
     /// Why a run could not be encoded, the first time: `finish` returns it.
     failed: Option<String>,
+    /// Where the next layout can go on from this one, when it is kept (`lay_out`).
+    places: Option<resume::Places>,
+    /// Another cache that may hold runs this one does not: a view's, whose projections read much
+    /// of the text an agent's prompt writes.
+    pub(crate) also: Option<&'e std::cell::RefCell<RunCache>>,
 }
 
 impl<'e> Live<'e> {
@@ -686,6 +905,7 @@ impl<'e> Live<'e> {
             strip_next_ws: false,
             pending_marks: vec![],
             marks: vec![],
+            segs: vec![],
             open: vec![],
             spans: vec![],
             started: false,
@@ -697,6 +917,8 @@ impl<'e> Live<'e> {
             capture: None,
             positions: vec![],
             failed: None,
+            places: None,
+            also: None,
         }
     }
 
@@ -743,9 +965,17 @@ impl<'e> Live<'e> {
         {
             let result = self.enc.try_encode_run_offsets(&self.run, first, self.safe);
             let (ids, offs) = self.encoded(result);
+            // Tokens cover the run from its start on, so a mark's place is found by halving. (One
+            // that does not follow the token before it is looked for among all of them.)
+            let in_order = offs.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1);
             for (pos, m) in self.pending_marks.drain(..) {
-                let idx = offs.iter().take_while(|o| o.0 < pos).count();
-                let straddle = offs.iter().any(|o| o.0 < pos && pos < o.1);
+                let (idx, straddle) = if in_order {
+                    let idx = offs.partition_point(|o| o.0 < pos);
+                    (idx, idx > 0 && offs[idx - 1].1 > pos)
+                } else {
+                    let idx = offs.iter().take_while(|o| o.0 < pos).count();
+                    (idx, offs.iter().any(|o| o.0 < pos && pos < o.1))
+                };
                 self.marks[m] = (base + idx, straddle);
             }
             self.ids.extend_from_slice(&ids);
@@ -763,25 +993,30 @@ impl<'e> Live<'e> {
     fn encode_run(&mut self, first: bool) {
         if self.cache.enabled {
             let (s, f) = (self.safe as usize, first as usize);
-            // A run from the last generation moves over with its key (no reallocation).
-            if let Some((k, v)) = self.cache.old[s][f].remove_entry(self.run.as_str()) {
-                self.cache.bytes += k.len() + 4 * v.len();
-                self.cache.maps[s][f].insert(k, v);
-            }
-            let map = &mut self.cache.maps[s][f];
-            if let Some(v) = map.get(self.run.as_str()) {
+            if let Some(v) = self.cache.maps[s][f].get(self.run.as_str()) {
                 self.cache.hits += 1;
                 self.ids.extend_from_slice(v);
+            } else if let Some((k, v)) = self.cache.old[s][f].remove_entry(self.run.as_str()) {
+                // A run from the last generation moves over with its key (no reallocation).
+                self.cache.hits += 1;
+                self.ids.extend_from_slice(&v);
+                self.cache.bytes += k.len() + 4 * v.len();
+                self.cache.maps[s][f].insert(k, v);
             } else {
                 self.cache.misses += 1;
-                let v: Rc<[u32]> = match self.enc.try_encode_run(&self.run, first, self.safe) {
-                    Ok(ids) => ids.into(),
-                    Err(e) => return self.encoded(Err(e)),
+                let counted = self.cache.counted.get(&self.run).cloned();
+                let held = counted.or_else(|| self.also?.try_borrow().ok()?.peek(s, f, &self.run));
+                let v: Rc<[u32]> = match held {
+                    Some(ids) => ids,
+                    None => match self.enc.try_encode_run(&self.run, first, self.safe) {
+                        Ok(ids) => ids.into(),
+                        Err(e) => return self.encoded(Err(e)),
+                    },
                 };
                 self.ids.extend_from_slice(&v);
                 self.cache.bytes += self.run.len() + 4 * v.len();
                 if self.cache.bytes > RUN_CACHE_BYTES {
-                    self.cache.next_run_generation();
+                    self.cache.rotate();
                 }
                 self.cache.maps[s][f].insert(Box::from(self.run.as_str()), v);
             }
@@ -805,15 +1040,20 @@ impl<'e> Live<'e> {
     }
 
     pub fn finish(mut self) -> Result<(Vec<u32>, Vec<Span>), String> {
+        self.end()?;
+        Ok((self.ids, self.spans))
+    }
+
+    fn end(&mut self) -> Result<(), String> {
         self.flush();
-        if let Some(e) = self.failed {
+        if let Some(e) = self.failed.take() {
             return Err(e);
         }
         if !self.open.is_empty() || self.hidden_depth != 0 {
             return Err("unclosed span".into());
         }
         self.resolve_spans();
-        Ok((self.ids, self.spans))
+        Ok(())
     }
 
     fn resolve_spans(&mut self) {
@@ -919,15 +1159,12 @@ impl<'e> Out for Live<'e> {
         if self.hidden_depth > 0 {
             return;
         }
-        if self
-            .open
-            .last()
-            .is_some_and(|o| matches!(o.spec.kind, SpanKind::Box { drop, .. } if drop != Drop::None))
+        if let Some(o) = self.open.last()
+            && matches!(o.spec.kind, SpanKind::Box { drop, .. } if drop != Drop::None)
         {
-            let m = self.mark();
-            let o = self.open.last_mut().unwrap();
-            o.segments.push(m);
-            o.seg_inflation.push(o.inflation);
+            let (depth, inflation) = (self.open.len() - 1, o.inflation);
+            let mark = self.mark();
+            self.segs.push(Seg { depth, mark, inflation });
         }
     }
     /// Dynamic text that contains added-token strings is split here, exactly where the
@@ -1015,10 +1252,10 @@ impl<'e> Out for Live<'e> {
                 spec,
                 start: self.ids.len(),
                 start_mark: None,
-                segments: vec![],
                 child_spans_start: self.spans.len(),
+                segs_start: self.segs.len(),
+                places_start: self.places.as_ref().map_or(0, resume::Places::len),
                 inflation: 0,
-                seg_inflation: vec![],
                 undegraded,
             });
         } else {
@@ -1034,10 +1271,10 @@ impl<'e> Out for Live<'e> {
                 spec,
                 start: 0,
                 start_mark: Some(m),
-                segments: vec![],
                 child_spans_start: self.spans.len(),
+                segs_start: self.segs.len(),
+                places_start: self.places.as_ref().map_or(0, resume::Places::len),
                 inflation: 0,
-                seg_inflation: vec![],
                 undegraded: None,
             });
             if graded_history {
@@ -1074,7 +1311,10 @@ impl<'e> Out for Live<'e> {
             } => {
                 self.flush();
                 self.resolve_spans();
-                let content: Vec<u32> = self.ids.split_off(o.start);
+                // The content stays where it is while the box shows all of it.
+                let mut ids = std::mem::take(&mut self.ids);
+                let start = o.start;
+                let content = &ids[start..];
                 let n = content.len();
                 // A fixed size is the limit; else the cap, if there is one.
                 let cap = match tok_size {
@@ -1089,19 +1329,28 @@ impl<'e> Out for Live<'e> {
                     let text = m
                         .replace("{hidden}", &hidden.to_string())
                         .replace("{id}", &o.spec.label);
-                    let key = (Box::<str>::from(text.as_str()), this.safe);
-                    let mut ids = match this.cache.markers.get(&key) {
-                        Some(ids) if this.cache.enabled => ids.to_vec(),
-                        _ => {
-                            let result = this.enc.try_encode_run(&text, false, this.safe);
-                            let ids = this.encoded(result);
-                            if this.cache.enabled && this.failed.is_none() {
+                    let mut ids = if !this.cache.enabled {
+                        let result = this.enc.try_encode_run(&text, false, this.safe);
+                        this.encoded(result)
+                    } else {
+                        let key = (Box::<str>::from(text.as_str()), this.safe);
+                        match this.cache.markers.get(&key) {
+                            Some(ids) => ids.to_vec(),
+                            None => {
+                                let held = this.also.and_then(|c| c.try_borrow().ok()?.markers.get(&key).cloned());
+                                let ids: Rc<[u32]> = match held {
+                                    Some(ids) => ids,
+                                    None => match this.enc.try_encode_run(&text, false, this.safe) {
+                                        Ok(ids) => ids.into(),
+                                        Err(e) => return this.encoded(Err(e)),
+                                    },
+                                };
                                 if this.cache.markers.len() > 50_000 {
                                     this.cache.markers.clear();
                                 }
-                                this.cache.markers.insert(key, ids.as_slice().into());
+                                this.cache.markers.insert(key, ids.clone());
+                                ids.to_vec()
                             }
-                            ids
                         }
                     };
                     ids.truncate(lim);
@@ -1119,7 +1368,7 @@ impl<'e> Out for Live<'e> {
                 };
                 // What the box shows of its content and the room its marker gets: the arithmetic
                 // is `fit.rs`, which is proved to stay within the limit (docs/VERIFICATION.md).
-                let room = crate::fit::room(&content, n_measured, *tok_size, cap, scroll.is_some());
+                let room = crate::fit::room(content, n_measured, *tok_size, cap, scroll.is_some());
                 let over = room.over();
                 // The marker's room is reserved at its longest (the most hidden tokens it can name).
                 let reserve = over.map_or(0, |lim| marker(self, n, lim).len());
@@ -1135,12 +1384,12 @@ impl<'e> Out for Live<'e> {
                         // none), clipped if it alone is too big.
                         let mut bounds: Vec<(usize, bool, i64)> = vec![(0, false, 0)];
                         bounds.extend(
-                            o.segments
+                            self.segs[o.segs_start..]
                                 .iter()
-                                .zip(&o.seg_inflation)
-                                .map(|(&m, &f)| {
-                                    let (b, s) = self.marks[m];
-                                    (b - o.start, s, f)
+                                .filter(|seg| seg.depth == self.open.len())
+                                .map(|seg| {
+                                    let (b, s) = self.marks[seg.mark];
+                                    (b - start, s, seg.inflation)
                                 })
                                 .filter(|&(b, _, _)| b > 0 && b < n),
                         );
@@ -1168,9 +1417,22 @@ impl<'e> Out for Live<'e> {
                     vec![]
                 };
                 // The box's tokens, and each kept range: (content start, content end, output offset).
-                let (out, ranges) = fit.assemble(&more_ids, *pad);
-                let start = self.ids.len();
-                self.ids.extend(out);
+                let ranges = if fit.unchanged(*pad) {
+                    vec![]
+                } else {
+                    let (out, ranges) = fit.assemble(&more_ids, *pad);
+                    if hidden > 0
+                        && let Some(places) = &mut self.places
+                    {
+                        let nested = self.open.iter().any(|o| matches!(o.spec.kind, SpanKind::Box { .. }));
+                        let spans = &self.spans[o.child_spans_start..];
+                        places.cut(o.places_start, nested, (start, content), (o.child_spans_start, spans));
+                    }
+                    ids.truncate(start);
+                    ids.extend(out);
+                    ranges
+                };
+                self.ids = ids;
                 // Children are located in the pre-crop token coordinates. Prune hidden
                 // actions and rebase visible spans to the final prompt before publishing it.
                 if hidden > 0 {
@@ -1446,6 +1708,74 @@ mod drop_cut_tests {
 }
 
 #[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn label() -> Rc<SpanSpec> {
+        Rc::new(SpanSpec {
+            label: "part".into(),
+            kind: SpanKind::Label,
+            meta: json!({"n": 1}),
+        })
+    }
+
+    /// One item through the method for its kind.
+    fn put(capture: &mut Capture, item: &Item) {
+        match item {
+            Item::Text(s) => capture.text(s),
+            Item::Tok(id) => capture.tok(*id),
+            Item::Open(spec) => capture.open(spec.clone()),
+            Item::Close => capture.close().unwrap(),
+            Item::Segment => capture.segment(),
+            Item::Tokens(ids, spans) => capture.tokens(ids, spans).unwrap(),
+            Item::Turns(plan) => capture.turns(plan).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_fragment_replayed_or_moved_whole_gives_the_items_it_gives_one_by_one() {
+        let text = |s: &str| Item::Text(s.into());
+        let kinds: Vec<Vec<Item>> = vec![
+            vec![],
+            vec![text("")],
+            vec![text("a")],
+            vec![text("b"), text("c")],
+            vec![text(""), text("d"), text("")],
+            vec![Item::Tok(7)],
+            vec![Item::Open(label()), text("e"), Item::Close],
+            vec![Item::Segment, text("f")],
+            vec![Item::Tokens(vec![1, 2].into(), vec![].into()), text("g")],
+            vec![text("h"), Item::Segment, text(""), Item::Segment],
+        ];
+        // Every three of them in a row: what comes before and after decides which texts meet.
+        for (a, first) in kinds.iter().enumerate() {
+            for (b, second) in kinds.iter().enumerate() {
+                for (c, third) in kinds.iter().enumerate() {
+                    let (mut whole, mut single) = (Capture::default(), Capture::default());
+                    let mut moved = Capture::default();
+                    for fragment in [first, second, third] {
+                        whole.replay(fragment).unwrap();
+                        moved.take(fragment.clone()).unwrap();
+                        fragment.iter().for_each(|item| put(&mut single, item));
+                    }
+                    let (whole, single) = (whole.into_items(), single.into_items());
+                    assert_eq!(format!("{whole:?}"), format!("{single:?}"), "{a} {b} {c}");
+                    let moved = moved.into_items();
+                    assert_eq!(format!("{moved:?}"), format!("{single:?}"), "{a} {b} {c}, moved");
+                    let texts_meet = |w: &[Item]| matches!(w, [Item::Text(_), Item::Text(_)]);
+                    assert!(!whole.windows(2).any(texts_meet), "{a} {b} {c}: {whole:?}");
+                    assert!(
+                        !whole.iter().any(|x| matches!(x, Item::Text(s) if s.is_empty())),
+                        "{a} {b} {c}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod live_tests {
     use super::*;
     use serde_json::json;
@@ -1508,5 +1838,165 @@ mod live_tests {
             [prefix.clone(), ids.to_vec(), e.encode_run("suffix", false, false)].concat()
         );
         assert_eq!((spans[0].start, spans[0].end), (prefix.len() + 1, prefix.len() + 3));
+    }
+
+    fn gpt2() -> Encoder {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../library/assets/gpt2-tokenizer.json");
+        Encoder::from_file(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_span_that_ends_inside_a_text_ends_where_a_scan_of_the_texts_tokens_puts_it() {
+        let e = gpt2();
+        let spec = Rc::new(SpanSpec {
+            label: "part".into(),
+            kind: SpanKind::Label,
+            meta: json!({}),
+        });
+        let mut seed = 7u64;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        // (Some characters take several tokens, and some tokens hold several of the words.)
+        let words = [
+            "a",
+            "b",
+            " word",
+            "é",
+            "中文",
+            "🙂",
+            "\n",
+            "  ",
+            "12",
+            "'s",
+            "",
+            "<|endoftext|>",
+        ];
+        let mut inside_a_token = 0;
+        for round in 0..200 {
+            let safe = round % 3 == 0;
+            let mut cache = RunCache::new(round % 2 == 0);
+            let mut live = Live::new(&e, &mut cache);
+            live.safe = safe;
+            let (mut text, mut open, mut ends) = (String::new(), vec![], vec![]);
+            for _ in 0..60 {
+                match random(4) {
+                    0 => {
+                        live.open(spec.clone());
+                        open.push(text.len());
+                    }
+                    1 if !open.is_empty() => {
+                        live.close().unwrap();
+                        ends.push((open.pop().unwrap(), text.len()));
+                    }
+                    _ => {
+                        let word = words[random(words.len())];
+                        live.text(word);
+                        text += word;
+                    }
+                }
+            }
+            while let Some(start) = open.pop() {
+                live.close().unwrap();
+                ends.push((start, text.len()));
+            }
+            let (ids, spans) = live.finish().unwrap();
+            let (want, tokens) = e.encode_run_offsets_safe(&text, true, safe);
+            assert_eq!(ids, want, "{text:?}");
+            let before = |at: usize| tokens.iter().filter(|token| token.0 < at).count();
+            let inside = |at: usize| tokens.iter().any(|token| token.0 < at && at < token.1);
+            assert_eq!(spans.len(), ends.len());
+            for (span, (start, end)) in spans.iter().zip(ends) {
+                let cuts = inside(start) || inside(end);
+                assert_eq!(
+                    (span.start, span.end, span.straddle),
+                    (before(start), before(end), cuts),
+                    "{start}..{end} of {text:?}"
+                );
+                inside_a_token += usize::from(cuts);
+            }
+        }
+        assert!(inside_a_token > 100, "{inside_a_token} spans end inside a token");
+    }
+
+    /// `text` laid out alone by an agent whose view has the cache `view`.
+    fn laid(
+        e: &Encoder,
+        view: &std::cell::RefCell<RunCache>,
+        cache: &mut RunCache,
+        text: &str,
+        safe: bool,
+    ) -> Vec<u32> {
+        let mut live = Live::new(e, cache);
+        live.safe = safe;
+        live.also = Some(view);
+        live.text(text);
+        live.finish().unwrap().0
+    }
+
+    #[test]
+    fn a_text_whose_tokens_were_counted_is_laid_out_with_the_ids_of_the_count() {
+        let e = gpt2();
+        let view = std::cell::RefCell::new(RunCache::new(true));
+        let output: Rc<str> = "test suite::case_0012 ... ok (12 ms)\n".repeat(30).into();
+        for _ in 0..2 {
+            assert_eq!(
+                view.borrow_mut().count(&e, &output).unwrap(),
+                e.encode_run(&output, true, true).len()
+            );
+        }
+        let counted = view.borrow().counted.get(&output).unwrap().clone();
+        for safe in [false, true] {
+            let mut cache = RunCache::new(true);
+            assert_eq!(
+                laid(&e, &view, &mut cache, &output, safe),
+                e.encode_run(&output, true, safe)
+            );
+            let used = cache.peek(safe as usize, 1, &output).unwrap();
+            assert!(Rc::ptr_eq(&used, &counted), "safe {safe}: encoded again");
+        }
+    }
+
+    /// Where a control token is spelled in the text, a count reads text and a layout may read the token.
+    #[test]
+    fn a_counted_text_that_spells_a_control_token_is_still_laid_out_as_the_app_says() {
+        let e = gpt2();
+        let view = std::cell::RefCell::new(RunCache::new(true));
+        let output: Rc<str> = "a line of output<|endoftext|>\n".repeat(10).into();
+        let as_text = e.encode_run(&output, true, true);
+        assert_eq!(view.borrow_mut().count(&e, &output).unwrap(), as_text.len());
+        assert_eq!(laid(&e, &view, &mut RunCache::new(true), &output, true), as_text);
+        let as_tokens = e.encode_run(&output, true, false);
+        assert!(as_tokens.len() < as_text.len());
+        assert_eq!(laid(&e, &view, &mut RunCache::new(true), &output, false), as_tokens);
+    }
+
+    #[test]
+    fn counting_keeps_a_few_texts_and_a_bounded_number_of_bytes() {
+        let e = gpt2();
+        let mut view = RunCache::new(true);
+        let text =
+            |i: usize, lines: usize| -> Rc<str> { format!("line {i} of a tool's output\n").repeat(lines).into() };
+        let held = |view: &RunCache| -> usize {
+            let kept = view.counted.texts.iter();
+            kept.map(|(text, ids)| text.len() + 4 * ids.len()).sum()
+        };
+        for i in 0..40 {
+            view.count(&e, &text(i, 10)).unwrap();
+            assert_eq!(view.counted.bytes, held(&view));
+        }
+        assert_eq!(view.counted.texts.len(), Counted::TEXTS);
+        assert!(view.counted.get(&text(39, 10)).is_some() && view.counted.get(&text(0, 10)).is_none());
+        for i in 0..8 {
+            view.count(&e, &text(i, 30_000)).unwrap();
+            assert!(view.counted.bytes <= Counted::BYTES);
+            assert_eq!(view.counted.bytes, held(&view));
+        }
+        // A short text and a very long one are counted without keeping them.
+        for text in [text(1, 1), text(1, 50_000)] {
+            assert_eq!(view.count(&e, &text).unwrap(), e.count_run(&text));
+            assert!(view.counted.get(&text).is_none());
+        }
     }
 }

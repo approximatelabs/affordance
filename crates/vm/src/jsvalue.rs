@@ -473,9 +473,19 @@ pub fn add(a: &Value, b: &Value) -> Result<Value, String> {
 
 #[inline(never)]
 fn concat(a: &Value, b: &Value) -> Result<Value, String> {
-    let mut s = StrBuf::from(try_to_string(a)?);
-    s.append(&try_to_string(b)?)?;
+    let (a, b) = (text(a)?, text(b)?);
+    let mut s = StrBuf::from(String::with_capacity((a.len() + b.len()).min(MAX_STRING_LENGTH)));
+    s.append(&a)?;
+    s.append(&b)?;
     Ok(Value::string(s.into_string()))
+}
+
+/// A string's own text, or the text another value converts to.
+fn text(v: &Value) -> Result<std::borrow::Cow<'_, str>, String> {
+    match v {
+        Value::Str(s) => Ok((&**s).into()),
+        _ => try_to_string(v).map(Into::into),
+    }
 }
 
 /// `x ** y` (and `Math.pow`).
@@ -492,18 +502,35 @@ pub fn pow(x: f64, y: f64) -> f64 {
     crate::jsmath::pow(x, y)
 }
 
+/// An integer that a double holds exactly; past `SAFE` a double no longer holds every integer.
+#[inline(always)]
+pub(crate) fn safe(n: Option<i64>) -> Option<i64> {
+    n.filter(|n| n.unsigned_abs() <= SAFE as u64)
+}
+
+/// `x * y`, if it is an integer that a double holds exactly. (`0 * -1` is -0, which is not.)
+#[inline(always)]
+pub(crate) fn product(x: i64, y: i64) -> Option<i64> {
+    safe(x.checked_mul(y)).filter(|z| *z != 0 || (x < 0) == (y < 0))
+}
+
+/// `x % y`, if it is an integer that a double holds exactly. (`-4 % 2` is -0, which is not, and
+/// `x % 0` is NaN.)
+#[inline(always)]
+pub(crate) fn remainder(x: i64, y: i64) -> Option<i64> {
+    safe(x.checked_rem(y)).filter(|z| *z != 0 || x >= 0)
+}
+
 pub fn arith(op: char, a: &Value, b: &Value) -> Value {
     if let (Value::Int(x), Value::Int(y)) = (a, b) {
         let r = match op {
-            '-' => x.checked_sub(*y),
-            // `0 * -1` is -0: the float path.
-            '*' => x.checked_mul(*y).filter(|z| *z != 0 || (*x < 0) == (*y < 0)),
-            // `-4 % 2` is -0, and `MIN % -1` overflows: the float path.
-            '%' if *y != 0 => x.checked_rem(*y).filter(|z| *z != 0 || *x >= 0),
-            '^' if *y >= 0 && *y < 64 => x.checked_pow(*y as u32),
+            '-' => safe(x.checked_sub(*y)),
+            '*' => product(*x, *y),
+            '%' => remainder(*x, *y),
+            '^' if *y >= 0 && *y < 64 => safe(x.checked_pow(*y as u32)),
             _ => None,
         };
-        if let Some(r) = r.filter(|z| z.unsigned_abs() <= SAFE as u64) {
+        if let Some(r) = r {
             return Value::Int(r);
         }
     }
@@ -669,7 +696,7 @@ pub fn obj_insert(m: &mut Map, k: Rc<str>, v: Value) {
         m.insert(k, v);
         return;
     };
-    if let Some(slot) = m.get_mut(&*k) {
+    if let Some(slot) = m.get_mut(&k) {
         *slot = v;
         return;
     }
@@ -682,6 +709,19 @@ pub fn obj_insert(m: &mut Map, k: Rc<str>, v: Value) {
     }
     let pos = m.partition_point(|x, _| array_index(x).is_some_and(|j| j < i));
     m.shift_insert(pos, k, v);
+}
+
+/// Give an object the properties of another, as `{...from}` does.
+pub(crate) fn obj_spread(m: &mut Map, from: &Map) {
+    // An empty object takes them as they lie, unless some names are numbers, which may lie in an
+    // order of the host's.
+    if m.is_empty() && from.keys().all(|k| array_index(k).is_none()) {
+        m.clone_from(from);
+        return;
+    }
+    for (k, v) in from {
+        obj_insert(m, k.clone(), v.clone());
+    }
 }
 
 /// `a[i]`: array and string indexes (`1`, `1.0`, `"1"`), `length`; anything indexes objects by
@@ -752,7 +792,7 @@ pub fn has(obj: &Value, key: &Value) -> Result<bool, String> {
                 || c.find(&k, |c| &c.getters).is_some()
                 || c.find(&k, |c| &c.setters).is_some()
                 || (k == "name" && c.error_kind().is_some())
-                || crate::intrinsic::OBJECT.contains(&k.as_str())
+                || crate::intrinsic::is_object_method(&k)
         }
         Value::Map(m) => {
             let k = to_string(key);
@@ -781,7 +821,7 @@ pub fn has(obj: &Value, key: &Value) -> Result<bool, String> {
         Value::Native(native) => {
             let name = to_string(key);
             native.owner.is_none()
-                && (crate::jsbuiltins::is_global_function(native, &name)
+                && (crate::jsbuiltins::global_function(native, &name).is_some()
                     || crate::jsbuiltins::global_constant(native, &name).is_some())
                 || inherits(obj, &name)
         }
@@ -854,6 +894,18 @@ pub fn same_value_zero(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::value::Value;
+
+    /// An object from the host's JSON has its names in any order; JavaScript puts numbers first.
+    #[test]
+    fn a_copy_of_a_hosts_object_has_the_names_that_are_numbers_first() {
+        let host: Map = ["b", "10", "a", "2"]
+            .into_iter()
+            .map(|k| (k.into(), Value::None))
+            .collect();
+        let mut copy = Map::default();
+        obj_spread(&mut copy, &host);
+        assert_eq!(copy.keys().map(|k| &**k).collect::<Vec<_>>(), ["2", "10", "b", "a"]);
+    }
 
     /// A JSON integer beyond 2^53 is a number (as in JavaScript) that keeps its exact digits when
     /// printed, so a view reproduces the reference text.
