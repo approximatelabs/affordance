@@ -1242,7 +1242,10 @@ pub(crate) fn check(
         };
         if let Some(best_idx) = best_idx {
             for cp in &prev.checkpoints[..=best_idx] {
-                at.insert(cp.pos, (cp.hex.clone(), cp.part, cp.byte));
+                // At a text part's end a walk from the start stands before the next part.
+                let ended = cp.byte > 0 && matches!(&parts[cp.part], Value::Str(s) if s.len() == cp.byte);
+                let (part, byte) = if ended { (cp.part + 1, 0) } else { (cp.part, cp.byte) };
+                at.insert(cp.pos, (cp.hex.clone(), part, byte));
                 new_checkpoints.push(cp.clone());
             }
             let best = &prev.checkpoints[best_idx];
@@ -1323,15 +1326,18 @@ pub(crate) fn check(
     if new_checkpoints.last().is_none_or(|c| c.pos < walk.pos) {
         // When the walk ended right at the end of a trailing string part, normalize `(part = len, byte = 0)`
         // to `(part = len - 1, byte = last_str.len())` so an append to that string matches on the next turn!
-        let (end_part, end_byte) = if walk.byte == 0
-            && walk.part == parts.len()
-            && let Some(Value::Str(last_s)) = parts.last()
-            && !last_s.is_empty()
-        {
-            (parts.len() - 1, last_s.len())
-        } else {
-            (walk.part, walk.byte)
-        };
+        // Empty texts at the end hold nothing of it: the prompt ends where its last unit does.
+        let (mut end_part, mut end_byte) = (walk.part, walk.byte);
+        if end_byte == 0 && end_part == parts.len() {
+            while end_part > 0 && matches!(&parts[end_part - 1], Value::Str(s) if s.is_empty()) {
+                end_part -= 1;
+            }
+            if end_part > 0
+                && let Value::Str(last) = &parts[end_part - 1]
+            {
+                (end_part, end_byte) = (end_part - 1, last.len());
+            }
+        }
         new_checkpoints.push(WalkCheckpoint {
             pos: walk.pos,
             part: end_part,

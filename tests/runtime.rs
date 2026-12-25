@@ -2901,7 +2901,7 @@ fn a_pause_does_not_turn_a_cancelled_model_call_into_a_model_error() {
 #[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
 fn serve_keeps_idle_instances_up_and_the_inbox_names_its_event() {
     use std::time::{Duration, Instant};
-    let dir = std::env::temp_dir().join(format!("aff-serve-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("aff-serve-idle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let app = dir.join("waiter.tsx");

@@ -99,6 +99,11 @@
 
 ### Fixed
 
+- Fixed two unbounded loops and two panics in measured reply-format parsing (`src/reply_pattern.rs`),
+  a walk-checkpoint cache drift bug in `src/publisher.rs` when parts are appended after a text part,
+  a `laidText` cache alias between `<span label>` and `<aff label>` in `src/turns.rs`, panics on
+  non-object `image_url`/`function` fields in `src/runtime/model/hosted.rs`, and CLI panics on
+  missing or invalid JSON in `affordance test` and `affordance check`.
 - `replace` with an empty pattern in a converted template inserts at every position, as Python
   does (`"hi"` gave `hxi`, not `xhxix`).
 - DeepSeek V3.2's and V4's encoders get a logged call's arguments as the JSON string they read

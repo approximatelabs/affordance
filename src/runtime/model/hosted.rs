@@ -213,10 +213,12 @@ pub(super) fn images(doc: &mut J) -> Result<(), String> {
         for part in turn["content"].as_array_mut().into_iter().flatten() {
             match part["type"].as_str() {
                 Some("image_url") => {
-                    let url = &mut part["image_url"]["url"];
-                    *url = J::String(crate::runtime::instance::image_source(
-                        url.as_str().unwrap_or_default(),
-                    )?);
+                    let Some(obj) = part.get_mut("image_url").and_then(J::as_object_mut) else {
+                        return Err("image_url part must be an object with a url".into());
+                    };
+                    let raw = obj.get("url").and_then(J::as_str).unwrap_or_default();
+                    let resolved = crate::runtime::instance::image_source(raw)?;
+                    obj.insert("url".into(), J::String(resolved));
                 }
                 Some(kind @ ("audio_url" | "video_url")) => {
                     let url = part[kind]["url"].as_str().unwrap_or_default();
@@ -472,7 +474,11 @@ pub(super) fn responses_messages(doc: &J, model: &str, strict: bool) -> Result<J
         .into_iter()
         .flatten()
         .map(|t| {
-            let mut f = t["function"].clone();
+            let mut f = if t["function"].is_object() {
+                t["function"].clone()
+            } else {
+                json!({})
+            };
             f["type"] = json!("function");
             f["strict"] = json!(strict);
             f
@@ -626,5 +632,20 @@ mod tests {
                 .unwrap_err()
                 .contains("provider_state")
         );
+    }
+
+    #[test]
+    fn malformed_image_url_and_function_do_not_panic() {
+        let mut doc = json!({
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": "not-an-object"}]}]
+        });
+        assert!(images(&mut doc).is_err());
+
+        let doc = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": "not-an-object"}]
+        });
+        let body = responses_messages(&doc, "gpt-5", false).unwrap();
+        assert_eq!(body["tools"][0]["type"], "function");
     }
 }
