@@ -11,7 +11,7 @@ use serde_json::{Value as J, json};
 
 /// `Read` lays texts out: with `after` after the start of a prompt, once the tokens of `counted` were counted. In
 /// `texts` a list of one text is the added token with that text. `Marks` says which control tokens are in them, and
-/// `Tokens` writes those as tokens.
+/// `Tokens` writes those as tokens. `Again` writes a layout that was read as text and control tokens.
 const APP: &str = r#"
 const written = texts => <>{texts.map(x => Array.isArray(x) ? textOrToken(x[0]) : x)}</>;
 export function Read({texts, counted, after}) {
@@ -30,12 +30,16 @@ export function Check({text, controls}) {
 export function Tokens({texts}) {
   const controls = pieceControls(texts.map(text => [text, false]));
   return <>{publisherCheck([texts.join("")], controls, [], true).parts}</>;
+}
+export function Again({texts}) {
+  const {text, controls} = laidText(written(texts));
+  return <>{publisherCheck([text], controls, [], true).parts}</>;
 }"#;
 
 /// The texts that added tokens are drawn from. They overlap: one is inside another, or goes on where another
 /// ends. Some are found only in normalized text, and one is white space.
-const ADDED: [&str; 16] = [
-    "<a>", "abc", "bc", "<a>b", "ab", "c<", "<A>", "\n", "\n\n", "é", "<", ">x", "cab", "x ", "a b", "[ab]",
+const ADDED: [&str; 17] = [
+    "<a>", "abc", "bc", "<a>b", "ab", "c<", "<A>", "\n", "\n\n", "é", "<", ">x", "cab", "x ", "a b", "[ab]", "<a▁b>",
 ];
 /// What texts are made of: the same, and what changes how they are read.
 const TEXTS: [&str; 18] = [
@@ -144,11 +148,17 @@ fn case(t: &mut Tape, apart: bool) -> Case {
             merges.push(format!("{a} {b}"));
         }
     }
+    let decoder = match byte_level {
+        true => json!({"type": "ByteLevel"}),
+        // (One that writes a mark as a space gives a token whose name has a mark another text than its name.)
+        false if pre_tokenizer["type"] == "Metaspace" && t.bool() => pre_tokenizer.clone(),
+        false => json!({"type": "Fuse"}),
+    };
     let file = json!({
         "added_tokens": added,
         "normalizer": normalizer,
         "pre_tokenizer": pre_tokenizer,
-        "decoder": if byte_level { json!({"type": "ByteLevel"}) } else { json!({"type": "Fuse"}) },
+        "decoder": decoder,
         "model": {"type": "BPE", "unk_token": "<unk>", "vocab": vocab, "merges": merges},
     });
     let name = format!(
@@ -170,7 +180,7 @@ fn case(t: &mut Tape, apart: bool) -> Case {
 impl Case {
     fn describe(&self) -> String {
         let part = |name: &str| format!("{name}: {}", self.file[name]);
-        let parts = ["added_tokens", "normalizer", "pre_tokenizer"].map(part);
+        let parts = ["added_tokens", "normalizer", "pre_tokenizer", "decoder"].map(part);
         format!("{}, merges: {}", parts.join(", "), self.file["model"]["merges"])
     }
 
@@ -313,7 +323,16 @@ fn the_publisher_check_reads_the_tokens_the_tokenizer_reads_however_often_a_text
         let case = case(t, true);
         let (marks, checks) = (case.view("Marks", false), case.view("Check", false));
         for _ in 0..2 {
-            let texts = t.vec_of(8, |t| some_text(t, 3));
+            // (A token takes any amount of white space, and there can be tokens in it.)
+            let texts = if t.one_in(3) {
+                let blanks = |t: &mut Tape| t.choose(&["\n", " ", "\n\n", "  "]).repeat(1 + t.pick(4));
+                let mut texts = vec![some_text(t, 2)];
+                texts.extend(t.vec_of(8, blanks));
+                texts.push(some_text(t, 2));
+                texts
+            } else {
+                t.vec_of(8, |t| some_text(t, 3))
+            };
             let what = |of: &str| format!("{of} of {texts:?}, {}", case.describe());
             let whole = texts.concat();
             let read = case.marks(&whole);
@@ -371,6 +390,40 @@ fn a_formats_own_text_in_a_safe_program_has_the_ids_the_tokenizer_gives_it() {
             let render = view.render(&case.enc, state, &mut RunCache::new(true), now()).unwrap();
             let cold = case.tok.encode(&texts.concat(), true, false).unwrap();
             assert_eq!(render.ids, cold, "the layout of {texts:?}, {}", case.describe());
+        }
+    });
+}
+
+/// A format that writes its control tokens as tokens is read as a text and where they are in it, and a safe
+/// program writes them again from that. A token's text there is the one it is decoded to, which need not be its name.
+#[test]
+fn a_formats_tokens_are_written_again_from_the_text_they_were_read_as() {
+    check(|t| {
+        let case = case(t, true);
+        let controls = affordance::publisher_controls(&case.enc);
+        let own = |token: &&Added| controls.contains(&token.id) && case.enc.added.contains_key(&token.content);
+        let own: Vec<&Added> = case.tok.added().iter().filter(own).collect();
+        t.assume(!own.is_empty());
+        let (once, again) = (case.view("Read", true), case.view("Again", true));
+        for _ in 0..4 {
+            let texts = t.vec_of(6, |t| match t.bool() {
+                true => json!([t.choose(&own).content]),
+                false => json!(some_text(t, 3)),
+            });
+            let state = json!({"texts": texts, "counted": [], "after": false});
+            let ids = |view: &View| {
+                let render = view.render(
+                    &case.enc,
+                    affordance::value::state(&state),
+                    &mut RunCache::new(true),
+                    now(),
+                );
+                render.unwrap().ids
+            };
+            let laid = ids(&once);
+            let tokens = texts.iter().filter(|text| text.is_array()).count();
+            assert_eq!(laid.iter().filter(|id| controls.contains(id)).count(), tokens);
+            assert_eq!(ids(&again), laid, "the layout of {texts:?}, {}", case.describe());
         }
     });
 }

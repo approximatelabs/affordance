@@ -1142,7 +1142,9 @@ impl<'a> TextOut<'a> {
                         at += count_chars(&crate::publisher::decode_after(self.enc, after, &run[from..k]));
                     }
                     self.found.push((at, name));
-                    at += count_chars(&self.enc.decode(&[*id])?);
+                    // (After another id it can be decoded to more than it is alone: a mark in it to a space.)
+                    let before = k.checked_sub(1).map(|before| run[before]);
+                    at += count_chars(&crate::publisher::decode_after(self.enc, before, &[*id]));
                     (from, after) = (k + 1, Some(*id));
                 }
             }

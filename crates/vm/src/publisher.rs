@@ -1080,13 +1080,18 @@ fn with_tokens(s: &str, start: usize, marks: &[Mark], cx: &Cx) -> Value {
             continue;
         };
         let b0 = byte_at(unit - start);
-        let b1 = if s[b0..].starts_with(&**name) {
-            byte_at(unit - start + name.chars().count())
-        } else {
-            match cx.names.written_at(&s[b0..], id) {
-                Some(len) => b0 + len,
-                None => continue,
-            }
+        // The text has the token by its name, as an id is decoded first or after others (a `▁` in the name is
+        // nothing or a space there), or in another spelling.
+        let rest = &s[b0..];
+        let here = |text: &str| (!text.is_empty() && rest.starts_with(text)).then_some(text.len());
+        let decoded = |before| here(&decode_after(cx.enc, before, &[id]));
+        let written = here(name)
+            .or_else(|| decoded(None))
+            .or_else(|| decoded(Some(id)))
+            .or_else(|| cx.names.written_at(rest, id));
+        let b1 = match written {
+            Some(len) => b0 + len,
+            None => byte_at(unit - start + name.chars().count()),
         };
         if b0 > byte {
             items.push(Value::str(&s[byte..b0]));
