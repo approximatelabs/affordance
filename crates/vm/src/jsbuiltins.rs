@@ -2186,6 +2186,10 @@ impl<'p> Interp<'p> {
             _ => None,
         };
         let replacer = if callable(&replacer) { Some(replacer) } else { None };
+        // (A replacer or a list of fields may leave most of it out.)
+        if replacer.is_none() && fields.is_none() {
+            crate::value::check_size(&v)?;
+        }
         let mut out = js::StrBuf::default();
         let mut wrapper = Map::default();
         wrapper.insert(Rc::from(""), v.clone());

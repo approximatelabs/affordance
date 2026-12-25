@@ -5,6 +5,17 @@ use super::{Clip, Drop, Encoder, Graded, Item, Scroll, Size, Span, SpanKind, Spa
 use serde_json::json;
 use std::rc::Rc;
 
+/// The tokenizer that a `tokenizer.json` with this content is.
+pub(crate) fn encoder_of(file: &serde_json::Value) -> Encoder {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("aff-test-tokenizer-{}-{n}.json", std::process::id()));
+    std::fs::write(&path, file.to_string()).unwrap();
+    let encoder = Encoder::from_file(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    encoder
+}
+
 /// The test tokenizer with merges, so that text encoded in two pieces is not the ids of the whole,
 /// and control tokens that take the spaces beside them.
 pub(crate) fn merging_encoder() -> Encoder {
@@ -18,12 +29,7 @@ pub(crate) fn merging_encoder() -> Encoder {
         vocab.insert(merge.replace(' ', ""), json!(300 + i));
     }
     tokenizer["model"]["merges"] = json!(merges);
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("aff-merging-tokenizer-{}-{n}.json", std::process::id()));
-    std::fs::write(&path, tokenizer.to_string()).unwrap();
-    let mut encoder = Encoder::from_file(path.to_str().unwrap()).unwrap();
-    std::fs::remove_file(&path).unwrap();
+    let mut encoder = encoder_of(&tokenizer);
     for (id, lstrip, rstrip) in [(273, false, true), (274, true, false)] {
         encoder.flags.insert(id, TokFlags { lstrip, rstrip });
     }

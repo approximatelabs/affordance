@@ -481,7 +481,10 @@ impl Interp<'_> {
                 Err(crate::value::GraphFault::Cycle) => Err(
                     "TypeError: Converting circular structure to JSON (a value that contains itself cannot be sent to the host)".into(),
                 ),
-                Err(_) => Err("RangeError: a value sent to the host nests at most 128 levels".into()),
+                Err(crate::value::GraphFault::Deep) => {
+                    Err("RangeError: a value sent to the host nests at most 128 levels".into())
+                }
+                Err(crate::value::GraphFault::Large) => Err(crate::value::too_large()),
             }
         };
         let a0 = args.first().cloned().unwrap_or(Value::None);

@@ -82,8 +82,10 @@ enum Call {
     Body(Option<Rc<crate::effects::Promise>>),
 }
 
-/// Steps (loop iterations and function calls) one render or handler run may take: a runaway
-/// view is an error, never a hung worker that hosts other instances.
+/// The steps one render or handler run may take: a runaway view is an error, never a hung worker
+/// that hosts other instances. A loop iteration or a function call is one step, and a component
+/// element is five: its call and `COMPONENT_STEPS`. What a value or a fragment comes to is bounded
+/// apart from the steps that made it (`value::MAX_TREE_VALUES`, `emit::MAX_CONTENT`).
 pub const FUEL: u64 = 10_000_000;
 
 /// The steps a component element takes besides the call it makes: its styles, its place among its
@@ -710,6 +712,7 @@ impl<'p> Interp<'p> {
         // The props object the app sees: the runtime's state, frozen (the runtime keeps it).
         let props = Value::Map(Rc::new(crate::value::Obj::frozen((*self.globals).clone())));
         let v = self.invoke(&f, vec![props])?;
+        check_children(&v)?;
         let mut tail = vec![];
         // `useEvent` listeners: zero-token spans, as `<aff event=name onCallback>` lays out.
         for (event, f) in std::mem::take(&mut self.event_decls) {
@@ -1064,7 +1067,8 @@ impl<'p> Interp<'p> {
         if self.steps > FUEL {
             self.out_of_fuel = true;
             return err(format!(
-                "out of fuel: more than {FUEL} steps (loop iterations and calls) in one render or handler"
+                "out of fuel: more than {FUEL} steps in one render or handler (a loop iteration or a call is one step, a component element is {})",
+                1 + COMPONENT_STEPS
             ));
         }
         Ok(())
@@ -1135,6 +1139,7 @@ impl<'p> Interp<'p> {
                 changed: false,
             })
         }
+        crate::value::check_text_size(list)?;
         let Some(first) = frame(list) else { return Ok(None) };
         let mut open = std::collections::HashSet::from([first.at]);
         let mut stack = vec![first];
@@ -1890,7 +1895,7 @@ impl<'p> Interp<'p> {
                     (Value::Str(Text::Heap(s)), Some((cache, true))) => cache.borrow_mut().count(enc, s),
                     (Value::Str(s), _) => enc.try_count_run(s),
                     (Value::Frag(f), _) => enc.try_count_run(&self.frag_text(f)?),
-                    (v, _) => enc.try_count_run(&crate::jsvalue::to_string(v)),
+                    (v, _) => enc.try_count_run(&crate::jsvalue::try_to_string(v)?),
                 }? as i64)
             }
             // textContent(content): the text laid-out content stands for, as the browser's
@@ -1948,6 +1953,7 @@ impl<'p> Interp<'p> {
                 if matches!(a0, Value::Frag(_)) {
                     a0
                 } else {
+                    crate::value::check_size(&a0)?;
                     Value::string(a0.to_py_str())
                 }
             }
@@ -2032,7 +2038,8 @@ impl<'p> Interp<'p> {
                         v => match crate::value::check_graph(v, crate::value::MAX_DATA_NESTING) {
                             Ok(()) => v.to_wire().to_string(),
                             Err(crate::value::GraphFault::Cycle) => "[Circular]".to_string(),
-                            Err(_) => "[nested too deeply to print]".to_string(),
+                            Err(crate::value::GraphFault::Deep) => "[nested too deeply to print]".to_string(),
+                            Err(crate::value::GraphFault::Large) => "[too large to print]".to_string(),
                         },
                     })
                     .collect::<Vec<_>>()
@@ -2388,79 +2395,65 @@ pub const MAX_CHILD_NESTING: usize = 400;
 /// React-style child rendering: strings as text, numbers as JavaScript prints them, arrays spliced,
 /// fragments replayed; true/false/null/undefined render nothing; objects are an error. A list
 /// inside itself is a TypeError, and lists nested past `MAX_CHILD_NESTING` a RangeError (where
-/// React's recursion would exhaust the stack).
+/// React's recursion would exhaust the stack), as are lists that share so much that they come to
+/// more children than there is time to go through.
 pub fn emit_child(v: &Value, out: &mut dyn Out) -> RResult<()> {
-    emit_nested(v, out, None)
+    check_children(v)?;
+    emit_checked(v, out)
 }
 
 /// `emit_child` of a value that is not needed again: what only it holds is moved.
 pub(crate) fn emit_owned(v: Value, out: &mut dyn Out) -> RResult<()> {
-    emit_last(v, out, None)
+    check_children(&v)?;
+    emit_last(v, out)
 }
 
-/// `emit_nested` of a value that is not needed again.
-fn emit_last(v: Value, out: &mut dyn Out, open: Option<&Open>) -> RResult<()> {
+/// `Err` for lists that cannot be gone through child by child.
+pub(crate) fn check_children(v: &Value) -> RResult<()> {
+    use crate::value::GraphFault;
+    if !matches!(v, Value::List(_)) {
+        return Ok(());
+    }
+    match crate::value::check_graph(v, MAX_CHILD_NESTING) {
+        Ok(()) => Ok(()),
+        Err(GraphFault::Cycle) => err("TypeError: a child list contains itself (a circular structure cannot render)"),
+        Err(GraphFault::Deep) => err(format!(
+            "RangeError: child lists nest more than {MAX_CHILD_NESTING} levels"
+        )),
+        Err(GraphFault::Large) => err(crate::value::too_large()),
+    }
+}
+
+/// `emit_checked` of a value that is not needed again.
+pub(crate) fn emit_last(v: Value, out: &mut dyn Out) -> RResult<()> {
     match v {
         Value::Frag(items) => match Rc::try_unwrap(items) {
             Ok(items) => out.take(items),
             Err(items) => out.replay(&items),
         },
-        // (A list that nothing else holds is not inside itself.)
-        Value::List(list) if open.is_none() && Rc::strong_count(&list) == 1 => {
-            let here = Open {
-                list: &list,
-                depth: 1,
-                up: None,
-            };
-            for x in list.take_items() {
-                emit_last(x, out, Some(&here))?;
-                out.room()?;
-            }
-            Ok(())
-        }
-        v => emit_nested(&v, out, open),
+        Value::List(list) if Rc::strong_count(&list) == 1 => stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+            list.take_items().into_iter().try_for_each(|x| {
+                emit_last(x, out)?;
+                out.room()
+            })
+        }),
+        v => emit_checked(&v, out),
     }
 }
 
-/// The lists being spliced, innermost first.
-struct Open<'a> {
-    list: &'a Rc<crate::value::Arr>,
-    depth: usize,
-    up: Option<&'a Open<'a>>,
-}
-
-fn emit_nested(v: &Value, out: &mut dyn Out, open: Option<&Open>) -> RResult<()> {
+/// `emit_child` of a value that `check_children` has passed, or a child of one.
+pub(crate) fn emit_checked(v: &Value, out: &mut dyn Out) -> RResult<()> {
     match v {
         Value::Str(s) => out.text_rc(&s.to_rc()),
         // Numbers print as JavaScript does (`2.0` is `2`).
         Value::Int(_) | Value::BigInt(_) | Value::Float(_) => out.text(&crate::jsvalue::to_string(v)),
         Value::Bool(_) | Value::None | Value::Undef => {}
-        Value::List(l) => {
-            let mut up = open;
-            while let Some(o) = up {
-                if Rc::ptr_eq(o.list, l) {
-                    return err("TypeError: a child list contains itself (a circular structure cannot render)");
-                }
-                up = o.up;
-            }
-            let depth = open.map_or(1, |o| o.depth + 1);
-            if depth > MAX_CHILD_NESTING {
-                return err(format!(
-                    "RangeError: child lists nest more than {MAX_CHILD_NESTING} levels"
-                ));
-            }
-            let here = Open {
-                list: l,
-                depth,
-                up: open,
-            };
-            stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
-                l.read().iter().try_for_each(|x| {
-                    emit_nested(x, out, Some(&here))?;
-                    out.room()
-                })
-            })?;
-        }
+        Value::List(l) => stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+            l.read().iter().try_for_each(|x| {
+                emit_checked(x, out)?;
+                out.room()
+            })
+        })?,
         Value::Frag(f) => out.replay(f)?,
         Value::Token(id, _) => out.tok(*id),
         other => {
@@ -2632,11 +2625,15 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> RResult<Value> {
         // Tokens and text concatenate into a fragment (a token is never text). Other values are
         // not silently printed into a prompt: convert them first (`String(x)`, `JSON.stringify(x)`).
         BinOp::Add if matches!(a, Token(..) | Frag(_)) || matches!(b, Token(..) | Frag(_)) => {
-            fn held(v: &Value) -> &[crate::emit::Item] {
-                if let Frag(f) = v { f } else { &[] }
-            }
-            crate::emit::one_fragment(held(a).iter().chain(held(b)))?;
-            let mut items = Vec::with_capacity(held(a).len() + held(b).len() + 1);
+            // (Of both, before either is copied: a string made of parts is only now joined.)
+            let weight = |v: &Value| match v {
+                Frag(items) => crate::emit::weight_of(items),
+                Str(s) => crate::emit::ITEM.saturating_add(s.len()),
+                _ => crate::emit::ITEM,
+            };
+            crate::emit::room_for(weight(a).saturating_add(weight(b)))?;
+            let len = |v: &Value| if let Frag(items) = v { items.len() } else { 1 };
+            let mut items = Vec::with_capacity(len(a) + len(b));
             for v in [a, b] {
                 match v {
                     Token(id, _) => items.push(crate::emit::Item::Tok(*id)),
@@ -2787,7 +2784,8 @@ fn js_global(name: &str, a: &[Value]) -> RResult<Value> {
                 Err(crate::value::GraphFault::Cycle) => {
                     return err("TypeError: Converting circular structure to JSON");
                 }
-                Err(_) => return err("RangeError: JSON nesting exceeds 400 levels"),
+                Err(crate::value::GraphFault::Deep) => return err("RangeError: JSON nesting exceeds 400 levels"),
+                Err(crate::value::GraphFault::Large) => return err(crate::value::too_large()),
             }
             Value::string(format.text(&a0)?)
         }
@@ -2796,9 +2794,13 @@ fn js_global(name: &str, a: &[Value]) -> RResult<Value> {
         // passes through, keeping its tokens and spans.
         "formatPythonValue" => match a0 {
             Value::Frag(_) => a0,
-            _ => Value::string(a0.to_py_str()),
+            _ => {
+                crate::value::check_size(&a0)?;
+                Value::string(a0.to_py_str())
+            }
         },
         "formatPythonRepr" => {
+            crate::value::check_size(&a0)?;
             let mut s = String::new();
             a0.py_repr(&mut s);
             Value::string(s)
@@ -2884,6 +2886,7 @@ fn not_json(v: &Value) -> Option<String> {
             "nested more than {} levels deep",
             crate::value::MAX_DATA_NESTING
         )),
+        Err(crate::value::GraphFault::Large) => Some(format!("more than {} values", crate::value::MAX_TREE_VALUES)),
     }
 }
 

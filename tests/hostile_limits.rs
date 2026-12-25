@@ -49,6 +49,17 @@ fn render(name: &str, source: &str) -> Result<String, String> {
     enc.tok.decode(&rendered.ids, false).map_err(|e| e.to_string())
 }
 
+/// What `run` gives. It has far longer than it takes to refuse something, and one that has no end
+/// fails the test it is in, which would otherwise wait for it.
+fn at_once<T: Send + 'static>(what: &str, run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(run());
+    });
+    let most = std::time::Duration::from_secs(10);
+    answer.recv_timeout(most).unwrap_or_else(|e| panic!("{what}: {e}"))
+}
+
 /// The `src` of a PNG whose header claims a size, and which holds nothing else.
 fn png(width: u32, height: u32) -> String {
     let mut file = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
@@ -277,6 +288,150 @@ fn a_program_that_makes_more_text_than_memory_holds_is_an_error() {
     }
 }
 
+/// Forty-one lists that take no memory, and that come to two million million values when each is
+/// gone through wherever it stands.
+const SHARED: &str = "let a = []; for (let i = 0; i < 40; i++) a = [a, a];";
+
+/// A list that shares its lists is small until it is written out or laid out, where it would take all
+/// the time there is, though nothing in it is ever written.
+#[test]
+fn a_value_that_shares_its_lists_is_refused_where_it_would_be_written_out() {
+    let large = "RangeError: Invalid value size";
+    let fuel = "out of fuel";
+    for (body, error) in [
+        ("return publisherCheck([a], []).digest;", large),
+        ("return publisherCheck([{laid: a}], []).digest;", large),
+        ("return publisherCheck([{held: a}], []).digest;", large),
+        ("return <>{a}</>;", large),
+        ("return a;", large),
+        ("return <box>{a}</box>;", large),
+        ("const C = ({children}) => <>{children}</>; return <C>{a}</C>;", large),
+        ("const C = () => a; return <C/>;", large),
+        ("return textContent(a);", large),
+        ("return laidText(<>{a}</>).text;", large),
+        ("return JSON.stringify(a);", large),
+        ("return JSON.stringify({a}, null, 2);", large),
+        ("return JSON.stringify(a, (key, value) => value);", fuel),
+        ("return formatJSON(a);", large),
+        ("return formatPythonRepr(a);", large),
+        ("return String(a);", large),
+        ("return `${a}`;", large),
+        ("return a.join('');", large),
+        ("return String(a == 'x');", large),
+        ("return String(countTokens(a));", large),
+        ("return String(a.flat(Infinity).length);", fuel),
+        ("return <span label=\"x\" data={a}>.</span>;", large),
+        ("return <aff label=\"x\" data={a}>.</aff>;", large),
+        (
+            "return <box label=\"x\" args_schema={{a}} onRun={() => null}>.</box>;",
+            large,
+        ),
+        ("const [kept] = useState(a); return String(kept.length);", large),
+        // Objects that share objects come to as many.
+        (
+            "let m = {}; for (let i = 0; i < 40; i++) m = {x: m, y: m}; return JSON.stringify(m);",
+            large,
+        ),
+    ] {
+        let source = format!("export default function Main() {{ {SHARED} {body} }}");
+        let said = at_once(body, move || render("shared", &source)).unwrap_err();
+        assert!(
+            said.contains(error),
+            "{body}: {}",
+            said.chars().take(200).collect::<String>()
+        );
+    }
+    // A program can catch the error, and what does not go through the value takes it.
+    for (body, text) in [
+        (
+            "try { return JSON.stringify(a); } catch (e) { return e.name; }",
+            "RangeError",
+        ),
+        ("console.log(a); return 'said';", "said"),
+        ("return `${structuredClone(a).length} ${[...a, ...a].length}`;", "2 4"),
+        ("return JSON.stringify({a, b: 1}, ['b']);", "{\"b\":1}"),
+        // Ten thousand lists of a hundred are fewer values than one may come to.
+        (
+            "const b = Array(10000).fill(Array(100).fill(1)); return `${JSON.stringify(b).length} ${String(b).length}`;",
+            "2020001 1999999",
+        ),
+    ] {
+        let source = format!("export default function Main() {{ {SHARED} {body} }}");
+        assert_eq!(
+            at_once(body, move || render("shared", &source)).unwrap(),
+            text,
+            "{body}"
+        );
+    }
+}
+
+/// The same where a handler hands a value to its host: its state, and what it asks for or says.
+#[test]
+fn a_value_that_shares_its_lists_is_refused_where_a_handler_hands_it_over() {
+    for body in [
+        "return {kept: a};",
+        "harness.send('agent', a);",
+        "harness.send('agent', {a});",
+        "await harness.machine.call({cmd: a});",
+        "harness.stop(a);",
+        "harness.stop({reason: a});",
+        "await harness.store.put({key: 'k', value: a});",
+    ] {
+        let source = format!(
+            "export default function Main() {{
+              return <box label=\"go\" onRun={{async () => {{ {SHARED} {body} }}}}>.</box>;
+            }}"
+        );
+        let run = move || {
+            let dir = Scratch::new("hands-over");
+            let app = dir.write("app.tsx", &source);
+            let enc = crate::shared::tokenizer(tokenizer::path());
+            let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap().naive_utc();
+            let view = View::load(&app, "Main", &enc).unwrap();
+            let state = state_from_json(&json!({}), &json!({}));
+            let handled = view.act_effects(&enc, state, now, "run", 0, &json!({}), &json!({}), vec![]);
+            handled
+                .map(|_| ())
+                .map_err(|e| affordance::error_message(&e).to_string())
+        };
+        let said = at_once(body, run).unwrap_err();
+        assert!(said.contains("RangeError: Invalid value size"), "{body}: {said}");
+    }
+}
+
+/// What a program adds to a fragment counts before it is copied into a new one, whichever side it
+/// is on.
+#[test]
+fn a_fragment_and_what_is_added_to_it_are_weighed_together() {
+    // A run of ids weighs four bytes for each: 134 runs of a million are just under the most.
+    let near = "const ids = tokens(Array(1000000).fill(5)); const near = <>{Array(134).fill(ids)}</>;
+        const text = 'x'.repeat(1000000);";
+    for (sum, fits) in [
+        ("near + 'x'", true),
+        ("'x' + near", true),
+        ("near + <tok.user/>", true),
+        ("near + text", false),
+        ("text + near", false),
+        ("near + <>{text}</>", false),
+        ("near + near", false),
+        ("near + ids", false),
+    ] {
+        let source = format!(
+            "export default function Main() {{
+              {near}
+              try {{ const sum = {sum}; return 'fits'; }} catch (e) {{ return `${{e.name}}: ${{e.message}}`; }}
+            }}"
+        );
+        let said = at_once(sum, move || render("weighed", &source)).unwrap();
+        let expected = if fits {
+            "fits"
+        } else {
+            "RangeError: Invalid content size: its text and tokens take more than 536870888 bytes"
+        };
+        assert!(said.contains(expected), "{sum}: {said}");
+    }
+}
+
 /// A component takes about five times as long as a plain call, and counts as that many steps.
 #[test]
 fn a_component_counts_as_the_calls_it_takes_as_long_as() {
@@ -323,33 +478,46 @@ fn a_source_that_nests_what_only_its_end_explains_loads_at_once() {
     ];
     // No program: `async` before what is no arrow function is a call, which has no named arguments.
     let refused = [("(a ? async (b = ", ") : 1)")];
-    let enc = crate::shared::tokenizer(tokenizer::path());
+    // So many levels of any of them are a program. (A level of the longest takes thirteen of the 256
+    // that a source has.)
+    const PROGRAM: usize = 16;
     let dir = Scratch::new("ambiguous");
     for (open, close) in shapes.into_iter().chain(refused) {
-        for depth in [8, 30, 60, 2000] {
+        let program = !refused.contains(&(open, close));
+        for depth in [8, PROGRAM, 30, 60, 2000] {
             let nested = format!("{}1{}", open.repeat(depth), close.repeat(depth));
             for (end, whole) in [("", true), ("}", false)] {
                 let source = format!(
                     "export default function Main() {{ let a = 0, b = 0, c = 0; const v = () => {nested}{end}; return 'ok'; }}"
                 );
                 let app = dir.write("app.tsx", &source);
-                // The best of a few: other work on the machine is not the parser's.
-                let mut best = std::time::Duration::MAX;
-                let mut loaded = Ok(());
-                for _ in 0..3 {
-                    let start = std::time::Instant::now();
-                    loaded = View::load(&app, "Main", &enc).map(drop);
-                    best = best.min(start.elapsed());
-                }
-                assert!(best.as_millis() < 100, "{open}1{close} {depth} deep took {best:?}");
+                // It takes about a millisecond, and reading each level twice would double that sixty
+                // times. (The best of a few: other work on the machine is not the parser's.)
+                let most = std::time::Duration::from_secs(1);
+                let (best, loaded) = at_once(&format!("{open}1{close} {depth} deep"), move || {
+                    let enc = crate::shared::tokenizer(tokenizer::path());
+                    let load = || {
+                        let start = std::time::Instant::now();
+                        let loaded = View::load(&app, "Main", &enc).map(drop);
+                        (start.elapsed(), loaded)
+                    };
+                    let mut tries = (0..5).map(|_| load());
+                    let first = tries.next().expect("one of five");
+                    if first.0 < most {
+                        first
+                    } else {
+                        tries.min_by_key(|(took, _)| *took).expect("four more")
+                    }
+                });
+                assert!(best < most, "{open}1{close} {depth} deep took {best:?}");
                 match loaded {
                     Ok(()) => assert!(
-                        whole && depth < 2000 && !refused.contains(&(open, close)),
+                        program && whole && depth < 2000,
                         "{open}1{close} {depth} deep is no program"
                     ),
                     // (A program may nest deeper than one can.)
                     Err(error) => assert!(
-                        !whole || depth > 8 || refused.contains(&(open, close)),
+                        !program || !whole || depth > PROGRAM,
                         "{open}1{close} {depth} deep: {error}"
                     ),
                 }
