@@ -3,7 +3,7 @@
 Contract authority: [public contracts](../spec/CONTRACTS.md),
 [language](../spec/LANGUAGE.md) and [harness](../spec/HARNESS.md).
 
-The framework uses Rust 2024 and needs Rust 1.89 or later (`cargo +1.89 check --all-targets --all-features`). Building and using it does not require Python. Development
+The framework uses Rust 2024 and needs Rust 1.89 or later (`cargo +1.89 check --workspace --all-targets --all-features`). Building and using it does not require Python. Development
 conformance checks additionally use Python 3.14+ reference tooling and Node 22+ as independent
 oracles. Their dependencies are isolated in the local development environment.
 
@@ -33,16 +33,20 @@ first (`cargo install cargo-audit --version 0.22.2 --locked`). Individual checks
 
 ```sh
 python3 tools/check-security.py
-cargo test --release                                  # needs no reference data
-cargo test --release --features test-tokenizers      # also the tests that load a few tokenizers (below)
+cargo test --profile ci                              # needs no reference data
+cargo test --profile ci --features test-tokenizers   # also the tests that load a few tokenizers (below)
 cargo test --release --features reference-tests      # also the tests against all of ref/ (below)
-./tools/test-parallel.sh                               # the same suite, its programs run 16 at a time (about a minute)
-cargo check --offline --all-features --all-targets
-cargo check --offline --no-default-features --all-targets
+./tools/test-parallel.sh                             # the same suite, a process for each test file (about a minute)
+cargo check --offline --workspace --all-features --all-targets
+cargo check --offline --workspace --no-default-features --all-targets
 cargo fmt --all --check
-cargo clippy --offline --all-features --all-targets -- -D warnings
+cargo clippy --offline --workspace --all-features --all-targets -- -D warnings
 ./target/release/affordance lint
+./tools/check-features.sh                            # each crate, tested alone, compiles its dependencies once
 ```
+
+`--workspace` takes in the programs under `tools/` too. Without it, `cargo build` and `cargo test`
+work on the crates that a user of Affordance gets.
 
 `./tools/check-real.sh` runs the command against real model servers: vLLM and SGLang in Docker,
 serving a small model. Each check is something a user does: the first agent runs a shell command
@@ -59,7 +63,7 @@ ids. It checks the placeholder token recorded for the model (`agent.media` in
 `views/index.json`), and that the server processed the tokens that were sent. It is heavy in the
 same way and run by hand.
 
-The box-fitting arithmetic (`src/fit.rs`) is also proved with Verus, outside this gate:
+The box-fitting arithmetic (`crates/vm/src/fit.rs`) is also proved with Verus, outside this gate:
 `./tools/verify.sh` after a change to that file ([VERIFICATION.md](VERIFICATION.md) says what
 is proved and what is assumed).
 
@@ -149,7 +153,7 @@ When fixing a bug, reproduce it first and identify the shared invariant it viola
 adjacent case that would expose another copy of the same mistake: reference kinds plus live
 owners for collection, callback holders and computed/optional references for calls, every byte
 boundary plus repeated appends for recovery, and reversed completion order for async state.
-New reference-bearing value kinds must appear in the exhaustive graph in `src/heap.rs`;
+New reference-bearing value kinds must appear in the exhaustive graph in `crates/vm/src/heap.rs`;
 new callable kinds use `Value::is_callable`. Passing examples establish those cases, not a
 proof of correctness for the whole language. Keep intentional language differences explicit.
 
@@ -170,6 +174,71 @@ File imports name what they use: `import { helper } from "./library.tsx";`, with
 exported by that library. A bare import (`import "./library.tsx";`) loads a dependency and
 introduces no names.
 
+## Rebuild times
+
+The repository is a workspace of four published crates ([ARCHITECTURE.md](ARCHITECTURE.md), "The
+crates"). An edit compiles again the crate it is in and the crates that use it. This table gives the
+time a command takes after one function was edited, in layout (`crates/vm`) and in the runtime
+(`crates/runtime`).
+
+| Command | Edit in layout | Edit in the runtime |
+|---|---|---|
+| `cargo check` | 3.6 to 4.1 s | 2.6 to 2.8 s |
+| `cargo build` | 5.9 to 11.9 s | 2.9 to 7.0 s |
+| `cargo test --profile ci --lib -p affordance-vm` | 7.1 to 12.6 s | 6.3 to 9.2 s |
+| `cargo test --profile ci --no-run` | 8.0 to 18.6 s | 6.9 to 16.9 s |
+| `cargo build --release` | 4.5 to 10.5 s | 4.2 to 7.3 s |
+
+The third row builds and runs the unit tests of the edited crate, for the runtime with
+`-p affordance-runtime`. The fourth builds every test. Running them takes about half a minute more.
+
+For the builds, the low end of a range is an edit that changes a constant or formats a text. The high
+end is one that adds or removes the only sort of a list of some type. Each number is a median, with 8
+compiler jobs, on a machine with 192 hardware threads that other work kept busy.
+`tools/bench/compare_builds.py` measures them ("Benchmarks and output", below).
+
+| Profile | Use it for | How the crates of this repository are compiled |
+|---|---|---|
+| `dev` | `cargo check`, a debugger | not optimized |
+| `ci` | tests | optimized, with overflow checks and debug assertions |
+| `release` | running the program after an edit | optimized, one unit at a time |
+| `dist` | what ships, and measuring a speed | optimized together with their dependencies |
+
+**Units.** The compiler divides a crate into units, about two for each module, and optimizes each by
+itself. An incremental build optimizes again only the units that an edit changed. All methods of a
+type are in the unit of the module that defines the type, whichever file they are written in.
+`Interp` has the largest unit: after an edit to one of its methods, `cargo build --release` takes 12 to
+14 s.
+
+**Generic code.** Generic code of the standard library, such as the sort of a list, is compiled once
+for each type it is used with, into units that the whole crate shares. An edit that needs such code
+for a new type, or no longer needs it, has those units optimized again, and some units of the crates
+above it. This is the high end of each range. The profile `ci` has `opt-level = 2`, because at level 1
+the compiler shares more of this code between crates. Building the tests after such an edit would then
+take 1.7 to 1.8 times the CPU time.
+
+**Link-time optimization.** By default the compiler optimizes the units of a crate a second time, with
+small functions copied between them. The incremental profiles, `release` and `ci`, turn this off
+(`lto = "off"`), because it can produce a program with old code in it. When a build is stopped in that
+second step, for example with Ctrl-C, the next build takes old copies for new ones. It reports success,
+and the program still contains the functions as they were before the edit. All five compilers tried do
+this, from Rust 1.89 to a nightly build of 1.100.
+
+- A session of agent turns takes 17% more CPU time in `release` than in `dist`, and one render takes 21
+  to 25% longer. Measure speeds in `dist`.
+- In `release` and `ci`, a function is inlined into the code of another module only if it is marked
+  `#[inline]`. `Controls::get`, which layout calls for every token, is an example. Mark a small
+  function when a profile shows calls to it.
+
+**Features of the dependencies.** Cargo compiles a dependency once for each set of features it is
+asked for, and with it every crate that uses it. The tests of one crate
+(`cargo test --profile ci -p affordance-vm`) would ask for fewer features than the tests of all
+crates do. `crates/test-support/Cargo.toml` names the missing ones, and `tools/check-features.sh`
+fails when one is absent.
+
+**Linking.** Linking the command takes half a second. Rust uses the LLD linker by itself on x86-64
+Linux since version 1.90, so the repository does not set one.
+
 ## Current platform evidence
 
 The complete runtime is currently exercised on Linux (Ubuntu), with Rust 1.90.0; the minimum
@@ -177,11 +246,11 @@ supported Rust version is 1.89.
 
 | Surface | Current evidence and constraints |
 |---|---|
-| Renderer / library | Linux builds pass, including `--no-default-features`. Other targets have not been validated; the crate also compiles runtime modules. |
+| Renderer / library | Linux builds pass, including `--no-default-features`. Other targets have not been validated. The renderer is a crate without the runtime (`affordance-vm`); the public crate `affordance` includes both. |
 | Agent runtime / model clients | Unix: file APIs, process groups and signals, `bash` and (for SSH machines) `ssh`. Nothing needs Linux: a command's time limit is the runtime's own, and without `/proc` the process table is read with `ps`. |
 | Machines | `local`, `ssh`, `docker` and `command` run on any Unix. `bwrap` (bubblewrap) is Linux only and says so elsewhere. A guest or container still needs coreutils `timeout`. |
 | macOS | Written to run there and built and tested by CI (`.github/workflows/ci.yml`, the `macos` job); less exercised than Linux. Two tests that read `/proc` are Linux only. |
-| Windows / WASM | No support. A renderer-only build for WASM needs a build boundary between the engine core and the host/runtime modules. |
+| Windows / WASM | No support. The engine is a crate of its own, without the host and the runtime, but it has not been built for WASM: its tokenizers use Oniguruma, a C library. |
 
 ## Releases
 
@@ -191,33 +260,41 @@ commit SHA, and no registry token is stored.
 | Workflow | Starts when | Does |
 |---|---|---|
 | `ci.yml` | A pull request, or a push to `main` | The gate (`tools/check-engine.sh`) on Linux, a check on the minimum Rust version, build and test on macOS. Never tags or publishes. |
-| `release.yml` | A version tag is pushed | Builds the binary for Linux and macOS (x86_64 and arm64) and attaches the archives and checksums to a **draft** GitHub release. |
+| `release.yml` | A version tag is pushed | Builds the binary for Linux and macOS (x86_64 and arm64) in the `dist` profile and attaches the archives and checksums to a **draft** GitHub release. |
 | `release.yml`, by hand | Actions > release > Run workflow | A dry run: the same builds, kept as workflow artifacts. Nothing is tagged or released. |
-| `publish.yml` | The draft release is published | Publishes to the registries, after approval in the `release` environment: the crate to crates.io, and the prebuilt binary to PyPI (`affordance`, one wheel a platform) and npm (`affordance-rs`, one package with every platform's binary). `tools/package-registries.mjs` builds those from the release's archives; the dry run builds and tries them too. |
+| `publish.yml` | The draft release is published | Publishes to the registries, after approval in the `release` environment: the four crates to crates.io, and the prebuilt binary to PyPI (`affordance`, one wheel a platform) and npm (`affordance-rs`, one package with every platform's binary). `tools/package-registries.mjs` builds those from the release's archives; the dry run builds and tries them too. |
 
 Before a merge to `main` and before a tag, a maintainer runs the full suite with the reference
 data (`./tools/test-parallel.sh`, then `affordance check` on the case sets): GitHub's runs do
 not have that data and skip the tests that need it.
 
-To release: bump `version` in `Cargo.toml` and add the entry to `CHANGELOG.md` in an ordinary
-commit; `git tag vX.Y.Z && git push origin vX.Y.Z`; read the draft release and its archives;
-publish it; approve the `publish` run. There is no schedule: a release is cut when it is ready.
+To release: bump the version in `Cargo.toml` (`[workspace.package]`, and the three crates under
+`[workspace.dependencies]`) and add the entry to `CHANGELOG.md` in an ordinary commit;
+`git tag vX.Y.Z && git push origin vX.Y.Z`; read the draft release and its archives; publish it;
+approve the `publish` run. There is no schedule: a release is cut when it is ready.
 
 One-time setup (repository settings and registries, not code): an environment named `release`
-with required reviewers; a tag protection rule for `v*`; and on crates.io, a trusted publisher
-for this repository, the workflow `publish.yml` and the environment `release`; the same on PyPI
-for the project `affordance`, and on npm for the package `affordance-rs`.
+with required reviewers; a tag protection rule for `v*`; and on crates.io, for each of the four
+crates, a trusted publisher for this repository, the workflow `publish.yml` and the environment
+`release`; the same on PyPI for the project `affordance`, and on npm for the package `affordance-rs`.
+crates.io lets an owner add a trusted publisher only to a crate that exists, so the first version of
+a new crate is published by hand.
 
 ## Benchmarks and output
 
 ```sh
-cargo run --release --example turn_bench -- --help
-cargo run --release --example middle_demo -- --sample
+cargo run --profile dist -p affordance-tools --bin turn_bench -- deepseek_v41 24,100,200
+cargo run --release -p affordance-tools --bin middle_demo -- --sample
+python3 tools/bench/compare_builds.py --work DIR edit unit tests size speed conformance
 ```
 
-Benchmark examples are development programs, not installed product binaries. `bench/` contains
-Python reference timing tools. Conformance reports and benchmark output go under `target/`. Runtime runs, downloaded
-tokenizers, and build output are local ignored artifacts. Keep small independent regression fixtures under `tests/fixtures/`.
+The benchmarks and measuring programs are a package that is never published (`tools/Cargo.toml`).
+Measure a speed in the `dist` profile, which the released binaries use. `tools/bench/compare_builds.py`
+compares commits: it exports each into DIR, applies the same edits to the same functions, and prints
+tables of compile times, program sizes, speeds and conformance. Every program it starts has a limit
+on its memory. `bench/` contains Python reference timing tools. Conformance reports and benchmark
+output go under `target/`. Runtime runs, downloaded tokenizers, and build output are local ignored
+artifacts. Keep small independent regression fixtures under `tests/fixtures/`.
 
 Do not add training studies, model weights, emulator drivers, or experiment archives to the
 framework. Maintain those in the separate research project and consume Affordance through its
@@ -238,6 +315,6 @@ or how a journal replays; they add capture, checking, diagnostics or test target
 | `AFFORDANCE_INPUT_TIMING`, `AFFORDANCE_RESTORE_TIMING` | Print where replay and restore time goes. |
 | `AFFORDANCE_FLAMEGRAPH` | With `--features profile`: write a flame graph of the run to this path (`AFFORDANCE_FLAMEGRAPH_HZ` sets the rate in `turn_bench`). |
 | `AFFORDANCE_NO_FASTTOK` | Use the tokenizers crate's pre-tokenizer instead of the fast path (for benchmarks). |
-| `AFFORDANCE_TEST_THREADS` | Test threads for `tools/check*.sh` (default 2). |
+| `AFFORDANCE_TEST_THREADS` | Test threads for `tools/check-engine.sh` (default 8) and `tools/check.sh` (default 2). |
 | `AFFORDANCE_SGLANG_URL`, `AFFORDANCE_STREAM`, `AFFORDANCE_MCP_SDK_DIR`, `AFFORDANCE_ANTHROPIC_SMOKE`, `AFFORDANCE_RESPONSES_SMOKE` (with `..._KEY_FILE`) | Opt-in live tests against a server, SDK or hosted API. |
 | `AFFORDANCE_RUSTSEC_DB`, `AFFORDANCE_SECURITY_OFFLINE` | `tools/check-security.py`'s advisory database and offline mode. |

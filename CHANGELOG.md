@@ -71,6 +71,18 @@
 
 ### Changed
 
+- The source is a Cargo workspace of four published crates: `affordance-library` (the TSX library and
+  the default tokenizer), `affordance-vm` (the engine), `affordance-runtime` (agents and their host)
+  and `affordance`, which holds the command and re-exports the same public API at the same paths. With
+  8 compiler jobs, `cargo build --release` after an edit to one function takes 4.2 to 10.5 s (52.5 to
+  66.4 s as one crate), and building the tests with `--profile ci` takes 6.9 to 18.6 s (14.4 to 57.8 s).
+- Release binaries are built in a new profile, `dist`, which optimizes all crates together. The command
+  is 26.9 MB instead of 32.9 MB, and a session of agent turns takes 5% less CPU time. A build with
+  `--release` is incremental, for use during development. The same session takes 10% more CPU time in it
+  than before, and one render takes 15 to 17% longer.
+- The benchmark and survey programs are a package of their own, `affordance-tools`:
+  `cargo run --release -p affordance-tools --bin turn_bench` instead of `--example turn_bench`.
+  `tools/bench/compare_builds.py` compares the compile times, sizes and speeds of commits.
 - All TSX evaluation now compiles to and executes on the register bytecode VM (`crates/vm/src/regvm/`),
   removing the previous AST tree-walking interpreter. Converted Jinja templates run through native
   fast paths (`crates/vm/src/jinja_fast.rs`) and fused dict/namespace register instructions, alongside
@@ -99,6 +111,10 @@
 
 ### Fixed
 
+- A build of the tests that was stopped (`--profile ci`, which `tools/check-engine.sh` uses) could leave
+  functions as they were before an edit in the next build, which reported success. The fault is in the
+  link-time optimization of incremental builds, in every Rust version tried (1.89 to 1.99). The profile
+  no longer uses it.
 - Fixed two unbounded loops and two panics in measured reply-format parsing (`crates/vm/src/reply_pattern.rs`),
   a walk-checkpoint cache drift bug in `crates/vm/src/publisher.rs` when parts are appended after a text part,
   a `laidText` cache alias between `<span label>` and `<aff label>` in `crates/vm/src/turns.rs`, panics on
