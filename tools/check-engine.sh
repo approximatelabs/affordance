@@ -11,8 +11,9 @@ cargo fetch --locked
 [ -f ref/tokenizers/zai-org__GLM-5.3.json ] || ./tools/fetch-test-tokenizers.sh
 cargo test --profile ci --features test-tokenizers --lib --bins --tests -- --test-threads="${AFFORDANCE_TEST_THREADS:-8}"
 cargo fmt --all --check
-cargo clippy --offline --all-features --all-targets -- -D warnings
-cargo clippy --offline --no-default-features --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps --all-features
-./target/ci/affordance lint
+cargo clippy --offline --workspace --all-features --all-targets -- -D warnings
+cargo clippy --offline --workspace --no-default-features --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps --all-features
+"${CARGO_TARGET_DIR:-target}/ci/affordance" lint
+./tools/check-features.sh
 ./tools/check-package.sh

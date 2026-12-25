@@ -14,10 +14,11 @@ command -v python3 >/dev/null
 security=0
 python3 tools/check-security.py || security=$?
 cargo test --release --features reference-tests -- --test-threads="${AFFORDANCE_TEST_THREADS:-2}"
-cargo check --offline --all-features --all-targets
-cargo check --offline --no-default-features --all-targets
+cargo check --offline --workspace --all-features --all-targets
+cargo check --offline --workspace --no-default-features --all-targets
 cargo fmt --all --check
-cargo clippy --offline --all-features --all-targets -- -D warnings
-./target/release/affordance lint
+cargo clippy --offline --workspace --all-features --all-targets -- -D warnings
+"${CARGO_TARGET_DIR:-target}/release/affordance" lint
+./tools/check-features.sh
 ./tools/check-package.sh
 if [[ $security -ne 0 ]]; then echo "The dependency audit failed (above)." >&2; exit 1; fi

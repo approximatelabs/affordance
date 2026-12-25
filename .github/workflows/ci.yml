@@ -81,8 +81,9 @@ jobs:
         with:
           path: target/ci/incremental
           key: incremental-linux-${{ github.sha }}
-  # Formatting, clippy (every feature, and none), the docs, the package's file list, and a check
-  # that the minimum supported Rust version still builds.
+  # Formatting, clippy (every feature, and none), the docs, the features each crate needs when it is
+  # tested alone, the packages' file lists, and a check that the minimum supported Rust version still
+  # builds.
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -103,17 +104,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: check
-      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
-      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
-      - run: cargo doc --locked --no-deps --all-features
+      - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
+      - run: cargo doc --locked --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
-      # After a cargo step, so the dependencies it lists offline are downloaded.
+      # After a cargo step, so the dependencies they list offline are downloaded.
+      - run: ./tools/check-features.sh
       - run: ./tools/check-package.sh
       - name: Rust 1.89 builds
         run: |
           rustup toolchain install 1.89.0 --profile minimal
-          cargo +1.89.0 check --locked --all-targets --target-dir target/msrv
+          cargo +1.89.0 check --locked --workspace --all-targets --target-dir target/msrv
   # macOS: the command builds and the tests that need no reference data at all pass (not the
   # tokenizer tests, which Linux runs), in two halves. Every test binary runs even after one
   # fails, so one run shows everything that differs here.
