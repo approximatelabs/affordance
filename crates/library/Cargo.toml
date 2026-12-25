@@ -9,7 +9,7 @@ homepage.workspace = true
 repository.workspace = true
 # `views` and `assets` here are links to the repository's own directories: a package holds only
 # files under its own directory.
-include = ["/build.rs", "/src/**", "/views/**", "/assets/gpt2-tokenizer.json", "/Cargo.toml", "/LICENSE"]
+include = ["/build.rs", "/src/**", "/views/**", "/assets/gpt2-tokenizer.json", "/Cargo.toml", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 
 [dependencies]
 include_dir.workspace = true

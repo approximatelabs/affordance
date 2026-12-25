@@ -7,7 +7,7 @@ description = "Affordance's agent runtime: many TSX apps as agents, with model a
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-include = ["/src/**", "/Cargo.toml", "/LICENSE"]
+include = ["/src/**", "/Cargo.toml", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 
 [dependencies]
 affordance-library.workspace = true

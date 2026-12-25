@@ -7,7 +7,7 @@ description = "Affordance's TSX language and layout: apps compiled to bytecode, 
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-include = ["/src/**", "/Cargo.toml", "/LICENSE"]
+include = ["/src/**", "/Cargo.toml", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 
 [dependencies]
 affordance-library.workspace = true

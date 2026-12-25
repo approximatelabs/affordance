@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# What the published packages contain: no research project, no Python runtime, no private file.
+# What the published packages contain: the license and the notices of the code and data in them, and no
+# research project, no Python runtime, no private file.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -11,6 +12,12 @@ published=$(cargo metadata --offline --locked --no-deps --format-version 1 |
 while read -r package directory; do
   cd "$directory"
   cargo package --list --allow-dirty --offline -p "$package" > "$package_list"
+  for file in LICENSE THIRD_PARTY_NOTICES.md; do
+    if ! grep -qx "$file" "$package_list"; then
+      echo "The package $package has no $file: link it into its directory and name it in the manifest's include." >&2
+      exit 1
+    fi
+  done
   if grep -E '^(CLAUDE\.md|TICKET_|docs/design/)' "$package_list"; then
     echo "Private project files entered the package $package." >&2
     exit 1
