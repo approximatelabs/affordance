@@ -17,23 +17,24 @@ chrono.workspace = true
 hyper = { workspace = true, optional = true }
 itoa.workspace = true
 memmap2.workspace = true
-reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+socket2 = { workspace = true, optional = true }
 stacker.workspace = true
 tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
 affordance-test-support.workspace = true
-# For its features only, as the crates that crates/test-support/Cargo.toml lists.
-http-body-util.workspace = true
 mimalloc.workspace = true
 
 [features]
 default = ["http"]
 # Calls over HTTP: model servers, `http` machines and `fetch`.
-http = ["dep:bytes", "dep:hyper", "dep:reqwest", "dep:rustls", "dep:tokio"]
+http = ["dep:bytes", "dep:hyper", "dep:rustls", "dep:rustls-native-certs", "dep:socket2", "dep:tokio", "dep:tokio-rustls", "dep:webpki-roots"]
 # Tests that need reference data (the `affordance` package's features say which).
 test-tokenizers = []
 reference-tests = ["test-tokenizers"]

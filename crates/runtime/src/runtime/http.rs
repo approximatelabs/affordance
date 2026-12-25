@@ -1,6 +1,7 @@
 //! Affordance's one HTTP client, as a browser has one network stack under every request it makes.
 //! Model calls (token-id servers and hosted APIs alike) and an app's `fetch` all go through it:
-//! one connection pool, one TLS implementation, one policy for certificates and proxies.
+//! one connection pool, one TLS implementation, one policy for certificates and proxies. HTTP/1.1
+//! is read and written by hyper; `http/client.rs` makes the connections and keeps them.
 //!
 //! - **TLS** is rustls. A server's certificate must chain to a root the operating system trusts or
 //!   to the Mozilla roots, so a company's own certificate authority works as it does in a browser,
@@ -653,10 +654,21 @@ pub fn ids_body(key: &str, ids: &[u32], rest: &J) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "http")]
+mod client;
+#[cfg(all(test, feature = "http"))]
+mod pool_tests;
+#[cfg(feature = "http")]
+mod proxy;
+
 /// The network itself: the shared client and the I/O runtime it runs on.
 #[cfg(feature = "http")]
 mod net {
+    use super::client::{Client, Failed};
     use super::{CancelToken, Failure, HttpError, Request, Timing, UNSENT, cancelled, late};
+    use crate::url::{BadUrl, Url};
+    use hyper::Method;
+    use hyper::header::{HeaderMap, HeaderName, HeaderValue};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
     use std::sync::{Arc, OnceLock};
@@ -719,7 +731,7 @@ mod net {
 
     struct Net {
         runtime: tokio::runtime::Runtime,
-        client: reqwest::Client,
+        client: Arc<Client>,
     }
 
     fn net() -> Result<&'static Net, HttpError> {
@@ -731,85 +743,43 @@ mod net {
                 .enable_all()
                 .build()
                 .map_err(|e| format!("cannot start the network: {e}"))?;
-            let client = {
-                let _entered = runtime.enter();
-                let mut builder = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .retry(reqwest::retry::never())
-                    .no_proxy()
-                    .connect_timeout(Duration::from_secs(10))
-                    .pool_idle_timeout(Duration::from_secs(4))
-                    .pool_max_idle_per_host(1024)
-                    .tcp_nodelay(true)
-                    // Some hosted APIs and the proxies in front of them refuse a request with none.
-                    .user_agent(concat!("affordance/", env!("CARGO_PKG_VERSION")))
-                    .http1_only();
-                for proxy in proxies() {
-                    builder = builder.proxy(proxy);
-                }
-                builder
-                    .build()
-                    .map_err(|e| format!("cannot create the HTTP client: {e}"))?
-            };
+            let client = Arc::new(Client::new(|name| std::env::var(name).ok())?);
             Ok(Net { runtime, client })
         })
         .as_ref()
         .map_err(|e| HttpError::new(Failure::Unsent, e.clone()))
     }
 
-    /// The environment's proxies, as curl reads them, never for loopback addresses.
-    fn proxies() -> Vec<reqwest::Proxy> {
-        let var = |names: &[&str]| {
-            names
-                .iter()
-                .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
-        };
-        let skip = format!(
-            "localhost,127.0.0.0/8,::1,{}",
-            var(&["NO_PROXY", "no_proxy"]).unwrap_or_default()
-        );
-        let no_proxy = || reqwest::NoProxy::from_string(&skip);
-        let mut out = vec![];
-        if let Some(p) = var(&["HTTPS_PROXY", "https_proxy"]).and_then(|u| reqwest::Proxy::https(u).ok()) {
-            out.push(p.no_proxy(no_proxy()));
-        }
-        // `HTTP_PROXY` in upper case is ignored, as curl ignores it: in a CGI program a client
-        // sets it with a `Proxy:` header.
-        if let Some(p) = var(&["http_proxy"]).and_then(|u| reqwest::Proxy::http(u).ok()) {
-            out.push(p.no_proxy(no_proxy()));
-        }
-        if let Some(p) = var(&["ALL_PROXY", "all_proxy"]).and_then(|u| reqwest::Proxy::all(u).ok()) {
-            out.push(p.no_proxy(no_proxy()));
-        }
-        out
+    /// How many idle connections to the server of `url` are kept.
+    #[cfg(test)]
+    pub(super) fn idle(url: &str) -> usize {
+        net().unwrap().client.idle(&Url::parse(url).unwrap())
     }
 
-    /// What failed in `e`, without the URL, and whether the request was sent.
-    fn failure(e: reqwest::Error) -> HttpError {
-        let e = e.without_url();
-        let mut causes: Vec<String> = vec![];
-        let mut certificate = false;
-        let mut source: Option<&dyn std::error::Error> = std::error::Error::source(&e);
-        while let Some(s) = source {
-            if s.downcast_ref::<rustls::Error>().is_some() {
-                certificate = true;
-            }
-            causes.push(s.to_string());
-            source = s.source();
-        }
-        causes.dedup();
-        let detail = causes.last().cloned().unwrap_or_else(|| e.to_string());
+    /// What failed, without the server's address, and whether the request was sent.
+    pub(super) fn failure(failed: Failed) -> HttpError {
+        let (error, unsent): (&(dyn std::error::Error + 'static), bool) = match &failed {
+            Failed::Connect(e) => (&**e, true),
+            Failed::Exchange(e) => (e, false),
+            Failed::Request(what) => return HttpError::protocol(format!("invalid request: {what}")),
+            Failed::Proxy(what) => return HttpError::protocol(what.clone()),
+        };
+        let causes: Vec<String> = std::iter::successors(Some(error), |e| e.source())
+            .map(|e| e.to_string())
+            .collect();
+        let detail = causes.last().cloned().unwrap_or_default();
         let any = |text: &str| causes.iter().any(|c| c.contains(text));
-        if certificate || any("certificate") || any("InvalidContentType") || any("received corrupt message") {
+        if any("not valid for name") {
+            // The text goes on with the server's name and the names in its certificate.
+            HttpError::protocol("TLS: the server's certificate is not for the host of the URL")
+        } else if any("certificate") || any("InvalidContentType") || any("received corrupt message") {
             HttpError::protocol(format!("TLS: {detail}"))
-        } else if e.is_connect() {
+        } else if unsent {
             HttpError::new(Failure::Unsent, format!("{UNSENT}{detail}"))
         } else if any("message head is too large") || any("too many headers") {
             HttpError::protocol(
                 "ProtocolError: response head too large (over 100 header fields, or a header over the read buffer)",
             )
-        } else if e.is_builder() {
-            HttpError::protocol(format!("invalid request: {detail}"))
         } else {
             HttpError::transport(detail)
         }
@@ -832,19 +802,22 @@ mod net {
         cancel: &CancelToken,
     ) -> Result<Head, HttpError> {
         let net = net()?;
-        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+        let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| HttpError::protocol("invalid request: method"))?;
-        let url = reqwest::Url::parse(request.url).map_err(|_| HttpError::protocol("invalid request: URL"))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(HttpError::protocol("invalid request: only http:// and https:// URLs"));
-        }
+        let url = Url::parse(request.url).map_err(|e| {
+            HttpError::protocol(match e {
+                BadUrl::Syntax => "invalid request: URL",
+                BadUrl::Scheme => "invalid request: only http:// and https:// URLs",
+                BadUrl::Unicode => "invalid request: the host of a URL is written in ASCII, in its xn-- form",
+            })
+        })?;
         // A field name goes on the wire once: a sender must not repeat a singleton field such as
         // Content-Type (RFC 9110, 5.3), and strict servers refuse a request that does.
-        let mut fields = reqwest::header::HeaderMap::new();
+        let mut fields = HeaderMap::new();
         for (name, value) in request.headers {
-            let field = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            let field = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| HttpError::protocol(format!("invalid request: header name {name}")))?;
-            let value = reqwest::header::HeaderValue::from_str(value)
+            let value = HeaderValue::from_str(value)
                 .map_err(|_| HttpError::protocol(format!("invalid request: the value of header {name}")))?;
             if fields.insert(field, value).is_some() {
                 return Err(HttpError::protocol(format!(
@@ -852,23 +825,20 @@ mod net {
                 )));
             }
         }
-        let builder = net.client.request(method, url).headers(fields).body(request.body);
-        let built = builder
-            .build()
-            .map_err(|_| HttpError::protocol("invalid request: a header or the body"))?;
         let (head_tx, head_rx) = channel::<Result<Received, HttpError>>();
         let (piece_tx, pieces) = channel::<Piece>();
         let queued = Arc::new((AtomicUsize::new(0), tokio::sync::Notify::new()));
         let counted = queued.clone();
         let client = net.client.clone();
         let task = net.runtime.spawn(async move {
-            let mut response = match client.execute(built).await {
-                Ok(r) => r,
+            let mut reply = match client.send(url, method, fields, request.body).await {
+                Ok(reply) => reply,
                 Err(e) => {
                     let _ = head_tx.send(Err(failure(e)));
                     return;
                 }
             };
+            let response = &reply.response;
             let headers = response
                 .headers()
                 .iter()
@@ -879,7 +849,7 @@ mod net {
                     )
                 })
                 .collect();
-            let length = response.content_length();
+            let length = hyper::body::Body::size_hint(response.body()).exact();
             let reason = response
                 .extensions()
                 .get::<hyper::ext::ReasonPhrase>()
@@ -899,7 +869,7 @@ mod net {
                     }
                     woken.await;
                 }
-                match response.chunk().await {
+                match reply.chunk().await {
                     Ok(Some(b)) => {
                         counted.0.fetch_add(b.len(), Ordering::SeqCst);
                         if piece_tx.send(Piece::Data(b)).is_err() {
@@ -907,15 +877,13 @@ mod net {
                         }
                     }
                     Ok(None) => {
-                        // Let the connection reach the pool before the caller sends its next
-                        // request (hyper returns it a moment after the body's end).
-                        drop(response);
-                        tokio::task::yield_now().await;
+                        // The connection reaches the pool before the caller sends its next request.
+                        reply.keep().await;
                         let _ = piece_tx.send(Piece::End);
                         return;
                     }
                     Err(e) => {
-                        let _ = piece_tx.send(Piece::Failed(failure(e)));
+                        let _ = piece_tx.send(Piece::Failed(failure(Failed::Exchange(e))));
                         return;
                     }
                 }
@@ -1092,5 +1060,24 @@ mod tests {
         .unwrap();
         assert_eq!(status, 200, "{body}");
         assert!(body["current_user_url"].is_string(), "{body}");
+    }
+
+    /// rustls writes the server's name, and the names in its certificate, into this error.
+    #[cfg(feature = "http")]
+    #[test]
+    fn a_certificate_for_another_host_is_a_failure_that_names_neither() {
+        use rustls::CertificateError::NotValidForNameContext;
+        let wrong_name = NotValidForNameContext {
+            expected: "model.example".try_into().unwrap(),
+            presented: vec!["DnsName(\"other.example\")".into()],
+        };
+        let e = std::io::Error::other(rustls::Error::InvalidCertificate(wrong_name));
+        assert!(e.to_string().contains("model.example"), "{e}");
+        let e = super::net::failure(super::client::Failed::Connect(e.into()));
+        assert_eq!(e.failure, super::Failure::Protocol);
+        assert_eq!(
+            e.message,
+            "TLS: the server's certificate is not for the host of the URL"
+        );
     }
 }

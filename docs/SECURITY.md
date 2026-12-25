@@ -52,13 +52,16 @@ credential and strip it before the request reaches the app, prefer that.
 ## The network
 
 Every request Affordance makes goes through one HTTP client (`crates/runtime/src/runtime/http.rs`):
-model calls of every kind and an app's `fetch`. It is reqwest, on hyper and rustls. A server's
-certificate must chain to a root the operating system trusts or to the Mozilla roots, so a private
-certificate authority installed on the machine works. Proxies come from the environment
-(`HTTPS_PROXY`, `http_proxy`, `ALL_PROXY`, `NO_PROXY`) and are never used for loopback addresses.
-Redirects are not followed. What a response may hold is bounded, so a hostile server cannot make
-the process allocate what it sends. Errors never include the server's address, because they reach
-journals and traces.
+model calls of every kind and an app's `fetch`. HTTP/1.1 is read and written by hyper, and TLS is
+rustls with the ring cryptography library. Affordance's own code reads URLs, finds the proxy, and
+makes and keeps connections. A server's certificate must chain to a root the operating system
+trusts or to the Mozilla roots, so a private certificate authority installed on the machine works.
+Proxies come from the environment (`HTTPS_PROXY`, `http_proxy`, `ALL_PROXY`, `NO_PROXY`) and are
+never used for loopback addresses. They are `http://` or `https://` proxies. If the environment
+names a SOCKS proxy, or a proxy whose host is not written in ASCII, a request that would use it
+fails and says so. Redirects are not followed. What a response may hold is bounded, so a hostile
+server cannot make the process allocate what it sends. Errors never include the server's address,
+because they reach journals and traces.
 
 `affordance serve` parses requests with hyper's server, and bounds a request's head (64 KiB,
 30 s) and body (`max_body_bytes`).
