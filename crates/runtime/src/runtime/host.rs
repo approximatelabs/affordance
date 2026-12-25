@@ -2044,4 +2044,35 @@ export default function Main({panics}) {
         );
         assert_eq!(agent(&report, "healthy").error, None);
     }
+
+    /// A `harness.send` that a newer one with the same `coalesce` key replaces before it is taken
+    /// completes with `delivered: false`: its sender does not wait for it forever.
+    #[test]
+    fn a_superseded_send_completes_undelivered() {
+        let scratch = Scratch::new("superseded");
+        let app = r#"export default function Main() {
+  const [got, setGot] = useState([], "got");
+  useEvent("message", ({n}) => { setGot(g => [...g, n]); harness.stop({got: [...got, n]}); });
+  useEffect(() => { if (harness.instance === "a") (async () => {
+    const sent = await Promise.all([1, 2, 3].map(n => harness.send("b", {n}, {coalesce: "latest"})));
+    harness.stop({delivered: sent.map(s => s.delivered)});
+  })(); }, []);
+  return "waiting";
+}"#;
+        std::fs::write(scratch.0.join("app.tsx"), app).unwrap();
+        let mut cfg = scratch.config(1);
+        cfg.serve = true;
+        let mut rt = Runtime::new(cfg, encoder(), model());
+        rt.add_instance(spec("a", json!({})))
+            .unwrap()
+            .add_instance(spec("b", json!({})))
+            .unwrap();
+        let report = rt.run().unwrap();
+        assert!(report.complete);
+        assert_eq!(
+            agent(&report, "a").stopped,
+            Some(json!({"delivered": [false, false, true]}))
+        );
+        assert_eq!(agent(&report, "b").stopped, Some(json!({"got": [3]})));
+    }
 }
