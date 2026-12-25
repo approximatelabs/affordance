@@ -425,11 +425,20 @@ impl Pattern {
                 })
             };
             match piece {
-                // The call's last text may be cut short: the token that stopped the reply is often
-                // part of it.
+                // The token that stopped the reply is cut off, and may be the last of the call's text.
+                // What is before it has to say that the arguments are over: JSON does, and text that
+                // no further pair goes on from. A call with none is the beginning of one with some.
                 Piece::Lit(s) if i + 1 == call.len() => {
                     let s = keyed(s, &last_key);
-                    at = lit_or_end(text, at, &s).ok_or_else(|| format!("expected {:?} to end the call", s.trim()))?
+                    let stop = stop_token(&s);
+                    let over = call[..i].iter().any(|p| match p {
+                        Piece::Json => true,
+                        Piece::Pairs(pairs) => lit(&keyed(&pairs.between, &last_key), 0, &s[..stop]).is_none(),
+                        _ => false,
+                    });
+                    at = lit(text, at, &s)
+                        .or_else(|| lit_to_end(text, at, &s, stop).filter(|_| over))
+                        .ok_or_else(|| format!("expected {:?} to end the call", s.trim()))?
                 }
                 Piece::Lit(s) => {
                     let s = keyed(s, &last_key);
@@ -483,6 +492,35 @@ impl Pattern {
                         let end = begins.and_then(|s| find_to(text, from, end, s)).unwrap_or(end);
                         find_to(text, from, end, open)
                     };
+                    // Where strings are quoted any other value is JSON; where they are not, one that
+                    // starts as a list, an object or a JSON string may be.
+                    let quotes = !pairs.quote.0.trim().is_empty();
+                    // Where the JSON value at `from` ends, when what ends a value comes next: the text
+                    // that would end one written bare can be inside it. White space alone is that text
+                    // only where another pair follows.
+                    let json_end = |from: usize, between: &str, after_pairs: Option<&str>| {
+                        if !quotes && !text[from..].trim_start().starts_with(['[', '{', '"']) {
+                            return Ok(None);
+                        }
+                        let mut values = serde_json::Deserializer::from_str(&text[from..]).into_iter::<J>();
+                        let value = match values.next() {
+                            Some(Ok(value)) => value,
+                            Some(Err(e)) if quotes && e.is_eof() => return Err("an argument's value is not finished"),
+                            _ => return Ok(None),
+                        };
+                        let end = from + values.byte_offset();
+                        let rest = text[end..].trim_start();
+                        let next = text.len() - rest.len();
+                        let ends = [Some(between), after_pairs, Some(&self.between), Some(&self.tail)];
+                        let mut ends = ends.into_iter().flatten().map(first_run).filter(|run| !run.is_empty());
+                        if ends.any(|run| rest.starts_with(run)) || rest.is_empty() && !value.is_number() {
+                            return Ok(Some(next));
+                        }
+                        let parted = between.trim().is_empty() && !between.is_empty() && next > end;
+                        let key_end = key_end_from(next).filter(|_| parted);
+                        let another = key_end.is_some_and(|at| !text[next..at].trim().contains(char::is_whitespace));
+                        Ok(another.then_some(end))
+                    };
                     loop {
                         let key_end = key_end_from(at).ok_or("an argument has no value")?;
                         let key = text[at..key_end].trim().to_string();
@@ -496,7 +534,11 @@ impl Pattern {
                             at += lead.len();
                         }
                         let (quote_open, quote_close) = (pairs.quote.0.trim(), pairs.quote.1.trim());
-                        let quoted = !quote_open.is_empty() && text[at..].trim_start().starts_with(quote_open);
+                        let quoted = quotes && text[at..].trim_start().starts_with(quote_open);
+                        let json = match quoted {
+                            true => None,
+                            false => json_end(at, &between, after_pairs.as_deref())?,
+                        };
                         let value = if quoted {
                             let from = at + text[at..].find(quote_open).unwrap() + quote_open.len();
                             let end = text[from..]
@@ -508,20 +550,23 @@ impl Pattern {
                         } else {
                             // Up to the next pair or the end of the pairs, whichever comes first.
                             let more = first_run(&between);
-                            let end = [
-                                text[at..].find(more).filter(|_| !more.is_empty()).map(|n| at + n),
-                                after_pairs
-                                    .as_deref()
-                                    .map(first_run)
-                                    .filter(|run| !run.is_empty())
-                                    .and_then(|run| text[at..].find(run))
-                                    .map(|n| at + n),
-                                Some(until(at)),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .min()
-                            .unwrap_or(text.len());
+                            let bare_end = || {
+                                [
+                                    text[at..].find(more).filter(|_| !more.is_empty()).map(|n| at + n),
+                                    after_pairs
+                                        .as_deref()
+                                        .map(first_run)
+                                        .filter(|run| !run.is_empty())
+                                        .and_then(|run| text[at..].find(run))
+                                        .map(|n| at + n),
+                                    Some(until(at)),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .min()
+                                .unwrap_or(text.len())
+                            };
+                            let end = json.unwrap_or_else(bare_end);
                             let trail = &between[..between.len() - between.trim_start().len()];
                             let raw = &text[at..end];
                             let raw = match trail.is_empty() {
@@ -530,17 +575,18 @@ impl Pattern {
                             };
                             at = end;
                             // A value written bare where strings are quoted is JSON (a number, a list).
-                            match quote_open.is_empty() {
-                                true => J::String(raw.to_string()),
-                                false => serde_json::from_str(raw.trim()).unwrap_or(J::String(raw.trim().to_string())),
+                            match quotes {
+                                false => J::String(raw.to_string()),
+                                true => serde_json::from_str(raw.trim()).unwrap_or(J::String(raw.trim().to_string())),
                             }
                         };
                         map.insert(key.clone(), value);
                         last_key = key;
                         // Another pair follows where the text between pairs does, with a key and what
-                        // opens its value. White space alone parts pairs only after a quoted value.
+                        // opens its value. White space alone parts pairs only after a value that shows
+                        // its own end.
                         let after = match between.trim().is_empty() {
-                            true => (quoted && !between.is_empty()).then_some(at),
+                            true => ((quoted || json.is_some()) && !between.is_empty()).then_some(at),
                             false => lit(text, at, &between),
                         };
                         let Some(after) = after else { break };
@@ -618,18 +664,30 @@ fn find_to(text: &str, from: usize, to: usize, what: &str) -> Option<usize> {
     (found <= to).then_some(found)
 }
 
-/// `lit`, or the end of the text where it runs out part-way through `want`.
-fn lit_or_end(text: &str, at: usize, want: &str) -> Option<usize> {
-    let mut have = text[at..].chars().filter(|c| !c.is_whitespace());
-    let mut want_run = want.chars().filter(|c| !c.is_whitespace());
-    loop {
-        match (have.next(), want_run.next()) {
-            (None, _) => return Some(text.len()),
-            (Some(_), None) => return lit(text, at, want),
-            (Some(a), Some(b)) if a != b => return None,
-            _ => {}
-        }
-    }
+/// Where the token that ends `s` begins (`</tool_call>`, `[END]`, `<｜end｜>`): its end when the last
+/// of it is no such token.
+fn stop_token(s: &str) -> usize {
+    let s = s.trim_end();
+    let open = match s.chars().next_back() {
+        Some('>') => '<',
+        Some(']') => '[',
+        _ => return s.len(),
+    };
+    let inside = |c: char| c.is_alphanumeric() || "/|｜_▁-.:".contains(c);
+    s.rfind(open)
+        .filter(|at| {
+            let name = &s[at + 1..s.len() - 1];
+            name.chars().all(inside) && name.contains(char::is_alphanumeric)
+        })
+        .unwrap_or(s.len())
+}
+
+/// The end of a text that runs out part-way through `want`, once it has all of it up to `least`.
+fn lit_to_end(text: &str, at: usize, want: &str, least: usize) -> Option<usize> {
+    let from = lit(text, at, &want[..least])?;
+    let mut rest = want[least..].chars().filter(|c| !c.is_whitespace());
+    let mut have = text[from..].chars().filter(|c| !c.is_whitespace());
+    have.all(|c| rest.next() == Some(c)).then_some(text.len())
 }
 
 /// Match the format's text `want` at `at`, ignoring differences in white space: where it ends.
@@ -665,10 +723,13 @@ mod tests {
             "id_name": ["", ""],
         });
         let pat = Pattern::derive(&probe).unwrap();
-        let r = pat.read("hello", false);
+        let r = pat.read("hello!", false);
         assert_eq!(r.calls.len(), 1);
         assert_eq!(r.calls[0].name, "hello");
         assert!(r.trailing.is_empty());
+        // (Without the text that ends a call it is none.)
+        let text = pat.read("hello", false);
+        assert!(text.calls.is_empty() && text.prose == "hello", "{text:?}");
         let two = pat.read("go a b!stop a b!", false);
         assert_eq!(two.calls.len(), 2);
         let none = pat.read("", false);
@@ -762,6 +823,161 @@ mod tests {
                 let object = |n: usize| J::Object(args[..n].iter().map(|(k, v)| (k.to_string(), json!(v))).collect());
                 assert_eq!(calls, [("go", &object(a)), ("stop", &object(b))], "{said}");
             }
+        }
+    }
+
+    /// The probe of a format that writes calls `open` name `named` pairs `close`, with a line between
+    /// them, and a pair as `pair` writes it.
+    fn probe(open: &str, named: &str, pair: impl Fn(&str, &str) -> String, between: &str, close: &str) -> J {
+        let write = |i: usize, args: &[(&str, &str)]| {
+            let args: Vec<String> = args.iter().map(|(k, v)| pair(k, v)).collect();
+            format!("{open}\u{E010}{i}{named}{}{close}", args.join(between))
+        };
+        let (one, two) = (("\u{E020}1", "\u{E030}1"), ("\u{E020}2", "\u{E030}2"));
+        json!({
+            "one": write(1, &[one]),
+            "pair": write(1, &[one, two]),
+            "number": write(1, &[("\u{E020}1", "7")]),
+            "none": write(1, &[]),
+            "two": format!("{}\n{}", write(1, &[one]), write(2, &[two])),
+        })
+    }
+
+    #[test]
+    fn a_call_that_stops_before_its_arguments_are_over_is_not_read() {
+        let tag = |k: &str, v: &str| format!("<parameter={k}>\n{v}\n</parameter>");
+        let qwen = probe(
+            "<tool_call>\n<function=",
+            ">\n",
+            tag,
+            "\n",
+            "\n</function>\n</tool_call>",
+        );
+        let arg = |k: &str, v: &str| format!("<arg_key>{k}</arg_key>\n<arg_value>{v}</arg_value>");
+        let glm = probe("<tool_call>", "\n", arg, "\n", "\n</tool_call>");
+        let first = "<tool_call>\n<function=go>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>\n";
+        let first_glm =
+            "<tool_call>go\n<arg_key>city</arg_key>\n<arg_value>Oslo</arg_value>\n</tool_call>\n<tool_call>stop";
+        let go = || ("go", json!({"city": "Oslo"}));
+        for (format, first, rest, calls) in [
+            // The end of the name, of the call's first line, of an argument: more may have followed.
+            (&qwen, first, "<tool_call>\n<function=stop", vec![go()]),
+            (&qwen, first, "<tool_call>\n<function=stop>", vec![go()]),
+            (&qwen, first, "<tool_call>\n<function=stop>\n</function>", vec![go()]),
+            (
+                &qwen,
+                first,
+                "<tool_call>\n<function=stop>\n<parameter=a>\nb",
+                vec![go()],
+            ),
+            (
+                &qwen,
+                first,
+                "<tool_call>\n<function=stop>\n<parameter=a>\nb\n</parameter>",
+                vec![go()],
+            ),
+            (&glm, first_glm, "", vec![go()]),
+            (
+                &glm,
+                first_glm,
+                "\n<arg_key>a</arg_key>\n<arg_value>b</arg_value>",
+                vec![go()],
+            ),
+            // All of a call with no arguments, and one that only its last token is missing from.
+            (
+                &qwen,
+                first,
+                "<tool_call>\n<function=stop>\n</function>\n</tool_call>",
+                vec![go(), ("stop", json!({}))],
+            ),
+            (
+                &qwen,
+                first,
+                "<tool_call>\n<function=stop>\n<parameter=a>\nb\n</parameter>\n</function>\n",
+                vec![go(), ("stop", json!({"a": "b"}))],
+            ),
+        ] {
+            let read = Pattern::derive(format).unwrap().read(&format!("{first}{rest}"), false);
+            let found: Vec<_> = read.calls.iter().map(|c| (c.name.as_str(), c.args.clone())).collect();
+            assert_eq!(found, calls, "{rest:?} after a call is read as {read:?}");
+        }
+        // The first of a reply's calls, and one whose arguments are an object of JSON.
+        let read = Pattern::derive(&qwen)
+            .unwrap()
+            .read("<tool_call>\n<function=stop", false);
+        assert!(read.calls.is_empty() && read.errors.len() == 1, "{read:?}");
+        let object = Pattern::derive(&json!({
+            "one": "<call>{\"name\": \"\u{E010}1\", \"arguments\": {\"\u{E020}1\": \"\u{E030}1\"}}</call>",
+            "none": "<call>{\"name\": \"\u{E010}1\", \"arguments\": {}}</call>",
+        }))
+        .unwrap();
+        for (reply, calls) in [
+            ("<call>{\"name\": \"stop", 0),
+            ("<call>{\"name\": \"stop\", \"arguments\": {}", 0),
+            ("<call>{\"name\": \"stop\", \"arguments\": {}}", 1),
+            ("<call>{\"name\": \"stop\", \"arguments\": {}}</call>", 1),
+        ] {
+            assert_eq!(object.read(reply, false).calls.len(), calls, "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn a_structured_argument_ends_where_its_json_does() {
+        let escaped = |k: &str, v: &str| match v {
+            "7" => format!("{k}:{v}"),
+            v => format!("{k}:<escape>{v}<escape>"),
+        };
+        let gemma = probe("<start_function_call>call:", "{", escaped, ",", "}<end_function_call>");
+        let bare = probe("call:", "{", |k, v| format!("{k}:{v}"), ",", "}|");
+        let named = |k: &str, v: &str| match v {
+            "7" => format!("{k}={v}"),
+            v => format!("{k}=\"{v}\""),
+        };
+        let spaced = probe("<call name=\"", "\" ", named, " ", "/>");
+        for (format, reply, args) in [
+            (
+                &gemma,
+                "<start_function_call>call:go{a:[1,2],b:3}<end_function_call>",
+                json!({"a": [1, 2], "b": 3}),
+            ),
+            (
+                &gemma,
+                "<start_function_call>call:go{a:{\"k,}\":[\"}<end_function_call>\",{}]},b:<escape>x,y:z<escape>,c:null}<end_function_call>",
+                json!({"a": {"k,}": ["}<end_function_call>", {}]}, "b": "x,y:z", "c": null}),
+            ),
+            (
+                &gemma,
+                "<start_function_call>call:go{a:\"x,b:1\",b:[]}<end_function_call>",
+                json!({"a": "x,b:1", "b": []}),
+            ),
+            // What only starts as JSON ends at the format's own text.
+            (
+                &gemma,
+                "<start_function_call>call:go{a:[1,b:3}<end_function_call>",
+                json!({"a": "[1", "b": 3}),
+            ),
+            (
+                &gemma,
+                "<start_function_call>call:go{a:[1] or so,b:3}<end_function_call>",
+                json!({"a": "[1] or so", "b": 3}),
+            ),
+            // Where strings are not quoted a value is its text, typed by the tool's schema later.
+            (
+                &bare,
+                "call:go{a:[1,{\"b\":2}],b:3}|",
+                json!({"a": "[1,{\"b\":2}]", "b": "3"}),
+            ),
+            (&bare, "call:go{a:\"x\" and,b:3}|", json!({"a": "\"x\" and", "b": "3"})),
+            (
+                &spaced,
+                "<call name=\"go\" a=[1, 2] b=7 c=\"x y\" d=true/>",
+                json!({"a": [1, 2], "b": 7, "c": "x y", "d": true}),
+            ),
+            (&spaced, "<call name=\"go\" a=7 apples/>", json!({"a": "7 apples"})),
+        ] {
+            let read = Pattern::derive(format).unwrap().read(reply, false);
+            let found: Vec<_> = read.calls.iter().map(|c| (c.name.as_str(), &c.args)).collect();
+            assert_eq!(found, [("go", &args)], "{reply:?} is read as {read:?}");
         }
     }
 

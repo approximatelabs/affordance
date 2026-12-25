@@ -70,6 +70,17 @@ impl Format {
         format!("{}{}{}", self.head, written.join(&self.between), self.tail)
     }
 
+    /// A call's arguments as they are read: where strings are written bare, every value is its text.
+    fn reads(&self, call: &Call) -> J {
+        let bare = matches!(&self.args, Args::Pairs { quote, .. } if quote.is_empty());
+        let read = |arg: &J| match arg {
+            J::String(_) => arg.clone(),
+            arg if bare => J::String(arg.to_string()),
+            arg => arg.clone(),
+        };
+        J::Object(call.args.iter().map(|(k, v)| (k.clone(), read(v))).collect())
+    }
+
     /// What a template app measures of the format (`callProbe` in `views/template_apps/chat.tsx`).
     fn probe(&self) -> J {
         let mark = |kind: char, i: usize| format!("{kind}{i}");
@@ -171,9 +182,31 @@ const FORMATS: [Row; 12] = [
 ];
 
 fn format(t: &mut Tape) -> Format {
-    let ([head, open, named, close, between, tail], pairs) = *t.choose(&FORMATS);
+    let row = *t.choose(&FORMATS);
     let own = |s: &str| s.to_string();
     let mut format = Format {
+        think: t.bool().then(|| {
+            let marks = [
+                ["<think>\n", "\n</think>\n\n"],
+                ["[THINK]", "[/THINK]"],
+                ["《思", "考》"],
+            ];
+            t.choose(&marks).map(own)
+        }),
+        ..written(row)
+    };
+    // Some formats write a call's id, which has the tool's name in it, and not the name.
+    if row.1.is_none() && t.one_in(4) {
+        format.id = Some([["functions.", ":"], ["", "·"], ["呼", ""]][t.pick(3)].map(own));
+        (format.open, format.named) = (own("<|call_begin|>"), own("<|call_argument_begin|>"));
+    }
+    format
+}
+
+/// The format of a row, with no thinking.
+fn written(([head, open, named, close, between, tail], pairs): Row) -> Format {
+    let own = |s: &str| s.to_string();
+    Format {
         head: own(head),
         open: own(open),
         named: own(named),
@@ -187,22 +220,9 @@ fn format(t: &mut Tape) -> Format {
         close: own(close),
         between: own(between),
         tail: own(tail),
-        think: t.bool().then(|| {
-            let marks = [
-                ["<think>\n", "\n</think>\n\n"],
-                ["[THINK]", "[/THINK]"],
-                ["《思", "考》"],
-            ];
-            t.choose(&marks).map(own)
-        }),
+        think: None,
         id: None,
-    };
-    // Some formats write a call's id, which has the tool's name in it, and not the name.
-    if pairs.is_none() && t.one_in(4) {
-        format.id = Some([["functions.", ":"], ["", "·"], ["呼", ""]][t.pick(3)].map(own));
-        (format.open, format.named) = (own("<|call_begin|>"), own("<|call_argument_begin|>"));
     }
-    format
 }
 
 /// Text with nothing of any format in it.
@@ -239,14 +259,18 @@ fn call(t: &mut Tape, format: &Format, at: usize) -> Call {
     };
     let args = match format.args {
         Args::Json => t.vec_of(3, |t| (t.utf8_string(6), value(t, 2))).into_iter().collect(),
-        // Pairs are text, written bare: what one says is not to look like the format's own.
+        // Text is written as it is: what it says is not to look like the format's own. Any other value
+        // is JSON, and a text in it can say anything.
         Args::Pairs { .. } => {
             let keys = ["city", "k", "名"];
             let count = 1 + t.pick(3);
             let count = if t.one_in(5) { 0 } else { count };
             keys[..count]
                 .iter()
-                .map(|k| (k.to_string(), json!(plain(t, 4))))
+                .map(|k| {
+                    let other = t.one_in(3).then(|| value(t, 2)).filter(|v| !v.is_string());
+                    (k.to_string(), other.unwrap_or_else(|| json!(plain(t, 4))))
+                })
                 .collect()
         }
     };
@@ -295,7 +319,7 @@ fn a_reply_written_as_the_format_writes_one_is_read_as_what_it_says() {
         for (read, call) in read.calls.iter().zip(&calls) {
             assert_eq!(read.name, call.name, "{said}");
             assert_eq!(read.id, format.id.as_ref().map(|_| call.id.clone()), "{said}");
-            assert_eq!(read.args, J::from(call.args.clone()), "{said}");
+            assert_eq!(read.args, format.reads(call), "{said}");
         }
     });
 }
@@ -322,7 +346,8 @@ fn calls_of(pattern: &Pattern, reply: &str, in_think: bool) -> Vec<affordance::r
 }
 
 /// A reply stops anywhere (its token limit), and a model makes mistakes: what is read of it then is
-/// the calls it had finished, or an error that says what is wrong.
+/// the calls it had finished, or an error that says what is wrong. A call it had only begun is none:
+/// what is read of it would run with a name cut short, or without the rest of its arguments.
 #[test]
 fn a_cut_or_damaged_reply_is_read_as_calls_it_has_or_as_an_error() {
     check(|t| {
@@ -333,12 +358,12 @@ fn a_cut_or_damaged_reply_is_read_as_calls_it_has_or_as_an_error() {
         let mut chars: Vec<char> = reply.chars().collect();
         let cut: String = chars[..t.usize_range(0, chars.len())].iter().collect();
         let read = calls_of(&pattern, &cut, false);
-        let finished = read.len().saturating_sub(1);
-        for (read, call) in read[..finished].iter().zip(&calls) {
+        assert!(read.len() <= calls.len(), "{cut:?} is read as {read:?}");
+        for (read, call) in read.iter().zip(&calls) {
             assert_eq!(
                 (&read.name, &read.args),
-                (&call.name, &J::from(call.args.clone())),
-                "{cut:?}"
+                (&call.name, &format.reads(call)),
+                "{cut:?} with {pattern:?}"
             );
         }
         for _ in 0..1 + t.pick(4) {
@@ -349,6 +374,40 @@ fn a_cut_or_damaged_reply_is_read_as_calls_it_has_or_as_an_error() {
         let damaged: String = chars.into_iter().collect();
         calls_of(&pattern, &damaged, t.bool());
     });
+}
+
+/// The formats of `FORMATS` that write calls as Qwen3-Coder and as FunctionGemma do.
+fn known(open: &str) -> Pattern {
+    let row = FORMATS.iter().find(|row| row.0[1] == open).unwrap();
+    Pattern::derive(&written(*row).probe()).unwrap()
+}
+
+#[test]
+fn a_second_call_that_only_begins_is_not_read_as_one_without_arguments() {
+    let format = known("<tool_call>\n<function=");
+    let first = "<tool_call>\n<function=go>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>";
+    let second = "\n<tool_call>\n<function=stop>\n</function>\n</tool_call>";
+    let go = ("go".to_string(), json!({"city": "Oslo"}));
+    for (at, _) in second.char_indices() {
+        let read = calls_of(&format, &format!("{first}{}", &second[..at]), false);
+        let read: Vec<_> = read.into_iter().map(|c| (c.name, c.args)).collect();
+        assert_eq!(read, std::slice::from_ref(&go), "{:?}", &second[..at]);
+    }
+    let read = calls_of(&format, &format!("{first}{second}"), false);
+    let read: Vec<_> = read.into_iter().map(|c| (c.name, c.args)).collect();
+    assert_eq!(read, [go, ("stop".into(), json!({}))]);
+}
+
+#[test]
+fn a_comma_in_a_list_is_not_the_one_between_two_arguments() {
+    let format = known("<start_function_call>call:");
+    let read = calls_of(
+        &format,
+        "<start_function_call>call:go{a:[1,2],b:3}<end_function_call>",
+        false,
+    );
+    let read: Vec<_> = read.into_iter().map(|c| (c.name, c.args)).collect();
+    assert_eq!(read, [("go".into(), json!({"a": [1, 2], "b": 3}))]);
 }
 
 const PIECES: [&str; 40] = [
