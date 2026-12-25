@@ -13,6 +13,7 @@ pub mod effects;
 pub mod emit;
 mod fasttok;
 mod fit;
+mod hash;
 mod heap;
 mod interp;
 mod intrinsic;
@@ -22,6 +23,8 @@ mod jsmath;
 mod jsregex;
 mod jsvalue;
 pub mod lint;
+pub mod media;
+pub mod media_kinds;
 mod memo;
 mod microtasks;
 mod migrate;
@@ -31,14 +34,6 @@ mod parser;
 pub mod profile;
 mod publisher;
 mod regvm;
-// The library's own tests allocate with mimalloc (a test-only dependency: Cargo.toml says why).
-// The library sets no allocator.
-#[cfg(test)]
-#[global_allocator]
-static TEST_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-pub mod media;
-pub mod media_kinds;
 pub mod reply;
 mod reply_formats;
 pub mod reply_pattern;
@@ -196,6 +191,7 @@ impl View {
             styles: vec![],
             roots,
             templates,
+            start: Default::default(),
         };
         let mut seen = HashSet::new();
         web::install(&mut prog)?;
@@ -226,9 +222,9 @@ impl View {
         for (s, id) in enc.special_strings.iter().rev() {
             if let Some(a) = emit::token_alias(s)
                 && aliased.insert(a.clone())
+                && !ns.contains_key(a.as_str())
             {
-                ns.entry(Rc::from(a.as_str()))
-                    .or_insert(Value::Token(*id, Rc::from(s.as_str())));
+                ns.insert(Rc::from(a.as_str()), Value::Token(*id, Rc::from(s.as_str())));
             }
         }
         let tok_ns = Value::map(ns);
@@ -237,7 +233,8 @@ impl View {
         // "may" only costs the evaluation every app had before.
         // Loading code at run time (`loadModule`) is importing it from `affordance:compiler`, which
         // every program has.
-        let tree = format!("{:?}{:?}", prog.funcs, prog.consts);
+        let initializers: Vec<_> = prog.consts.iter().map(|constant| &constant.init).collect();
+        let tree = format!("{:?}{:?}", prog.funcs, initializers);
         let loads_code = prog.modules.iter().any(|(module, scope)| {
             &**module != "affordance:compiler" && scope.bindings.values().any(|b| &*b.module == "affordance:compiler")
         });
@@ -314,23 +311,19 @@ impl View {
         // renders do: a caller that renders a growing conversation with one cache, passing the
         // same values for the messages it has passed before, pays for what is new.
         if cache.enabled {
-            it.bind_memo(cache.memo.clone());
-            it.bind_tools(cache.tools.clone());
+            it.bind_agent(cache);
         }
         it.set_const("tok", self.tok_ns.clone());
         if let Some(harness) = &self.model {
             it.set_const("harness", harness.clone());
         }
+        let (root, tail) = it.evaluate()?;
         let mut live = Live::new(enc, cache);
         live.piecewise = piecewise;
+        live.also = Some(&self.projection_cache);
         live.safe = self.prog.pragmas.iter().any(|p| p == "safe_text");
-        it.render(&mut live)?;
-        let (ids, spans) = live.finish()?;
-        Ok(Rendered {
-            ids,
-            spans,
-            mounted: vec![],
-        })
+        let laid = live.document(&root, &tail)?;
+        Ok(Rc::try_unwrap(laid).unwrap_or_else(|kept| (*kept).clone()))
     }
 
     /// Chat-template compatibility entry point. HF's wrapper validates and normalizes
@@ -666,8 +659,7 @@ impl View {
         it.bind_window(window);
         it.bind_projection_cache(&self.projection_cache, cache.enabled);
         if cache.enabled {
-            it.bind_memo(cache.memo.clone());
-            it.bind_tools(cache.tools.clone());
+            it.bind_agent(cache);
         }
         it.set_const("tok", self.tok_ns.clone());
         if let Ok(Value::Str(owner)) = interp::get_attr(&harness, "owner") {
@@ -710,18 +702,9 @@ impl View {
         }
         let mut live = Live::new(enc, cache);
         live.window = doc.window.map(emit::Window::tokens);
+        live.also = Some(&self.projection_cache);
         live.safe = doc.safe;
-        interp::emit_child(&doc.root, &mut live)?;
-        for spec in &doc.tail {
-            emit::Out::open(&mut live, spec.clone());
-            emit::Out::close(&mut live)?;
-        }
-        let (ids, spans) = live.finish()?;
-        let r = Rc::new(Rendered {
-            ids,
-            spans,
-            mounted: vec![],
-        });
+        let r = live.document(&doc.root, &doc.tail)?;
         let _ = doc.laid_out.set(r.clone());
         Ok(r)
     }
@@ -1067,6 +1050,9 @@ pub fn error_message(e: &str) -> &str {
 }
 
 #[cfg(test)]
+mod engine_tests;
+
+#[cfg(test)]
 mod view_tests {
     use super::*;
 
@@ -1097,6 +1083,140 @@ mod view_tests {
         assert!(!View::load(&dir.join("plain.tsx"), "Main", &enc).unwrap().may_mount);
     }
 
+    fn at_hour(hour: u32) -> chrono::NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(hour, 0, 0)
+            .unwrap()
+    }
+
+    /// A one-file app's view.
+    fn app(enc: &Encoder, name: &str, source: &str) -> View {
+        let dir = std::env::temp_dir().join(format!("aff-view-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.tsx"), source).unwrap();
+        let view = View::load(&dir.join("app.tsx"), "Main", enc).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        view
+    }
+
+    /// What a render of `state` at `hour` says.
+    fn said(view: &View, enc: &Encoder, state: serde_json::Value, hour: u32) -> Result<String, String> {
+        let r = view.render(enc, value::state(&state), &mut RunCache::new(false), at_hour(hour))?;
+        enc.decode(&r.ids)
+    }
+
+    #[test]
+    fn a_constant_that_reads_the_clock_is_read_again_by_every_render() {
+        let enc = Encoder::from_file(affordance_test_support::tokenizer().to_str().unwrap()).unwrap();
+        for (name, source) in [
+            ("formatNow", "const hour = formatNow('%H');"),
+            (
+                "Date.now",
+                "const now = () => Date.now(); const hour = '0' + (now() / 3600000) % 24;",
+            ),
+        ] {
+            let view = app(
+                &enc,
+                name,
+                &format!("{source} export default function Main() {{ return hour; }}"),
+            );
+            assert_eq!(said(&view, &enc, serde_json::json!({}), 3).unwrap(), "03", "{name}");
+            assert_eq!(said(&view, &enc, serde_json::json!({}), 4).unwrap(), "04", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_state_field_answers_an_undeclared_name_in_each_render() {
+        let enc = Encoder::from_file(affordance_test_support::tokenizer().to_str().unwrap()).unwrap();
+        // The name is read by a constant in one app and by the view in the other.
+        for (name, source) in [
+            (
+                "constant",
+                "const who = typeof owner === 'undefined' ? 'nobody' : owner;
+                 export default function Main() { return who; }",
+            ),
+            (
+                "view",
+                "const nobody = 'nobody';
+                 export default function Main() { return typeof owner === 'undefined' ? nobody : owner; }",
+            ),
+        ] {
+            let view = app(&enc, name, source);
+            for (state, want) in [
+                (serde_json::json!({}), "nobody"),
+                (serde_json::json!({"owner": "ann"}), "ann"),
+                (serde_json::json!({"owner": "bob"}), "bob"),
+                (serde_json::json!({}), "nobody"),
+            ] {
+                assert_eq!(said(&view, &enc, state, 1).unwrap(), want, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_of_a_platform_function_stays_one_whatever_fields_the_state_has() {
+        let enc = Encoder::from_file(affordance_test_support::tokenizer().to_str().unwrap()).unwrap();
+        let view = app(
+            &enc,
+            "platform",
+            "export default function Main({ rows }) { return rows.map(row => formatJSON(row)).join(' '); }",
+        );
+        for (state, want) in [
+            (serde_json::json!({"rows": [1, [2]]}), "1 [2]"),
+            (serde_json::json!({"rows": [3, 4], "formatJSON": 5}), "3 4"),
+            (serde_json::json!({"rows": ["a", null]}), "\"a\" null"),
+        ] {
+            assert_eq!(said(&view, &enc, state, 1).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn a_console_line_of_a_constant_is_written_by_every_render() {
+        let enc = Encoder::from_file(affordance_test_support::tokenizer().to_str().unwrap()).unwrap();
+        let view = app(
+            &enc,
+            "console",
+            "const said = console.log('loaded'); export default function Main() { return 'ok'; }",
+        );
+        for _ in 0..2 {
+            console::take();
+            said(&view, &enc, serde_json::json!({}), 1).unwrap();
+            assert_eq!(console::take(), vec![("log", "loaded".to_string())]);
+        }
+    }
+
+    #[test]
+    fn a_constant_that_fails_fails_every_render_the_same_way() {
+        let enc = Encoder::from_file(affordance_test_support::tokenizer().to_str().unwrap()).unwrap();
+        let view = app(
+            &enc,
+            "fails",
+            "const broken = (() => { throw new Error('no table'); })(); export default function Main() { return 'ok'; }",
+        );
+        let first = said(&view, &enc, serde_json::json!({}), 1).unwrap_err();
+        assert!(first.contains("no table"), "{first}");
+        assert_eq!(said(&view, &enc, serde_json::json!({}), 1).unwrap_err(), first);
+    }
+
+    #[test]
+    fn the_steps_constants_take_count_in_every_render() {
+        let enc = Encoder::from_file(affordance_test_support::tokenizer().to_str().unwrap()).unwrap();
+        // The constant and the view each take more than half of a render's steps.
+        let view = app(
+            &enc,
+            "steps",
+            "const count = n => { let i = 0; while (i < n) i++; return i; };
+             const big = count(600000);
+             export default function Main({ n }) { return `${count(n)}`; }",
+        );
+        let small = said(&view, &enc, serde_json::json!({"n": 3}), 1).unwrap();
+        assert_eq!(small, "3");
+        let first = said(&view, &enc, serde_json::json!({"n": 600000}), 1).unwrap_err();
+        assert!(first.contains("out of fuel"), "{first}");
+        assert!(said(&view, &enc, serde_json::json!({"n": 3}), 1).is_ok());
+    }
+
     /// A module's class definitions are freed with the program that holds them.
     #[test]
     fn module_classes_are_released_with_the_program() {
@@ -1114,7 +1234,7 @@ mod view_tests {
             .prog
             .consts
             .iter()
-            .find_map(|(_, e)| match e {
+            .find_map(|constant| match &constant.init {
                 ast::Expr::Class(c) if c.name.as_deref() == Some("Private") => Some(Rc::downgrade(c)),
                 _ => None,
             })

@@ -22,9 +22,3 @@ use affordance_vm::{
     Prepared, Rendered, View, console, effects, emit, error_message, is_harness_callback, media, profile, reply,
     sha256_hex, value,
 };
-
-// The crate's own tests allocate with mimalloc (a test-only dependency: Cargo.toml says why).
-// The crate sets no allocator.
-#[cfg(test)]
-#[global_allocator]
-static TEST_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

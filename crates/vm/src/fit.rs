@@ -401,6 +401,34 @@ impl<'a> Fit<'a> {
         }
     }
 
+    /// Whether the box's tokens are its content as it stands: all of it is shown and nothing is
+    /// added, so layout can leave the content where it wrote it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            self.wf(),
+        ensures
+            r ==> self.shown() == self.content().len(),
+            r ==> self.content().len() <= self.most(),
+            r ==> forall|more: Seq<u32>| #[trigger] self.output(more, pad) == self.content(),
+    ))]
+    pub(crate) fn unchanged(&self, pad: Option<u32>) -> bool {
+        let n = self.content.len();
+        let whole = match self.shape {
+            Shape::Whole => self.first.0 == 0 && self.first.1 == n,
+            _ => false,
+        };
+        let padded = match (self.size, pad) {
+            (Some(size), Some(_)) => n < size,
+            _ => false,
+        };
+        proof! {
+            if whole && !padded {
+                assert(self.content@.subrange(0, n as int) =~= self.content@);
+            }
+        }
+        whole && !padded
+    }
+
     /// The box's tokens: the shown ranges of the content with the marker `more` (cut to its
     /// reserved room) where the box puts it, then `pad` up to a fixed size. With them, each shown
     /// range as `(content start, content end, offset in the output)`.
@@ -526,6 +554,12 @@ fn a_box_emits_at_most_its_limit(
         (Some(_), None, Some(d)) => room.drop(d.offsets, d.bounds, reserve, d.mode, d.step).0,
         (Some(_), None, None) => room.clip(reserve, clip),
     };
+    if fit.unchanged(pad) {
+        // The content stays where layout wrote it.
+        let mut out: Vec<u32> = Vec::new();
+        out.extend_from_slice(content);
+        return out;
+    }
     fit.assemble(more, pad).0
 }
 

@@ -2,36 +2,92 @@
 //! Produces the shared structured token stream; `emit::Live` owns measurement and viewport layout.
 use super::*;
 
-/// Identity edits are reversible while an element is being constructed. A failed subtree
-/// cannot reserve a sibling key or shift its fallback's position.
+/// The children an element has so far, which give the next one its place among them. Each edit is
+/// reversible while the child it was for is being constructed. A failed subtree cannot reserve a
+/// sibling key or shift its fallback's position.
 #[derive(Clone, Default)]
 pub(super) struct Siblings {
-    values: HashMap<Sym, usize>,
-    edits: Vec<(Sym, Option<usize>)>,
+    /// How many there are of each name. (A program names few elements, so these are scanned.)
+    names: Vec<(Sym, usize)>,
+    /// The keys they have given.
+    keys: Option<Box<crate::hash::HashSet<Sym>>>,
+    edits: Vec<SiblingEdit>,
+}
+#[derive(Clone)]
+enum SiblingEdit {
+    /// One more child of the name at this place in `names`.
+    Named(usize),
+    Keyed(Sym),
 }
 impl Siblings {
-    fn set(&mut self, key: Sym, value: usize) -> Option<usize> {
-        let old = self.values.insert(key.clone(), value);
-        self.edits.push((key, old));
-        old
-    }
+    /// How many children of this name came before the one that is starting.
     fn next(&mut self, name: &Sym) -> usize {
-        let slot = self.values.get(name).copied().unwrap_or(0);
-        self.set(name.clone(), slot + 1);
-        slot
+        let known = self.names.iter().position(|(n, _)| Rc::ptr_eq(n, name) || n == name);
+        let at = known.unwrap_or_else(|| {
+            self.names.push((name.clone(), 0));
+            self.names.len() - 1
+        });
+        self.edits.push(SiblingEdit::Named(at));
+        let count = &mut self.names[at].1;
+        *count += 1;
+        *count - 1
+    }
+    /// Give the child that is starting its key. False when a sibling has it.
+    fn give(&mut self, key: &str) -> bool {
+        let key = Sym::from(key);
+        let free = self.keys.get_or_insert_default().insert(key.clone());
+        if free {
+            self.edits.push(SiblingEdit::Keyed(key));
+        }
+        free
     }
     fn rollback(&mut self, to: usize) {
         while self.edits.len() > to {
-            let (key, old) = self.edits.pop().unwrap();
-            match old {
-                Some(value) => {
-                    self.values.insert(key, value);
+            match self.edits.pop() {
+                Some(SiblingEdit::Named(at)) => self.names[at].1 -= 1,
+                Some(SiblingEdit::Keyed(key)) => {
+                    self.keys.as_mut().expect("it holds the key").remove(&key);
                 }
-                None => {
-                    self.values.remove(&key);
-                }
+                None => return,
             }
         }
+    }
+    fn clear(&mut self) {
+        self.names.clear();
+        self.keys = None;
+        self.edits.clear();
+    }
+}
+
+/// Where a render is in the tree of elements: each one's name, with its place among its siblings
+/// of that name or its key, outermost first.
+#[derive(Clone, Default)]
+pub(super) struct Path {
+    /// The text of each step, after a slash.
+    steps: String,
+}
+impl Path {
+    pub(super) fn push(&mut self, step: std::fmt::Arguments) {
+        use std::fmt::Write;
+        self.steps.push('/');
+        self.steps.write_fmt(step).expect("a string takes any text");
+    }
+    /// Go into a child known by how many of its name came before it.
+    fn push_place(&mut self, name: &str, place: usize) {
+        self.steps.push('/');
+        self.steps.push_str(name);
+        self.steps.push(':');
+        match u8::try_from(place) {
+            Ok(digit @ 0..=9) => self.steps.push((b'0' + digit) as char),
+            _ => self.steps.push_str(&place.to_string()),
+        }
+    }
+    /// The steps, a slash between each two.
+    pub(super) fn text(&self) -> &str {
+        self.steps.get(1..).unwrap_or_default()
+    }
+    fn len(&self) -> usize {
+        self.steps.len()
     }
 }
 
@@ -41,6 +97,7 @@ struct ComponentCall {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct DocumentMark {
+    /// The length of the path (`Path::len`): longer inside an element than outside it.
     pub(crate) path: usize,
     ancestry: usize,
     siblings: usize,
@@ -65,18 +122,18 @@ pub(crate) struct SuspendedDoc {
     base_ancestry: usize,
     base_siblings: usize,
     base_hooks: usize,
-    path: Vec<String>,
+    path: String,
     ancestry: Vec<(Sym, Rc<Vec<(Sym, Value)>>)>,
     siblings: Vec<Siblings>,
     hooks: Vec<usize>,
 }
 
 pub(crate) struct Ui {
-    path: Vec<String>,
+    path: Path,
     siblings: Vec<Siblings>,
     hooks: Vec<usize>,
     seen: Map,
-    memo: HashMap<(usize, String), usize>,
+    memo: crate::hash::HashMap<(usize, String), usize>,
     updates: Map,
 }
 
@@ -90,6 +147,123 @@ pub(crate) struct MountPending {
     persistence: Option<String>,
     hidden: usize,
     pub(crate) mark: DocumentMark,
+}
+
+/// What an action's metadata says: `json` writes it, and `is` compares it with what was written.
+struct ActionMeta<'a> {
+    name: &'a str,
+    /// Its element's label.
+    target: &'a str,
+    handler: &'a Value,
+    /// The handler's place among this render's.
+    index: usize,
+    attrs: &'a [(Sym, Value)],
+    args_schema: Option<&'a Value>,
+}
+
+impl<'a> ActionMeta<'a> {
+    /// An arrow's or a declared function's parameters name the arguments (`onRun={lookup}`): the
+    /// fields its one parameter takes apart, if it does, or else the parameters themselves.
+    fn parameters(&self) -> (Option<&'a [crate::ast::Param]>, &'a [crate::ast::Param]) {
+        match self.handler {
+            Value::Lambda(l, _) => (l.props.as_deref(), &l.params),
+            Value::Func(f) => (f.props.as_deref(), &f.params),
+            _ => (None, &[]),
+        }
+    }
+
+    fn params(&self) -> impl Iterator<Item = &'a str> {
+        let (fields, params) = self.parameters();
+        fields.unwrap_or(params).iter().map(|p| &*p.name)
+    }
+
+    fn required(&self) -> impl Iterator<Item = &'a str> {
+        let fields = self.parameters().0.unwrap_or_default().iter();
+        fields.filter(|p| p.default.is_none()).map(|p| &*p.name)
+    }
+
+    fn object_param(&self) -> bool {
+        let (fields, params) = self.parameters();
+        fields.is_none() && !params.is_empty()
+    }
+
+    /// Scalar props travel with the action (harness callbacks read after=, every=, event=).
+    fn props(&self) -> impl Iterator<Item = &'a (Sym, Value)> {
+        self.attrs.iter().filter(|(name, v)| {
+            matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_))
+                || (&**name == "default" && matches!(v, Value::Map(_)))
+        })
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let mut meta = serde_json::json!({
+            "name": self.name,
+            "target": self.target,
+            "params": self.params().collect::<Vec<_>>(),
+            "required_params": self.required().collect::<Vec<_>>(),
+            "object_param": self.object_param(),
+            "handler": self.index,
+            "props": attrs_json(self.props()),
+        });
+        if let Some(schema) = self.args_schema {
+            meta["args_schema"] = schema.to_json();
+        }
+        meta
+    }
+
+    /// Whether `meta` is what `json` writes, field by field in its order.
+    fn is(&self, meta: &serde_json::Value) -> bool {
+        let Some(meta) = meta
+            .as_object()
+            .filter(|m| m.len() == 7 + usize::from(self.args_schema.is_some()))
+        else {
+            return false;
+        };
+        let mut fields = meta.iter();
+        let mut next = |name: &str, is: &dyn Fn(&serde_json::Value) -> bool| {
+            fields.next().is_some_and(|(written, v)| written == name && is(v))
+        };
+        next("name", &|v| v == self.name)
+            && next("target", &|v| v == self.target)
+            && next("params", &|v| names_are_json(self.params(), v))
+            && next("required_params", &|v| names_are_json(self.required(), v))
+            && next("object_param", &|v| *v == self.object_param())
+            && next("handler", &|v| v.as_u64() == Some(self.index as u64))
+            && next("props", &|v| attrs_are_json(self.props(), v))
+            && self
+                .args_schema
+                .is_none_or(|schema| next("args_schema", &|v| schema.is_json(v)))
+    }
+}
+
+/// Whether `json` is the list of `names`.
+fn names_are_json<'a>(mut names: impl Iterator<Item = &'a str>, json: &serde_json::Value) -> bool {
+    let Some(json) = json.as_array() else {
+        return false;
+    };
+    json.iter()
+        .all(|written| names.next().is_some_and(|name| written == name))
+        && names.next().is_none()
+}
+
+/// Whether an attribute that holds this value is part of a span's metadata.
+fn travels(v: &Value) -> bool {
+    !v.is_callable() && !matches!(v, Value::Frag(_) | Value::Promise(_))
+}
+
+/// The object that `attrs` make as JSON.
+fn attrs_json<'a>(attrs: impl Iterator<Item = &'a (Sym, Value)>) -> serde_json::Map<String, serde_json::Value> {
+    attrs.map(|(name, v)| (name.to_string(), v.to_json())).collect()
+}
+
+/// Whether `json` is `attrs_json` of `attrs`.
+fn attrs_are_json<'a>(mut attrs: impl Iterator<Item = &'a (Sym, Value)>, json: &serde_json::Value) -> bool {
+    let Some(json) = json.as_object() else {
+        return false;
+    };
+    json.iter()
+        .all(|(name, written)| attrs.next().is_some_and(|(k, v)| **k == **name && v.is_json(written)))
+        && attrs.next().is_none()
 }
 
 /// The token box a computed style makes (its cap, overflow, marker; `pad` and `scroll` resolved
@@ -136,24 +310,24 @@ pub(crate) fn box_kind_graded(
 impl<'p> Interp<'p> {
     fn enter_element(&mut self, name: &Sym, props: &[(Sym, Value)]) -> RResult<()> {
         let siblings = self.sibling_counts.last_mut().unwrap();
-        let slot = siblings.next(name);
-        let segment = if let Some((_, value)) = props.iter().find(|(n, _)| &**n == "key") {
+        let place = siblings.next(name);
+        if let Some((_, value)) = props.iter().find(|(n, _)| &**n == "key") {
             if !matches!(value, Value::Str(_) | Value::Int(_) | Value::Float(_)) {
                 return err("element key must be a string or number");
             }
             let key = crate::jsvalue::to_string(value);
-            if siblings.set(Rc::from(format!("\0key:{key}")), 1).is_some() {
+            if !siblings.give(&key) {
                 return err(format!("duplicate sibling key `{key}`"));
             }
-            format!("{name}#{}:{key}", key.len())
+            self.path.push(format_args!("{name}#{}:{key}", key.len()));
         } else {
-            format!("{name}:{slot}")
-        };
-        self.path.push(segment);
+            self.path.push_place(name, place);
+        }
         if self.descendants {
             self.ancestry.push((name.clone(), Rc::new(props.to_vec())));
         }
-        self.sibling_counts.push(Siblings::default());
+        let siblings = self.spare_siblings.pop().unwrap_or_default();
+        self.sibling_counts.push(siblings);
         self.hook_counts.push(0);
         Ok(())
     }
@@ -176,9 +350,14 @@ impl<'p> Interp<'p> {
         }
     }
     fn leave_document(&mut self, mark: DocumentMark) {
-        self.path.truncate(mark.path);
+        self.path.steps.truncate(mark.path);
         self.ancestry.truncate(mark.ancestry);
-        self.sibling_counts.truncate(mark.siblings);
+        while self.sibling_counts.len() > mark.siblings
+            && let Some(mut siblings) = self.sibling_counts.pop()
+        {
+            siblings.clear();
+            self.spare_siblings.push(siblings);
+        }
         self.hook_counts.truncate(mark.hooks);
     }
     pub(crate) fn abort_document(&mut self, mark: DocumentMark) {
@@ -205,7 +384,7 @@ impl<'p> Interp<'p> {
             base_ancestry: base.ancestry,
             base_siblings: base.siblings,
             base_hooks: base.hooks,
-            path: self.path.split_off(base.path.min(self.path.len())),
+            path: self.path.steps.split_off(base.path.min(self.path.len())),
             ancestry: self.ancestry.split_off(base.ancestry.min(self.ancestry.len())),
             siblings: self
                 .sibling_counts
@@ -217,7 +396,7 @@ impl<'p> Interp<'p> {
     /// against the current document state.
     pub(crate) fn resume_document(&mut self, doc: SuspendedDoc, marks: &mut [&mut DocumentMark]) {
         let cur = self.document_mark();
-        self.path.extend(doc.path);
+        self.path.steps.push_str(&doc.path);
         self.ancestry.extend(doc.ancestry);
         self.sibling_counts.extend(doc.siblings);
         self.hook_counts.extend(doc.hooks);
@@ -263,7 +442,7 @@ impl<'p> Interp<'p> {
             .map(|(_, v)| Rc::from(crate::jsvalue::to_string(v)))
             .unwrap_or_else(|| Rc::from(if intrinsic { "" } else { name }));
         let scroll = if style.scrolls() {
-            let key: Sym = Rc::from(format!("{}/$scroll", self.path.join("/")));
+            let key: Sym = Rc::from(format!("{}/$scroll", self.path.text()));
             let offset = self
                 .ui_value(&key)
                 .and_then(|v| match v {
@@ -278,13 +457,13 @@ impl<'p> Interp<'p> {
                 .map_or(Value::Undef, |(_, v)| v.clone());
             let handler = self.handlers.len();
             self.handlers.push(Value::Bound(Rc::new((
-                Value::Native(Rc::<str>::from("\0scroll").into()),
+                Value::Native("\0scroll".into()),
                 Value::Undef,
                 vec![Value::Setter(key), callback],
             ))));
             let target =
                 if label.is_empty() || (!intrinsic && !props.iter().any(|(n, _)| matches!(&**n, "label" | "id"))) {
-                    self.path.join("/")
+                    self.path.text().to_string()
                 } else {
                     label.to_string()
                 };
@@ -330,8 +509,15 @@ impl<'p> Interp<'p> {
         self.ui_updates = ui.updates;
     }
 
-    pub(crate) fn emit_child_val(v: &Value, out: &mut dyn Out) -> RResult<()> {
+    pub(crate) fn emit_child_val(v: Value, out: &mut dyn Out) -> RResult<()> {
         match v {
+            Value::List(l) if Rc::strong_count(&l) == 1 => {
+                for x in l.take_items() {
+                    out.segment();
+                    emit_owned(x, out)?;
+                }
+                Ok(())
+            }
             Value::List(l) => {
                 for x in l.read().iter() {
                     out.segment();
@@ -339,7 +525,7 @@ impl<'p> Interp<'p> {
                 }
                 Ok(())
             }
-            v => emit_child(v, out),
+            v => emit_owned(v, out),
         }
     }
 
@@ -642,50 +828,22 @@ impl<'p> Interp<'p> {
                 .find(|(n, _)| &**n == "label")
                 .map(|(_, v)| crate::jsvalue::to_string(v))
                 .unwrap_or_default();
-            // scalar props travel with the affordance (harness callbacks read after=, every=, event=)
-            let props: serde_json::Map<String, serde_json::Value> = attrs
-                .iter()
-                .filter(|(n, v)| {
-                    matches!(v, Value::Int(_) | Value::Float(_) | Value::Str(_) | Value::Bool(_))
-                        || (&**n == "default" && matches!(v, Value::Map(_)))
-                })
-                .map(|(n, v)| (n.to_string(), v.to_json()))
-                .collect();
+            let args_schema = attrs.iter().find(|(n, _)| &**n == "args_schema").map(|(_, v)| v);
+            if args_schema.is_some_and(|schema| !matches!(schema, Value::Map(_))) {
+                return err("args_schema must be a JSON schema object");
+            }
             for (name, h) in &actions {
-                // An arrow or a declared function (`onRun={lookup}`): its parameters name the arguments.
-                let (pprops, pparams) = match h {
-                    Value::Lambda(l, _) => (l.props.as_ref(), &l.params[..]),
-                    Value::Func(f) => (f.props.as_ref(), &f.params[..]),
-                    _ => (None, &[][..]),
-                };
-                let params: Vec<serde_json::Value> = match pprops {
-                    Some(pp) => pp.iter().map(|p| serde_json::Value::from(p.name.to_string())).collect(),
-                    None => pparams
-                        .iter()
-                        .map(|p| serde_json::Value::from(p.name.to_string()))
-                        .collect(),
-                };
-                let required: Vec<serde_json::Value> = pprops
-                    .into_iter()
-                    .flatten()
-                    .filter(|p| p.default.is_none())
-                    .map(|p| serde_json::Value::from(p.name.to_string()))
-                    .collect();
-                let object_param = pprops.is_none() && !pparams.is_empty();
-                let handler = self.handlers.len();
+                let index = self.handlers.len();
                 self.handlers.push(h.clone());
-                let mut meta = serde_json::json!({"name": name, "target": target, "params": params, "required_params": required, "object_param": object_param, "handler": handler, "props": props});
-                if let Some((_, schema)) = attrs.iter().find(|(n, _)| &**n == "args_schema") {
-                    if !matches!(schema, Value::Map(_)) {
-                        return err("args_schema must be a JSON schema object");
-                    }
-                    meta["args_schema"] = schema.to_json();
-                }
-                let spec = Rc::new(SpanSpec {
-                    label: Rc::from(name.as_str()),
-                    kind: SpanKind::Affordance,
-                    meta,
-                });
+                let meta = ActionMeta {
+                    name,
+                    target: &target,
+                    handler: h,
+                    index,
+                    attrs: &attrs,
+                    args_schema,
+                };
+                let spec = self.action_span(name, |last| meta.is(last), || meta.json());
                 if crate::is_harness_callback(name) {
                     self.callback_decls.push(spec);
                 } else {
@@ -700,24 +858,16 @@ impl<'p> Interp<'p> {
         // is outside the element's style box, so a drop box's items are the element's
         // own children: `history { max-tokens: 80win; overflow: drop-start }` drops turns.
         if matches!(&**tag, "turn" | "history") {
-            let mut meta: serde_json::Map<String, serde_json::Value> = attrs
-                .iter()
-                .filter(|(_, v)| !v.is_callable() && !matches!(v, Value::Frag(_) | Value::Promise(_)))
-                .map(|(n, v)| (n.to_string(), v.to_json()))
-                .collect();
+            let mut spec = self.label_span(tag, attrs.iter().filter(|(_, v)| travels(v)));
             // Under positional result rules, layout counts this history's results.
             if &**tag == "history" && self.prog.styles.iter().any(|r| r.sel.nth_last.is_some()) {
-                meta.insert("graded".into(), true.into());
+                let spec = Rc::make_mut(&mut spec);
+                if spec.meta.is_null() {
+                    spec.meta = serde_json::json!({});
+                }
+                spec.meta["graded"] = true.into();
             }
-            out.open(Rc::new(SpanSpec {
-                label: Rc::from(&**tag),
-                kind: SpanKind::Label,
-                meta: if meta.is_empty() {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::Value::Object(meta)
-                },
-            }));
+            out.open(spec);
             let styled = self.open_style_box(tag, &attrs, &style, false, out)?;
             return Ok(Some(Element {
                 closes: 1 + hidden + styled + n_actions,
@@ -734,10 +884,11 @@ impl<'p> Interp<'p> {
         } else {
             self.open_style_box(tag, &attrs, &style, &**tag == "box", out)?
         };
-        let label: Rc<str> = get("label")
-            .or_else(|| get("name"))
-            .map(|v| Rc::from(crate::jsvalue::to_string(&v)))
-            .unwrap_or_else(|| Rc::from(""));
+        let label: Rc<str> = match get("label").or_else(|| get("name")) {
+            Some(Value::Str(label)) => label.to_rc(),
+            Some(label) => Rc::from(crate::jsvalue::to_string(&label)),
+            None => Rc::from(""),
+        };
         let spec = match &**tag {
             "text" => {
                 // <text>..</text>: plain grouping, no span
@@ -835,8 +986,7 @@ impl<'p> Interp<'p> {
                                         let enc = self.encoder.ok_or("a video is laid out with its model's tokenizer")?;
                                         let mut ids = vec![];
                                         for stamp in &placed.stamps {
-                                            let stamp = enc.tok.encode(stamp.as_str(), false).map_err(|e| e.to_string())?;
-                                            ids.extend_from_slice(stamp.get_ids());
+                                            ids.extend(enc.try_encode_run(stamp, true, false)?);
                                             ids.push(open);
                                             ids.extend(std::iter::repeat_n(id, placed.cells));
                                             ids.push(close);
@@ -909,8 +1059,7 @@ impl<'p> Interp<'p> {
                                                     let n = crate::media::piece_tokens(piece);
                                                     if let Some(text) = name.strip_prefix("text:") {
                                                         for _ in 0..n {
-                                                            let encoded = enc.tok.encode(text, false).map_err(|e| fail(e.to_string()))?;
-                                                            ids.extend_from_slice(encoded.get_ids());
+                                                            ids.extend(enc.try_encode_run(text, true, false).map_err(&mut fail)?);
                                                         }
                                                     } else {
                                                         // An added token, or one of the vocabulary's own (a line end, `Ċ`).
@@ -982,41 +1131,22 @@ impl<'p> Interp<'p> {
             }
             // Props other than label/name travel as meta (a template adapter's `protocol` span).
             "span" => {
-                let extra: serde_json::Map<String, serde_json::Value> = attrs
-                    .iter()
-                    .filter(|(n, v)| {
-                        !matches!(&**n, "label" | "name")
-                            && !v.is_callable()
-                            && !matches!(v, Value::Frag(_) | Value::Promise(_))
-                    })
-                    .map(|(n, v)| (n.to_string(), v.to_json()))
-                    .collect();
-                SpanSpec {
-                    label,
-                    kind: SpanKind::Label,
-                    meta: if extra.is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        serde_json::Value::Object(extra)
-                    },
-                }
+                let props = attrs.iter().filter(|(n, _)| !matches!(&**n, "label" | "name"));
+                self.label_span(&label, props.filter(|(_, v)| travels(v)))
             }
             "aff" => {
-                let mut meta = serde_json::Map::new();
-                for (k, v) in &attrs {
-                    // Keys the runtime writes (a handler's index, an image, a scroll's layout).
-                    if matches!(&**k, "handler" | "img" | "scroll_max" | "projected_tool") {
-                        return err(format!(
-                            "<aff {k}=>: `{k}` is set by the runtime, not by an attribute (a handler is an on* prop)"
-                        ));
-                    }
-                    meta.insert(k.to_string(), v.to_json());
+                // Keys the runtime writes (a handler's index, an image, a scroll's layout).
+                let own = |k: &str| matches!(k, "handler" | "img" | "scroll_max" | "projected_tool");
+                if let Some((k, _)) = attrs.iter().find(|(k, _)| own(k)) {
+                    return err(format!(
+                        "<aff {k}=>: `{k}` is set by the runtime, not by an attribute (a handler is an on* prop)"
+                    ));
                 }
-                SpanSpec {
-                    label,
-                    kind: SpanKind::Affordance,
-                    meta: serde_json::Value::Object(meta),
-                }
+                self.action_span(
+                    &label,
+                    |last| attrs_are_json(attrs.iter(), last),
+                    || attrs_json(attrs.iter()).into(),
+                )
             }
             "box" => {
                 return Ok(Some(Element {
@@ -1027,13 +1157,84 @@ impl<'p> Interp<'p> {
             }
             other => return err(format!("unknown builtin <{}>", other)),
         };
-        out.open(Rc::new(spec));
+        out.open(spec);
         Ok(Some(Element {
             closes: 1 + hidden + styled + n_actions,
             component: None,
             mark,
         }))
     }
+    /// The span of a turn, of the history or of a `<span>`, whose attributes travel as its
+    /// metadata. A conversation has many turns and few kinds of them, so a span that says the same
+    /// as one of the last few made is that one.
+    fn label_span<'a>(
+        &mut self,
+        label: &Rc<str>,
+        attrs: impl Iterator<Item = &'a (Sym, Value)> + Clone,
+    ) -> Rc<SpanSpec> {
+        const LAST: usize = 8;
+        let says = |span: &SpanSpec| match span.meta.is_null() {
+            true => attrs.clone().next().is_none(),
+            false => attrs_are_json(attrs.clone(), &span.meta),
+        };
+        let mut reads = self.reads.as_ref().map(|reads| reads.borrow_mut());
+        let last = reads.as_mut().map_or(&mut self.label_spans, |reads| &mut reads.labels);
+        if let Some(span) = last.iter().rev().find(|span| *span.label == **label && says(span)) {
+            return span.clone();
+        }
+        let meta = attrs_json(attrs);
+        let span = Rc::new(SpanSpec {
+            label: label.clone(),
+            kind: SpanKind::Label,
+            meta: if meta.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Object(meta)
+            },
+        });
+        if last.len() == LAST {
+            last.remove(0);
+        }
+        last.push(span.clone());
+        span
+    }
+
+    /// The span of an action, or of the `<aff>` that offers it, whose metadata `json` writes. An
+    /// agent mostly offers the same actions from render to render, so the span at the same place in
+    /// its last render is used again when its metadata still `is` the one to write.
+    fn action_span(
+        &mut self,
+        label: &str,
+        is: impl FnOnce(&serde_json::Value) -> bool,
+        json: impl FnOnce() -> serde_json::Value,
+    ) -> Rc<SpanSpec> {
+        let make = || {
+            Rc::new(SpanSpec {
+                label: Rc::from(label),
+                kind: SpanKind::Affordance,
+                meta: json(),
+            })
+        };
+        let Some(reads) = &self.reads else {
+            return make();
+        };
+        let last = &mut reads.borrow_mut().actions;
+        let at = self.action_spans;
+        self.action_spans += 1;
+        if let Some(span) = last.get(at)
+            && *span.label == *label
+            && is(&span.meta)
+        {
+            return span.clone();
+        }
+        let span = make();
+        match last.get_mut(at) {
+            Some(place) => *place = span.clone(),
+            None => last.push(span.clone()),
+        }
+        span
+    }
+
     pub(crate) fn element_close(
         &mut self,
         element: Element,
@@ -1061,34 +1262,30 @@ impl<'p> Interp<'p> {
             if super::profiling()
                 && let Value::Func(function) = &f
             {
-                super::profile_props(&function.name, self.path.join("/"), &props);
+                super::profile_props(&function.name, self.path.text().to_string(), &props);
             }
             self.template_actions.push(vec![]);
             let value = self.call_value(&f, vec![props]);
             let actions = self.template_actions.pop().unwrap_or_default();
             let value = value?;
-            match &value {
-                Value::List(l) if element.closes > 0 => {
-                    for x in l.read().iter() {
-                        out.segment();
-                        emit_child(x, out)?;
-                    }
-                }
-                _ => emit_child(&value, out)?,
-            }
             // A template app offers its screen's actions however it wrote the screen: those its
             // output does not carry follow it, zero-width (`turns::screen_actions`). A component
             // that offered none has nothing to look for in its output.
             let missing: Vec<_> = if actions.is_empty() {
                 vec![]
             } else {
-                let mut carried = std::collections::HashSet::new();
+                let mut carried = crate::hash::HashSet::default();
                 crate::turns::handlers_in(&value, &mut carried);
                 actions
                     .into_iter()
                     .filter(|s| carried.insert(s.meta["handler"].as_u64().unwrap_or(u64::MAX)))
                     .collect()
             };
+            if element.closes > 0 {
+                Self::emit_child_val(value, out)?;
+            } else {
+                emit_owned(value, out)?;
+            }
             if !missing.is_empty() {
                 let marks = Value::Frag(Rc::new(vec![Item::Tokens(
                     Rc::from(Vec::<u32>::new()),
@@ -1097,7 +1294,7 @@ impl<'p> Interp<'p> {
                 emit_child(&marks, out)?;
             }
         } else if let Some(children) = children {
-            emit_child(&children, out)?;
+            emit_owned(children, out)?;
         }
         for _ in 0..element.closes {
             out.close()?;

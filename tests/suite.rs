@@ -8,9 +8,6 @@
 //!     cargo test --release --features reference-tests --test suite runtime::  one file's tests
 //!
 //! `tests/closures_freed.rs` is a program of its own: it counts its process's allocations.
-// The tests allocate with mimalloc (a test-only dependency: Cargo.toml says why).
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[path = "support/controller.rs"]
 pub mod controller;
@@ -93,6 +90,7 @@ mod sglang_sessions;
 mod spill;
 mod template_sweep;
 mod third_party;
+mod tokenization;
 mod tool_traces;
 mod tools;
 mod ts_syntax;

@@ -28,7 +28,6 @@ webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
 affordance-test-support.workspace = true
-mimalloc.workspace = true
 
 [features]
 default = ["http"]

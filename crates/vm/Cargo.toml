@@ -11,8 +11,7 @@ include = ["/src/**", "/Cargo.toml", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 
 [dependencies]
 affordance-library.workspace = true
-ahash.workspace = true
-aho-corasick.workspace = true
+affordance-tok.workspace = true
 chrono.workspace = true
 indexmap.workspace = true
 libm.workspace = true
@@ -22,12 +21,10 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stacker.workspace = true
-tokenizers.workspace = true
 zune-jpeg.workspace = true
 
 [dev-dependencies]
 affordance-test-support.workspace = true
-mimalloc.workspace = true
 
 [features]
 # `profile::start`: a sampling profile of a benchmark (the `affordance` package's feature).

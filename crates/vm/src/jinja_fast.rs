@@ -7,7 +7,7 @@
 //! provenance semantics and falling back to the JS helpers for cold or error paths.
 use crate::interp::{Interp, RResult};
 use crate::regvm::FastNative;
-use crate::value::{Class, ClassBrand, Map, Obj, Value};
+use crate::value::{Class, ClassBrand, JsonFormat, Map, Obj, Value, map_with_room};
 use std::rc::Rc;
 
 /// Classes and slow-path JS helpers registered by `views/common/jinja.tsx` on module load.
@@ -38,6 +38,39 @@ pub(crate) struct JinjaClasses {
     pub filter_slow: Value,
     pub neg_slow: Value,
     pub unpack_slow: Value,
+    pub args_slow: Value,
+    pub deep_sort_slow: Value,
+    names: Names,
+}
+
+/// The names of the properties these helpers write, one string for every object they make.
+#[derive(Clone)]
+struct Names {
+    kw: Rc<str>,
+    items: Rc<str>,
+    length: Rc<str>,
+    index0: Rc<str>,
+    depth0: Rc<str>,
+    last_changed: Rc<str>,
+    has_changed: Rc<str>,
+    pieces: Rc<str>,
+    text: Rc<str>,
+}
+
+impl Names {
+    fn new() -> Names {
+        Names {
+            kw: "__kw".into(),
+            items: "items".into(),
+            length: "length".into(),
+            index0: "index0".into(),
+            depth0: "depth0".into(),
+            last_changed: "last_changed".into(),
+            has_changed: "has_changed".into(),
+            pieces: "pieces".into(),
+            text: "_text".into(),
+        }
+    }
 }
 
 #[inline]
@@ -130,10 +163,46 @@ fn data_nonempty(m: &Obj<Map>) -> Option<bool> {
 
 #[inline]
 fn mk_data(jc: &JinjaClasses, pieces: Vec<Value>, text: Option<Rc<str>>) -> Value {
-    let mut map = Map::default();
-    map.insert(Rc::from("pieces"), Value::list(pieces));
-    map.insert(Rc::from("_text"), text.map_or(Value::Undef, |s| Value::Str(s.into())));
+    let mut map = map_with_room(2);
+    map.insert(jc.names.pieces.clone(), Value::list(pieces));
+    map.insert(
+        jc.names.text.clone(),
+        text.map_or(Value::Undef, |s| Value::Str(s.into())),
+    );
     Value::Map(Rc::new(Obj::instance(map, jc.data.clone())))
+}
+
+/// `isKw`: keyword arguments, an object that `kw` marked.
+fn is_kw(jc: &JinjaClasses, v: &Value) -> bool {
+    matches!(v, Value::Map(m) if !is_data(jc, m) && matches!(m.read().get(&jc.names.kw), Some(Value::Bool(true))))
+}
+
+/// Whether `v` is data all through that holds no text marked as data (`!hasData(v)`), found by a
+/// walk of so many levels and values that ends: `v` does not contain itself. `false` for a value
+/// past them, whatever it holds.
+fn is_plain(jc: &JinjaClasses, v: &Value) -> bool {
+    fn walk(jc: &JinjaClasses, v: &Value, levels: usize, left: &mut usize) -> bool {
+        let mut enter = |len: usize| {
+            *left = left.saturating_sub(len);
+            levels > 0 && *left > 0
+        };
+        match v {
+            Value::List(l) => {
+                let items = l.read();
+                enter(items.len()) && items.iter().all(|x| walk(jc, x, levels - 1, left))
+            }
+            Value::Map(m) => {
+                if is_data(jc, m) || is_data_dict(jc, m) {
+                    return false;
+                }
+                let m = m.read();
+                enter(m.len()) && m.values().all(|x| walk(jc, x, levels - 1, left))
+            }
+            Value::Coll(_) => false,
+            _ => true,
+        }
+    }
+    walk(jc, v, 64, &mut (1 << 16))
 }
 
 #[inline]
@@ -208,7 +277,7 @@ fn fast_t(jc: &JinjaClasses, v: &Value) -> Option<bool> {
         Value::Bool(b) => *b,
         Value::Undef | Value::None => false,
         Value::Int(n) => *n != 0,
-        Value::Float(f) => *f != 0.0 && !f.is_nan(),
+        Value::Float(f) => *f != 0.0,
         Value::Str(s) => !s.is_empty(),
         Value::List(l) => !l.read().is_empty(),
         Value::Map(m) => {
@@ -381,7 +450,7 @@ fn fast_dict_get(jc: &JinjaClasses, m: &Obj<Map>, key: &Value, default: Option<&
         _ => None,
     };
     if let Some(k) = k
-        && let Some(val) = m.read().get(&*k)
+        && let Some(val) = m.read().get(&k)
     {
         return Some(val.clone());
     }
@@ -480,7 +549,7 @@ fn fast_attr(jc: &JinjaClasses, o: &Value, name: &Value) -> Option<Value> {
             if let Some(cls) = m.class() {
                 let b = cls.brand();
                 if b == jc.namespace_brand {
-                    return Some(m.read().get(&*key).cloned().unwrap_or(Value::Undef));
+                    return Some(m.read().get(&key).cloned().unwrap_or(Value::Undef));
                 }
                 if b == jc.loop_brand {
                     return fast_loop_attr(m, &key);
@@ -490,34 +559,21 @@ fn fast_attr(jc: &JinjaClasses, o: &Value, name: &Value) -> Option<Value> {
                 }
             }
             if !is_dict_method(&key) {
-                if crate::observe::active() {
-                    crate::observe::field(o, &key);
-                }
-                return Some(m.read().get(&*key).cloned().unwrap_or(Value::Undef));
+                crate::observe::field(o, &key);
+                return Some(m.read().get(&key).cloned().unwrap_or(Value::Undef));
             }
-            match &*key {
-                "get" => Some(Value::Bound(Rc::new((
-                    Value::Native(Rc::<str>::from("\0jinja_dict_get").into()),
-                    Value::Undef,
-                    vec![o.clone()],
-                )))),
-                "items" => Some(Value::Bound(Rc::new((
-                    Value::Native(Rc::<str>::from("\0jinja_dict_items").into()),
-                    Value::Undef,
-                    vec![o.clone()],
-                )))),
-                "keys" => Some(Value::Bound(Rc::new((
-                    Value::Native(Rc::<str>::from("\0jinja_dict_keys").into()),
-                    Value::Undef,
-                    vec![o.clone()],
-                )))),
-                "values" => Some(Value::Bound(Rc::new((
-                    Value::Native(Rc::<str>::from("\0jinja_dict_values").into()),
-                    Value::Undef,
-                    vec![o.clone()],
-                )))),
-                _ => None,
-            }
+            let method = match &*key {
+                "get" => "\0jinja_dict_get",
+                "items" => "\0jinja_dict_items",
+                "keys" => "\0jinja_dict_keys",
+                "values" => "\0jinja_dict_values",
+                _ => return None,
+            };
+            Some(Value::Bound(Rc::new((
+                Value::Native(method.into()),
+                Value::Undef,
+                vec![o.clone()],
+            ))))
         }
         Value::None => Some(Value::Undef),
         _ => None,
@@ -550,10 +606,8 @@ fn fast_item(jc: &JinjaClasses, o: &Value, key: &Value) -> Option<Value> {
                 }
             }
             let k = unwrap_str(jc, key)?;
-            if crate::observe::active() {
-                crate::observe::field(o, &k);
-            }
-            if let Some(val) = m.read().get(&*k) {
+            crate::observe::field(o, &k);
+            if let Some(val) = m.read().get(&k) {
                 return Some(val.clone());
             }
             if !is_dict_method(&k) || has_brand(m, jc.namespace_brand) {
@@ -585,7 +639,7 @@ fn fast_has(jc: &JinjaClasses, a: &Value, b: &Value) -> Option<bool> {
         }
         Value::Map(m) => {
             if let Some(sa) = unwrap_str(jc, a) {
-                Some(m.read().contains_key(&*sa))
+                Some(m.read().contains_key(&sa))
             } else {
                 Some(false)
             }
@@ -773,6 +827,8 @@ fn fast_str(jc: &JinjaClasses, v: &Value) -> Option<Value> {
         Value::None => Some(Value::str("None")),
         Value::Bool(b) => Some(Value::str(if *b { "True" } else { "False" })),
         Value::Int(n) => Some(Value::string(n.to_string())),
+        Value::Float(_) => Some(Value::string(v.to_py_str())),
+        Value::List(_) | Value::Map(_) if is_plain(jc, v) => Some(Value::string(v.to_py_str())),
         _ => None,
     }
 }
@@ -863,17 +919,31 @@ fn fast_kw(jc: &JinjaClasses, args: &[Value]) -> Option<Value> {
         return None;
     };
     let more = args.get(1);
+    let marked = |more: usize| {
+        let named = named.read();
+        let mut map = map_with_room(named.len() + more + 1);
+        map.extend(named.iter().map(|(k, v)| (k.clone(), v.clone())));
+        map
+    };
     if matches!(more, None | Some(Value::Undef)) {
-        let mut map = named.read().clone();
-        map.insert(Rc::from("__kw"), Value::Bool(true));
+        // An object nothing else refers to is marked where it is.
+        if Rc::strong_count(named) == 1
+            && named.ext().is_none()
+            && let Ok(mut map) = named.write()
+        {
+            map.insert(jc.names.kw.clone(), Value::Bool(true));
+            return Some(args[0].clone());
+        }
+        let mut map = marked(0);
+        map.insert(jc.names.kw.clone(), Value::Bool(true));
         return Some(Value::map(map));
     }
     let Value::Map(more_m) = more? else { return None };
-    let mut map = named.read().clone();
+    let mut map = marked(more_m.read().len());
     for (k, v) in more_m.read().iter() {
         map.insert(k.clone(), v.clone());
     }
-    map.insert(Rc::from("__kw"), Value::Bool(true));
+    map.insert(jc.names.kw.clone(), Value::Bool(true));
     if is_data_dict(jc, more_m) {
         Some(Value::Map(Rc::new(Obj::instance(map, jc.data_dict.clone()))))
     } else {
@@ -887,11 +957,16 @@ fn fast_namespace(jc: &JinjaClasses, args: &[Value]) -> Option<Value> {
     }
     if args.len() == 1
         && let Value::Map(m) = &args[0]
-        && !is_data(jc, m)
-        && matches!(m.read().get("__kw"), Some(Value::Bool(true)))
+        && is_kw(jc, &args[0])
     {
-        let mut map = m.read().clone();
-        map.shift_remove("__kw");
+        // An object nothing else refers to gives its properties away.
+        let own = if Rc::strong_count(m) == 1 {
+            m.write().ok().map(|mut map| std::mem::take(&mut *map))
+        } else {
+            None
+        };
+        let mut map = own.unwrap_or_else(|| m.read().clone());
+        map.shift_remove(&jc.names.kw);
         return Some(Value::Map(Rc::new(Obj::instance(map, jc.namespace.clone()))));
     }
     None
@@ -907,13 +982,14 @@ fn fast_loop(jc: &JinjaClasses, args: &[Value]) -> Option<Value> {
         None | Some(Value::Undef) => 0,
         _ => return None,
     };
-    let mut map = Map::default();
-    map.insert(Rc::from("items"), args[0].clone());
-    map.insert(Rc::from("length"), Value::Int(len));
-    map.insert(Rc::from("index0"), Value::Int(0));
-    map.insert(Rc::from("depth0"), Value::Int(depth0));
-    map.insert(Rc::from("last_changed"), Value::Undef);
-    map.insert(Rc::from("has_changed"), Value::Bool(false));
+    let names = &jc.names;
+    let mut map = map_with_room(6);
+    map.insert(names.items.clone(), args[0].clone());
+    map.insert(names.length.clone(), Value::Int(len));
+    map.insert(names.index0.clone(), Value::Int(0));
+    map.insert(names.depth0.clone(), Value::Int(depth0));
+    map.insert(names.last_changed.clone(), Value::Undef);
+    map.insert(names.has_changed.clone(), Value::Bool(false));
     Some(Value::Map(Rc::new(Obj::instance(map, jc.loop_cls.clone()))))
 }
 
@@ -973,6 +1049,120 @@ fn fast_neg(v: &Value) -> Option<Value> {
     }
 }
 
+/// `J.args`: a call's arguments as `[positional, keywords]`.
+fn fast_args(jc: &JinjaClasses, args: &[Value]) -> Option<Value> {
+    let given @ Value::List(list) = args.first()? else {
+        return None;
+    };
+    let items = list.read();
+    let split = match items.split_last() {
+        Some((named, positional)) if is_kw(jc, named) => {
+            vec![Value::list(positional.to_vec()), named.clone()]
+        }
+        _ => vec![given.clone(), Value::map(Map::default())],
+    };
+    Some(Value::list(split))
+}
+
+/// `J.deep_sort`: a value with every dict's keys in sorted order, at any depth.
+fn fast_deep_sort(jc: &JinjaClasses, v: &Value, levels: usize) -> Option<Value> {
+    if levels == 0 || crate::observe::active() {
+        return None;
+    }
+    match v {
+        Value::List(l) => {
+            let sorted: Option<Vec<_>> = l.read().iter().map(|x| fast_deep_sort(jc, x, levels - 1)).collect();
+            sorted.map(Value::list)
+        }
+        Value::Map(m) if !is_data(jc, m) => {
+            let read = m.read();
+            let mut entries: Vec<_> = read.iter().collect();
+            entries.sort_by(|a, b| crate::jsvalue::cmp_strings(a.0, b.0));
+            let mut map = map_with_room(entries.len());
+            for (k, x) in entries {
+                crate::jsvalue::obj_insert(&mut map, k.clone(), fast_deep_sort(jc, x, levels - 1)?);
+            }
+            Some(if is_data_dict(jc, m) {
+                Value::Map(Rc::new(Obj::instance(map, jc.data_dict.clone())))
+            } else {
+                Value::map(map)
+            })
+        }
+        _ => Some(v.clone()),
+    }
+}
+
+/// `v | tojson` of a value that holds nothing marked as data, with at most one argument besides.
+fn fast_tojson(jc: &JinjaClasses, v: &Value, options: &[Value]) -> Option<Value> {
+    if matches!(v, Value::Undef) || options.len() > 1 || !is_plain(jc, v) {
+        return None;
+    }
+    let first = options.first().unwrap_or(&Value::Undef);
+    if !is_plain(jc, first) {
+        return None;
+    }
+    let options = match first {
+        Value::Map(named) if is_kw(jc, first) => JsonFormat::read(|name| {
+            let named = named.read();
+            match name {
+                "indent" => named.get("indent").cloned(),
+                "separators" => named.get("separators").cloned(),
+                "ascii" => Some(Value::Bool(matches!(
+                    named.get("ensure_ascii"),
+                    Some(Value::Bool(true))
+                ))),
+                "sortKeys" => named.get("sort_keys").cloned(),
+                _ => None,
+            }
+        }),
+        indent => JsonFormat::read(|name| (name == "indent").then(|| indent.clone())),
+    };
+    // (What fails here fails again in the general form, with its message.)
+    let text = options.ok()?.text(v).ok()?;
+    Some(Value::string(text))
+}
+
+/// What Python's `str.strip()` takes off.
+fn is_py_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t'..='\r'
+            | '\x1c'..='\x1f'
+            | '\u{85}'
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+/// `v | default(d, boolean)`.
+fn fast_default(jc: &JinjaClasses, v: &Value, args: &[Value]) -> Option<Value> {
+    let (positional, named) = match args.split_last() {
+        Some((Value::Map(named), positional)) if is_kw(jc, args.last()?) => (positional, Some(named)),
+        _ => (args, None),
+    };
+    let missing = match v {
+        Value::Undef => true,
+        v => {
+            let loose = match positional.get(1) {
+                None | Some(Value::Undef | Value::None) => named.and_then(|m| m.read().get("boolean").cloned()),
+                Some(loose) => Some(loose.clone()),
+            };
+            loose.is_some_and(|loose| crate::jsvalue::truthy(&loose)) && !fast_t(jc, v)?
+        }
+    };
+    Some(match (missing, positional.first()) {
+        (false, _) => v.clone(),
+        (true, Some(d)) => d.clone(),
+        (true, None) => Value::str(""),
+    })
+}
+
 fn fast_unpack(jc: &JinjaClasses, args: &[Value]) -> Option<Value> {
     if args.len() < 2 {
         return None;
@@ -998,6 +1188,39 @@ fn fast_filter(jc: &JinjaClasses, args: &[Value]) -> Option<Value> {
         "length" | "count" => fast_len(jc, v).map(Value::Int),
         "safe" => Some(v.clone()),
         "string" => fast_str(jc, v),
+        "tojson" => fast_tojson(jc, v, &args[2..]),
+        "trim" if args.len() <= 3 => {
+            let Value::Str(s) = fast_str(jc, v)? else { return None };
+            let rest = match args.get(2) {
+                None | Some(Value::Undef | Value::None) => s.trim_matches(is_py_space),
+                // (Any other character may be two code units, which the general form takes singly.)
+                Some(Value::Str(set)) if set.is_ascii() => s.trim_matches(|c| set.contains(c)),
+                _ => return None,
+            };
+            Some(if rest.len() == s.len() {
+                Value::Str(s.clone())
+            } else {
+                Value::str(rest)
+            })
+        }
+        "upper" | "lower" if args.len() == 2 => {
+            let Value::Str(s) = fast_str(jc, v)? else { return None };
+            Some(Value::string(if &**name == "upper" {
+                s.to_uppercase()
+            } else {
+                s.to_lowercase()
+            }))
+        }
+        "default" | "d" => fast_default(jc, v, &args[2..]),
+        "items" if args.len() == 2 => match v {
+            Value::Undef => Some(Value::list(vec![])),
+            Value::Map(m) if !is_data(jc, m) => Some(fast_dict_items(jc, m)),
+            _ => None,
+        },
+        "list" if args.len() == 2 => match (v, fast_iter(jc, v)?) {
+            (Value::List(l), _) => Some(Value::list(l.read().clone())),
+            (_, items) => Some(items),
+        },
         "join" if args.len() <= 3 => {
             let sep = args.get(2).unwrap_or(&Value::Undef);
             let sep_val = if matches!(sep, Value::Undef) {
@@ -1099,7 +1322,7 @@ fn fast_data(jc: &JinjaClasses, v: &Value, own_keys: bool, depth: u8) -> Option<
                 return Some(v.clone());
             }
             let r = m.read();
-            let mut map = Map::with_capacity_and_hasher(r.len(), Default::default());
+            let mut map = map_with_room(r.len());
             for (k, val) in r.iter() {
                 map.insert(k.clone(), fast_data(jc, val, own_keys, depth + 1)?);
             }
@@ -1111,6 +1334,78 @@ fn fast_data(jc: &JinjaClasses, v: &Value, own_keys: bool, depth: u8) -> Option<
         }
         _ => Some(v.clone()),
     }
+}
+
+/// Run a native Jinja helper on its arguments, or `None` for the cases left to `jinja_builtin`.
+#[inline(always)]
+pub(crate) fn fast_native(jc: &JinjaClasses, native: FastNative, args: &[Value]) -> Option<Value> {
+    // An argument that was not passed is `undefined`.
+    let first = args.first().unwrap_or(&Value::Undef);
+    match (native, args) {
+        (FastNative::JinjaT, _) => fast_t(jc, first).map(Value::Bool),
+        (FastNative::JinjaEq, _) => fast_eq(jc, first, args.get(1).unwrap_or(&Value::Undef), 0).map(Value::Bool),
+        (FastNative::JinjaAttr, [o, name, ..]) => fast_attr(jc, o, name),
+        (FastNative::JinjaItem, [o, key, ..]) => fast_item(jc, o, key),
+        (FastNative::JinjaHas, [a, b, ..]) => fast_has(jc, a, b).map(Value::Bool),
+        (FastNative::JinjaAdd, [a, b, ..]) => fast_add(jc, a, b),
+        (FastNative::JinjaSub, [a, b, ..]) => fast_sub(a, b),
+        (FastNative::JinjaLt, [a, b, ..]) => fast_order(jc, a, b).map(|c| Value::Bool(c < 0)),
+        (FastNative::JinjaLe, [a, b, ..]) => fast_order(jc, a, b).map(|c| Value::Bool(c <= 0)),
+        (FastNative::JinjaGt, [a, b, ..]) => fast_order(jc, a, b).map(|c| Value::Bool(c > 0)),
+        (FastNative::JinjaGe, [a, b, ..]) => fast_order(jc, a, b).map(|c| Value::Bool(c >= 0)),
+        (FastNative::JinjaTest, _) => fast_test(jc, args).map(Value::Bool),
+        (FastNative::JinjaSetAttr, [Value::Map(m), Value::Str(k), v, ..]) if has_brand(m, jc.namespace_brand) => {
+            m.write().ok()?.insert(k.to_rc(), v.clone());
+            Some(Value::Undef)
+        }
+        (FastNative::JinjaIter, _) => fast_iter(jc, first),
+        (FastNative::JinjaStr, _) => fast_str(jc, first),
+        (FastNative::JinjaConcat, _) => fast_concat(jc, args),
+        (FastNative::JinjaJoin, [out, ..]) => fast_join(jc, out),
+        (FastNative::JinjaCall, [Value::Bound(b), rest @ ..]) => {
+            let (Value::Native(n), [Value::Map(m)]) = (&b.0, b.2.as_slice()) else {
+                return None;
+            };
+            match &**n {
+                "\0jinja_dict_get" => fast_dict_get(jc, m, rest.first().unwrap_or(&Value::Undef), rest.get(1)),
+                "\0jinja_dict_items" => Some(fast_dict_items(jc, m)),
+                "\0jinja_dict_keys" => Some(fast_dict_keys(jc, m)),
+                "\0jinja_dict_values" => Some(fast_dict_values(m)),
+                _ => None,
+            }
+        }
+        (FastNative::JinjaLen, _) => fast_len(jc, first).map(Value::Int),
+        (FastNative::JinjaKw, _) => fast_kw(jc, args),
+        (FastNative::JinjaNamespace, _) => fast_namespace(jc, args),
+        (FastNative::JinjaLoop, _) => fast_loop(jc, args),
+        (FastNative::JinjaDict, _) => fast_dict(jc, args),
+        (FastNative::JinjaSlice, _) => fast_slice(args),
+        (FastNative::JinjaNeg, [v, ..]) => fast_neg(v),
+        (FastNative::JinjaFilter, _) => fast_filter(jc, args),
+        (FastNative::JinjaUnpack, _) => fast_unpack(jc, args),
+        (FastNative::JinjaArgs, _) => fast_args(jc, args),
+        (FastNative::JinjaDeepSort, _) => fast_deep_sort(jc, first, 64),
+        (FastNative::JinjaData, _) => fast_data(jc, first, matches!(args.get(1), Some(Value::Bool(true))), 0),
+        _ => None,
+    }
+}
+
+/// `J.call(J.attr(obj, "get"), key, def)` on a dict, or `None` when `obj` is not one.
+pub(crate) fn fast_get(jc: &JinjaClasses, obj: &Value, key: &Value, def: Option<&Value>) -> Option<Value> {
+    let Value::Map(m) = obj else { return None };
+    if let Some(class) = m.class()
+        && [
+            jc.data_brand,
+            jc.namespace_brand,
+            jc.loop_brand,
+            jc.cycler_brand,
+            jc.joiner_brand,
+        ]
+        .contains(&class.brand())
+    {
+        return None;
+    }
+    fast_dict_get(jc, m, key, def)
 }
 
 impl Interp<'_> {
@@ -1159,6 +1454,9 @@ impl Interp<'_> {
             filter_slow: fn_at(17)?,
             neg_slow: fn_at(18)?,
             unpack_slow: fn_at(19)?,
+            args_slow: fn_at(20)?,
+            deep_sort_slow: fn_at(21)?,
+            names: Names::new(),
         };
         self.jinja = Some(Rc::new(jc));
         let mut out = Map::default();
@@ -1190,162 +1488,16 @@ impl Interp<'_> {
             ("neg", "\0jinja_neg"),
             ("filter", "\0jinja_filter"),
             ("unpack", "\0jinja_unpack"),
+            ("args", "\0jinja_args"),
+            ("deep_sort", "\0jinja_deep_sort"),
             ("data", "\0jinja_data"),
         ] {
-            out.insert(Rc::from(prop), Value::Native(Rc::<str>::from(native).into()));
+            out.insert(Rc::from(prop), Value::Native(native.into()));
         }
         Ok(Value::map(out))
     }
 
-    /// Execute a `FastNative::Jinja*` directly on `self.reg_stack` with zero frame push.
-    /// Returns `true` when completed, `false` to fall back to `jinja_builtin` / direct dispatch.
-    pub(crate) fn exec_jinja_fast(
-        &mut self,
-        native: FastNative,
-        base: usize,
-        dst: u16,
-        arg_start: usize,
-        argc: usize,
-    ) -> bool {
-        let Some(jc) = self.jinja.as_ref() else {
-            return false;
-        };
-        let args = &self.reg_stack[arg_start..arg_start + argc];
-        let res = match native {
-            FastNative::JinjaT => fast_t(jc, args.first().unwrap_or(&Value::Undef)).map(Value::Bool),
-            FastNative::JinjaEq => fast_eq(
-                jc,
-                args.first().unwrap_or(&Value::Undef),
-                args.get(1).unwrap_or(&Value::Undef),
-                0,
-            )
-            .map(Value::Bool),
-            FastNative::JinjaAttr => {
-                if argc >= 2 {
-                    fast_attr(jc, &args[0], &args[1])
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaItem => {
-                if argc >= 2 {
-                    fast_item(jc, &args[0], &args[1])
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaHas => {
-                if argc >= 2 {
-                    fast_has(jc, &args[0], &args[1]).map(Value::Bool)
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaAdd => {
-                if argc >= 2 {
-                    fast_add(jc, &args[0], &args[1])
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaSub => {
-                if argc >= 2 {
-                    fast_sub(&args[0], &args[1])
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaLt => {
-                if argc >= 2 {
-                    fast_order(jc, &args[0], &args[1]).map(|c| Value::Bool(c < 0))
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaLe => {
-                if argc >= 2 {
-                    fast_order(jc, &args[0], &args[1]).map(|c| Value::Bool(c <= 0))
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaGt => {
-                if argc >= 2 {
-                    fast_order(jc, &args[0], &args[1]).map(|c| Value::Bool(c > 0))
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaGe => {
-                if argc >= 2 {
-                    fast_order(jc, &args[0], &args[1]).map(|c| Value::Bool(c >= 0))
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaTest => fast_test(jc, args).map(Value::Bool),
-            FastNative::JinjaSetAttr => {
-                if argc >= 3
-                    && let (Value::Map(m), Value::Str(k)) = (&args[0], &args[1])
-                    && has_brand(m, jc.namespace_brand)
-                    && let Ok(mut w) = m.write()
-                {
-                    w.insert(k.to_rc(), args[2].clone());
-                    Some(Value::Undef)
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaIter => fast_iter(jc, args.first().unwrap_or(&Value::Undef)),
-            FastNative::JinjaStr => fast_str(jc, args.first().unwrap_or(&Value::Undef)),
-            FastNative::JinjaConcat => fast_concat(jc, args),
-            FastNative::JinjaJoin => {
-                if argc >= 1 {
-                    fast_join(jc, &args[0])
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaCall => {
-                if let Some(Value::Bound(b)) = args.first()
-                    && b.2.len() == 1
-                    && let (Value::Native(n), Value::Map(m)) = (&b.0, &b.2[0])
-                {
-                    match &**n {
-                        "\0jinja_dict_get" => fast_dict_get(jc, m, args.get(1).unwrap_or(&Value::Undef), args.get(2)),
-                        "\0jinja_dict_items" => Some(fast_dict_items(jc, m)),
-                        "\0jinja_dict_keys" => Some(fast_dict_keys(jc, m)),
-                        "\0jinja_dict_values" => Some(fast_dict_values(m)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            FastNative::JinjaLen => fast_len(jc, args.first().unwrap_or(&Value::Undef)).map(Value::Int),
-            FastNative::JinjaKw => fast_kw(jc, args),
-            FastNative::JinjaNamespace => fast_namespace(jc, args),
-            FastNative::JinjaLoop => fast_loop(jc, args),
-            FastNative::JinjaDict => fast_dict(jc, args),
-            FastNative::JinjaSlice => fast_slice(args),
-            FastNative::JinjaNeg => args.first().and_then(fast_neg),
-            FastNative::JinjaFilter => fast_filter(jc, args),
-            FastNative::JinjaUnpack => fast_unpack(jc, args),
-            FastNative::JinjaData => {
-                let own_keys = matches!(args.get(1), Some(Value::Bool(true)));
-                fast_data(jc, args.first().unwrap_or(&Value::Undef), own_keys, 0)
-            }
-            _ => None,
-        };
-        if let Some(v) = res {
-            self.reg_stack[base + dst as usize] = v;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Fallback dispatch when a `"\0jinja.*"` native is called outside `exec_jinja_fast` or
+    /// Fallback dispatch when a `"\0jinja.*"` native is called outside `fast_native` or
     /// hits a cold/error path.
     pub(crate) fn jinja_builtin(&mut self, name: &str, args: Vec<Value>) -> RResult<Value> {
         let Some(jc) = self.jinja.clone() else {
@@ -1593,6 +1745,14 @@ impl Interp<'_> {
                 }
                 self.call_value(&jc.unpack_slow, args)
             }
+            "\0jinja_args" => match fast_args(&jc, &args) {
+                Some(v) => Ok(v),
+                None => self.call_value(&jc.args_slow, args),
+            },
+            "\0jinja_deep_sort" => match fast_deep_sort(&jc, args.first().unwrap_or(&Value::Undef), 64) {
+                Some(v) => Ok(v),
+                None => self.call_value(&jc.deep_sort_slow, args),
+            },
             "\0jinja_data" => {
                 let own_keys = matches!(args.get(1), Some(Value::Bool(true)));
                 Ok(fast_data(&jc, args.first().unwrap_or(&Value::Undef), own_keys, 0)
@@ -1621,48 +1781,6 @@ impl Interp<'_> {
             return Ok(la.len().cmp(&lb.len()) as i8);
         }
         Err("TypeError: '<' not supported between these values".into())
-    }
-
-    /// Fast inline path for fused `J.call(J.attr(obj, "get"), key [, def])` once IC verified `J`.
-    #[inline]
-    pub(crate) fn exec_jinja_dict_get_fast(
-        &mut self,
-        base: usize,
-        dst: u16,
-        obj_reg: u16,
-        key_reg: u16,
-        def_reg: u16,
-    ) -> bool {
-        let Some(jc) = self.jinja.as_ref() else {
-            return false;
-        };
-        let obj = &self.reg_stack[base + obj_reg as usize];
-        let Value::Map(m) = obj else {
-            return false;
-        };
-        if let Some(cls) = m.class() {
-            let b = cls.brand();
-            if b == jc.data_brand
-                || b == jc.namespace_brand
-                || b == jc.loop_brand
-                || b == jc.cycler_brand
-                || b == jc.joiner_brand
-            {
-                return false;
-            }
-        }
-        let key = &self.reg_stack[base + key_reg as usize];
-        let def = if def_reg == u16::MAX {
-            None
-        } else {
-            Some(&self.reg_stack[base + def_reg as usize])
-        };
-        if let Some(v) = fast_dict_get(jc, m, key, def) {
-            self.reg_stack[base + dst as usize] = v;
-            true
-        } else {
-            false
-        }
     }
 
     /// Try O(1) in-place append (or pop-last + append) on a uniquely-owned `Namespace` list.
@@ -1707,5 +1825,46 @@ impl Interp<'_> {
         drop(r);
         self.reg_stack[base + dst as usize] = Value::Undef;
         Ok(true)
+    }
+}
+
+/// The helpers that have a native form do in it what they do in TSX. `jinja_helpers.tsx` calls each both
+/// ways on many arguments, and renders the calls whose results or errors differ.
+#[cfg(test)]
+mod tests {
+    use crate::{View, emit::Encoder, emit::RunCache};
+    use serde_json::json;
+
+    /// Call the helpers of `kind` both ways (for `filter`, the filter `name`).
+    fn assert_same(kind: &str, name: &str) {
+        let enc = Encoder::from_file(affordance_test_support::tokenizer().to_str().unwrap()).unwrap();
+        let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/jinja_helpers.tsx");
+        let view = View::load(&app, "Main", &enc).unwrap();
+        let state = crate::value::state(&json!({"kind": kind, "name": name}));
+        let now = chrono::NaiveDateTime::default();
+        let page = view.render(&enc, state, &mut RunCache::new(false), now).unwrap();
+        let differ = enc.decode(&page.ids).unwrap();
+        let shown: String = differ.chars().take(4000).collect();
+        assert!(differ.is_empty(), "{kind} {name}: these calls differ:\n{shown}");
+    }
+
+    #[test]
+    fn a_native_filter_gives_what_its_tsx_form_gives() {
+        for name in [
+            "tojson", "trim", "upper", "lower", "default", "d", "items", "list", "string", "length", "safe",
+        ] {
+            assert_same("filter", name);
+        }
+    }
+
+    #[test]
+    fn native_arguments_namespaces_loops_and_sorted_dicts_are_what_the_tsx_forms_make() {
+        assert_same("one", "");
+        assert_same("two", "");
+    }
+
+    #[test]
+    fn a_native_helper_leaves_an_object_the_program_goes_on_using_as_it_was() {
+        assert_same("kept", "");
     }
 }

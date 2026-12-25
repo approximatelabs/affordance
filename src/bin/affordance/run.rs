@@ -45,7 +45,7 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
                 &["MemoStore::resume", "MemoStore::put", "value::freeze"],
             ),
             ("turns (logTurns, templateInput)", &["turns::"]),
-            ("tokenize", &["fasttok::", "Encoder::encode"]),
+            ("tokenize", &["affordance_tok::", "fasttok::", "Encoder::encode"]),
             ("layout (emit, document)", &["emit::", "interp::document::"]),
             (
                 "state check, lower, sweep",

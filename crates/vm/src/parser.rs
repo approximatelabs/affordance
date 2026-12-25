@@ -708,12 +708,8 @@ impl<'a> Parser<'a> {
             self.pos += 6;
             let e = self.unary()?;
             return match to_target(e) {
-                Ok(Target::Attr(b, k)) => Ok(Expr::Mutate(
-                    b,
-                    Rc::from("__delete"),
-                    vec![Expr::Lit(Value::Str(k.into()))],
-                )),
-                Ok(Target::Index(b, k)) => Ok(Expr::Mutate(b, Rc::from("__delete"), vec![k])),
+                Ok(Target::Attr(b, k)) => Ok(Expr::Delete(b, Box::new(Expr::Lit(Value::Str(k.into()))))),
+                Ok(Target::Index(b, k)) => Ok(Expr::Delete(b, Box::new(k))),
                 _ => self.err("`delete` takes a property (`delete o.k`, `delete o[k]`)"),
             };
         }

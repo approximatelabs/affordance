@@ -935,7 +935,7 @@ fn lossy_tokenizers_cannot_corrupt_native_provider_state() {
     let mut encoder = tokenizer::encoder();
     encoder
         .tok
-        .with_normalizer(Some(tokenizers::normalizers::utils::Lowercase))
+        .with_normalizer(Some(affordance_tok::normalizers::utils::Lowercase))
         .unwrap();
     let mut client = f.client(&url);
     client.enc = Arc::new(encoder);

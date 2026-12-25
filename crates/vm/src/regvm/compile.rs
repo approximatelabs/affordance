@@ -244,11 +244,9 @@ fn collect_captures_expr(expr: &Expr, out: &mut HashSet<Sym>) {
             collect_captures_expr(e, out);
         }
         Expr::Update(t, _, _) => collect_captures_target(t, out),
-        Expr::Mutate(t, _, args) => {
+        Expr::Delete(t, key) => {
             collect_captures_target(t, out);
-            for a in args {
-                collect_captures_expr(a, out);
-            }
+            collect_captures_expr(key, out);
         }
         Expr::Class(c) => {
             for l in c.ctor.iter().chain(c.members.iter().filter_map(|m| m.value.as_ref())) {
@@ -311,7 +309,7 @@ fn expr_has_await(expr: &Expr) -> bool {
         | Expr::PrivateMethod(b, _, args) => expr_has_await(b) || args.iter().any(expr_has_await),
         Expr::Assign(t, _, e) => target_has_await(t) || expr_has_await(e),
         Expr::Update(t, _, _) => target_has_await(t),
-        Expr::Mutate(t, _, args) => target_has_await(t) || args.iter().any(expr_has_await),
+        Expr::Delete(t, key) => target_has_await(t) || expr_has_await(key),
         Expr::Template { tagged, parts } => parts.iter().any(|p| match p {
             TplPart::Lit(_, nodes) => *tagged && nodes_have_await(nodes),
             TplPart::Expr(e) => expr_has_await(e),
@@ -370,6 +368,106 @@ fn inlineable_iife<'a>(callee: &'a Expr, args: &[Expr]) -> Option<(&'a Sym, &'a 
     Some((&l.params[0].name, body))
 }
 
+/// True when `f` holds for `e` or for an expression inside it that runs when it does. The body of
+/// a function made in it does not run with it, except where the function is called on the spot.
+fn any_expr(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    if f(e) {
+        return true;
+    }
+    if let Expr::Apply(callee, _) = e
+        && let Expr::Lambda(l) = &**callee
+        && let LambdaBody::Expr(body) = &l.body
+        && any_expr(body, f)
+    {
+        return true;
+    }
+    let mut found = false;
+    e.children(&mut |child| {
+        found = found
+            || match child {
+                Child::Expr(e) => any_expr(e, f),
+                Child::Target(t) => any_in_target(t, f),
+                Child::Nodes(nodes) => any_in_nodes(nodes, f),
+            }
+    });
+    found
+}
+
+fn any_in_target(t: &Target, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    match t {
+        Target::Var(_) => false,
+        Target::Attr(base, _) | Target::Private(base, _) => any_in_target(base, f),
+        Target::Index(base, key) => any_in_target(base, f) || any_expr(key, f),
+        Target::Expr(e) => any_expr(e, f),
+    }
+}
+
+fn any_in_nodes(nodes: &[Node], f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Text(_) | Node::Special { .. } => false,
+        Node::Child(e) | Node::DynSpecial(e) | Node::TokId(e) => any_expr(e, f),
+        Node::Call { attrs, children, .. } | Node::Builtin { attrs, children, .. } => {
+            attrs.iter().any(|a| match &a.value {
+                AttrVal::Str(_) | AttrVal::Bare => false,
+                AttrVal::Expr(e) | AttrVal::Spread(e) => any_expr(e, f),
+            }) || any_in_nodes(children, f)
+        }
+    })
+}
+
+/// True when evaluating `e` can give the local `name` another value. Only the function's own
+/// code can do that to a local in a register: one that a closure mentions has a cell.
+fn assigns(e: &Expr, name: &Sym) -> bool {
+    any_expr(
+        e,
+        &mut |e| matches!(e, Expr::Assign(t, ..) | Expr::Update(t, ..) if matches!(&**t, Target::Var(n) if n == name)),
+    )
+}
+
+fn mentions(e: &Expr, name: &Sym) -> bool {
+    let mut found = false;
+    Names(&mut |n| found |= n == name).expr(e);
+    found
+}
+
+/// The names of a block that something in it, `stmts`, mentions before their initialization is
+/// done. Only these can be read, or captured, while they are uninitialized.
+fn seen_early<'a>(names: &'a [Sym], stmts: &[Stmt]) -> HashSet<&'a Sym> {
+    let mut waiting: HashSet<&Sym> = names.iter().collect();
+    let mut early = HashSet::new();
+    let mut done = Vec::new();
+    for s in stmts {
+        if waiting.is_empty() {
+            break;
+        }
+        Names(&mut |n| {
+            if let Some(name) = waiting.take(n) {
+                early.insert(name);
+            }
+        })
+        .stmt(s);
+        match s {
+            Stmt::Init(n, _) => done.push(n.clone()),
+            Stmt::LetPattern(p, _, true) => p.names(&mut done),
+            _ => {}
+        }
+        for n in done.drain(..) {
+            waiting.remove(&n);
+        }
+    }
+    early.extend(waiting);
+    early
+}
+
+/// True when the end of these statements is never reached: the last one leaves.
+fn leaves(stmts: &[Stmt]) -> bool {
+    let last = stmts.iter().rfind(|s| !matches!(s, Stmt::Line(_)));
+    matches!(
+        last,
+        Some(Stmt::Return(_) | Stmt::Throw(_) | Stmt::Break(_) | Stmt::Continue(_))
+    )
+}
+
 // ============================================================================
 // Register bytecode compiler
 // ============================================================================
@@ -393,6 +491,24 @@ fn count_var_in_target(name: &Sym, t: &Target) -> usize {
         Target::Attr(b, _) | Target::Private(b, _) => count_var_in_target(name, b),
         Target::Index(b, k) => count_var_in_target(name, b) + count_var_in_expr(name, k),
         Target::Expr(e) => count_var_in_expr(name, e),
+    }
+}
+
+/// The most literals joined into one when compiling. (The parts of a longer sum are joined when
+/// it runs.)
+const JOINED: usize = 64;
+
+/// The text of string literals joined with `+`, and how many instructions joining them takes.
+/// `None` for any other expression, and for more than `depth` literals.
+fn joined_text(expr: &Expr, depth: usize) -> Option<(Value, usize)> {
+    match expr {
+        Expr::Lit(text @ Value::Str(_)) => Some((text.clone(), 1)),
+        Expr::Bin(BinOp::Add, a, b) if depth > 0 => {
+            let (b, after) = joined_text(b, depth - 1)?;
+            let (a, before) = joined_text(a, depth - 1)?;
+            Some((crate::jsvalue::add(&a, &b).ok()?, before + after + 1))
+        }
+        _ => None,
     }
 }
 
@@ -435,9 +551,7 @@ fn count_var_in_expr(name: &Sym, expr: &Expr) -> usize {
         Expr::Method(b, _, args) | Expr::OptMethod(b, _, args) => {
             count_var_in_expr(name, b) + args.iter().map(|a| count_var_in_expr(name, a)).sum::<usize>()
         }
-        Expr::Mutate(t, _, args) => {
-            count_var_in_target(name, t) + args.iter().map(|a| count_var_in_expr(name, a)).sum::<usize>()
-        }
+        Expr::Delete(t, key) => count_var_in_target(name, t) + count_var_in_expr(name, key),
         Expr::Assign(t, _, v) => count_var_in_target(name, t) + count_var_in_expr(name, v),
         Expr::Update(t, _, _) => count_var_in_target(name, t),
         Expr::Template { parts, .. } => parts
@@ -553,9 +667,7 @@ fn rest_ok_expr(r: &Sym, expr: &Expr, allow_escape: bool, fixed_params: &[Sym]) 
         }
         Expr::Assign(t, _, v) => rest_ok_target(r, t, fixed_params) && rest_ok_expr(r, v, false, fixed_params),
         Expr::Update(t, _, _) => rest_ok_target(r, t, fixed_params),
-        Expr::Mutate(t, _, args) => {
-            rest_ok_target(r, t, fixed_params) && args.iter().all(|a| rest_ok_expr(r, a, false, fixed_params))
-        }
+        Expr::Delete(t, key) => rest_ok_target(r, t, fixed_params) && rest_ok_expr(r, key, false, fixed_params),
         Expr::Template { parts, .. } => parts.iter().all(|p| match p {
             TplPart::Lit(..) => true,
             TplPart::Expr(e) => rest_ok_expr(r, e, false, fixed_params),
@@ -647,15 +759,42 @@ struct FinallyCtx {
     iter_base: u16,
 }
 
+/// Whether a local has its value, wherever the code being compiled can mention it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Life {
+    /// It has.
+    Ready,
+    /// It does not have it yet, and nothing mentions it before it does. Its initializer writes
+    /// straight into its register, or makes its cell.
+    Unseen,
+    /// It may not have it, so every mention checks.
+    Checked,
+}
+
 struct ScopeBinding {
     name: Sym,
     slot: LocalSlot,
-    tdz: bool,
+    life: Life,
+    /// Declared by a `switch`, where jumping to a case can pass the initialization of a name that
+    /// the case mentions.
     from_switch: bool,
+}
+
+/// Where a loop starts, for the jump back to it.
+#[derive(Clone, Copy)]
+struct Start {
+    pc: usize,
+    /// How many instructions had been left out before it.
+    left_out: usize,
 }
 
 struct Compiler {
     ops: Vec<RegOp>,
+    /// Where an instruction of the plain form of the code was left out, because the instructions
+    /// around it do its work: the position of the one that follows. What a loop costs counts
+    /// them, so a loop runs out of fuel after the same number of iterations however well it is
+    /// compiled.
+    left_out: Vec<u32>,
     consts: Vec<Value>,
     syms: Vec<Sym>,
     sym_map: HashMap<Sym, u16>,
@@ -675,6 +814,9 @@ struct Compiler {
     scopes: Vec<Vec<ScopeBinding>>,
     next_reg: u16,
     max_reg: u16,
+    /// Each time the registers in use reached a new high: the position of the next instruction, and
+    /// how many registers there are from there on.
+    highs: Vec<(u32, u16)>,
     next_cell: u16,
     next_iter: u16,
     active_iters: Vec<u16>,
@@ -685,6 +827,8 @@ struct Compiler {
     next_ic: u16,
     targets: Vec<BreakTarget>,
     finallies: Vec<FinallyCtx>,
+    /// How many `try` statements enclose the code being compiled.
+    tries: usize,
     opt_chains: Vec<Vec<usize>>,
     error: Option<String>,
 }
@@ -693,6 +837,7 @@ impl Compiler {
     fn new(captured_names: HashSet<Sym>, virtual_rest_name: Option<Sym>) -> Self {
         Self {
             ops: Vec::new(),
+            left_out: Vec::new(),
             consts: Vec::new(),
             syms: Vec::new(),
             sym_map: HashMap::new(),
@@ -711,6 +856,7 @@ impl Compiler {
             scopes: vec![Vec::new()],
             next_reg: 0,
             max_reg: 0,
+            highs: Vec::new(),
             next_cell: 0,
             next_iter: 0,
             active_iters: Vec::new(),
@@ -721,6 +867,7 @@ impl Compiler {
             next_ic: 0,
             targets: Vec::new(),
             finallies: Vec::new(),
+            tries: 0,
             opt_chains: Vec::new(),
             error: None,
         }
@@ -746,17 +893,42 @@ impl Compiler {
         }
     }
 
+    /// Note that `n` instructions of the code's plain form are not needed here.
+    fn leave_out(&mut self, n: usize) {
+        self.left_out.extend(std::iter::repeat_n(self.ops.len() as u32, n));
+    }
+
+    fn start(&self) -> Start {
+        Start {
+            pc: self.ops.len(),
+            left_out: self.left_out.len(),
+        }
+    }
+
+    /// The jump at `at` back to `start`, with the fuel one iteration costs: twice the
+    /// instructions between them, counting those that were left out.
+    fn jump_back(&self, at: usize, start: Start) -> RegOp {
+        let left_out = self.left_out.partition_point(|&pc| pc as usize <= at) - start.left_out;
+        let cost = (at - start.pc + left_out) * 2 + 2;
+        RegOp::JumpBack(start.pc as u32, u32::try_from(cost).unwrap_or(u32::MAX))
+    }
+
     fn alloc_reg(&mut self) -> u16 {
         let r = self.next_reg;
         if r >= u16::MAX - 2 {
             self.fail("RangeError: function exceeds bytecode register limit");
             return 0;
         }
-        self.next_reg += 1;
+        self.reserve_regs(1);
+        r
+    }
+
+    fn reserve_regs(&mut self, n: u16) {
+        self.next_reg += n;
         if self.next_reg > self.max_reg {
             self.max_reg = self.next_reg;
+            self.highs.push((self.ops.len() as u32, self.max_reg));
         }
-        r
     }
 
     fn alloc_regs(&mut self, n: usize) -> u16 {
@@ -765,10 +937,7 @@ impl Compiler {
             self.fail("RangeError: function exceeds bytecode register limit");
             return 0;
         }
-        self.next_reg += n as u16;
-        if self.next_reg > self.max_reg {
-            self.max_reg = self.next_reg;
-        }
+        self.reserve_regs(n as u16);
         base
     }
 
@@ -808,26 +977,58 @@ impl Compiler {
         }
     }
 
-    fn declare_local(&mut self, name: &Sym, tdz: bool) -> LocalSlot {
-        let slot = self.alloc_slot(name);
+    fn bind(&mut self, name: &Sym, slot: LocalSlot, life: Life, from_switch: bool) -> LocalSlot {
         self.scopes.last_mut().unwrap().push(ScopeBinding {
             name: name.clone(),
             slot,
-            tdz,
-            from_switch: false,
+            life,
+            from_switch,
         });
         slot
     }
 
+    fn declare_local(&mut self, name: &Sym, life: Life) -> LocalSlot {
+        let slot = self.alloc_slot(name);
+        self.bind(name, slot, life, false)
+    }
+
     fn declare_switch_local(&mut self, name: &Sym) -> LocalSlot {
         let slot = self.alloc_slot(name);
-        self.scopes.last_mut().unwrap().push(ScopeBinding {
-            name: name.clone(),
-            slot,
-            tdz: true,
-            from_switch: true,
-        });
-        slot
+        self.bind(name, slot, Life::Checked, true)
+    }
+
+    /// Declare a block's names at its start, where `rest` are the block's statements. A name that
+    /// can be mentioned before it is initialized starts out marked as uninitialized, for the
+    /// mention to find; the others need nothing until they are.
+    fn declare_block(&mut self, names: &[Sym], rest: &[Stmt]) {
+        let early = seen_early(names, rest);
+        for n in names {
+            if self.lookup_switch_predeclared(n).is_some() {
+                continue;
+            }
+            if !early.contains(n) {
+                self.declare_local(n, Life::Unseen);
+                self.leave_out(1);
+                continue;
+            }
+            match self.declare_local(n, Life::Checked) {
+                LocalSlot::Reg(r) => self.ops.push(RegOp::LoadTdz(r)),
+                LocalSlot::Cell(c) => self.ops.push(RegOp::InitCellTdz(c)),
+            }
+        }
+    }
+
+    /// Declare `name` with the value in `reg`, a register that stays reserved as long as the name
+    /// is in scope: the register becomes the variable, unless a closure needs it in a cell.
+    fn bind_reg(&mut self, name: &Sym, reg: u16) {
+        if self.captured_names.contains(name) {
+            if let LocalSlot::Cell(c) = self.declare_local(name, Life::Ready) {
+                self.ops.push(RegOp::NewCell(c, reg));
+            }
+        } else {
+            self.bind(name, LocalSlot::Reg(reg), Life::Ready, false);
+        }
+        self.leave_out(1);
     }
 
     fn lookup_switch_predeclared(&self, name: &Sym) -> Option<LocalSlot> {
@@ -839,29 +1040,31 @@ impl Compiler {
             .map(|b| b.slot)
     }
 
-    fn lookup_local(&self, name: &Sym) -> Option<(LocalSlot, bool)> {
-        for scope in self.scopes.iter().rev() {
-            for b in scope.iter().rev() {
-                if &b.name == name {
-                    return Some((b.slot, b.tdz));
-                }
-            }
-        }
-        None
+    fn binding(&self, name: &Sym) -> Option<&ScopeBinding> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.iter().rev().find(|b| &b.name == name))
     }
 
-    fn mark_initialized(&mut self, name: &Sym) -> Option<LocalSlot> {
-        for scope in self.scopes.iter_mut().rev() {
-            for b in scope.iter_mut().rev() {
-                if &b.name == name {
-                    if !b.from_switch {
-                        b.tdz = false;
-                    }
-                    return Some(b.slot);
-                }
-            }
+    /// Where a local lives, and whether a mention of it must check that it is initialized.
+    fn lookup_local(&self, name: &Sym) -> Option<(LocalSlot, bool)> {
+        self.binding(name).map(|b| (b.slot, b.life == Life::Checked))
+    }
+
+    /// Note that a hoisted name has its value from here on. Returns where it lives, and its life
+    /// so far.
+    fn mark_initialized(&mut self, name: &Sym) -> Option<(LocalSlot, Life)> {
+        let b = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.iter_mut().rev().find(|b| &b.name == name))?;
+        let before = b.life;
+        if !b.from_switch {
+            b.life = Life::Ready;
         }
-        None
+        Some((b.slot, before))
     }
 
     fn alloc_ic(&mut self) -> u16 {
@@ -899,6 +1102,82 @@ impl Compiler {
         let r = self.alloc_reg();
         self.emit_expr(expr, r);
         r
+    }
+
+    /// The register of a plain local, when evaluating `later` leaves its value alone: what reads
+    /// the register after `later` then reads the value the local has now.
+    fn held_local<'a>(&self, expr: &Expr, mut later: impl Iterator<Item = &'a Expr>) -> Option<u16> {
+        let r = self.plain_local_reg(expr)?;
+        let Expr::Var(name) = expr else { return None };
+        (!later.any(|e| assigns(e, name))).then_some(r)
+    }
+
+    /// The left operand of an operator whose right operand is `b`.
+    fn eval_left(&mut self, a: &Expr, b: &Expr) -> u16 {
+        if let Some(r) = self.held_local(a, std::iter::once(b)) {
+            if !self.is_pure_arg(b) {
+                self.leave_out(1);
+            }
+            return r;
+        }
+        self.eval_in_reg(a, false)
+    }
+
+    /// Whether a local of the function lives in the register.
+    fn is_local(&self, r: u16) -> bool {
+        let mut locals = self.scopes.iter().flatten();
+        locals.any(|b| matches!(b.slot, LocalSlot::Reg(slot) if slot == r))
+    }
+
+    /// Evaluate `expr` for the instruction that follows and writes `dst`: a plain local is read
+    /// where it is, anything else is evaluated into `dst`.
+    fn eval_or_borrow(&mut self, expr: &Expr, dst: u16) -> u16 {
+        if let Some(r) = self.plain_local_reg(expr) {
+            self.leave_out(1);
+            return r;
+        }
+        self.emit_expr(expr, dst);
+        dst
+    }
+
+    /// True when `expr` can be evaluated straight into the register of the local `name`: the
+    /// register is written after everything that reads the local, and if something throws, the
+    /// local is not seen again or has not been written.
+    fn can_target(&self, name: &Sym, expr: &Expr) -> bool {
+        let seen_after_throw = self.tries > 0;
+        match expr {
+            Expr::Lit(_)
+            | Expr::Var(_)
+            | Expr::List(_)
+            | Expr::Map(_)
+            | Expr::Attr(..)
+            | Expr::OptAttr(..)
+            | Expr::Index(..)
+            | Expr::OptIndex(..)
+            | Expr::Bin(..)
+            | Expr::Call(..)
+            | Expr::New(..)
+            | Expr::Method(..)
+            | Expr::OptMethod(..)
+            | Expr::OptApply(..)
+            | Expr::Lambda(_)
+            | Expr::Markup(_)
+            | Expr::Template { .. } => true,
+            Expr::Apply(callee, args) => {
+                inlineable_iife(callee, args).is_none_or(|(_, body)| self.can_target(name, body))
+            }
+            Expr::Not(x) | Expr::Truthy(x) | Expr::Typeof(x) | Expr::Chain(x) | Expr::Comma(_, x) => {
+                self.can_target(name, x)
+            }
+            Expr::Cond(_, a, b) => self.can_target(name, a) && self.can_target(name, b),
+            Expr::Neg(x) | Expr::Unary(_, x) | Expr::ToString(x) | Expr::Keys(x) | Expr::Await(x) => {
+                !seen_after_throw && self.can_target(name, x)
+            }
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Nullish(a, b) => {
+                !seen_after_throw && self.can_target(name, a) && self.can_target(name, b) && !mentions(b, name)
+            }
+            _ => false,
+        }
     }
 
     /// Match `typeof x === "string"` (or `!==`, in either operand order) when `x` is safe to
@@ -945,7 +1224,14 @@ impl Compiler {
 
     fn emit_cond_jump(&mut self, expr: &Expr, jump_on_true: bool) -> Vec<usize> {
         match expr {
-            Expr::Not(inner) => self.emit_cond_jump(inner, !jump_on_true),
+            Expr::Not(inner) => {
+                self.leave_out(1);
+                self.emit_cond_jump(inner, !jump_on_true)
+            }
+            Expr::Truthy(inner) => {
+                self.leave_out(1);
+                self.emit_cond_jump(inner, jump_on_true)
+            }
             Expr::And(a, b) => {
                 if !jump_on_true {
                     // Jump to false target if `a` is falsy OR `b` is falsy.
@@ -991,6 +1277,7 @@ impl Compiler {
                     } else {
                         RegOp::JumpIfNotType(rx, ty, 0)
                     });
+                    self.leave_out(if eq { 1 } else { 2 });
                     self.next_reg = saved;
                     return vec![at];
                 }
@@ -1014,10 +1301,27 @@ impl Compiler {
                                 (false, true) => RegOp::JumpIfNull(ro, 0),
                                 (false, false) => RegOp::JumpIfNotNull(ro, 0),
                             });
+                            self.leave_out(2);
                             self.next_reg = saved;
                             return vec![at];
                         }
-                        let ra = self.eval_in_reg(a, self.is_pure_arg(b));
+                        // A literal is compared where it is, whichever side it is on.
+                        if let (o, Expr::Lit(v)) | (Expr::Lit(v), o) = (a.as_ref(), b.as_ref())
+                            && matches!(v, Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_))
+                        {
+                            let ro = self.eval_in_reg(o, true);
+                            let k = self.add_const(v.clone());
+                            let at = self.ops.len();
+                            self.ops.push(if want_eq {
+                                RegOp::JumpIfConst(ro, k, 0)
+                            } else {
+                                RegOp::JumpIfNotConst(ro, k, 0)
+                            });
+                            self.leave_out(2);
+                            self.next_reg = saved;
+                            return vec![at];
+                        }
+                        let ra = self.eval_left(a, b);
                         let rb = self.eval_in_reg(b, true);
                         let at = self.ops.len();
                         self.ops.push(if want_eq {
@@ -1025,11 +1329,12 @@ impl Compiler {
                         } else {
                             RegOp::JumpIfStrictNe(ra, rb, 0)
                         });
+                        self.leave_out(1);
                         self.next_reg = saved;
                         return vec![at];
                     }
                     BinOp::Lt => {
-                        let ra = self.eval_in_reg(a, self.is_pure_arg(b));
+                        let ra = self.eval_left(a, b);
                         let rb = self.eval_in_reg(b, true);
                         let at = self.ops.len();
                         self.ops.push(if jump_on_true {
@@ -1037,6 +1342,7 @@ impl Compiler {
                         } else {
                             RegOp::JumpIfNotLt(ra, rb, 0)
                         });
+                        self.leave_out(1);
                         self.next_reg = saved;
                         return vec![at];
                     }
@@ -1045,7 +1351,7 @@ impl Compiler {
                             && self.lookup_local(name).is_none()
                             && !self.is_virtual_rest_var(name)
                         {
-                            let ra = self.eval_in_reg(a, true);
+                            let ra = self.eval_left(a, b);
                             let sym = self.sym(name);
                             let ic = self.alloc_ic();
                             let at = self.ops.len();
@@ -1054,10 +1360,11 @@ impl Compiler {
                             } else {
                                 RegOp::JumpIfNotInstanceOfGlobal(ra, sym, ic, 0)
                             });
+                            self.leave_out(2);
                             self.next_reg = saved;
                             return vec![at];
                         }
-                        let ra = self.eval_in_reg(a, self.is_pure_arg(b));
+                        let ra = self.eval_left(a, b);
                         let rb = self.eval_in_reg(b, true);
                         let at = self.ops.len();
                         self.ops.push(if jump_on_true {
@@ -1065,48 +1372,38 @@ impl Compiler {
                         } else {
                             RegOp::JumpIfNotInstanceOf(ra, rb, 0)
                         });
+                        self.leave_out(1);
                         self.next_reg = saved;
                         return vec![at];
                     }
                     _ => {}
                 }
-                let c = self.alloc_reg();
-                self.emit_expr(expr, c);
-                let at = self.ops.len();
-                self.ops.push(if jump_on_true {
-                    RegOp::JumpIfTruthy(c, 0)
-                } else {
-                    RegOp::JumpIfFalsy(c, 0)
-                });
-                self.next_reg = saved;
-                vec![at]
+                self.jump_on_value(expr, jump_on_true)
             }
-            _ => {
-                let saved = self.next_reg;
-                let c = self.eval_in_reg(expr, true);
-                let at = self.ops.len();
-                self.ops.push(if jump_on_true {
-                    RegOp::JumpIfTruthy(c, 0)
-                } else {
-                    RegOp::JumpIfFalsy(c, 0)
-                });
-                self.next_reg = saved;
-                vec![at]
-            }
+            _ => self.jump_on_value(expr, jump_on_true),
         }
     }
 
+    /// A jump on whether `expr`'s value is truthy.
+    fn jump_on_value(&mut self, expr: &Expr, jump_on_true: bool) -> Vec<usize> {
+        let saved = self.next_reg;
+        let c = self.alloc_reg();
+        let c = self.eval_or_borrow(expr, c);
+        let at = self.ops.len();
+        self.ops.push(if jump_on_true {
+            RegOp::JumpIfTruthy(c, 0)
+        } else {
+            RegOp::JumpIfFalsy(c, 0)
+        });
+        self.next_reg = saved;
+        vec![at]
+    }
+
+    /// Point the forward jump at `at` to `target`.
     fn patch_jump(&mut self, at: usize, target: usize) {
         let t = target as u32;
-        if let RegOp::Jump(_) = self.ops[at]
-            && target <= at
-        {
-            self.ops[at] = RegOp::JumpBack(t);
-            return;
-        }
         match &mut self.ops[at] {
             RegOp::Jump(p)
-            | RegOp::JumpBack(p)
             | RegOp::JumpIfFalsy(_, p)
             | RegOp::JumpIfTruthy(_, p)
             | RegOp::JumpIfPresent(_, p)
@@ -1118,6 +1415,8 @@ impl Compiler {
             | RegOp::JumpIfNotType(_, _, p)
             | RegOp::JumpIfStrictEq(_, _, p)
             | RegOp::JumpIfStrictNe(_, _, p)
+            | RegOp::JumpIfConst(_, _, p)
+            | RegOp::JumpIfNotConst(_, _, p)
             | RegOp::JumpIfLt(_, _, p)
             | RegOp::JumpIfNotLt(_, _, p)
             | RegOp::JumpIfInstanceOf(_, _, p)
@@ -1139,14 +1438,22 @@ impl Compiler {
     fn emit_block(&mut self, stmts: &[Stmt]) {
         let saved_reg = self.next_reg;
         self.scopes.push(Vec::new());
-        for s in stmts {
-            self.emit_stmt(s);
+        self.emit_stmts(stmts);
+        self.scopes.pop();
+        self.next_reg = saved_reg;
+    }
+
+    /// Statements that run in order in the current scope.
+    fn emit_stmts(&mut self, stmts: &[Stmt]) {
+        for (i, s) in stmts.iter().enumerate() {
+            match s {
+                Stmt::Declare(names) => self.declare_block(names, &stmts[i + 1..]),
+                s => self.emit_stmt(s),
+            }
             if self.is_failed() {
                 return;
             }
         }
-        self.scopes.pop();
-        self.next_reg = saved_reg;
     }
 
     fn emit_return_val(&mut self, val_reg: u16) {
@@ -1170,7 +1477,7 @@ impl Compiler {
             for &it in self.active_iters.iter().rev() {
                 self.ops.push(RegOp::IterEnd(it));
             }
-            self.ops.push(RegOp::Return(val_reg));
+            self.ops.push(RegOp::Return(val_reg, 0));
         }
     }
 
@@ -1253,18 +1560,7 @@ impl Compiler {
                     self.line_table.push((pc, *n));
                 }
             }
-            Stmt::Declare(names) => {
-                for n in names {
-                    if self.lookup_switch_predeclared(n).is_some() {
-                        continue;
-                    }
-                    let slot = self.declare_local(n, true);
-                    match slot {
-                        LocalSlot::Reg(r) => self.ops.push(RegOp::LoadTdz(r)),
-                        LocalSlot::Cell(c) => self.ops.push(RegOp::InitCellTdz(c)),
-                    }
-                }
-            }
+            Stmt::Declare(names) => self.declare_block(names, &[]),
             Stmt::Let(name, expr) => {
                 let saved = self.next_reg;
                 let tmp = self.alloc_reg();
@@ -1282,7 +1578,7 @@ impl Compiler {
                         }
                     }
                 } else {
-                    let slot = self.declare_local(name, false);
+                    let slot = self.declare_local(name, Life::Ready);
                     match slot {
                         LocalSlot::Reg(r) => {
                             if r != tmp {
@@ -1290,32 +1586,32 @@ impl Compiler {
                             }
                         }
                         LocalSlot::Cell(c) => {
-                            // Fresh VarCell per declaration so loop iterations do not share one cell.
-                            self.ops.push(RegOp::ForkCell(c));
-                            self.ops.push(RegOp::InitCell(c, tmp));
+                            // A cell of its own per declaration, so loop iterations do not share one.
+                            self.ops.push(RegOp::NewCell(c, tmp));
+                            self.leave_out(1);
                         }
                     }
                 }
             }
             Stmt::Init(name, expr) => {
                 let saved = self.next_reg;
-                let Some((slot, _)) = self.lookup_local(name) else {
-                    self.fail(format!("internal error: unhoisted initialization of `{name}`"));
-                    return;
-                };
-                let tmp = self.alloc_reg();
-                self.emit_expr(expr, tmp);
-                self.mark_initialized(name);
-                match slot {
-                    LocalSlot::Reg(r) => {
-                        if r != tmp {
-                            self.ops.push(RegOp::Move(r, tmp));
-                        }
+                match self.binding(name).map(|b| (b.slot, b.life)) {
+                    None => self.fail(format!("internal error: unhoisted initialization of `{name}`")),
+                    Some((LocalSlot::Reg(r), Life::Unseen)) => {
+                        self.emit_expr(expr, r);
+                        self.leave_out(1);
                     }
-                    LocalSlot::Cell(c) => {
-                        self.ops.push(RegOp::InitCell(c, tmp));
+                    Some((slot, life)) => {
+                        let tmp = self.alloc_reg();
+                        self.emit_expr(expr, tmp);
+                        self.ops.push(match slot {
+                            LocalSlot::Reg(r) => RegOp::Move(r, tmp),
+                            LocalSlot::Cell(c) if life == Life::Unseen => RegOp::NewCell(c, tmp),
+                            LocalSlot::Cell(c) => RegOp::InitCell(c, tmp),
+                        });
                     }
                 }
+                self.mark_initialized(name);
                 self.next_reg = saved;
             }
             Stmt::LetPattern(pat, expr, init) => {
@@ -1335,8 +1631,29 @@ impl Compiler {
             }
             Stmt::Expr(expr) => {
                 let saved = self.next_reg;
-                let dst = self.alloc_reg();
-                self.emit_expr(expr, dst);
+                let local = match expr {
+                    Expr::Assign(t, ..) | Expr::Update(t, ..) => match &**t {
+                        Target::Var(name) => self.lookup_local(name),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match (expr, local) {
+                    // The value of an assignment or of `i++` is not wanted.
+                    (Expr::Assign(t, op, e), local) => {
+                        self.emit_assign(t, *op, e, None);
+                        if let Some((LocalSlot::Reg(_), _)) = local {
+                            self.leave_out(1);
+                        }
+                    }
+                    (Expr::Update(_, delta, _), Some((LocalSlot::Reg(r), false))) => {
+                        self.ops.push(RegOp::IncReg(r, r, *delta, true));
+                    }
+                    _ => {
+                        let dst = self.alloc_reg();
+                        self.emit_expr(expr, dst);
+                    }
+                }
                 self.next_reg = saved;
             }
             Stmt::Return(expr) => {
@@ -1376,7 +1693,7 @@ impl Compiler {
                     };
                     if let Some(r_callee) = tail_callee {
                         self.ops.push(RegOp::TailCallRest(r_callee));
-                        self.ops.push(RegOp::Return(r_callee));
+                        self.ops.push(RegOp::Return(r_callee, 0));
                         self.next_reg = saved;
                         return;
                     }
@@ -1417,11 +1734,16 @@ impl Compiler {
             }
             Stmt::If(arms, els) => {
                 let mut ends = Vec::with_capacity(arms.len());
-                for (cond, body) in arms {
+                for (i, (cond, body)) in arms.iter().enumerate() {
                     let skips = self.emit_cond_jump(cond, false);
                     self.emit_block(body);
-                    ends.push(self.ops.len());
-                    self.ops.push(RegOp::Jump(0));
+                    let last = i + 1 == arms.len() && els.is_none();
+                    if last || leaves(body) {
+                        self.leave_out(1);
+                    } else {
+                        ends.push(self.ops.len());
+                        self.ops.push(RegOp::Jump(0));
+                    }
                     let next_pc = self.ops.len();
                     for skip in skips {
                         self.patch_jump(skip, next_pc);
@@ -1436,7 +1758,7 @@ impl Compiler {
                 }
             }
             Stmt::While(cond, body) => {
-                let start_pc = self.ops.len();
+                let start = self.start();
                 let exits = self.emit_cond_jump(cond, false);
                 self.targets.push(BreakTarget {
                     label,
@@ -1449,9 +1771,9 @@ impl Compiler {
                 self.emit_block(body);
                 let ctx = self.targets.pop().unwrap();
                 for cont in ctx.continues {
-                    self.patch_jump(cont, start_pc);
+                    self.ops[cont] = self.jump_back(cont, start);
                 }
-                self.ops.push(RegOp::JumpBack(start_pc as u32));
+                self.ops.push(self.jump_back(self.ops.len(), start));
                 let end_pc = self.ops.len();
                 for exit_j in exits {
                     self.patch_jump(exit_j, end_pc);
@@ -1461,7 +1783,7 @@ impl Compiler {
                 }
             }
             Stmt::DoWhile(body, cond) => {
-                let start_pc = self.ops.len();
+                let start = self.start();
                 self.targets.push(BreakTarget {
                     label,
                     kind: TargetKind::Loop,
@@ -1477,7 +1799,7 @@ impl Compiler {
                     self.patch_jump(cont, cond_pc);
                 }
                 let exits = self.emit_cond_jump(cond, false);
-                self.ops.push(RegOp::JumpBack(start_pc as u32));
+                self.ops.push(self.jump_back(self.ops.len(), start));
                 let end_pc = self.ops.len();
                 for exit_j in exits {
                     self.patch_jump(exit_j, end_pc);
@@ -1498,7 +1820,7 @@ impl Compiler {
                         loop_cells.push(c);
                     }
                 }
-                let cond_pc = self.ops.len();
+                let start = self.start();
                 let exits = self.emit_cond_jump(cond, false);
                 self.targets.push(BreakTarget {
                     label,
@@ -1520,7 +1842,7 @@ impl Compiler {
                 for s in update {
                     self.emit_stmt(s);
                 }
-                self.ops.push(RegOp::JumpBack(cond_pc as u32));
+                self.ops.push(self.jump_back(self.ops.len(), start));
                 let end_pc = self.ops.len();
                 for exit_j in exits {
                     self.patch_jump(exit_j, end_pc);
@@ -1533,8 +1855,9 @@ impl Compiler {
             }
             Stmt::For(pat, iterable, body) => {
                 let saved_scope_reg = self.next_reg;
-                let src = self.alloc_reg();
-                self.emit_expr(iterable, src);
+                // Holds what is iterated over, then each item.
+                let val_reg = self.alloc_reg();
+                let src = self.eval_or_borrow(iterable, val_reg);
                 let iter_slot = self.next_iter;
                 if iter_slot >= u16::MAX - 1 {
                     self.fail("RangeError: function exceeds bytecode iterator limit");
@@ -1543,18 +1866,13 @@ impl Compiler {
                 self.next_iter += 1;
                 self.ops.push(RegOp::IterInit(iter_slot, src));
                 self.active_iters.push(iter_slot);
-                let val_reg = src; // reuse `src` register for each yielded item
-                let loop_pc = self.ops.len();
+                let start = self.start();
                 let next_idx = self.ops.len();
                 self.ops.push(RegOp::IterNext(iter_slot, val_reg, 0));
                 self.scopes.push(Vec::new());
                 self.emit_pattern(pat, val_reg, false);
-                let mut iter_cells = Vec::new();
-                for b in self.scopes.last().unwrap() {
-                    if let LocalSlot::Cell(c) = b.slot {
-                        iter_cells.push(c);
-                    }
-                }
+                let cells = self.scopes.last().unwrap().iter();
+                let cells = cells.filter(|b| matches!(b.slot, LocalSlot::Cell(_))).count();
                 self.targets.push(BreakTarget {
                     label,
                     kind: TargetKind::Loop,
@@ -1569,12 +1887,10 @@ impl Compiler {
                 for cont in ctx.continues {
                     self.patch_jump(cont, cont_pc);
                 }
-                // Fork captured cells after the iteration so closures from this iteration keep
-                // their own cells when the next iteration initializes the pattern bindings.
-                for &c in &iter_cells {
-                    self.ops.push(RegOp::ForkCell(c));
-                }
-                self.ops.push(RegOp::JumpBack(loop_pc as u32));
+                // The next iteration makes its bindings cells of their own, so closures from this
+                // one keep theirs.
+                self.leave_out(cells);
+                self.ops.push(self.jump_back(self.ops.len(), start));
                 let end_pc = self.ops.len();
                 self.patch_jump(next_idx, end_pc);
                 for brk in ctx.breaks {
@@ -1627,11 +1943,15 @@ impl Compiler {
                 for (i, (cases, _)) in arms.iter().enumerate() {
                     for case_expr in cases {
                         let tmp = self.next_reg;
-                        let cr = self.alloc_reg();
-                        self.emit_expr(case_expr, cr);
-                        let at = self.ops.len();
-                        self.ops.push(RegOp::JumpIfStrictEq(disc_reg, cr, 0));
-                        jumps.push((at, i));
+                        let test = match case_expr {
+                            Expr::Lit(v @ (Value::Str(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_))) => {
+                                self.leave_out(1);
+                                RegOp::JumpIfConst(disc_reg, self.add_const(v.clone()), 0)
+                            }
+                            case_expr => RegOp::JumpIfStrictEq(disc_reg, self.eval_in_reg(case_expr, false), 0),
+                        };
+                        jumps.push((self.ops.len(), i));
+                        self.ops.push(test);
                         self.next_reg = tmp;
                     }
                 }
@@ -1640,12 +1960,7 @@ impl Compiler {
                 let mut starts = Vec::with_capacity(arms.len());
                 for (_, body) in arms {
                     starts.push(self.ops.len());
-                    for s in body {
-                        self.emit_stmt(s);
-                        if self.is_failed() {
-                            return;
-                        }
-                    }
+                    self.emit_stmts(body);
                 }
                 let end_pc = self.ops.len();
                 for (at, i) in jumps {
@@ -1661,6 +1976,7 @@ impl Compiler {
             }
             Stmt::Try(body, catch_name, catch_body, finally_body) => {
                 let saved_reg = self.next_reg;
+                self.tries += 1;
                 let iter_base = self.active_iters.last().map_or(0, |&slot| slot + 1);
                 if let Some(fin_stmts) = finally_body {
                     let kind_reg = self.alloc_reg();
@@ -1701,25 +2017,9 @@ impl Compiler {
                         self.ops.push(RegOp::LoadInt(kind_reg, 0));
                         self.scopes.push(Vec::new());
                         if let Some(cname) = catch_name {
-                            let slot = self.declare_local(cname, false);
-                            match slot {
-                                LocalSlot::Reg(r) => {
-                                    if r != catch_val {
-                                        self.ops.push(RegOp::Move(r, catch_val));
-                                    }
-                                }
-                                LocalSlot::Cell(c) => {
-                                    self.ops.push(RegOp::ForkCell(c));
-                                    self.ops.push(RegOp::InitCell(c, catch_val));
-                                }
-                            }
+                            self.bind_reg(cname, catch_val);
                         }
-                        for s in cb {
-                            self.emit_stmt(s);
-                            if self.is_failed() {
-                                return;
-                            }
-                        }
+                        self.emit_stmts(cb);
                         self.scopes.pop();
                         self.next_reg = catch_saved;
                         let c_end = self.ops.len() as u32;
@@ -1808,29 +2108,14 @@ impl Compiler {
                     });
                     self.scopes.push(Vec::new());
                     if let Some(cname) = catch_name {
-                        let slot = self.declare_local(cname, false);
-                        match slot {
-                            LocalSlot::Reg(r) => {
-                                if r != catch_val {
-                                    self.ops.push(RegOp::Move(r, catch_val));
-                                }
-                            }
-                            LocalSlot::Cell(c) => {
-                                self.ops.push(RegOp::ForkCell(c));
-                                self.ops.push(RegOp::InitCell(c, catch_val));
-                            }
-                        }
+                        self.bind_reg(cname, catch_val);
                     }
-                    for s in cb {
-                        self.emit_stmt(s);
-                        if self.is_failed() {
-                            return;
-                        }
-                    }
+                    self.emit_stmts(cb);
                     self.scopes.pop();
                     let end_pc = self.ops.len();
                     self.patch_jump(skip_catch, end_pc);
                 }
+                self.tries -= 1;
                 self.next_reg = saved_reg;
             }
             Stmt::AssignPattern(targets, expr) => {
@@ -1859,50 +2144,39 @@ impl Compiler {
     fn emit_pattern(&mut self, pat: &Pattern, val: u16, init: bool) {
         match pat {
             Pattern::Name(name) => {
-                let (slot, fork_cell) = if init {
+                let (slot, life) = if init {
                     match self.mark_initialized(name) {
-                        Some(s) => (s, false),
+                        Some(found) => found,
                         None => {
                             self.fail(format!("internal error: unhoisted pattern binding `{name}`"));
                             return;
                         }
                     }
                 } else if let Some(s) = self.lookup_switch_predeclared(name) {
-                    (s, false)
+                    (s, Life::Checked)
                 } else {
-                    (self.declare_local(name, false), true)
+                    self.bind_reg(name, val);
+                    return;
                 };
-                match slot {
-                    LocalSlot::Reg(r) => {
-                        if r != val {
-                            self.ops.push(RegOp::Move(r, val));
-                        }
-                    }
-                    LocalSlot::Cell(c) => {
-                        if fork_cell {
-                            self.ops.push(RegOp::ForkCell(c));
-                        }
-                        self.ops.push(RegOp::InitCell(c, val));
-                    }
-                }
+                self.ops.push(match slot {
+                    LocalSlot::Reg(r) => RegOp::Move(r, val),
+                    LocalSlot::Cell(c) if life == Life::Unseen => RegOp::NewCell(c, val),
+                    LocalSlot::Cell(c) => RegOp::InitCell(c, val),
+                });
             }
             Pattern::Array(items, rest) => {
                 let list = self.alloc_reg();
                 self.ops.push(RegOp::ToArray(list, val));
                 for (i, item) in items.iter().enumerate() {
                     if let Some((p, default)) = item {
-                        let k = self.alloc_reg();
-                        let v = self.alloc_reg();
-                        self.ops.push(RegOp::LoadInt(k, i as i32));
-                        self.ops.push(RegOp::GetIndex(v, list, k));
-                        if let Some(d) = default {
-                            let skip = self.ops.len();
-                            self.ops.push(RegOp::JumpIfNotUndef(v, 0));
-                            self.emit_expr(d, v);
-                            let end = self.ops.len();
-                            self.patch_jump(skip, end);
+                        let i = self.checked_u16(i, "array destructuring");
+                        if self.is_failed() {
+                            return;
                         }
-                        self.emit_pattern(p, v, init);
+                        let v = self.pattern_reg(p, init);
+                        self.ops.push(RegOp::GetIndexConst(v, list, i));
+                        self.leave_out(1);
+                        self.emit_item(p, default.as_ref(), v, init);
                     }
                 }
                 if let Some(rest) = rest {
@@ -1924,17 +2198,14 @@ impl Compiler {
                 for (idx, (k_expr, p, default)) in items.iter().enumerate() {
                     let k_reg = keys_base + idx as u16;
                     self.emit_expr(k_expr, k_reg);
-                    self.ops.push(RegOp::ToString(k_reg, k_reg));
-                    let v = self.alloc_reg();
-                    self.ops.push(RegOp::GetIndex(v, val, k_reg));
-                    if let Some(d) = default {
-                        let skip = self.ops.len();
-                        self.ops.push(RegOp::JumpIfNotUndef(v, 0));
-                        self.emit_expr(d, v);
-                        let end = self.ops.len();
-                        self.patch_jump(skip, end);
+                    if matches!(k_expr, Expr::Lit(Value::Str(_))) {
+                        self.leave_out(1);
+                    } else {
+                        self.ops.push(RegOp::ToString(k_reg, k_reg));
                     }
-                    self.emit_pattern(p, v, init);
+                    let v = self.pattern_reg(p, init);
+                    self.ops.push(RegOp::GetIndex(v, val, k_reg));
+                    self.emit_item(p, default.as_ref(), v, init);
                 }
                 if let Some(rest_name) = rest {
                     let v = self.alloc_reg();
@@ -1949,6 +2220,41 @@ impl Compiler {
         }
     }
 
+    /// The register for the part of a value that the pattern `p` takes: that of the hoisted local
+    /// it initializes, if the pattern is one that nothing has mentioned yet, or a new one.
+    fn pattern_reg(&mut self, p: &Pattern, init: bool) -> u16 {
+        if init
+            && let Pattern::Name(name) = p
+            && let Some(b) = self.binding(name)
+            && let (LocalSlot::Reg(r), Life::Unseen) = (b.slot, b.life)
+        {
+            return r;
+        }
+        self.alloc_reg()
+    }
+
+    /// Take the part of a value in `v`, a `pattern_reg` of `p`, apart: its default if it is
+    /// undefined, then the pattern.
+    fn emit_item(&mut self, p: &Pattern, default: Option<&Expr>, v: u16, init: bool) {
+        if let Some(d) = default {
+            let skip = self.ops.len();
+            self.ops.push(RegOp::JumpIfNotUndef(v, 0));
+            self.emit_expr(d, v);
+            let end = self.ops.len();
+            self.patch_jump(skip, end);
+        }
+        if init
+            && let Pattern::Name(name) = p
+            && let Some((LocalSlot::Reg(r), false)) = self.lookup_local(name)
+            && r == v
+        {
+            self.mark_initialized(name);
+            self.leave_out(1);
+        } else {
+            self.emit_pattern(p, v, init);
+        }
+    }
+
     fn emit_assign(&mut self, target: &Target, op: AssignOp, expr: &Expr, out: Option<u16>) {
         match target {
             Target::Var(name) => {
@@ -1959,13 +2265,7 @@ impl Compiler {
                             if tdz {
                                 self.ops.push(RegOp::CheckTdz(r, sym));
                             }
-                            if matches!(expr, Expr::Lit(_)) {
-                                self.emit_expr(expr, r);
-                            } else {
-                                let tmp = self.alloc_reg();
-                                self.emit_expr(expr, tmp);
-                                self.ops.push(RegOp::Move(r, tmp));
-                            }
+                            self.emit_into_local(name, r, expr);
                             if let Some(dst) = out
                                 && dst != r
                             {
@@ -1976,7 +2276,10 @@ impl Compiler {
                             if tdz {
                                 self.ops.push(RegOp::CheckTdz(r, sym));
                             }
-                            if self.is_pure_arg(expr) {
+                            if !assigns(expr, name) {
+                                if !self.is_pure_arg(expr) {
+                                    self.leave_out(2);
+                                }
                                 let rhs = self.eval_in_reg(expr, true);
                                 self.emit_bin(r, bop, r, rhs);
                             } else {
@@ -2004,9 +2307,10 @@ impl Compiler {
                                 AssignOp::Or => RegOp::JumpIfTruthy(r, 0),
                                 _ => RegOp::JumpIfPresent(r, 0),
                             });
-                            let tmp = self.alloc_reg();
-                            self.emit_expr(expr, tmp);
-                            self.ops.push(RegOp::Move(r, tmp));
+                            self.emit_into_local(name, r, expr);
+                            if matches!(expr, Expr::Lit(_)) {
+                                self.leave_out(1);
+                            }
                             let end = self.ops.len();
                             self.patch_jump(skip, end);
                             if let Some(dst) = out
@@ -2185,6 +2489,20 @@ impl Compiler {
         }
     }
 
+    /// Give the local `name`, in register `r`, the value of `expr`.
+    fn emit_into_local(&mut self, name: &Sym, r: u16, expr: &Expr) {
+        if self.can_target(name, expr) {
+            self.emit_expr(expr, r);
+            if !matches!(expr, Expr::Lit(_)) {
+                self.leave_out(1);
+            }
+        } else {
+            let tmp = self.alloc_reg();
+            self.emit_expr(expr, tmp);
+            self.ops.push(RegOp::Move(r, tmp));
+        }
+    }
+
     fn emit_target_read(&mut self, t: &Target, dst: u16) {
         match t {
             Target::Var(name) => self.emit_var(name, dst),
@@ -2231,6 +2549,8 @@ impl Compiler {
                     }
                     if dst != r {
                         self.ops.push(RegOp::Move(dst, r));
+                    } else {
+                        self.leave_out(1);
                     }
                 }
                 LocalSlot::Cell(c) => {
@@ -2310,6 +2630,25 @@ impl Compiler {
             self.spreads.push(SpreadPlan { start: base, flags });
             (base, args.len() as u16, Some(plan_idx))
         }
+    }
+
+    /// `obj.method(args)` whose arguments can change what `obj.method` is: it is looked up before
+    /// they are evaluated.
+    fn emit_prepared_call(&mut self, dst: u16, obj: u16, method: &Sym, args: &[Expr]) {
+        let sym = self.sym(method);
+        let callee = self.alloc_reg();
+        let is_spread = args.iter().any(|a| matches!(a, Expr::Spread(_)));
+        self.ops.push(if is_spread {
+            RegOp::GetAttr(callee, obj, sym)
+        } else {
+            RegOp::PrepMethod(callee, obj, sym)
+        });
+        let (arg_base, len, spread) = self.emit_args(args);
+        self.ops.push(match spread {
+            Some(plan) => RegOp::CallWithRecvSpread(dst, callee, obj, plan),
+            None if len == 1 && &**method == "push" => RegOp::Push(dst, callee, obj, sym, arg_base),
+            None => RegOp::CallPrepared(dst, callee, obj, sym, arg_base, len),
+        });
     }
 
     fn emit_expr(&mut self, expr: &Expr, dst: u16) {
@@ -2508,7 +2847,7 @@ impl Compiler {
                     self.next_reg = saved;
                     return;
                 }
-                let obj = self.eval_in_reg(base, self.is_pure_arg(idx));
+                let obj = self.eval_left(base, idx);
                 let key = self.eval_in_reg(idx, true);
                 self.ops.push(RegOp::GetIndex(dst, obj, key));
                 self.next_reg = saved;
@@ -2547,28 +2886,33 @@ impl Compiler {
                 }
             }
             Expr::Neg(x) => {
-                self.emit_expr(x, dst);
-                self.ops.push(RegOp::Neg(dst, dst));
+                let r = self.eval_or_borrow(x, dst);
+                self.ops.push(RegOp::Neg(dst, r));
             }
             Expr::Not(x) => {
-                self.emit_expr(x, dst);
-                self.ops.push(RegOp::Not(dst, dst));
+                let r = if let Expr::Truthy(x) = &**x {
+                    self.leave_out(1);
+                    self.eval_or_borrow(x, dst)
+                } else {
+                    self.eval_or_borrow(x, dst)
+                };
+                self.ops.push(RegOp::Not(dst, r));
             }
             Expr::Truthy(x) => {
-                self.emit_expr(x, dst);
-                self.ops.push(RegOp::Truthy(dst, dst));
+                let r = self.eval_or_borrow(x, dst);
+                self.ops.push(RegOp::Truthy(dst, r));
             }
             Expr::ToString(x) => {
-                self.emit_expr(x, dst);
-                self.ops.push(RegOp::ToString(dst, dst));
+                let r = self.eval_or_borrow(x, dst);
+                self.ops.push(RegOp::ToString(dst, r));
             }
             Expr::Keys(x) => {
-                self.emit_expr(x, dst);
-                self.ops.push(RegOp::Keys(dst, dst));
+                let r = self.eval_or_borrow(x, dst);
+                self.ops.push(RegOp::Keys(dst, r));
             }
             Expr::Unary(op, x) => {
-                self.emit_expr(x, dst);
-                self.ops.push(RegOp::Unary(dst, *op, dst));
+                let r = self.eval_or_borrow(x, dst);
+                self.ops.push(RegOp::Unary(dst, *op, r));
             }
             Expr::Typeof(x) => {
                 if let Expr::Var(n) = &**x
@@ -2577,11 +2921,17 @@ impl Compiler {
                     let sym = self.sym(n);
                     self.ops.push(RegOp::TypeOfGlobal(dst, sym));
                 } else {
-                    self.emit_expr(x, dst);
-                    self.ops.push(RegOp::TypeOf(dst, dst));
+                    let r = self.eval_or_borrow(x, dst);
+                    self.ops.push(RegOp::TypeOf(dst, r));
                 }
             }
             Expr::Bin(op, a, b) => {
+                if let Some((text, instructions)) = joined_text(expr, JOINED) {
+                    self.leave_out(instructions - 1);
+                    let c = self.add_const(text);
+                    self.ops.push(RegOp::LoadConst(dst, c));
+                    return;
+                }
                 let saved = self.next_reg;
                 if let Some((x, ty, eq)) = self.match_typeof_cmp(*op, a, b) {
                     let rx = self.eval_in_reg(x, true);
@@ -2592,7 +2942,15 @@ impl Compiler {
                     self.next_reg = saved;
                     return;
                 }
-                let ra = self.eval_in_reg(a, self.is_pure_arg(b));
+                // The sum so far of `a + b + c` is in `dst`, where the next text can be added to it
+                // (`Interp::append`). A local keeps what it has until the whole sum is there.
+                let ra = match self.held_local(a, std::iter::once(&**b)) {
+                    None if !self.is_local(dst) => {
+                        self.emit_expr(a, dst);
+                        dst
+                    }
+                    _ => self.eval_left(a, b),
+                };
                 let rb = self.eval_in_reg(b, true);
                 self.emit_bin(dst, *op, ra, rb);
                 self.next_reg = saved;
@@ -2677,20 +3035,28 @@ impl Compiler {
                         self.next_reg = saved;
                         return;
                     }
-                    let callee = self.alloc_reg();
-                    match slot {
+                    let callee = match slot {
                         LocalSlot::Reg(r) => {
                             if tdz {
                                 let sym = self.sym(name);
                                 self.ops.push(RegOp::CheckTdz(r, sym));
                             }
-                            self.ops.push(RegOp::Move(callee, r));
+                            if args.iter().any(|a| assigns(a, name)) {
+                                let callee = self.alloc_reg();
+                                self.ops.push(RegOp::Move(callee, r));
+                                callee
+                            } else {
+                                self.leave_out(1);
+                                r
+                            }
                         }
                         LocalSlot::Cell(c) => {
+                            let callee = self.alloc_reg();
                             let sym = self.sym(name);
                             self.ops.push(RegOp::LoadCell(callee, c, sym));
+                            callee
                         }
-                    }
+                    };
                     let (base, len, spread) = self.emit_args(args);
                     if let Some(plan) = spread {
                         self.ops.push(RegOp::CallSpread(dst, callee, plan));
@@ -2713,17 +3079,23 @@ impl Compiler {
                 // Inline 1-param IIFE `((v) => body)(arg)` — emitted for every Jinja `and`/`or`.
                 if let Some((param, body)) = inlineable_iife(callee, args) {
                     let saved = self.next_reg;
-                    let arg_reg = self.alloc_reg();
-                    self.emit_expr(&args[0], arg_reg);
-                    self.scopes.push(Vec::new());
-                    let slot = self.declare_local(param, false);
-                    match slot {
-                        LocalSlot::Reg(r) => {
-                            if r != arg_reg {
-                                self.ops.push(RegOp::Move(r, arg_reg));
-                            }
+                    // An argument that is a local can be the parameter, if neither gets another
+                    // value while the body runs and the body's value goes somewhere else.
+                    let held = self.held_local(&args[0], std::iter::once(body));
+                    let arg_reg = match held.filter(|&r| r != dst && !assigns(body, param)) {
+                        Some(r) => {
+                            self.leave_out(1);
+                            r
                         }
-                        LocalSlot::Cell(c) => self.ops.push(RegOp::InitCell(c, arg_reg)),
+                        None => self.eval_in_reg(&args[0], false),
+                    };
+                    self.scopes.push(Vec::new());
+                    if self.captured_names.contains(param) {
+                        if let LocalSlot::Cell(c) = self.declare_local(param, Life::Ready) {
+                            self.ops.push(RegOp::NewCell(c, arg_reg));
+                        }
+                    } else {
+                        self.bind_reg(param, arg_reg);
                     }
                     self.emit_expr(body, dst);
                     self.scopes.pop();
@@ -2988,25 +3360,22 @@ impl Compiler {
                     self.next_reg = saved;
                     return;
                 }
-                let obj = self.alloc_reg();
-                self.emit_expr(base, obj);
+                let obj = match self.held_local(base, args.iter()) {
+                    Some(r) => {
+                        self.leave_out(1);
+                        r
+                    }
+                    None => self.eval_in_reg(base, false),
+                };
                 if pure || &**method == "call" {
                     let (arg_base, len, spread) = self.emit_args(args);
-                    if let Some(plan) = spread {
-                        self.ops.push(RegOp::CallMethodSpread(dst, obj, sym, plan));
-                    } else {
-                        self.ops.push(RegOp::CallMethod(dst, obj, sym, arg_base, len));
-                    }
+                    self.ops.push(match spread {
+                        Some(plan) => RegOp::CallMethodSpread(dst, obj, sym, plan),
+                        None if len == 1 && &**method == "push" => RegOp::Push(dst, u16::MAX, obj, sym, arg_base),
+                        None => RegOp::CallMethod(dst, obj, sym, arg_base, len),
+                    });
                 } else {
-                    // Resolve the method property BEFORE evaluating side-effecting arguments.
-                    let callee = self.alloc_reg();
-                    self.ops.push(RegOp::GetAttr(callee, obj, sym));
-                    let (arg_base, len, spread) = self.emit_args(args);
-                    if let Some(plan) = spread {
-                        self.ops.push(RegOp::CallWithRecvSpread(dst, callee, obj, plan));
-                    } else {
-                        self.ops.push(RegOp::CallWithRecv(dst, callee, obj, arg_base, len));
-                    }
+                    self.emit_prepared_call(dst, obj, method, args);
                 }
                 self.next_reg = saved;
             }
@@ -3022,15 +3391,7 @@ impl Compiler {
                     self.fail("SyntaxError: optional call outside optional chain");
                     return;
                 }
-                let sym = self.sym(method);
-                let callee = self.alloc_reg();
-                self.ops.push(RegOp::GetAttr(callee, obj, sym));
-                let (arg_base, len, spread) = self.emit_args(args);
-                if let Some(plan) = spread {
-                    self.ops.push(RegOp::CallWithRecvSpread(dst, callee, obj, plan));
-                } else {
-                    self.ops.push(RegOp::CallWithRecv(dst, callee, obj, arg_base, len));
-                }
+                self.emit_prepared_call(dst, obj, method, args);
                 self.next_reg = saved;
             }
             Expr::New(name, args) => {
@@ -3130,63 +3491,12 @@ impl Compiler {
                 }
                 self.next_reg = saved;
             }
-            Expr::Mutate(t, name, args) => {
+            Expr::Delete(object, key) => {
                 let saved = self.next_reg;
-                let pure_args = args.iter().all(|a| self.is_pure_arg(a));
-                // Ultra-hot fast path: `out.push(...)` on a local list variable with pure args.
-                if &**name == "push"
-                    && pure_args
-                    && let Target::Var(v) = &**t
-                    && let Some((slot, tdz)) = self.lookup_local(v)
-                    && !args.iter().any(|a| matches!(a, Expr::Spread(_)))
-                {
-                    if tdz && let LocalSlot::Reg(r) = slot {
-                        let sym = self.sym(v);
-                        self.ops.push(RegOp::CheckTdz(r, sym));
-                    }
-                    let (base, len, _) = self.emit_args(args);
-                    match slot {
-                        LocalSlot::Reg(r) => self.ops.push(RegOp::ListPushReg(dst, r, base, len)),
-                        LocalSlot::Cell(c) => self.ops.push(RegOp::ListPushCell(dst, c, base, len)),
-                    }
-                    self.next_reg = saved;
-                    return;
-                }
-                let recv = self.alloc_reg();
-                self.emit_target_read(t, recv);
-                let sym = self.sym(name);
-                if !name.starts_with("__") {
-                    if pure_args {
-                        let (base, len, spread) = self.emit_args(args);
-                        if let Some(plan) = spread {
-                            self.ops.push(RegOp::CallMethodSpread(dst, recv, sym, plan));
-                        } else {
-                            self.ops.push(RegOp::CallMethod(dst, recv, sym, base, len));
-                        }
-                    } else if &**name == "push" && !args.iter().any(|a| matches!(a, Expr::Spread(_))) {
-                        let callee = self.alloc_reg();
-                        self.ops.push(RegOp::PrepListPush(callee, recv));
-                        let (base, len, _) = self.emit_args(args);
-                        self.ops.push(RegOp::ListPushOrCall(dst, callee, recv, base, len));
-                    } else {
-                        let callee = self.alloc_reg();
-                        self.ops.push(RegOp::GetAttr(callee, recv, sym));
-                        let (base, len, spread) = self.emit_args(args);
-                        if let Some(plan) = spread {
-                            self.ops.push(RegOp::CallWithRecvSpread(dst, callee, recv, plan));
-                        } else {
-                            self.ops.push(RegOp::CallWithRecv(dst, callee, recv, base, len));
-                        }
-                    }
-                    self.next_reg = saved;
-                    return;
-                }
-                let (base, len, spread) = self.emit_args(args);
-                if let Some(plan) = spread {
-                    self.ops.push(RegOp::MutateValSpread(dst, recv, sym, plan));
-                } else {
-                    self.ops.push(RegOp::MutateVal(dst, recv, sym, base, len));
-                }
+                let obj = self.alloc_reg();
+                self.emit_target_read(object, obj);
+                let key = self.eval_in_reg(key, false);
+                self.ops.push(RegOp::Delete(dst, obj, key));
                 self.next_reg = saved;
             }
             Expr::Template { tagged: false, parts } => {
@@ -3419,26 +3729,27 @@ impl Compiler {
                     let callee_reg = self.alloc_reg();
                     let first: Sym = Rc::from(name.split('.').next().unwrap());
                     let name_sym = self.sym(name);
-                    let base_reg = if let Some((slot, tdz)) = self.lookup_local(&first) {
-                        let r = self.alloc_reg();
-                        match slot {
-                            LocalSlot::Reg(lr) => {
-                                if tdz {
-                                    let fsym = self.sym(&first);
-                                    self.ops.push(RegOp::CheckTdz(lr, fsym));
-                                }
-                                self.ops.push(RegOp::Move(r, lr));
-                            }
-                            LocalSlot::Cell(c) => {
+                    let base_reg = match self.lookup_local(&first) {
+                        Some((LocalSlot::Reg(r), tdz)) => {
+                            if tdz {
                                 let fsym = self.sym(&first);
-                                self.ops.push(RegOp::LoadCell(r, c, fsym));
+                                self.ops.push(RegOp::CheckTdz(r, fsym));
                             }
+                            self.leave_out(1);
+                            r
                         }
-                        r
-                    } else {
-                        u16::MAX
+                        Some((LocalSlot::Cell(c), _)) => {
+                            let r = self.alloc_reg();
+                            let fsym = self.sym(&first);
+                            self.ops.push(RegOp::LoadCell(r, c, fsym));
+                            r
+                        }
+                        None => u16::MAX,
                     };
-                    self.ops.push(RegOp::ResolveComponent(callee_reg, name_sym, base_reg));
+                    // (A local is read anew each time.)
+                    let ic = if base_reg == u16::MAX { self.alloc_ic() } else { 0 };
+                    self.ops
+                        .push(RegOp::ResolveComponent(callee_reg, name_sym, base_reg, ic));
                     let plan_idx = self.emit_attr_plan(attrs);
                     let elem = self.push_elem();
                     let open_pc = self.ops.len();
@@ -3713,24 +4024,14 @@ impl Compiler {
         let self_slot = self_name.map(|n| {
             simple = false;
             let slot = self.alloc_slot(n);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: n.clone(),
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(n, slot, Life::Ready, false);
             slot
         });
         let priv_slot = if bind_priv {
             simple = false;
             let sym: Sym = Rc::from("\0private.context");
             let slot = self.alloc_slot(&sym);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: sym,
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&sym, slot, Life::Ready, false);
             Some(slot)
         } else {
             None
@@ -3739,12 +4040,7 @@ impl Compiler {
             simple = false;
             let sym: Sym = Rc::from("super");
             let slot = self.alloc_slot(&sym);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: sym,
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&sym, slot, Life::Ready, false);
             Some(slot)
         } else {
             None
@@ -3752,12 +4048,7 @@ impl Compiler {
         let this_slot = if bind_this {
             let this_sym: Sym = Rc::from("this");
             let slot = self.alloc_slot(&this_sym);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: this_sym,
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&this_sym, slot, Life::Ready, false);
             Some(slot)
         } else {
             None
@@ -3789,20 +4080,10 @@ impl Compiler {
                 }
                 self.next_reg = saved;
             }
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: p.name.clone(),
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&p.name, slot, Life::Ready, false);
         }
         if let Some((name, slot)) = rest_binding {
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: name.clone(),
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(name, slot, Life::Ready, false);
         }
         ParamSlots {
             param_slots,
@@ -3829,12 +4110,7 @@ impl Compiler {
         let self_slot = if let Some(sname) = self_name {
             simple = false;
             let slot = self.alloc_slot(sname);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: sname.clone(),
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(sname, slot, Life::Ready, false);
             Some(slot)
         } else {
             None
@@ -3843,12 +4119,7 @@ impl Compiler {
             simple = false;
             let sym: Sym = Rc::from("\0private.context");
             let slot = self.alloc_slot(&sym);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: sym,
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&sym, slot, Life::Ready, false);
             Some(slot)
         } else {
             None
@@ -3857,12 +4128,7 @@ impl Compiler {
             simple = false;
             let sym: Sym = Rc::from("super");
             let slot = self.alloc_slot(&sym);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: sym,
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&sym, slot, Life::Ready, false);
             Some(slot)
         } else {
             None
@@ -3870,12 +4136,7 @@ impl Compiler {
         let this_slot = if bind_this {
             let this_sym: Sym = Rc::from("this");
             let slot = self.alloc_slot(&this_sym);
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: this_sym,
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&this_sym, slot, Life::Ready, false);
             Some(slot)
         } else {
             None
@@ -3911,16 +4172,11 @@ impl Compiler {
                         let end = self.ops.len();
                         self.patch_jump(skip, end);
                     }
-                    self.ops.push(RegOp::InitCell(c, tmp));
+                    self.ops.push(RegOp::NewCell(c, tmp));
                     self.next_reg = saved;
                 }
             }
-            self.scopes.last_mut().unwrap().push(ScopeBinding {
-                name: p.name.clone(),
-                slot,
-                tdz: false,
-                from_switch: false,
-            });
+            self.bind(&p.name, slot, Life::Ready, false);
         }
         ParamSlots {
             param_slots,
@@ -3933,8 +4189,32 @@ impl Compiler {
         }
     }
 
+    /// Note in each `Return` how many registers can have been written by then: those in use up to
+    /// it or, inside a loop, up to the end of the outermost loop around it.
+    fn bound_returns(&mut self) {
+        // Where the loop around the position starts and ends.
+        let mut outermost: Option<(usize, usize)> = None;
+        for at in (0..self.ops.len()).rev() {
+            match self.ops[at] {
+                RegOp::JumpBack(start, _) if outermost.is_none_or(|(start, _)| at < start) => {
+                    outermost = Some((start as usize, at));
+                }
+                RegOp::Return(r, _) => {
+                    let end = match outermost {
+                        Some((start, end)) if at >= start => end,
+                        _ => at,
+                    };
+                    let known = self.highs.partition_point(|&(pc, _)| pc as usize <= end);
+                    let written = self.highs[..known].last().map_or(0, |&(_, n)| n);
+                    self.ops[at] = RegOp::Return(r, written);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn finish(
-        self,
+        mut self,
         ps: ParamSlots,
         is_async: bool,
         name: Option<Sym>,
@@ -3944,6 +4224,7 @@ impl Compiler {
         if let Some(err) = self.error {
             return Err(err);
         }
+        self.bound_returns();
         let virtual_rest = self.virtual_rest_name.is_some();
         let fast_frame = !is_async
             && ps.simple
@@ -3960,6 +4241,11 @@ impl Compiler {
             id: NEXT_CHUNK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ops: self.ops,
             consts: self.consts,
+            methods: self
+                .syms
+                .iter()
+                .map(|name| crate::intrinsic::method_name(name))
+                .collect(),
             syms: self.syms,
             lambdas: self.lambdas,
             classes: self.classes,
@@ -3982,7 +4268,7 @@ impl Compiler {
             num_frags: self.max_frags,
             num_elems: self.max_elems,
             num_ic: self.next_ic,
-            simple_params: ps.simple,
+            last_place: LastPlace::default(),
             virtual_rest,
             fast_frame,
             name,
@@ -4021,15 +4307,10 @@ pub(crate) fn compile_func(f: &Func) -> Result<Rc<Chunk>, String> {
         Some(pp) => c.emit_props(pp, !f.arrow && f.uses_this, false, None, false),
         None => c.emit_params(&f.params, !f.arrow && f.uses_this, false, None, false),
     };
-    for s in &f.body {
-        c.emit_stmt(s);
-        if let Some(err) = c.error {
-            return Err(err);
-        }
-    }
+    c.emit_stmts(&f.body);
     let ret = c.alloc_reg();
     c.ops.push(RegOp::LoadUndef(ret));
-    c.ops.push(RegOp::Return(ret));
+    c.ops.push(RegOp::Return(ret, 0));
     c.finish(
         ps,
         f.is_async,
@@ -4085,18 +4366,13 @@ pub(crate) fn compile_lambda(l: &Lambda) -> Result<Rc<Chunk>, String> {
         LambdaBody::Expr(e) => {
             let ret = c.alloc_reg();
             c.emit_expr(e, ret);
-            c.ops.push(RegOp::Return(ret));
+            c.ops.push(RegOp::Return(ret, 0));
         }
         LambdaBody::Block(b) => {
-            for s in b {
-                c.emit_stmt(s);
-                if let Some(err) = c.error {
-                    return Err(err);
-                }
-            }
+            c.emit_stmts(b);
             let ret = c.alloc_reg();
             c.ops.push(RegOp::LoadUndef(ret));
-            c.ops.push(RegOp::Return(ret));
+            c.ops.push(RegOp::Return(ret, 0));
         }
     }
     c.finish(ps, l.is_async, None, None, 0)
@@ -4113,6 +4389,6 @@ pub(crate) fn compile_expr(expr: &Expr, top_level_class: bool) -> Result<Rc<Chun
     } else {
         c.emit_expr(expr, ret);
     }
-    c.ops.push(RegOp::Return(ret));
+    c.ops.push(RegOp::Return(ret, 0));
     c.finish(ps, false, None, None, 0)
 }

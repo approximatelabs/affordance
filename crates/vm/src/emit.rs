@@ -12,10 +12,16 @@
 //!   1. Metaspace `prepend_scheme: first` only prefixes the section at offset 0.
 //!   2. Added tokens with `lstrip`/`rstrip` swallow neighbouring whitespace.
 
-use crate::fasttok::{Direct, FastTokenizer};
-use std::collections::HashMap;
+use crate::fasttok::FastTokenizer;
+use affordance_tok::{EncodeError, Strings, Tokenizer};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
-use tokenizers::Normalizer;
+use std::sync::Arc;
+
+#[cfg(test)]
+pub(crate) mod random;
+mod resume;
+pub(crate) use resume::{KeptLayout, Lengths, same_json, shared};
 
 /// Layout items: unnameable outside the crate, so `Value::Frag` stays opaque to embedders.
 pub(crate) mod items {
@@ -206,566 +212,263 @@ pub struct Encoder {
     /// contain `"<|im_end|>"` or `"<think>"` stays text (views with `"use safe_text"`); other added
     /// tokens are read as the tokenizer reads them (`text_only`).
     pub tok_safe: FastTokenizer,
-    /// `tok_safe` for runs that do not start the prompt, on a position-dependent tokenizer
-    /// (set with `nonfirst_prefix`): the prefix trick needs the prefix read as a token, so the
-    /// safe path instead encodes as a non-first section does (Metaspace `prepend_scheme: never`).
-    tok_safe_rest: Option<FastTokenizer>,
     /// Added tokens that are safe to resolve statically (normalized=false, single_word=false).
     pub added: HashMap<String, u32>,
     /// How each added token strips the whitespace around it.
     pub(crate) flags: HashMap<u32, TokFlags>,
-    /// If set, runs that do not start the prompt are encoded as `prefix + run` and the
-    /// first id is dropped (reproduces Metaspace prepend_scheme=first).
+    /// Set when a run that does not start the prompt gets other ids than one that does (Metaspace
+    /// `prepend_scheme: first`): a special token, which encodes with such a run after it as that
+    /// token and then the run's ids.
     pub nonfirst_prefix: Option<(String, u32)>,
     /// The added tokens' texts and ids.
     pub special_strings: Vec<(String, u32)>,
     /// sha256 of the tokenizer file: what a journal pins (`docs/RUNTIME.md`, resume).
     pub identity: String,
-    /// Matcher over `special_strings` (leftmost-longest, like the tokenizer's added vocabulary).
-    pub special_ac: Option<aho_corasick::AhoCorasick>,
-    /// Pipeline-free exact encoder for recognized byte-level BPE models. `None` for
-    /// everything else, which then uses `tok`/`encode_run`.
+    /// The search for `special_strings`: leftmost and then longest, like the tokenizer's own.
+    pub special_ac: Option<Strings>,
+    /// Set when the tokenizer has a quick way through its pipeline, for ids only
+    /// (`encode_direct`), as those of nearly all models do.
     pub direct: Option<Direct>,
-    /// Each id's bytes, for a tokenizer whose decoder is byte-level alone (`decode`): built on
-    /// the first decode. `None` inside: another decoder, which `tok` runs.
-    decode_table: std::sync::OnceLock<Option<DecodeTable>>,
     /// Its control tokens, found when first asked (`publisher::controls_of`).
-    pub(crate) controls: std::sync::OnceLock<std::sync::Arc<crate::publisher::Controls>>,
-    /// Its added tokens that are not control tokens (text that safe text still writes as the
-    /// tokenizer does), for the pipeline-free path to leave to the tokenizer.
-    text_ac: Option<aho_corasick::AhoCorasick>,
+    pub(crate) controls: std::sync::OnceLock<Arc<crate::publisher::Controls>>,
 }
 
-/// Every id's bytes as the byte-level decoder writes them, back to back (`ends[id]` is where an
-/// id's bytes end). An id the tokenizer does not know has none: its decode drops it.
-struct DecodeTable {
-    bytes: Vec<u8>,
-    ends: Vec<u32>,
-}
-
-impl DecodeTable {
-    /// The table for `tok`, when its decoder is `ByteLevel` alone: its decode is then, token by
-    /// token, the bytes each character of the token's string stands for (or the string's own
-    /// bytes when one does not stand for a byte), joined and read as UTF-8 with replacement.
-    fn of(tok: &FastTokenizer) -> Option<DecodeTable> {
-        if !matches!(tok.get_decoder(), Some(tokenizers::DecoderWrapper::ByteLevel(_))) {
-            return None;
-        }
-        let chars = byte_level_chars();
-        let top = tok
-            .get_vocab(true)
-            .values()
-            .copied()
-            .max()
-            .map_or(0, |m| m as usize + 1);
-        let mut bytes = Vec::new();
-        let mut ends = Vec::with_capacity(top);
-        for id in 0..top as u32 {
-            if let Some(t) = tok.id_to_token(id) {
-                match t.chars().map(|c| chars.get(&c).copied()).collect::<Option<Vec<u8>>>() {
-                    Some(b) => bytes.extend_from_slice(&b),
-                    None => bytes.extend_from_slice(t.as_bytes()),
-                }
-            }
-            ends.push(u32::try_from(bytes.len()).ok()?);
-        }
-        Some(DecodeTable { bytes, ends })
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let mut out = Vec::with_capacity(ids.len() * 4);
-        for &id in ids {
-            let id = id as usize;
-            if id < self.ends.len() {
-                let start = if id == 0 { 0 } else { self.ends[id - 1] as usize };
-                out.extend_from_slice(&self.bytes[start..self.ends[id] as usize]);
-            }
-        }
-        match String::from_utf8(out) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        }
-    }
-}
-
-/// The byte-level alphabet: the character each byte is written as (GPT-2's `bytes_to_unicode`),
-/// read back to its byte.
-fn byte_level_chars() -> HashMap<char, u8> {
-    let mut printable: Vec<u32> = (b'!' as u32..=b'~' as u32)
-        .chain(0xA1..=0xAC)
-        .chain(0xAE..=0xFF)
-        .collect();
-    let mut chars: Vec<u32> = printable.clone();
-    let mut n = 0;
-    for b in 0..256u32 {
-        if !printable.contains(&b) {
-            printable.push(b);
-            chars.push(256 + n);
-            n += 1;
-        }
-    }
-    printable
-        .into_iter()
-        .zip(chars)
-        .map(|(b, c)| (char::from_u32(c).unwrap(), b as u8))
-        .collect()
-}
+/// Says that a tokenizer has a quick way through its pipeline (`Encoder::direct`).
+#[derive(Clone, Debug)]
+pub struct Direct(());
 
 impl Encoder {
     /// The text `ids` stand for, as `tok.decode(ids, false)` writes it (special tokens kept).
     pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
-        match self.decode_table.get_or_init(|| DecodeTable::of(&self.tok)) {
-            Some(t) => Ok(t.decode(ids)),
-            None => self.tok.decode(ids, false).map_err(|e| e.to_string()),
-        }
+        Ok(self.tok.inner().decode(ids)?)
     }
 
-    /// Load a `tokenizer.json`.
+    /// The text of token `id` when a run of ids can be decoded in parts around it: every id then
+    /// decodes to its own bytes, and this one's are whole characters, so no character spans its
+    /// edges. None otherwise.
+    pub(crate) fn parting_text(&self, id: u32) -> Option<&str> {
+        let bytes = self.tok.inner().token_bytes(id)?;
+        std::str::from_utf8(bytes).ok().filter(|t| !t.is_empty())
+    }
+
+    /// Load a `tokenizer.json`, and the size rules of the processor files beside it. The file can
+    /// ask for texts to be cut to a length or padded to one (a training setting some repositories
+    /// ship). A prompt is never cut or padded here: its length is the app's and the layout's.
     pub fn from_file(path: &str) -> Result<Encoder, String> {
-        let mut tok = FastTokenizer::from_file(path).map_err(|e| format!("{}: {}", path, e))?;
-        // A tokenizer file can ask for its output to be cut to a length or padded to one (a
-        // training setting some repositories ship). A prompt is never cut or padded here: its
-        // length is the app's and the layout's.
-        tok.with_truncation(None).map_err(|e| format!("{path}: {e}"))?;
-        tok.with_padding(None);
-        let identity;
-        // With no normalizer (or an empty one), "normalized" added tokens match the raw text too,
-        // so they are tokens like any other (DeepSeek's <｜User｜>, <｜tool▁sep｜>, ...).
-        let (identity_norm, nfc_norm, deterministic_bpe) = {
-            let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-            if j["model"]["dropout"].as_f64().is_some_and(|p| p != 0.0) {
-                return Err(format!(
-                    "{path}: tokenizer dropout is nondeterministic; exact rendering requires dropout 0 or null"
-                ));
-            }
-            identity = crate::sha256_hex(&std::fs::read(path).map_err(|e| e.to_string())?);
-            let identity = match &j["normalizer"] {
-                serde_json::Value::Null => true,
-                n => n["type"] == "Sequence" && n["normalizers"].as_array().is_some_and(|a| a.is_empty()),
-            };
-            // BPE as the loaded model is (an older file, GPT-2's, names no type).
-            (
-                identity,
-                j["normalizer"]["type"] == "NFC",
-                matches!(tok.get_model(), tokenizers::models::ModelWrapper::BPE(_)),
-            )
-        };
+        let json = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut tok = Tokenizer::from_json(&json).map_err(|e| format!("{path}: {e}"))?;
+        text_only(&mut tok).map_err(|e| format!("{path}: {e}"))?;
         let mut added = HashMap::new();
         let mut flags = HashMap::new();
         let mut special_strings = vec![];
-        let mut prefix_cand: Option<(String, u32)> = None;
-        let mut dec: Vec<_> = tok.get_added_tokens_decoder().into_iter().collect();
-        dec.sort_by_key(|(id, _)| *id);
-        for (id, t) in dec {
+        let mut prefix: Option<(String, u32)> = None;
+        for t in tok.added() {
             if t.lstrip || t.rstrip {
                 flags.insert(
-                    id,
+                    t.id,
                     TokFlags {
                         lstrip: t.lstrip,
                         rstrip: t.rstrip,
                     },
                 );
             }
-            if (!t.normalized || identity_norm) && !t.single_word {
-                added.insert(t.content.clone(), id);
-                special_strings.push((t.content.clone(), id));
-                if t.special && !t.lstrip && !t.rstrip && prefix_cand.is_none() {
-                    prefix_cand = Some((t.content.clone(), id));
+            // With no normalizer (or an empty one), "normalized" added tokens match the raw text
+            // too, so they are tokens like any other (DeepSeek's <｜User｜>, <｜tool▁sep｜>, ...).
+            if !(t.single_word || t.normalized && tok.normalizes()) {
+                added.insert(t.content.clone(), t.id);
+                special_strings.push((t.content.clone(), t.id));
+                if t.special && !t.lstrip && !t.rstrip && prefix.is_none() {
+                    prefix = Some((t.content.clone(), t.id));
                 }
             }
         }
-        special_strings.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let words: Vec<String> = tok
-            .get_added_tokens_decoder()
-            .into_values()
-            .filter(|t| !crate::publisher::is_control(t))
-            .map(|t| t.content)
-            .collect();
-        let text_ac = (!words.is_empty())
-            .then(|| aho_corasick::AhoCorasick::new(&words).ok())
-            .flatten();
-        let (tok_safe, own_model) = text_only(&tok).map_err(|e| format!("{path}: {e}"))?;
-        let special_ac = if special_strings.is_empty() {
-            None
-        } else {
-            aho_corasick::AhoCorasick::builder()
-                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-                .build(special_strings.iter().map(|(s, _)| s.as_str()))
-                .ok()
-        };
-        let added_supported = tok
-            .get_added_tokens_decoder()
-            .values()
-            .all(|t| !t.single_word && (!t.normalized || identity_norm));
-        // (The pipeline-free path encodes with one model; a text-only tokenizer with a model of
-        // its own takes the tokenizer's path.)
-        let direct = if deterministic_bpe && added_supported && !own_model {
-            tok.get_pre_tokenizer().and_then(|p| p.direct(identity_norm, nfc_norm))
-        } else {
-            None
-        };
-        let mut enc = Encoder {
+        special_strings.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+        // Whether a run's position (first in the prompt or not) changes its ids.
+        let probes = ["hello world", " hello", "\nhi", "Hi there", "[INST]", "▁x", "  two"];
+        let mut differs = false;
+        for probe in probes {
+            differs |= tok.encode(probe, true, false)? != tok.encode(probe, false, false)?;
+        }
+        let special_ac = Strings::new(special_strings.iter().map(|(text, _)| text.as_str()));
+        let direct = tok.is_quick().then_some(Direct(()));
+        let tok = Arc::new(tok);
+        Ok(Encoder {
             media: crate::media::Rules::beside(std::path::Path::new(path)),
-            tok,
-            tok_safe,
-            tok_safe_rest: None,
+            tok: FastTokenizer::new(tok.clone(), false),
+            tok_safe: FastTokenizer::new(tok, true),
             added,
             flags,
-            nonfirst_prefix: None,
+            nonfirst_prefix: prefix.filter(|_| differs),
+            special_ac: (!special_ac.is_empty()).then_some(special_ac),
             special_strings,
-            identity,
-            special_ac,
+            identity: crate::sha256_hex(json.as_bytes()),
             direct,
-            decode_table: std::sync::OnceLock::new(),
             controls: std::sync::OnceLock::new(),
-            text_ac,
-        };
-        // Detect whether a run's position (first in prompt or not) changes its encoding.
-        if let Some((p, pid)) = prefix_cand {
-            let probes = ["hello world", " hello", "\nhi", "Hi there", "[INST]", "▁x", "  two"];
-            let differs = probes.iter().any(|s| {
-                let a = enc.raw(s);
-                let b = enc.raw(&format!("{}{}", p, s));
-                b.first() != Some(&pid) || b[1..] != a[..]
-            });
-            if differs {
-                // Safe text after the start encodes as a non-first section does; it must agree
-                // with the prefix trick on text that holds no added token, or nothing is safe.
-                let mut rest = enc.tok_safe.clone();
-                let pre = enc
-                    .tok
-                    .get_pre_tokenizer()
-                    .map(|p| p.after_start())
-                    .transpose()
-                    .map_err(|e| format!("{path}: {e}"))?;
-                rest.with_pre_tokenizer(pre);
-                let trick = |s: &str| enc.raw(&format!("{p}{s}")).get(1..).map(<[u32]>::to_vec);
-                let plain = |s: &&&str| !enc.special_ac.as_ref().is_some_and(|ac| ac.is_match(**s));
-                if let Some(s) = probes
-                    .iter()
-                    .filter(plain)
-                    .find(|s| rest.encode_fast(**s, false).map(|e| e.get_ids().to_vec()).ok() != trick(s))
-                {
-                    return Err(format!(
-                        "{path}: position-dependent tokenization other than Metaspace prepend_scheme=first is not supported (probe {s:?})"
-                    ));
-                }
-                enc.tok_safe_rest = Some(rest);
-                enc.nonfirst_prefix = Some((p, pid));
-            }
-        }
-        Ok(enc)
+        })
     }
 
-    /// The ids of `s` as the tokenizer encodes it alone, special tokens matched.
+    /// The tokenizer that reads control tokens in a text as such, or with `safe` as text.
+    fn reads(&self, safe: bool) -> &Tokenizer {
+        if safe { self.tok_safe.inner() } else { self.tok.inner() }
+    }
+
+    /// The ids of `s` as the tokenizer encodes it alone, special tokens matched. A text that cannot
+    /// be encoded has none, here and in the functions below: `try_encode_run` says why.
     pub fn raw(&self, s: &str) -> Vec<u32> {
-        self.tok
-            .encode_fast(s, false)
-            .map(|e| e.get_ids().to_vec())
-            .unwrap_or_default()
+        self.encode_run(s, true, false)
     }
 
     /// Encode one run of text. `first`: the run starts the prompt. `safe`: never match a control
     /// token (special or not) inside the text.
     pub fn encode_run(&self, s: &str, first: bool, safe: bool) -> Vec<u32> {
-        let t = match (&self.nonfirst_prefix, first, safe) {
-            (Some((p, _)), false, false) => {
-                let mut buf = String::with_capacity(p.len() + s.len());
-                buf.push_str(p);
-                buf.push_str(s);
-                let mut v = self.raw(&buf);
-                v.remove(0);
-                return v;
-            }
-            (Some(_), false, true) => self.tok_safe_rest.as_ref().expect("set with nonfirst_prefix"),
-            (_, _, true) => &self.tok_safe,
-            (_, _, false) => &self.tok,
-        };
-        t.encode_fast(s, false)
-            .map(|e| e.get_ids().to_vec())
-            .unwrap_or_default()
+        self.try_encode_run(s, first, safe).unwrap_or_default()
     }
 
-    /// Pipeline-free encoding of one run, used by the cold path for recognized models.
-    /// Returns `None` when this run must go through the tokenizer (not a recognized
-    /// model, position-dependent tokenization, or an added-token string in the text).
+    /// `encode_run`, or why the text cannot be encoded: it is 2 GiB or longer, or a pattern of the
+    /// tokenizer has more ways to match it than are tried.
+    pub fn try_encode_run(&self, s: &str, first: bool, safe: bool) -> Result<Vec<u32>, String> {
+        Ok(self.reads(safe).encode(s, first, safe)?)
+    }
+
+    /// The ids of a text that starts the prompt, without the tokenizer's pipeline. `None` when the
+    /// text has to go through that: the tokenizer has no quick way or encodes a text by its
+    /// position, or the text holds an added token.
     pub fn encode_direct(&self, s: &str) -> Option<Vec<u32>> {
-        // The renderer splits dynamic text on these strings before it reaches a run,
-        // so this only guards against unexpected paths (`piecewise`, hand-built runs).
-        if let Some(ac) = &self.special_ac
-            && ac.is_match(s)
-        {
+        let special = self.special_ac.as_ref().is_some_and(|all| all.is_match(s));
+        if special || self.direct.is_none() || self.nonfirst_prefix.is_some() {
             return None;
         }
-        self.encode_direct_text(s)
+        self.try_encode_run(s, true, false).ok()
     }
 
-    /// `encode_direct` for a safe run: control-token strings are text, which is exactly what the
-    /// pipeline-free path encodes (it has no added vocabulary); text that holds another added
-    /// token takes the tokenizer's path.
-    fn encode_direct_text(&self, s: &str) -> Option<Vec<u32>> {
-        let d = self.direct.as_ref()?;
-        if self.nonfirst_prefix.is_some() || self.text_ac.as_ref().is_some_and(|ac| ac.is_match(s)) {
-            return None;
-        }
-        let model = self.tok.get_model();
-        if d.identity() || s.is_ascii() {
-            d.encode(model, s).ok()
-        } else {
-            let mut ns = tokenizers::NormalizedString::from(s);
-            self.tok.get_normalizer()?.normalize(&mut ns).ok()?;
-            d.encode(model, ns.get()).ok()
-        }
+    /// Whether `s` alone gets the same ids at the start of the prompt and after it, as safe text and
+    /// not: no added token can be read in it, and safe text is read with the whole vocabulary.
+    fn reads_alike(&self, s: &str) -> bool {
+        let tok = self.tok.inner();
+        self.nonfirst_prefix.is_none()
+            && !tok.is_restricted()
+            && tok.added().len() == self.special_strings.len()
+            && !self.special_ac.as_ref().is_some_and(|all| all.is_match(s))
     }
 
-    /// The token length of `s` as one safe run (`encode_run(s, true, true).len()`). Recognized
-    /// models count on the pipeline-free path without materializing ids, so counting a tool
-    /// output of many megabytes costs one pre-token of memory, not the tokenizer's encoding.
+    /// The token length of `s` as one safe run (`encode_run(s, true, true).len()`), counted
+    /// without keeping the ids: a tool output may have many megabytes.
     pub fn count_run(&self, s: &str) -> usize {
-        let direct = self.direct.as_ref().filter(|d| {
-            self.nonfirst_prefix.is_none()
-                && (d.identity() || s.is_ascii())
-                && !self.text_ac.as_ref().is_some_and(|ac| ac.is_match(s))
-        });
-        match direct.and_then(|d| d.count(self.tok.get_model(), s).ok()) {
-            Some(n) => n,
-            None => self.encode_run(s, true, true).len(),
-        }
+        self.try_count_run(s).unwrap_or_default()
+    }
+
+    /// `count_run`, or why the text cannot be encoded (`try_encode_run`).
+    pub fn try_count_run(&self, s: &str) -> Result<usize, String> {
+        Ok(self.reads(true).count(s, true, true)?)
     }
 
     /// The ids of one run of prompt text with each id's byte range in it; `first`: the run starts the prompt; `safe`: control tokens in it stay text.
     pub fn encode_run_offsets_safe(&self, s: &str, first: bool, safe: bool) -> (Vec<u32>, Vec<(usize, usize)>) {
-        let (text, shift, drop) = match (&self.nonfirst_prefix, first, safe) {
-            (Some((p, _)), false, false) => (format!("{}{}", p, s), p.len(), 1),
-            _ => (s.to_string(), 0, 0),
-        };
-        let tok = match (&self.tok_safe_rest, first, safe) {
-            (Some(rest), false, true) => rest,
-            (_, _, true) => &self.tok_safe,
-            (_, _, false) => &self.tok,
-        };
-        let e = tok.encode(text.as_str(), false).expect("encode");
-        let ids = e.get_ids()[drop..].to_vec();
-        let offs = e.get_offsets()[drop..]
-            .iter()
-            .map(|&(a, b)| (a.saturating_sub(shift), b.saturating_sub(shift)))
-            .collect();
-        (ids, offs)
+        self.try_encode_run_offsets(s, first, safe).unwrap_or_default()
+    }
+
+    /// `encode_run_offsets_safe`, or why the text cannot be encoded (`try_encode_run`).
+    pub(crate) fn try_encode_run_offsets(
+        &self,
+        s: &str,
+        first: bool,
+        safe: bool,
+    ) -> Result<affordance_tok::Offsets, String> {
+        Ok(self.reads(safe).encode_offsets(s, first, safe)?)
     }
 
     /// The id of the token whose text is exactly `s`, if there is one.
     pub fn token_id(&self, s: &str) -> Option<u32> {
-        self.added.get(s).copied().or_else(|| self.tok.token_to_id(s))
+        self.added.get(s).copied().or_else(|| self.tok.inner().token_id(s))
     }
 }
 
-/// Candidate control IDs emitted by `safe` more often when spelled in text than in the same
-/// surrounding contexts without the spellings (4 batched contexts instead of 8 calls per token).
-fn leaked_control_ids(
-    safe: &FastTokenizer,
-    buildable: &[(u32, String)],
-) -> Result<std::collections::HashSet<u32>, String> {
-    let ids: std::collections::HashSet<u32> = buildable.iter().map(|(id, _)| *id).collect();
-    let mut leaked = std::collections::HashSet::new();
-    let count_map = |text: &str| -> Result<HashMap<u32, usize>, String> {
-        let enc = safe.encode_fast(text, false).map_err(|e| e.to_string())?;
-        let mut counts = HashMap::new();
-        for &id in enc.get_ids() {
-            if ids.contains(&id) {
-                *counts.entry(id).or_insert(0) += 1;
+/// The ids of the control tokens that safe text gives more often when they are spelled in it than
+/// in the same surroundings without them (4 batched contexts, not 8 calls per token).
+fn leaked_control_ids(tok: &Tokenizer, buildable: &BTreeMap<u32, String>) -> Result<HashSet<u32>, EncodeError> {
+    let counts = |spelled: bool, (a, b): (&str, &str)| {
+        let texts = buildable
+            .values()
+            .map(|k| format!("{a}{}{b}", if spelled { k } else { "" }));
+        let mut counts: HashMap<u32, usize> = HashMap::new();
+        for id in tok.encode(&texts.collect::<Vec<_>>().join("\n"), true, true)? {
+            if buildable.contains_key(&id) {
+                *counts.entry(id).or_default() += 1;
             }
         }
-        Ok(counts)
+        Ok::<_, EncodeError>(counts)
     };
-    for (a, b) in [("", ""), ("a", "b"), ("1", "1"), (" ", " ")] {
-        let mut with_k = String::new();
-        let mut without_k = String::new();
-        for (i, (_, k)) in buildable.iter().enumerate() {
-            if i > 0 {
-                with_k.push('\n');
-                without_k.push('\n');
-            }
-            with_k.push_str(a);
-            with_k.push_str(k);
-            with_k.push_str(b);
-            without_k.push_str(a);
-            without_k.push_str(b);
-        }
-        let c_with = count_map(&with_k)?;
-        let c_without = count_map(&without_k)?;
-        for (id, n) in c_with {
-            if n > c_without.get(&id).copied().unwrap_or(0) {
-                leaked.insert(id);
-            }
-        }
+    let mut leaked = HashSet::new();
+    for around in [("", ""), ("a", "b"), ("1", "1"), (" ", " ")] {
+        let (with, without) = (counts(true, around)?, counts(false, around)?);
+        let more = |(id, n): (u32, usize)| (n > without.get(&id).copied().unwrap_or(0)).then_some(id);
+        leaked.extend(with.into_iter().filter_map(more));
     }
     Ok(leaked)
 }
 
-/// `tok` reading every control token (`publisher::is_control`) as text: each is marked special and
-/// special matching is turned off (the `tokenizers` flag skips special added tokens only). Ids
-/// are unchanged; an added token that is not a control token is found as the tokenizer finds it.
+/// Have safe text read every control token (`publisher::is_control`) as text. Ids are unchanged;
+/// an added token that is not a control token is found as the tokenizer finds it.
 ///
 /// Some vocabularies can also build a control token out of ordinary pieces: a SentencePiece
 /// vocabulary exported to this format lists its control pieces among its merges (` <PRE>`), a BPE
 /// vocabulary with `ignore_merges` looks up whole pre-tokens directly (ERNIE 4.5 VL, Xing 4.0),
 /// and a Unigram vocabulary holds its control pieces among its own (EKA-1). When a batched probe
-/// shows `safe` would still emit a control token, the text-only tokenizer gets a model of its own
-/// (`own_model`) with those entries removed or down-scored so text never produces them. Models
-/// that do not leak keep `own_model = false` and stay on the `Direct` fast path.
-fn text_only(tok: &FastTokenizer) -> Result<(FastTokenizer, bool), String> {
-    let mut safe = tok.clone();
-    let added = crate::publisher::added_with_named(tok);
-    let tokens: Vec<_> = added
-        .values()
-        .filter(|t| !t.special && crate::publisher::is_control(t))
-        .cloned()
-        .map(|t| tokenizers::AddedToken { special: true, ..t })
+/// shows that safe text would still give a control token, safe text goes without those entries and
+/// merges (`Tokenizer::restrict`).
+fn text_only(tok: &mut Tokenizer) -> Result<(), String> {
+    use crate::publisher::{added_with_named, is_control, kept_unknown, unlisted_ignore_merges_controls};
+    let controls: Vec<u32> = tok.added().iter().filter(|t| is_control(t)).map(|t| t.id).collect();
+    tok.set_controls(&controls);
+    // Single printable ASCII characters stay (MiniCPM-Llama3's `!` pad token).
+    let is_character = |text: &str| text.len() == 1 && text.as_bytes()[0].is_ascii_graphic();
+    let mut buildable: BTreeMap<u32, String> = added_with_named(tok)
+        .into_values()
+        .filter(|t| is_control(t) && kept_unknown(tok) != Some(t.content.as_str()) && !is_character(&t.content))
+        .filter_map(|t| Some((tok.model_token_id(&t.content)?, t.content)))
         .collect();
-    if !tokens.is_empty() {
-        safe.add_special_tokens(tokens).map_err(|e| e.to_string())?;
+    for (id, piece) in unlisted_ignore_merges_controls(tok) {
+        buildable.entry(id).or_insert(piece);
     }
-    safe.set_encode_special_tokens(true);
-    // When BPE has `byte_fallback: false`, `unk_token` must remain in `vocab` so unknown characters
-    // still encode. When `byte_fallback: true` (and `<0x00>`..`<0xFF>` are present), BPE never
-    // needs `unk_token` for valid UTF-8, so `unk_token` can be cleared if it would otherwise leak.
-    let keep_unk = match tok.get_model() {
-        tokenizers::ModelWrapper::BPE(bpe) if !bpe.byte_fallback => bpe.unk_token.as_deref(),
-        _ => None,
-    };
-    let mut buildable: Vec<(u32, String)> = added
-        .values()
-        .filter(|t| {
-            crate::publisher::is_control(t)
-                && keep_unk != Some(t.content.as_str())
-                // Leave single printable ASCII characters intact (MiniCPM-Llama3's `!` pad token).
-                && !(t.content.len() == 1 && t.content.as_bytes()[0].is_ascii_graphic())
-        })
-        .filter_map(|t| tokenizers::Model::token_to_id(tok.get_model(), &t.content).map(|id| (id, t.content.clone())))
-        .collect();
-    // On a non-splitting `ignore_merges` BPE tokenizer (ERNIE 4.5 VL PT, Xing 4.0, or a custom
-    // `ByteLevel { use_regex: false }` / null pre-tokenizer), control-shaped pieces in
-    // `model.vocab` can be emitted directly even when unlisted in `added_tokens`.
-    let always_strip_ignore_merges = matches!(tok.get_model(), tokenizers::ModelWrapper::BPE(bpe) if bpe.ignore_merges)
-        && !tok
-            .get_pre_tokenizer()
-            .is_some_and(|pt| crate::publisher::splits_ascii_before_bpe(pt.inner()));
-    buildable.extend(crate::publisher::unlisted_ignore_merges_controls(tok));
-    buildable.sort_by_key(|(id, _)| *id);
-    buildable.dedup_by_key(|(id, _)| *id);
     if buildable.is_empty() {
-        return Ok((safe, false));
+        return Ok(());
     }
-    let mut leaked = leaked_control_ids(&safe, &buildable)?;
-    // On small buildable sets (e.g. custom tokenizers whose pre-tokenizer only isolates a full
-    // input such as `\A<think>\z|.`), also check each candidate bare.
+    let mut leaked = leaked_control_ids(tok, &buildable)?;
+    // A few (a custom tokenizer whose pre-tokenizer only isolates a full input, such as
+    // `\A<think>\z|.`) are also checked bare.
     if buildable.len() <= 64 {
         for (id, k) in &buildable {
-            if !leaked.contains(id)
-                && safe
-                    .encode_fast(k.as_str(), false)
-                    .map_err(|e| e.to_string())?
-                    .get_ids()
-                    .contains(id)
-            {
+            if tok.encode(k, true, true)?.contains(id) {
                 leaked.insert(*id);
             }
         }
     }
-    let is_bpe = matches!(tok.get_model(), tokenizers::ModelWrapper::BPE(_));
-    let ignore_merges_model = matches!(tok.get_model(), tokenizers::ModelWrapper::BPE(bpe) if bpe.ignore_merges);
-    // Keep the fast path (no JSON model rewrite) only when `ignore_merges` is paired with an
-    // ASCII-splitting pre-tokenizer and no probe leaked; otherwise structurally strip producing
-    // merges / vocab entries.
-    if leaked.is_empty() && !always_strip_ignore_merges && (!is_bpe || ignore_merges_model) {
-        return Ok((safe, false));
+    let is_bpe = tok.bpe().is_some();
+    let ignore_merges = tok.bpe().is_some_and(|bpe| bpe.ignore_merges);
+    // On an `ignore_merges` BPE tokenizer that does not cut at punctuation (ERNIE 4.5 VL PT,
+    // Xing 4.0, or a custom `ByteLevel { use_regex: false }` or null pre-tokenizer), any
+    // control-shaped piece of the vocabulary can be given directly.
+    let always = ignore_merges && !tok.cuts_punctuation();
+    // Every piece stays when no probe leaked and no merge or lookup could.
+    if leaked.is_empty() && !always && (!is_bpe || ignore_merges) {
+        return Ok(());
     }
-    let buildable_set: std::collections::HashSet<&str> = buildable.iter().map(|(_, k)| k.as_str()).collect();
-    let mut model = serde_json::to_value(tok.get_model()).map_err(|e| e.to_string())?;
-    let mut own_model = false;
-    if model["merges"].is_array() {
-        let ignore_merges = model["ignore_merges"] == true;
-        // Under `ignore_merges` (when leaked or non-splitting), remove all buildable control
-        // entries directly from `vocab` (no renamed alias that user text could reach). Even
-        // without `ignore_merges`, remove any leaked single-character special token from `vocab`.
-        let remove_vocab: std::collections::HashSet<&str> = buildable
-            .iter()
-            .filter(|(id, k)| {
-                (ignore_merges && (always_strip_ignore_merges || !leaked.is_empty()))
-                    || (leaked.contains(id) && k.chars().count() == 1)
-            })
-            .map(|(_, k)| k.as_str())
-            .collect();
-        if !remove_vocab.is_empty() {
-            if model["unk_token"].as_str().is_some_and(|u| remove_vocab.contains(u)) {
-                model["unk_token"] = serde_json::Value::Null;
-            }
-            if let Some(vocab) = model["vocab"].as_object_mut() {
-                for k in &remove_vocab {
-                    if vocab.remove(*k).is_some() {
-                        own_model = true;
-                    }
-                }
-            }
-        }
-        if let Some(merges) = model["merges"].as_array_mut() {
-            let before = merges.len();
-            merges.retain(|merge| {
-                let (a, b) = match merge {
-                    serde_json::Value::Array(pair) => (
-                        pair.first().and_then(|x| x.as_str()).unwrap_or(""),
-                        pair.get(1).and_then(|x| x.as_str()).unwrap_or(""),
-                    ),
-                    serde_json::Value::String(pair) => pair.split_once(' ').unwrap_or(("", "")),
-                    _ => ("", ""),
-                };
-                if remove_vocab.contains(a) || remove_vocab.contains(b) {
-                    return false;
-                }
-                let joined = format!("{a}{b}");
-                !buildable_set.contains(joined.as_str())
-            });
-            if merges.len() != before {
-                own_model = true;
-            }
-        }
-    } else if model["type"] == "Unigram"
-        && let Some(vocab) = model["vocab"].as_array_mut()
-    {
-        for piece in vocab {
-            if piece[0].as_str().is_some_and(|p| buildable_set.contains(p)) {
-                piece[1] = serde_json::json!(-1.0e6);
-                own_model = true;
-            }
-        }
+    // With `ignore_merges`, the control entries are not looked up at all; without it, neither is a
+    // leaked token of one character. No merge makes any of them.
+    let lost = |id: &u32, k: &str| {
+        ignore_merges && (always || !leaked.is_empty()) || leaked.contains(id) && k.chars().count() == 1
+    };
+    let no_lookup: Vec<u32> = buildable
+        .iter()
+        .filter(|(id, k)| lost(id, k))
+        .map(|(id, _)| *id)
+        .collect();
+    tok.restrict(&no_lookup, &buildable.keys().copied().collect::<Vec<_>>());
+    let still = leaked_control_ids(tok, &buildable)?;
+    match buildable.iter().find(|(id, _)| still.contains(id)) {
+        Some((_, k)) => Err(format!("safe text would still write the control token {k:?}")),
+        None => Ok(()),
     }
-    if own_model {
-        let model: tokenizers::ModelWrapper = serde_json::from_value(model).map_err(|e| e.to_string())?;
-        safe.with_model(model);
-    }
-    let still = leaked_control_ids(&safe, &buildable)?;
-    if let Some((_, k)) = buildable.iter().find(|(id, _)| still.contains(id)) {
-        return Err(format!("safe text would still write the control token {k:?}"));
-    }
-    Ok((safe, own_model))
-}
-
-/// Encode one run, preferring the pipeline-free `Direct` path. `piecewise` runs are
-/// encoded on their own by design and may contain added-token strings, so they always
-/// take the tokenizer path.
-fn enc_one(enc: &Encoder, s: &str, first: bool, safe: bool, piecewise: bool) -> Vec<u32> {
-    if !piecewise {
-        let direct = if safe {
-            enc.encode_direct_text(s)
-        } else {
-            enc.encode_direct(s)
-        };
-        if let Some(v) = direct {
-            return v;
-        }
-    }
-    enc.encode_run(s, first, safe)
 }
 
 /// Per-thread cache of encoded runs. Re-rendering a view whose history did not change
@@ -775,9 +478,9 @@ fn enc_one(enc: &Encoder, s: &str, first: bool, safe: bool, piecewise: bool) -> 
 #[derive(Default)]
 pub struct RunCache {
     /// [safe][first]
-    maps: [[HashMap<Box<str>, Rc<[u32]>, ahash::RandomState>; 2]; 2],
+    maps: [[HashMap<Box<str>, Rc<[u32]>, crate::hash::RandomState>; 2]; 2],
     /// The previous generation: an entry found here moves to `maps`.
-    old: [[HashMap<Box<str>, Rc<[u32]>, ahash::RandomState>; 2]; 2],
+    old: [[HashMap<Box<str>, Rc<[u32]>, crate::hash::RandomState>; 2]; 2],
     /// The bytes of the runs in `maps` (text and ids): past `RUN_CACHE_BYTES` a new generation
     /// starts, so a cache that is not rotated per layout (a view's, shared by a worker's agents
     /// for `textContent` and `messagesJson`) keeps the runs in use and drops the rest.
@@ -797,11 +500,72 @@ pub struct RunCache {
     pub tools: crate::adapter::KeptTools,
     /// Overflow markers (`more`, filled in) as encoded, by text and safe-text mode: a clipped
     /// box's marker is the same text every render.
-    markers: HashMap<(Box<str>, bool), Rc<[u32]>, ahash::RandomState>,
-    /// Prefix cache for `laidText` across append-only turns.
-    pub(crate) laid_cache: Option<crate::turns::LaidCache>,
-    /// Prefix + decoded-reply cache for `publisherCheck` across append-only turns.
-    pub(crate) publisher_cache: Option<crate::publisher::PublisherCache>,
+    markers: HashMap<(Box<str>, bool), Rc<[u32]>, crate::hash::RandomState>,
+    /// What this agent's renders read last, for the next to go on from. Each agent keeps its own:
+    /// agents that share a view read different conversations.
+    pub(crate) reads: Rc<std::cell::RefCell<LastReads>>,
+    /// The last document laid out (`Live::document`), for the next to go on from.
+    layout: Option<KeptLayout>,
+    /// A new generation of runs is due at the next whole layout (`next_run_generation`).
+    due: bool,
+    /// The bytes of the runs in `maps` once the last whole layout was done.
+    settled: usize,
+    /// How many ids the last document came to: about the room the next one needs.
+    laid_ids: usize,
+    /// The buffer a layout gathers its run in, for the next layout to use.
+    run: String,
+    counted: Counted,
+    pub(crate) lengths: Lengths,
+}
+
+/// The texts an app counted the tokens of last (`RunCache::count`), with their ids. An agent
+/// counts a tool's output to decide how to show it, and mostly writes it in its next prompt.
+#[derive(Default)]
+struct Counted {
+    texts: std::collections::VecDeque<(Rc<str>, Rc<[u32]>)>,
+    /// The bytes of the texts and their ids.
+    bytes: usize,
+}
+
+impl Counted {
+    /// The lengths of the texts it keeps: a short one costs little to read again, and one of many
+    /// megabytes is counted without its ids ever being in memory.
+    const LENGTHS: std::ops::RangeInclusive<usize> = 128..=1 << 20;
+    /// How many it keeps, and their bytes, at most.
+    const TEXTS: usize = 16;
+    const BYTES: usize = 4 << 20;
+
+    fn get(&self, text: &str) -> Option<&Rc<[u32]>> {
+        let kept = self.texts.iter().find(|(t, _)| **t == *text)?;
+        Some(&kept.1)
+    }
+
+    fn keep(&mut self, text: Rc<str>, ids: Rc<[u32]>) {
+        let bytes = |text: &str, ids: &[u32]| text.len() + size_of_val(ids);
+        self.bytes += bytes(&text, &ids);
+        self.texts.push_back((text, ids));
+        while (self.texts.len() > Self::TEXTS || self.bytes > Self::BYTES)
+            && let Some((text, ids)) = self.texts.pop_front()
+        {
+            self.bytes -= bytes(&text, &ids);
+        }
+    }
+}
+
+/// What an agent's last render read and wrote, for the next to go on from (`RunCache::reads`).
+#[derive(Default)]
+pub(crate) struct LastReads {
+    /// By the builtins that read a whole conversation.
+    pub text_content: Option<crate::turns::LaidCache>,
+    pub laid_text: Option<crate::turns::LaidCache>,
+    pub publisher: Option<crate::publisher::PublisherCache>,
+    /// The table of its screen's tools, with the actions it was made of: the same ones are not
+    /// projected again.
+    pub table: Option<crate::adapter::Table>,
+    /// The spans of its actions, in the order it opened them (`Interp::action_span`).
+    pub actions: Vec<Rc<SpanSpec>>,
+    /// The last few spans of its turns and `<span>`s that differ (`Interp::label_span`).
+    pub labels: Vec<Rc<SpanSpec>>,
 }
 
 impl RunCache {
@@ -814,6 +578,15 @@ impl RunCache {
         }
     }
 
+    /// One that keeps things of other lengths than usual for the next render to go on from.
+    #[cfg(test)]
+    pub(crate) fn with_lengths(lengths: Lengths) -> Self {
+        RunCache {
+            lengths,
+            ..RunCache::new(true)
+        }
+    }
+
     /// Start a new generation; entries of the one before the last are dropped.
     pub fn next_generation(&mut self) {
         self.memo.borrow_mut().next_generation();
@@ -821,10 +594,63 @@ impl RunCache {
     }
 
     /// A new generation of token runs only: runs not used since the one before are dropped.
-    /// Advanced per layout, so an evaluation that is not laid out keeps the runs alive.
+    /// Advanced per layout, so an evaluation that is not laid out keeps the runs alive. It starts
+    /// with the next layout of a whole document: one that goes on from the last layout does not
+    /// look up the runs it keeps, and they are still in use.
     pub fn next_run_generation(&mut self) {
+        self.due = true;
+    }
+
+    /// The ids of a run it holds, for another cache to take.
+    fn peek(&self, safe: usize, first: usize, run: &str) -> Option<Rc<[u32]>> {
+        let held = |maps: &[[HashMap<_, Rc<[u32]>, _>; 2]; 2]| maps[safe][first].get(run).cloned();
+        held(&self.maps)
+            .or_else(|| held(&self.old))
+            .or_else(|| self.counted.get(run).cloned())
+    }
+
+    /// The tokens of `text` (`Encoder::try_count_run`). A layout that writes it takes its ids from
+    /// here, when they are the same in every run (`Encoder::reads_alike`).
+    pub(crate) fn count(&mut self, enc: &Encoder, text: &Rc<str>) -> Result<usize, String> {
+        if let Some(ids) = self.counted.get(text) {
+            return Ok(ids.len());
+        }
+        if !Counted::LENGTHS.contains(&text.len()) || !enc.reads_alike(text) {
+            return enc.try_count_run(text);
+        }
+        let ids = enc.try_encode_run(text, true, true)?;
+        let n = ids.len();
+        self.counted.keep(text.clone(), ids.into());
+        Ok(n)
+    }
+
+    fn rotate(&mut self) {
         self.old = std::mem::take(&mut self.maps);
         self.bytes = 0;
+        self.due = false;
+    }
+
+    /// A document is about to be laid out from its start: every run it uses is looked up.
+    fn whole_layout(&mut self) {
+        if self.due {
+            self.rotate();
+        }
+    }
+
+    /// The last document laid out, unless the runs kept have outgrown it. Runs that no document
+    /// uses any more gather while layouts go on from each other; a whole layout lets them go.
+    fn last_layout(&mut self) -> Option<KeptLayout> {
+        self.layout
+            .take()
+            .filter(|_| self.bytes <= 2 * self.settled + (1 << 20))
+    }
+
+    /// Keep a document's layout; `whole`: it was laid out from its start.
+    fn keep_layout(&mut self, layout: Option<KeptLayout>, whole: bool) {
+        self.layout = layout;
+        if whole {
+            self.settled = self.bytes;
+        }
     }
 }
 
@@ -848,114 +674,181 @@ pub(crate) trait Out {
     fn turns(&mut self, _plan: &Rc<crate::turns::TurnPlan>) -> Result<(), String> {
         Err("TurnStrategy must be a child of a model-template app".into())
     }
-    fn replay(&mut self, items: &[Item]) -> Result<(), String> {
-        for it in items {
-            match it {
-                Item::Text(s) => self.text_rc(s),
-                Item::Tok(t) => self.tok(*t),
-                Item::Open(s) => self.open(s.clone()),
-                Item::Close => self.close()?,
-                Item::Segment => self.segment(),
-                Item::Tokens(ids, spans) => self.tokens(ids, spans)?,
-                Item::Turns(plan) => self.turns(plan)?,
-            }
+    fn item(&mut self, item: &Item) -> Result<(), String> {
+        match item {
+            Item::Text(s) => self.text_rc(s),
+            Item::Tok(t) => self.tok(*t),
+            Item::Open(s) => self.open(s.clone()),
+            Item::Close => self.close()?,
+            Item::Segment => self.segment(),
+            Item::Tokens(ids, spans) => self.tokens(ids, spans)?,
+            Item::Turns(plan) => self.turns(plan)?,
         }
         Ok(())
     }
+    fn replay(&mut self, items: &[Item]) -> Result<(), String> {
+        items.iter().try_for_each(|item| self.item(item))
+    }
+    /// Replay the items of a fragment that nothing else holds.
+    fn take(&mut self, items: Vec<Item>) -> Result<(), String> {
+        self.replay(&items)
+    }
 }
 
+/// What a fragment or a component's children hold. Texts that meet are one item.
 #[derive(Default)]
 pub(crate) struct Capture {
-    pub items: Vec<Item>,
-    pending_rc: Option<Rc<str>>,
-    pending_buf: String,
+    items: Vec<Item>,
+    /// The text at the end, once it is joined from several.
+    joined: String,
 }
 
 impl Capture {
-    #[inline]
-    pub(crate) fn flush_text(&mut self) {
-        if let Some(rc) = self.pending_rc.take() {
-            self.items.push(Item::Text(rc));
-        } else if !self.pending_buf.is_empty() {
-            let s = std::mem::take(&mut self.pending_buf);
-            self.items.push(Item::Text(Rc::from(s)));
+    /// Add an item that is not text.
+    #[inline(always)]
+    fn push(&mut self, item: Item) {
+        if !self.joined.is_empty() {
+            self.end_text();
         }
+        self.items.push(item);
+    }
+    #[inline(never)]
+    fn end_text(&mut self) {
+        self.items.push(Item::Text(Rc::from(self.joined.as_str())));
+        self.joined.clear();
+    }
+    /// Whether what it holds ends in text.
+    #[inline]
+    fn ends_in_text(&self) -> bool {
+        !self.joined.is_empty() || matches!(self.items.last(), Some(Item::Text(_)))
     }
     #[inline]
     pub(crate) fn into_items(mut self) -> Vec<Item> {
-        self.flush_text();
+        if !self.joined.is_empty() {
+            self.end_text();
+        }
         self.items
     }
 }
 
 impl Out for Capture {
     fn turns(&mut self, plan: &Rc<crate::turns::TurnPlan>) -> Result<(), String> {
-        self.flush_text();
-        self.items.push(Item::Turns(plan.clone()));
+        self.push(Item::Turns(plan.clone()));
         Ok(())
     }
     fn tokens(&mut self, ids: &Rc<[u32]>, spans: &Rc<[Span]>) -> Result<(), String> {
-        self.flush_text();
-        self.items.push(Item::Tokens(ids.clone(), spans.clone()));
+        self.push(Item::Tokens(ids.clone(), spans.clone()));
         Ok(())
     }
     fn text(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
-        if let Some(rc) = self.pending_rc.take() {
-            self.pending_buf.reserve(rc.len() + s.len());
-            self.pending_buf.push_str(&rc);
-            self.pending_buf.push_str(s);
-        } else {
-            self.pending_buf.push_str(s);
+        if self.joined.is_empty()
+            && let Some(Item::Text(before)) = self.items.pop_if(|last| matches!(last, Item::Text(_)))
+        {
+            // (Room for a few short texts more: a tag often follows the text it closes.)
+            self.joined.reserve(before.len() + s.len() + 128);
+            self.joined.push_str(&before);
         }
+        self.joined.push_str(s);
     }
+    #[inline]
     fn text_rc(&mut self, s: &Rc<str>) {
         if s.is_empty() {
             return;
         }
-        if self.pending_rc.is_none() && self.pending_buf.is_empty() {
-            self.pending_rc = Some(s.clone());
-        } else {
+        if self.ends_in_text() {
             self.text(s);
+        } else {
+            self.items.push(Item::Text(s.clone()));
         }
     }
     fn tok(&mut self, id: u32) {
-        self.flush_text();
-        self.items.push(Item::Tok(id))
+        self.push(Item::Tok(id))
     }
     fn open(&mut self, spec: Rc<SpanSpec>) {
-        self.flush_text();
-        self.items.push(Item::Open(spec))
+        self.push(Item::Open(spec))
     }
     fn close(&mut self) -> Result<(), String> {
-        self.flush_text();
-        self.items.push(Item::Close);
+        self.push(Item::Close);
         Ok(())
     }
     fn segment(&mut self) {
-        self.flush_text();
-        self.items.push(Item::Segment);
+        self.push(Item::Segment);
+    }
+    /// As item by item: a conversation passes through one capture for each component around it.
+    fn replay(&mut self, items: &[Item]) -> Result<(), String> {
+        self.items.reserve(items.len());
+        for item in items {
+            match item {
+                Item::Text(s) => self.text_rc(s),
+                Item::Tok(id) => self.push(Item::Tok(*id)),
+                Item::Open(spec) => self.push(Item::Open(spec.clone())),
+                Item::Close => self.push(Item::Close),
+                item => self.push(item.clone()),
+            }
+        }
+        Ok(())
+    }
+    /// The items move here whole when their texts are joined as they would be here.
+    fn take(&mut self, items: Vec<Item>) -> Result<(), String> {
+        let mut after_text = false;
+        let joined = items.iter().all(|item| match item {
+            Item::Text(s) => !std::mem::replace(&mut after_text, true) && !s.is_empty(),
+            _ => {
+                after_text = false;
+                true
+            }
+        });
+        if !joined {
+            return self.replay(&items);
+        }
+        let mut items = items.into_iter();
+        if let Some(Item::Text(first)) = items.as_slice().first()
+            && self.ends_in_text()
+        {
+            self.text(first);
+            items.next();
+        }
+        if !self.joined.is_empty() && items.len() > 0 {
+            self.end_text();
+        }
+        if self.items.is_empty() {
+            self.items = items.collect();
+        } else {
+            self.items.extend(items);
+        }
+        Ok(())
     }
 }
 
+#[derive(Clone)]
 struct OpenSpan {
     spec: Rc<SpanSpec>,
     start: usize,
     start_mark: Option<usize>,
-    /// Item boundaries inside a drop box, as mark ids: the box's content is encoded as one run
-    /// (as the template wrote it), so a boundary is resolved like a span's.
-    segments: Vec<usize>,
     child_spans_start: usize,
-    /// Tokens a graded child (an elided result) took off this drop box's content, so far; with
-    /// each segment mark, the amount before it. A drop measures undegraded lengths: grading never
-    /// moves the cut.
+    /// Its item boundaries are in `Live::segs` from here on, among those of boxes inside it.
+    segs_start: usize,
+    /// The places layout can go on from (`Live::places`) inside it start here.
+    places_start: usize,
+    /// Tokens a graded child (an elided result) took off this drop box's content, so far. A drop
+    /// measures undegraded lengths: grading never moves the cut.
     inflation: i64,
-    seg_inflation: Vec<i64>,
     /// A result box that took its graded style: its limit under the static style (None: no cap),
     /// for the undegraded length its drop box measures.
     undegraded: Option<Option<usize>>,
+}
+
+/// An item boundary inside a drop box, as a mark: the box's content is encoded as one run (as the
+/// template wrote it), so a boundary is resolved like a span's.
+struct Seg {
+    /// How many spans are open around the box.
+    depth: usize,
+    mark: usize,
+    /// The box's `OpenSpan::inflation` before it.
+    inflation: i64,
 }
 
 pub(crate) struct Live<'e> {
@@ -969,6 +862,7 @@ pub(crate) struct Live<'e> {
     pending_marks: Vec<(usize, usize)>,
     /// mark id -> (token index, straddle)
     marks: Vec<(usize, bool)>,
+    segs: Vec<Seg>,
     open: Vec<OpenSpan>,
     pub spans: Vec<Span>,
     /// Ids produced so far count as "the prompt has started" for Metaspace-first.
@@ -991,6 +885,13 @@ pub(crate) struct Live<'e> {
     /// Per history being laid out: (graded results in it, the next one's index). Hosted
     /// flattening seeds one for its messages.
     pub positions: Vec<(usize, usize)>,
+    /// Why a run could not be encoded, the first time: `finish` returns it.
+    failed: Option<String>,
+    /// Where the next layout can go on from this one, when it is kept (`lay_out`).
+    places: Option<resume::Places>,
+    /// Another cache that may hold runs this one does not: a view's, whose projections read much
+    /// of the text an agent's prompt writes.
+    pub(crate) also: Option<&'e std::cell::RefCell<RunCache>>,
 }
 
 impl<'e> Live<'e> {
@@ -1004,6 +905,7 @@ impl<'e> Live<'e> {
             strip_next_ws: false,
             pending_marks: vec![],
             marks: vec![],
+            segs: vec![],
             open: vec![],
             spans: vec![],
             started: false,
@@ -1014,7 +916,18 @@ impl<'e> Live<'e> {
             window: None,
             capture: None,
             positions: vec![],
+            failed: None,
+            places: None,
+            also: None,
         }
+    }
+
+    /// What a run gives, or nothing when it cannot be encoded.
+    fn encoded<T: std::default::Default>(&mut self, result: Result<T, String>) -> T {
+        result.unwrap_or_else(|e| {
+            self.failed.get_or_insert(e);
+            T::default()
+        })
     }
 
     /// A box's cap in tokens. A share of the window with no window (the binding states no
@@ -1050,10 +963,19 @@ impl<'e> Live<'e> {
             .iter()
             .any(|&(pos, _)| pos > 0 && pos < self.run.len())
         {
-            let (ids, offs) = self.enc.encode_run_offsets_safe(&self.run, first, self.safe);
+            let result = self.enc.try_encode_run_offsets(&self.run, first, self.safe);
+            let (ids, offs) = self.encoded(result);
+            // Tokens cover the run from its start on, so a mark's place is found by halving. (One
+            // that does not follow the token before it is looked for among all of them.)
+            let in_order = offs.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1);
             for (pos, m) in self.pending_marks.drain(..) {
-                let idx = offs.iter().take_while(|o| o.0 < pos).count();
-                let straddle = offs.iter().any(|o| o.0 < pos && pos < o.1);
+                let (idx, straddle) = if in_order {
+                    let idx = offs.partition_point(|o| o.0 < pos);
+                    (idx, idx > 0 && offs[idx - 1].1 > pos)
+                } else {
+                    let idx = offs.iter().take_while(|o| o.0 < pos).count();
+                    (idx, offs.iter().any(|o| o.0 < pos && pos < o.1))
+                };
                 self.marks[m] = (base + idx, straddle);
             }
             self.ids.extend_from_slice(&ids);
@@ -1071,29 +993,37 @@ impl<'e> Live<'e> {
     fn encode_run(&mut self, first: bool) {
         if self.cache.enabled {
             let (s, f) = (self.safe as usize, first as usize);
-            // A run from the last generation moves over with its key (no reallocation).
-            if let Some((k, v)) = self.cache.old[s][f].remove_entry(self.run.as_str()) {
-                self.cache.bytes += k.len() + 4 * v.len();
-                self.cache.maps[s][f].insert(k, v);
-            }
-            let map = &mut self.cache.maps[s][f];
-            if let Some(v) = map.get(self.run.as_str()) {
+            if let Some(v) = self.cache.maps[s][f].get(self.run.as_str()) {
                 self.cache.hits += 1;
                 self.ids.extend_from_slice(v);
+            } else if let Some((k, v)) = self.cache.old[s][f].remove_entry(self.run.as_str()) {
+                // A run from the last generation moves over with its key (no reallocation).
+                self.cache.hits += 1;
+                self.ids.extend_from_slice(&v);
+                self.cache.bytes += k.len() + 4 * v.len();
+                self.cache.maps[s][f].insert(k, v);
             } else {
                 self.cache.misses += 1;
-                let ids = enc_one(self.enc, &self.run, first, self.safe, self.piecewise);
-                let v: Rc<[u32]> = ids.into();
+                let counted = self.cache.counted.get(&self.run).cloned();
+                let held = counted.or_else(|| self.also?.try_borrow().ok()?.peek(s, f, &self.run));
+                let v: Rc<[u32]> = match held {
+                    Some(ids) => ids,
+                    None => match self.enc.try_encode_run(&self.run, first, self.safe) {
+                        Ok(ids) => ids.into(),
+                        Err(e) => return self.encoded(Err(e)),
+                    },
+                };
                 self.ids.extend_from_slice(&v);
                 self.cache.bytes += self.run.len() + 4 * v.len();
                 if self.cache.bytes > RUN_CACHE_BYTES {
-                    self.cache.next_run_generation();
+                    self.cache.rotate();
                 }
                 self.cache.maps[s][f].insert(Box::from(self.run.as_str()), v);
             }
         } else {
-            let v = enc_one(self.enc, &self.run, first, self.safe, self.piecewise);
-            self.ids.extend_from_slice(&v);
+            let result = self.enc.try_encode_run(&self.run, first, self.safe);
+            let ids = self.encoded(result);
+            self.ids.extend_from_slice(&ids);
         }
     }
 
@@ -1110,12 +1040,20 @@ impl<'e> Live<'e> {
     }
 
     pub fn finish(mut self) -> Result<(Vec<u32>, Vec<Span>), String> {
+        self.end()?;
+        Ok((self.ids, self.spans))
+    }
+
+    fn end(&mut self) -> Result<(), String> {
         self.flush();
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         if !self.open.is_empty() || self.hidden_depth != 0 {
             return Err("unclosed span".into());
         }
         self.resolve_spans();
-        Ok((self.ids, self.spans))
+        Ok(())
     }
 
     fn resolve_spans(&mut self) {
@@ -1221,15 +1159,12 @@ impl<'e> Out for Live<'e> {
         if self.hidden_depth > 0 {
             return;
         }
-        if self
-            .open
-            .last()
-            .is_some_and(|o| matches!(o.spec.kind, SpanKind::Box { drop, .. } if drop != Drop::None))
+        if let Some(o) = self.open.last()
+            && matches!(o.spec.kind, SpanKind::Box { drop, .. } if drop != Drop::None)
         {
-            let m = self.mark();
-            let o = self.open.last_mut().unwrap();
-            o.segments.push(m);
-            o.seg_inflation.push(o.inflation);
+            let (depth, inflation) = (self.open.len() - 1, o.inflation);
+            let mark = self.mark();
+            self.segs.push(Seg { depth, mark, inflation });
         }
     }
     /// Dynamic text that contains added-token strings is split here, exactly where the
@@ -1242,28 +1177,23 @@ impl<'e> Out for Live<'e> {
         if self.hidden_depth > 0 {
             return;
         }
+        let enc = self.enc;
+        let mut last = 0;
         if !self.safe
             && !self.piecewise
-            && let Some(ac) = &self.enc.special_ac
+            && let Some(special) = &enc.special_ac
         {
-            let mut last = 0;
-            let mut found = false;
-            for m in ac.find_iter(s) {
-                found = true;
-                if m.start() > last {
-                    self.text_plain(&s[last..m.start()]);
+            while let Some(m) = special.find(s, last..s.len()) {
+                if m.start > last {
+                    self.text_plain(&s[last..m.start]);
                 }
-                self.tok(self.enc.special_strings[m.pattern().as_usize()].1);
-                last = m.end();
-            }
-            if found {
-                if last < s.len() {
-                    self.text_plain(&s[last..]);
-                }
-                return;
+                self.tok(enc.special_strings[m.number].1);
+                last = m.end;
             }
         }
-        self.text_plain(s)
+        if last == 0 || last < s.len() {
+            self.text_plain(&s[last..]);
+        }
     }
     fn tok(&mut self, id: u32) {
         if self.recording(|| Item::Tok(id)) {
@@ -1322,10 +1252,10 @@ impl<'e> Out for Live<'e> {
                 spec,
                 start: self.ids.len(),
                 start_mark: None,
-                segments: vec![],
                 child_spans_start: self.spans.len(),
+                segs_start: self.segs.len(),
+                places_start: self.places.as_ref().map_or(0, resume::Places::len),
                 inflation: 0,
-                seg_inflation: vec![],
                 undegraded,
             });
         } else {
@@ -1341,10 +1271,10 @@ impl<'e> Out for Live<'e> {
                 spec,
                 start: 0,
                 start_mark: Some(m),
-                segments: vec![],
                 child_spans_start: self.spans.len(),
+                segs_start: self.segs.len(),
+                places_start: self.places.as_ref().map_or(0, resume::Places::len),
                 inflation: 0,
-                seg_inflation: vec![],
                 undegraded: None,
             });
             if graded_history {
@@ -1381,7 +1311,10 @@ impl<'e> Out for Live<'e> {
             } => {
                 self.flush();
                 self.resolve_spans();
-                let content: Vec<u32> = self.ids.split_off(o.start);
+                // The content stays where it is while the box shows all of it.
+                let mut ids = std::mem::take(&mut self.ids);
+                let start = o.start;
+                let content = &ids[start..];
                 let n = content.len();
                 // A fixed size is the limit; else the cap, if there is one.
                 let cap = match tok_size {
@@ -1396,18 +1329,28 @@ impl<'e> Out for Live<'e> {
                     let text = m
                         .replace("{hidden}", &hidden.to_string())
                         .replace("{id}", &o.spec.label);
-                    let key = (Box::<str>::from(text.as_str()), this.safe);
-                    let mut ids = match this.cache.markers.get(&key) {
-                        Some(ids) if this.cache.enabled => ids.to_vec(),
-                        _ => {
-                            let ids = this.enc.encode_run(&text, false, this.safe);
-                            if this.cache.enabled {
+                    let mut ids = if !this.cache.enabled {
+                        let result = this.enc.try_encode_run(&text, false, this.safe);
+                        this.encoded(result)
+                    } else {
+                        let key = (Box::<str>::from(text.as_str()), this.safe);
+                        match this.cache.markers.get(&key) {
+                            Some(ids) => ids.to_vec(),
+                            None => {
+                                let held = this.also.and_then(|c| c.try_borrow().ok()?.markers.get(&key).cloned());
+                                let ids: Rc<[u32]> = match held {
+                                    Some(ids) => ids,
+                                    None => match this.enc.try_encode_run(&text, false, this.safe) {
+                                        Ok(ids) => ids.into(),
+                                        Err(e) => return this.encoded(Err(e)),
+                                    },
+                                };
                                 if this.cache.markers.len() > 50_000 {
                                     this.cache.markers.clear();
                                 }
-                                this.cache.markers.insert(key, ids.as_slice().into());
+                                this.cache.markers.insert(key, ids.clone());
+                                ids.to_vec()
                             }
-                            ids
                         }
                     };
                     ids.truncate(lim);
@@ -1425,7 +1368,7 @@ impl<'e> Out for Live<'e> {
                 };
                 // What the box shows of its content and the room its marker gets: the arithmetic
                 // is `fit.rs`, which is proved to stay within the limit (docs/VERIFICATION.md).
-                let room = crate::fit::room(&content, n_measured, *tok_size, cap, scroll.is_some());
+                let room = crate::fit::room(content, n_measured, *tok_size, cap, scroll.is_some());
                 let over = room.over();
                 // The marker's room is reserved at its longest (the most hidden tokens it can name).
                 let reserve = over.map_or(0, |lim| marker(self, n, lim).len());
@@ -1441,12 +1384,12 @@ impl<'e> Out for Live<'e> {
                         // none), clipped if it alone is too big.
                         let mut bounds: Vec<(usize, bool, i64)> = vec![(0, false, 0)];
                         bounds.extend(
-                            o.segments
+                            self.segs[o.segs_start..]
                                 .iter()
-                                .zip(&o.seg_inflation)
-                                .map(|(&m, &f)| {
-                                    let (b, s) = self.marks[m];
-                                    (b - o.start, s, f)
+                                .filter(|seg| seg.depth == self.open.len())
+                                .map(|seg| {
+                                    let (b, s) = self.marks[seg.mark];
+                                    (b - start, s, seg.inflation)
                                 })
                                 .filter(|&(b, _, _)| b > 0 && b < n),
                         );
@@ -1474,9 +1417,22 @@ impl<'e> Out for Live<'e> {
                     vec![]
                 };
                 // The box's tokens, and each kept range: (content start, content end, output offset).
-                let (out, ranges) = fit.assemble(&more_ids, *pad);
-                let start = self.ids.len();
-                self.ids.extend(out);
+                let ranges = if fit.unchanged(*pad) {
+                    vec![]
+                } else {
+                    let (out, ranges) = fit.assemble(&more_ids, *pad);
+                    if hidden > 0
+                        && let Some(places) = &mut self.places
+                    {
+                        let nested = self.open.iter().any(|o| matches!(o.spec.kind, SpanKind::Box { .. }));
+                        let spans = &self.spans[o.child_spans_start..];
+                        places.cut(o.places_start, nested, (start, content), (o.child_spans_start, spans));
+                    }
+                    ids.truncate(start);
+                    ids.extend(out);
+                    ranges
+                };
+                self.ids = ids;
                 // Children are located in the pre-crop token coordinates. Prune hidden
                 // actions and rebase visible spans to the final prompt before publishing it.
                 if hidden > 0 {
@@ -1752,9 +1708,108 @@ mod drop_cut_tests {
 }
 
 #[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn label() -> Rc<SpanSpec> {
+        Rc::new(SpanSpec {
+            label: "part".into(),
+            kind: SpanKind::Label,
+            meta: json!({"n": 1}),
+        })
+    }
+
+    /// One item through the method for its kind.
+    fn put(capture: &mut Capture, item: &Item) {
+        match item {
+            Item::Text(s) => capture.text(s),
+            Item::Tok(id) => capture.tok(*id),
+            Item::Open(spec) => capture.open(spec.clone()),
+            Item::Close => capture.close().unwrap(),
+            Item::Segment => capture.segment(),
+            Item::Tokens(ids, spans) => capture.tokens(ids, spans).unwrap(),
+            Item::Turns(plan) => capture.turns(plan).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_fragment_replayed_or_moved_whole_gives_the_items_it_gives_one_by_one() {
+        let text = |s: &str| Item::Text(s.into());
+        let kinds: Vec<Vec<Item>> = vec![
+            vec![],
+            vec![text("")],
+            vec![text("a")],
+            vec![text("b"), text("c")],
+            vec![text(""), text("d"), text("")],
+            vec![Item::Tok(7)],
+            vec![Item::Open(label()), text("e"), Item::Close],
+            vec![Item::Segment, text("f")],
+            vec![Item::Tokens(vec![1, 2].into(), vec![].into()), text("g")],
+            vec![text("h"), Item::Segment, text(""), Item::Segment],
+        ];
+        // Every three of them in a row: what comes before and after decides which texts meet.
+        for (a, first) in kinds.iter().enumerate() {
+            for (b, second) in kinds.iter().enumerate() {
+                for (c, third) in kinds.iter().enumerate() {
+                    let (mut whole, mut single) = (Capture::default(), Capture::default());
+                    let mut moved = Capture::default();
+                    for fragment in [first, second, third] {
+                        whole.replay(fragment).unwrap();
+                        moved.take(fragment.clone()).unwrap();
+                        fragment.iter().for_each(|item| put(&mut single, item));
+                    }
+                    let (whole, single) = (whole.into_items(), single.into_items());
+                    assert_eq!(format!("{whole:?}"), format!("{single:?}"), "{a} {b} {c}");
+                    let moved = moved.into_items();
+                    assert_eq!(format!("{moved:?}"), format!("{single:?}"), "{a} {b} {c}, moved");
+                    let texts_meet = |w: &[Item]| matches!(w, [Item::Text(_), Item::Text(_)]);
+                    assert!(!whole.windows(2).any(texts_meet), "{a} {b} {c}: {whole:?}");
+                    assert!(
+                        !whole.iter().any(|x| matches!(x, Item::Text(s) if s.is_empty())),
+                        "{a} {b} {c}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod live_tests {
     use super::*;
     use serde_json::json;
+
+    /// A text that the tokenizer's pattern has too many ways to match stops the render: what it would
+    /// have written is not left out of the prompt, nor kept for the next render.
+    #[test]
+    fn a_run_that_cannot_be_encoded_is_the_layouts_error() {
+        let file = json!({
+            "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "(?:ab?|[a-z])*0|[^0]"},
+                "behavior": "Isolated", "invert": false},
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+        });
+        let path = std::env::temp_dir().join(format!("aff-hard-pattern-{}.json", std::process::id()));
+        std::fs::write(&path, file.to_string()).unwrap();
+        let e = Encoder::from_file(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut cache = RunCache::new(true);
+        let mut lay_out = |text: &str| {
+            let mut live = Live::new(&e, &mut cache);
+            live.text(text);
+            live.finish().map(|(ids, _)| ids)
+        };
+        let error = lay_out(&"a".repeat(64)).unwrap_err();
+        assert!(error.contains("more ways to match a text than can be tried"), "{error}");
+        assert_eq!(lay_out("ab").unwrap(), [0, 1]);
+        assert!(
+            cache
+                .maps
+                .iter()
+                .flatten()
+                .all(|runs| !runs.contains_key(&*"a".repeat(64)))
+        );
+    }
 
     #[test]
     #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
@@ -1783,5 +1838,165 @@ mod live_tests {
             [prefix.clone(), ids.to_vec(), e.encode_run("suffix", false, false)].concat()
         );
         assert_eq!((spans[0].start, spans[0].end), (prefix.len() + 1, prefix.len() + 3));
+    }
+
+    fn gpt2() -> Encoder {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../library/assets/gpt2-tokenizer.json");
+        Encoder::from_file(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_span_that_ends_inside_a_text_ends_where_a_scan_of_the_texts_tokens_puts_it() {
+        let e = gpt2();
+        let spec = Rc::new(SpanSpec {
+            label: "part".into(),
+            kind: SpanKind::Label,
+            meta: json!({}),
+        });
+        let mut seed = 7u64;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        // (Some characters take several tokens, and some tokens hold several of the words.)
+        let words = [
+            "a",
+            "b",
+            " word",
+            "é",
+            "中文",
+            "🙂",
+            "\n",
+            "  ",
+            "12",
+            "'s",
+            "",
+            "<|endoftext|>",
+        ];
+        let mut inside_a_token = 0;
+        for round in 0..200 {
+            let safe = round % 3 == 0;
+            let mut cache = RunCache::new(round % 2 == 0);
+            let mut live = Live::new(&e, &mut cache);
+            live.safe = safe;
+            let (mut text, mut open, mut ends) = (String::new(), vec![], vec![]);
+            for _ in 0..60 {
+                match random(4) {
+                    0 => {
+                        live.open(spec.clone());
+                        open.push(text.len());
+                    }
+                    1 if !open.is_empty() => {
+                        live.close().unwrap();
+                        ends.push((open.pop().unwrap(), text.len()));
+                    }
+                    _ => {
+                        let word = words[random(words.len())];
+                        live.text(word);
+                        text += word;
+                    }
+                }
+            }
+            while let Some(start) = open.pop() {
+                live.close().unwrap();
+                ends.push((start, text.len()));
+            }
+            let (ids, spans) = live.finish().unwrap();
+            let (want, tokens) = e.encode_run_offsets_safe(&text, true, safe);
+            assert_eq!(ids, want, "{text:?}");
+            let before = |at: usize| tokens.iter().filter(|token| token.0 < at).count();
+            let inside = |at: usize| tokens.iter().any(|token| token.0 < at && at < token.1);
+            assert_eq!(spans.len(), ends.len());
+            for (span, (start, end)) in spans.iter().zip(ends) {
+                let cuts = inside(start) || inside(end);
+                assert_eq!(
+                    (span.start, span.end, span.straddle),
+                    (before(start), before(end), cuts),
+                    "{start}..{end} of {text:?}"
+                );
+                inside_a_token += usize::from(cuts);
+            }
+        }
+        assert!(inside_a_token > 100, "{inside_a_token} spans end inside a token");
+    }
+
+    /// `text` laid out alone by an agent whose view has the cache `view`.
+    fn laid(
+        e: &Encoder,
+        view: &std::cell::RefCell<RunCache>,
+        cache: &mut RunCache,
+        text: &str,
+        safe: bool,
+    ) -> Vec<u32> {
+        let mut live = Live::new(e, cache);
+        live.safe = safe;
+        live.also = Some(view);
+        live.text(text);
+        live.finish().unwrap().0
+    }
+
+    #[test]
+    fn a_text_whose_tokens_were_counted_is_laid_out_with_the_ids_of_the_count() {
+        let e = gpt2();
+        let view = std::cell::RefCell::new(RunCache::new(true));
+        let output: Rc<str> = "test suite::case_0012 ... ok (12 ms)\n".repeat(30).into();
+        for _ in 0..2 {
+            assert_eq!(
+                view.borrow_mut().count(&e, &output).unwrap(),
+                e.encode_run(&output, true, true).len()
+            );
+        }
+        let counted = view.borrow().counted.get(&output).unwrap().clone();
+        for safe in [false, true] {
+            let mut cache = RunCache::new(true);
+            assert_eq!(
+                laid(&e, &view, &mut cache, &output, safe),
+                e.encode_run(&output, true, safe)
+            );
+            let used = cache.peek(safe as usize, 1, &output).unwrap();
+            assert!(Rc::ptr_eq(&used, &counted), "safe {safe}: encoded again");
+        }
+    }
+
+    /// Where a control token is spelled in the text, a count reads text and a layout may read the token.
+    #[test]
+    fn a_counted_text_that_spells_a_control_token_is_still_laid_out_as_the_app_says() {
+        let e = gpt2();
+        let view = std::cell::RefCell::new(RunCache::new(true));
+        let output: Rc<str> = "a line of output<|endoftext|>\n".repeat(10).into();
+        let as_text = e.encode_run(&output, true, true);
+        assert_eq!(view.borrow_mut().count(&e, &output).unwrap(), as_text.len());
+        assert_eq!(laid(&e, &view, &mut RunCache::new(true), &output, true), as_text);
+        let as_tokens = e.encode_run(&output, true, false);
+        assert!(as_tokens.len() < as_text.len());
+        assert_eq!(laid(&e, &view, &mut RunCache::new(true), &output, false), as_tokens);
+    }
+
+    #[test]
+    fn counting_keeps_a_few_texts_and_a_bounded_number_of_bytes() {
+        let e = gpt2();
+        let mut view = RunCache::new(true);
+        let text =
+            |i: usize, lines: usize| -> Rc<str> { format!("line {i} of a tool's output\n").repeat(lines).into() };
+        let held = |view: &RunCache| -> usize {
+            let kept = view.counted.texts.iter();
+            kept.map(|(text, ids)| text.len() + 4 * ids.len()).sum()
+        };
+        for i in 0..40 {
+            view.count(&e, &text(i, 10)).unwrap();
+            assert_eq!(view.counted.bytes, held(&view));
+        }
+        assert_eq!(view.counted.texts.len(), Counted::TEXTS);
+        assert!(view.counted.get(&text(39, 10)).is_some() && view.counted.get(&text(0, 10)).is_none());
+        for i in 0..8 {
+            view.count(&e, &text(i, 30_000)).unwrap();
+            assert!(view.counted.bytes <= Counted::BYTES);
+            assert_eq!(view.counted.bytes, held(&view));
+        }
+        // A short text and a very long one are counted without keeping them.
+        for text in [text(1, 1), text(1, 50_000)] {
+            assert_eq!(view.count(&e, &text).unwrap(), e.count_run(&text));
+            assert!(view.counted.get(&text).is_none());
+        }
     }
 }

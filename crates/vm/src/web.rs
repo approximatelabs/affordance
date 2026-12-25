@@ -7,8 +7,8 @@ thread_local! {
 }
 
 pub(crate) fn install(program: &mut Program) -> Result<(), String> {
-    // The embedded module owns its private bindings. Share its immutable ASTs while each
-    // render evaluates fresh classes; public globals remain shadowable in app modules.
+    // The embedded module owns its private bindings. Programs share its immutable ASTs and
+    // evaluate their own classes; public globals remain shadowable in app modules.
     let module = STANDARD.with(|cell| {
         if cell.get().is_none() {
             let module = Parser::new(include_str!("web.tsx"), "affordance:web").module_tsx()?;

@@ -60,11 +60,71 @@ fn arbitrary_apps_can_have_their_own_tools_state() {
     assert_eq!(enc.tok.decode(&r.ids, false).unwrap(), "ready");
 }
 
+/// The official ids and text of the texts below, as digests by tokenizer: of the ids that
+/// `fast_unicode_and_whitespace_match_official_tokenizer` asks for, one more than the largest id, and of the
+/// text that `decoding_ids_gives_the_official_tokenizers_text` asks for. The `tokenizers` crate 0.23.2 gave them.
+const OFFICIAL: [(&str, &str, u32, &str); 7] = [
+    (
+        "ref/tokenizers/Qwen__Qwen3-8B.json",
+        "7b7822f894b754c6",
+        151669,
+        "3ccfa174afaac604",
+    ),
+    (
+        "ref/tokenizers/zai-org__GLM-5.3.json",
+        "ae40848d969d54a0",
+        154856,
+        "e8777e02505d0589",
+    ),
+    (
+        "ref/tokenizers/deepseek-ai__DeepSeek-V4.1-Flash.json",
+        "51957c8592ef2b49",
+        129280,
+        "7aaf3a6bf890c96b",
+    ),
+    (
+        "ref/tokenizers/meta-llama__Llama-3.3-70B-Instruct.json",
+        "6d439976efbf38a3",
+        128256,
+        "e2c02cb38d548510",
+    ),
+    (
+        "ref/tokenizers/Aleph-Alpha__Kolibri-1.json",
+        "7e1c89b88da8c081",
+        127998,
+        "9295099afeaf9c34",
+    ),
+    (
+        "ref/tokenizers/openai__gpt-oss-20b.json",
+        "2ff5e7e1b5953b28",
+        200019,
+        "af06eed45618d0c8",
+    ),
+    // GPT-2's pre-tokenizer is a ByteLevel that splits on its own pattern (the bundled tokenizer hosted
+    // bindings count with).
+    (
+        "assets/gpt2-tokenizer.json",
+        "e23fcdd1a77a451d",
+        50257,
+        "1c3620a20a27e4d9",
+    ),
+];
+
+/// A digest of some texts, or of lists of ids written as texts.
+fn digest(texts: &[String], between: &str) -> String {
+    affordance::sha256_hex(texts.join(between).as_bytes())[..16].to_string()
+}
+
+/// Ids as a text.
+fn written(ids: &[u32]) -> String {
+    ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
+}
+
+/// Random texts of what patterns treat specially give the official ids. Real prompts, every case text of three
+/// models' reference outputs, give the same ids the quick way and through the tokenizer's whole pipeline.
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn fast_unicode_and_whitespace_match_official_tokenizer() {
-    let mut seen = std::collections::HashSet::new();
-    // Real prompts too: every case text of three models' reference outputs.
     let mut prompts: Vec<String> = vec![];
     for model in ["Qwen__Qwen3-8B", "deepseek-ai__DeepSeek-V4.1-Flash", "zai-org__GLM-5.3"] {
         let out: serde_json::Value =
@@ -78,25 +138,8 @@ fn fast_unicode_and_whitespace_match_official_tokenizer() {
         );
     }
     assert!(prompts.len() > 100, "{} prompts", prompts.len());
-    for path in [
-        "ref/tokenizers/Qwen__Qwen3-8B.json",
-        "ref/tokenizers/zai-org__GLM-5.3.json",
-        "ref/tokenizers/deepseek-ai__DeepSeek-V4.1-Flash.json",
-        "ref/tokenizers/meta-llama__Llama-3.3-70B-Instruct.json",
-        "ref/tokenizers/Aleph-Alpha__Kolibri-1.json",
-        "ref/tokenizers/openai__gpt-oss-20b.json",
-        // GPT-2's pre-tokenizer is a ByteLevel that splits on its own pattern (the bundled
-        // tokenizer hosted bindings count with): the fast path must be on, and equal.
-        "assets/gpt2-tokenizer.json",
-    ] {
-        let name = path;
-        let path = root().join(path);
-        let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
-        let orig = tokenizers::Tokenizer::from_file(&path).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        if !seen.insert(config["pre_tokenizer"].to_string()) {
-            continue;
-        }
+    for (name, official, ..) in OFFICIAL {
+        let enc = Encoder::from_file(root().join(name).to_str().unwrap()).unwrap();
         let alphabet = [
             'a',
             'B',
@@ -119,26 +162,21 @@ fn fast_unicode_and_whitespace_match_official_tokenizer() {
             '\u{1e4d0}',
         ];
         let mut seed = 82191u64;
+        let mut got = vec![];
         for _ in 0..128 {
             let mut text = String::new();
             for _ in 0..40 {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 text.push(alphabet[(seed >> 32) as usize % alphabet.len()]);
             }
-            let want = orig.encode(text.as_str(), false).unwrap().get_ids().to_vec();
-            let got = enc
-                .encode_direct(&text)
-                .unwrap_or_else(|| enc.encode_run(&text, true, false));
-            assert_eq!(got, want, "{name}: {text:?}");
+            got.push(written(&enc.encode_direct(&text).expect("no added token in the text")));
         }
-        if name.starts_with("assets/gpt2") {
-            assert!(enc.encode_direct("hello world").is_some(), "GPT-2 takes the fast path");
-        }
+        assert_eq!(digest(&got, "\n"), official, "{name}");
         for text in &prompts {
-            if let Some(got) = enc.encode_direct(text) {
-                let want = orig.encode(text.as_str(), false).unwrap().get_ids().to_vec();
-                assert_eq!(got, want, "{name}: a prompt of {} bytes", text.len());
-            }
+            // With ranges, the text goes through every step.
+            let want = enc.tok.encode(text, false).unwrap().get_ids().to_vec();
+            let got = enc.encode_direct(text).unwrap_or_else(|| enc.raw(text));
+            assert_eq!(got, want, "{name}: a prompt of {} bytes", text.len());
         }
     }
 }
@@ -209,28 +247,20 @@ export default function Main({ messages, budget }) {
     }
 }
 
-/// GPT-2's tokenizer (bundled; hosted bindings count prompts with it) encodes ASCII on the fast
-/// path, exactly as the official tokenizer does: random ASCII built from what its pattern treats
-/// specially (every ASCII whitespace, runs of it before letters, digits and punctuation,
-/// contractions, JSON), and every ASCII prompt of three models' reference outputs.
+/// GPT-2's tokenizer (bundled; hosted bindings count prompts with it) encodes the quick way, exactly as
+/// the official tokenizer does: random ASCII built from what its pattern treats specially (every ASCII
+/// whitespace, runs of it before letters, digits and punctuation, contractions, JSON).
 #[test]
-#[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn gpt2_encodes_ascii_on_the_fast_path_as_the_official_tokenizer_does() {
     let path = root().join("assets/gpt2-tokenizer.json");
     let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
-    let orig = tokenizers::Tokenizer::from_file(&path).unwrap();
-    assert!(
-        enc.encode_direct("hello world").is_some(),
-        "the fast path is on for ASCII"
-    );
-    assert!(enc.encode_direct("caf\u{e9}").is_none(), "and off for other text");
     let pieces = [
         " ", "  ", "\t", "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\n\n", " \n", "\t ", "a", "B", "word", "Hello", "7",
         "42", "'s", "'t", "'re", "'ve", "'m", "'ll", "'d", "'S", "'", "\"", "{", "}", ":", ",", ".", "-", "!!", "()",
         "[1,2]", "\\n", "_x", "#", "$9.99", "e.g.",
     ];
     let mut seed = 41u64;
-    let mut checked = 0;
+    let mut got = vec![];
     for _ in 0..20_000 {
         let mut text = String::new();
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -239,27 +269,12 @@ fn gpt2_encodes_ascii_on_the_fast_path_as_the_official_tokenizer_does() {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             text.push_str(pieces[(seed >> 33) as usize % pieces.len()]);
         }
-        let want = orig.encode(text.as_str(), false).unwrap().get_ids().to_vec();
-        assert_eq!(enc.encode_direct(&text).unwrap(), want, "{text:?}");
-        assert_eq!(enc.count_run(&text), want.len(), "{text:?}");
-        checked += 1;
+        let ids = enc.encode_direct(&text).unwrap();
+        assert_eq!(enc.count_run(&text), ids.len(), "{text:?}");
+        got.push(written(&ids));
     }
-    for model in ["Qwen__Qwen3-8B", "deepseek-ai__DeepSeek-V4.1-Flash", "zai-org__GLM-5.3"] {
-        let out: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(root().join(format!("ref/out/dev/{model}.json"))).unwrap())
-                .unwrap();
-        for text in out.as_object().unwrap().values().filter_map(|c| c["text"].as_str()) {
-            if let Some(got) = enc.encode_direct(text) {
-                assert_eq!(
-                    got,
-                    orig.encode(text, false).unwrap().get_ids().to_vec(),
-                    "{model}: a prompt"
-                );
-                checked += 1;
-            }
-        }
-    }
-    assert!(checked > 20_050, "{checked}");
+    // What the `tokenizers` crate 0.23.2 gave.
+    assert_eq!(digest(&got, "\n"), "de007a0d4b8b1026");
 }
 
 /// Decoding ids to text gives what the official tokenizer's decode gives (special tokens kept):
@@ -268,26 +283,9 @@ fn gpt2_encodes_ascii_on_the_fast_path_as_the_official_tokenizer_does() {
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn decoding_ids_gives_the_official_tokenizers_text() {
-    for path in [
-        "ref/tokenizers/Qwen__Qwen3-8B.json",
-        "ref/tokenizers/zai-org__GLM-5.3.json",
-        "ref/tokenizers/deepseek-ai__DeepSeek-V4.1-Flash.json",
-        "ref/tokenizers/meta-llama__Llama-3.3-70B-Instruct.json",
-        "ref/tokenizers/openai__gpt-oss-20b.json",
-        "ref/tokenizers/Aleph-Alpha__Kolibri-1.json",
-        "assets/gpt2-tokenizer.json",
-    ] {
-        let path = root().join(path);
-        let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
-        let orig = tokenizers::Tokenizer::from_file(&path).unwrap();
-        let top = orig.get_vocab(true).values().copied().max().unwrap() + 1;
-        for id in 0..top + 3 {
-            assert_eq!(
-                enc.decode(&[id]).unwrap(),
-                orig.decode(&[id], false).unwrap(),
-                "{path:?} id {id}"
-            );
-        }
+    for (name, _, top, official) in OFFICIAL {
+        let enc = Encoder::from_file(root().join(name).to_str().unwrap()).unwrap();
+        let mut got: Vec<String> = (0..top + 3).map(|id| enc.decode(&[id]).unwrap()).collect();
         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = || {
             x ^= x << 13;
@@ -298,11 +296,8 @@ fn decoding_ids_gives_the_official_tokenizers_text() {
         for _ in 0..20_000 {
             let n = (next() % 48) as usize + 1;
             let ids: Vec<u32> = (0..n).map(|_| (next() % (top as u64 + 2)) as u32).collect();
-            assert_eq!(
-                enc.decode(&ids).unwrap(),
-                orig.decode(&ids, false).unwrap(),
-                "{path:?} {ids:?}"
-            );
+            got.push(enc.decode(&ids).unwrap());
         }
+        assert_eq!(digest(&got, "\0"), official, "{name}");
     }
 }

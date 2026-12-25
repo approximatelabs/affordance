@@ -8,10 +8,7 @@ use crate::{
 pub(crate) fn install(program: &mut Program) -> RResult<()> {
     let name: Sym = Rc::from("loadModule");
     let module = Module {
-        consts: vec![(
-            name.clone(),
-            Expr::Lit(Value::Native(Rc::<str>::from("\0compiler.loadModule").into())),
-        )],
+        consts: vec![(name.clone(), Expr::Lit(Value::Native("\0compiler.loadModule".into())))],
         exports: [(name.clone(), name)].into(),
         ..Default::default()
     };
@@ -21,15 +18,29 @@ pub(crate) fn install(program: &mut Program) -> RResult<()> {
 impl<'p> Interp<'p> {
     /// Module initialization gets its own lexical frame, not the caller's locals or effects.
     /// It shares fuel/depth accounting and ordinary evaluation; the environment survives it.
-    pub(super) fn initialize_value(&mut self, instance: Rc<Instance>, name: Sym, expression: &Expr) -> RResult<()> {
+    pub(super) fn initialize_value(
+        &mut self,
+        instance: &Rc<Instance>,
+        at: u32,
+        code: Result<Rc<crate::regvm::Chunk>, String>,
+    ) -> RResult<()> {
+        if let Ok(chunk) = &code
+            && let Some(value) = chunk.literal()
+        {
+            // (It counts as the call it is in place of.)
+            self.enter_call()?;
+            self.depth -= 1;
+            instance.initialize(at, value);
+            return Ok(());
+        }
         let mark = self.document_mark();
         let old_scope = std::mem::replace(&mut self.scope, instance.clone());
         let old_acting = std::mem::replace(&mut self.acting, false);
-        // Initializer ASTs are transient; their results are already retained as constants.
+        // An initializer runs once; its result is already retained as a constant.
         let old_memo = self.memo.take();
         self.initializing += 1;
-        let result = match crate::regvm::compile_expr(expression, true) {
-            Ok(chunk) => self.run_regvm(chunk, instance.clone(), vec![], None, None),
+        let result = match code {
+            Ok(chunk) => self.run_regvm(chunk, instance.clone(), vec![], None, None, None, None),
             Err(msg) => err(msg),
         };
         self.initializing -= 1;
@@ -38,9 +49,9 @@ impl<'p> Interp<'p> {
         self.memo = old_memo;
         self.abort_document(mark);
         match result {
-            Ok(value) => instance.initialize(name, value),
+            Ok(value) => instance.initialize(at, value),
             Err(error) if error.starts_with("this tokenizer has no special token") => {
-                instance.bindings.borrow_mut().insert(name, Cell::Unavailable(error));
+                instance.set(at, Cell::Unavailable(error));
             }
             Err(error) => return Err(error),
         }
@@ -148,18 +159,20 @@ impl<'p> Interp<'p> {
             }
         }
         let linked = crate::modules::declarations(&id, &module, linked)?;
-        let instance = Instance::new(linked.types);
-        for (name, definition) in module.funcs {
-            instance.bindings.borrow_mut().insert(name, Cell::Function(definition));
-        }
-        for (name, _) in &module.consts {
-            instance.bindings.borrow_mut().insert(name.clone(), Cell::Uninitialized);
-        }
+        let names: Vec<Sym> = linked.bindings.into_keys().collect();
+        let cells = names.iter().map(|name| match module.funcs.get(name) {
+            Some(function) => Cell::Function(function.clone()),
+            None => Cell::Uninitialized,
+        });
+        let cells = cells.collect();
+        let names: Rc<crate::hash::HashMap<Sym, u32>> = Rc::new(names.into_iter().zip(0..).collect());
+        let instance = Instance::new(linked.types, names.clone(), cells);
         for (name, value) in values {
-            instance.initialize(name, value);
+            instance.initialize(names[&name], value);
         }
         for (name, expression) in &module.consts {
-            self.initialize_value(instance.clone(), name.clone(), expression)?;
+            let code = crate::regvm::compile_expr(expression, true);
+            self.initialize_value(&instance, names[name], code)?;
         }
         let mut exports = Map::default();
         let mut names = module.exports.into_iter().collect::<Vec<_>>();

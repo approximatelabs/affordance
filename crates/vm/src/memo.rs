@@ -19,8 +19,8 @@
 //!
 //! The store also keeps the turn each transcript record maps to (`TurnStrategy`), by record.
 use crate::emit::Item;
+use crate::hash::{HashMap, HashSet};
 use crate::value::{Text, Value};
-use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::rc::Rc;
 
 pub type ScanKey = (usize, String, usize);
@@ -218,9 +218,14 @@ fn deps_eq(a: &Value, b: &Value) -> bool {
 /// A record's fields, for recognizing a record rebuilt with the same fields: field names with
 /// each value's identity (a scalar or a string by value, a container by address).
 fn shallow_key(record: &Value) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
+    use std::hash::{BuildHasher, Hash, Hasher};
+    thread_local! {
+        /// The same for every key of the thread, so that the same fields have the same key.
+        static KEYS: crate::hash::RandomState = crate::hash::RandomState::default();
+    }
     let Value::Map(m) = record else { return None };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // A tool's result is one of the fields, however long. (Records that share a key are compared.)
+    let mut h = KEYS.with(BuildHasher::build_hasher);
     for (k, v) in m.read().iter() {
         k.hash(&mut h);
         match v {

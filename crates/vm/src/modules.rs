@@ -1,5 +1,10 @@
 //! File-local lexical bindings. Runtime values retain source names; only loader keys are private.
-use crate::{ast::Sym, emit::Encoder, interp::Program, parser::Module};
+use crate::{
+    ast::Sym,
+    emit::Encoder,
+    interp::{Constant, Program},
+    parser::Module,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -32,9 +37,12 @@ pub(crate) fn link(program: &mut Program, id: Sym, module: Module, mut scope: Sc
     program
         .funcs
         .extend(module.funcs.into_iter().map(|(name, f)| (key(&id, &name), f)));
-    program
-        .consts
-        .extend(module.consts.into_iter().map(|(name, e)| (key(&id, &name), e)));
+    program.consts.extend(
+        module
+            .consts
+            .into_iter()
+            .map(|(name, e)| Constant::new(key(&id, &name), e)),
+    );
     program.pragmas.extend(module.pragmas);
     program.modules.insert(id, scope);
     Ok(())
@@ -207,14 +215,25 @@ fn install(
 
 static NEXT_MODULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+type Types = Rc<HashMap<String, crate::tsx::TsType>>;
+
+/// The names a module declares and imports, and where each is among its cells.
+type Names = Rc<crate::hash::HashMap<Sym, u32>>;
+
+/// The instances of a program's modules, each at its module's place (`Start`).
+pub(crate) type Instances = Rc<Vec<Rc<Instance>>>;
+
 /// A lexical module instance. Runtime functions own this environment, not a lookup into
 /// whichever startup Program happens to be executing them.
 #[derive(Debug)]
 pub struct Instance {
     /// Monotonic id used as a cache key (immune to allocator address reuse after `loadModule` drops).
     pub(crate) id: u64,
-    pub(crate) types: Rc<HashMap<String, crate::tsx::TsType>>,
-    pub(crate) bindings: std::cell::RefCell<ahash::AHashMap<Sym, Cell>>,
+    pub(crate) types: Types,
+    /// The same for every instance of the module.
+    names: Names,
+    /// What each name stands for in this instance; none once the instance is taken apart.
+    pub(crate) cells: std::cell::RefCell<Vec<Cell>>,
     pub(crate) frozen: std::cell::Cell<bool>,
 }
 #[derive(Debug)]
@@ -222,50 +241,182 @@ pub(crate) enum Cell {
     Uninitialized,
     Ready(crate::value::Value),
     Function(Rc<crate::ast::Func>),
-    Alias(Rc<Instance>, Sym),
+    /// A name of another module, by its place there.
+    Alias(Rc<Instance>, u32),
     Unavailable(String),
 }
 impl Instance {
-    pub(crate) fn new(types: Rc<HashMap<String, crate::tsx::TsType>>) -> Rc<Self> {
+    pub(crate) fn new(types: Types, names: Names, cells: Vec<Cell>) -> Rc<Self> {
         Rc::new(Self {
             id: NEXT_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             types,
-            bindings: Default::default(),
+            names,
+            cells: cells.into(),
             frozen: std::cell::Cell::new(false),
         })
     }
+    /// The one instance with no bindings: the scope of a run before its constants are ready. It is
+    /// frozen, so that nothing writes to what the runs of a thread share.
+    pub(crate) fn none() -> Rc<Self> {
+        thread_local! {
+            static NONE: Rc<Instance> = {
+                let none = Instance::new(Default::default(), Default::default(), vec![]);
+                none.frozen.set(true);
+                none
+            };
+        }
+        NONE.with(Rc::clone)
+    }
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.bindings.borrow().contains_key(name)
+        self.names.contains_key(name)
+    }
+    /// Where `name` is among the cells.
+    pub(crate) fn place(&self, name: &str) -> Option<u32> {
+        self.names.get(name).copied()
     }
     pub(crate) fn get(self: &Rc<Self>, name: &str) -> crate::value::Value {
+        self.place(name).map_or(crate::value::Value::Undef, |at| self.at(at))
+    }
+    /// What the name at a place stands for.
+    pub(crate) fn at(self: &Rc<Self>, at: u32) -> crate::value::Value {
         use crate::value::{Function, Value};
-        let (module, name) = {
-            let bindings = self.bindings.borrow();
-            match bindings.get(name) {
-                Some(Cell::Ready(v)) => return v.clone(),
-                Some(Cell::Function(definition)) => {
-                    return Value::Func(Rc::new(Function {
-                        definition: definition.clone(),
-                        module: self.clone(),
-                    }));
-                }
-                Some(Cell::Alias(module, name)) => (module.clone(), name.clone()),
-                Some(Cell::Uninitialized) => return crate::interp::uninitialized(),
-                _ => return Value::Undef,
+        let (module, at) = match self.cells.borrow().get(at as usize) {
+            Some(Cell::Ready(v)) => return v.clone(),
+            Some(Cell::Function(definition)) => {
+                return Value::Func(Rc::new(Function {
+                    definition: definition.clone(),
+                    module: self.clone(),
+                }));
             }
+            Some(Cell::Alias(module, at)) => (module.clone(), *at),
+            Some(Cell::Uninitialized) => return crate::interp::uninitialized(),
+            _ => return Value::Undef,
         };
-        module.get(&name)
+        module.at(at)
+    }
+    /// Whether `name` is a constant or an import of one, evaluated, whose value passes `test`.
+    pub(crate) fn is_ready(&self, name: &str, test: impl Fn(&crate::value::Value) -> bool) -> bool {
+        let Some(at) = self.place(name) else {
+            return false;
+        };
+        match self.cells.borrow().get(at as usize) {
+            Some(Cell::Ready(v)) => test(v),
+            Some(Cell::Alias(module, at)) => {
+                matches!(module.cells.borrow().get(*at as usize), Some(Cell::Ready(v)) if test(v))
+            }
+            _ => false,
+        }
     }
     pub(crate) fn unavailable(&self, name: &str) -> Option<String> {
-        match self.bindings.borrow().get(name) {
+        self.unavailable_at(self.place(name)?)
+    }
+    fn unavailable_at(&self, at: u32) -> Option<String> {
+        match self.cells.borrow().get(at as usize) {
             Some(Cell::Unavailable(error)) => Some(error.clone()),
-            Some(Cell::Alias(module, name)) => module.unavailable(name),
+            Some(Cell::Alias(module, at)) => module.unavailable_at(*at),
             _ => None,
         }
     }
-    pub(crate) fn initialize(self: &Rc<Self>, name: Sym, value: crate::value::Value) {
+    pub(crate) fn initialize(self: &Rc<Self>, at: u32, value: crate::value::Value) {
         crate::value::freeze(&value);
         crate::heap::note_module_write(self, &value);
-        self.bindings.borrow_mut().insert(name, Cell::Ready(value));
+        self.set(at, Cell::Ready(value));
+    }
+    pub(crate) fn set(&self, at: u32, cell: Cell) {
+        self.cells.borrow_mut()[at as usize] = cell;
+    }
+}
+
+/// Every module of a program as a run finds it before it evaluates a constant. Worked out once: a
+/// run makes its instances from it without looking a name up.
+pub(crate) struct Start {
+    modules: Vec<Blank>,
+    /// Where each module is in `modules`.
+    places: HashMap<Sym, usize>,
+    /// Each constant's module and its place there.
+    pub(crate) constants: Vec<(usize, u32)>,
+}
+
+struct Blank {
+    types: Types,
+    names: Names,
+    cells: Vec<BlankCell>,
+}
+
+enum BlankCell {
+    Constant,
+    Function(Rc<crate::ast::Func>),
+    /// The module it is from, and its place there.
+    Import(usize, u32),
+}
+
+impl Start {
+    pub(crate) fn of(program: &Program) -> Start {
+        let modules: Vec<(&Sym, &Scope)> = program.modules.iter().collect();
+        let places: HashMap<Sym, usize> = modules
+            .iter()
+            .enumerate()
+            .map(|(at, (id, _))| ((*id).clone(), at))
+            .collect();
+        let names: Vec<Names> = modules
+            .iter()
+            .map(|(_, scope)| Rc::new(scope.bindings.keys().cloned().zip(0..).collect()))
+            .collect();
+        let place = |binding: &Binding| {
+            let module = places[&binding.module];
+            (module, names[module][&binding.name])
+        };
+        let blanks = modules
+            .iter()
+            .enumerate()
+            .map(|(at, (_, scope))| Blank {
+                types: scope.types.clone(),
+                names: names[at].clone(),
+                // (In the order `names` numbered them.)
+                cells: scope
+                    .bindings
+                    .values()
+                    .map(|target| match (place(target), program.funcs.get(target)) {
+                        ((module, place), _) if module != at => BlankCell::Import(module, place),
+                        (_, Some(function)) => BlankCell::Function(function.clone()),
+                        (_, None) => BlankCell::Constant,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Start {
+            constants: program.consts.iter().map(|constant| place(&constant.binding)).collect(),
+            modules: blanks,
+            places,
+        }
+    }
+
+    /// Where a module is among the instances.
+    pub(crate) fn place(&self, module: &str) -> Option<usize> {
+        self.places.get(module).copied()
+    }
+
+    /// New instances of every module, their constants not evaluated.
+    pub(crate) fn instances(&self) -> Vec<Rc<Instance>> {
+        let instances: Vec<_> = self
+            .modules
+            .iter()
+            .map(|blank| {
+                Instance::new(
+                    blank.types.clone(),
+                    blank.names.clone(),
+                    Vec::with_capacity(blank.cells.len()),
+                )
+            })
+            .collect();
+        for (blank, instance) in self.modules.iter().zip(&instances) {
+            let cells = blank.cells.iter().map(|cell| match cell {
+                BlankCell::Constant => Cell::Uninitialized,
+                BlankCell::Function(function) => Cell::Function(function.clone()),
+                BlankCell::Import(module, at) => Cell::Alias(instances[*module].clone(), *at),
+            });
+            instance.cells.borrow_mut().extend(cells);
+        }
+        instances
     }
 }

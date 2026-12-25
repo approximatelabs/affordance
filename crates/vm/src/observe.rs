@@ -44,18 +44,32 @@ struct Active {
 }
 thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
-    static IS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static ROOT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The address of the object whose reads are recorded, 0 when none are. A run of the instruction
+/// loop asks once and compares each object it reads from ([`is_root`]).
+#[inline]
+pub(crate) fn root() -> usize {
+    ROOT.with(Cell::get)
 }
 
 #[inline]
 pub(crate) fn active() -> bool {
-    IS_ACTIVE.with(Cell::get)
+    root() != 0
+}
+
+/// Whether `value` is the object at the address `root`.
+#[inline(always)]
+pub(crate) fn is_root(value: &Value, root: usize) -> bool {
+    matches!(value, Value::Map(m) if Rc::as_ptr(m) as usize == root)
 }
 
 pub fn capture<T>(root: &Value, run: impl FnOnce() -> Result<T, String>) -> Result<(T, Reads), String> {
     let root = match root {
         Value::Map(m) => Rc::as_ptr(m) as usize,
-        _ => 0,
+        // (No object is at this address.)
+        _ => 1,
     };
     let previous = ACTIVE.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -67,14 +81,13 @@ pub fn capture<T>(root: &Value, run: impl FnOnce() -> Result<T, String>) -> Resu
             reads: Reads::default(),
         })
     });
-    IS_ACTIVE.with(|b| b.set(true));
+    ROOT.with(|at| at.set(root));
     struct Reset(Option<Active>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            let prev = self.0.take();
-            let was_active = prev.is_some();
-            ACTIVE.with(|slot| *slot.borrow_mut() = prev);
-            IS_ACTIVE.with(|b| b.set(was_active));
+            let before = self.0.take();
+            ROOT.with(|at| at.set(before.as_ref().map_or(0, |active| active.root)));
+            ACTIVE.with(|slot| *slot.borrow_mut() = before);
         }
     }
     let reset = Reset(previous);
@@ -83,45 +96,37 @@ pub fn capture<T>(root: &Value, run: impl FnOnce() -> Result<T, String>) -> Resu
     drop(reset);
     result.map(|value| (value, reads))
 }
-pub(crate) fn field(value: &Value, key: &str) {
-    if !IS_ACTIVE.with(Cell::get) {
-        return;
-    }
-    let Value::Map(map) = value else { return };
-    ACTIVE.with(|slot| {
-        if let Some(active) = slot.borrow_mut().as_mut()
-            && active.root == Rc::as_ptr(map) as usize
-            && !active.reads.all
-        {
-            active.reads.fields.insert(key.into());
-        }
-    });
-}
-pub(crate) fn escape(value: &Value) {
-    if !IS_ACTIVE.with(Cell::get) {
-        return;
-    }
-    let Value::Map(map) = value else { return };
-    ACTIVE.with(|slot| {
-        if let Some(active) = slot.borrow_mut().as_mut()
-            && active.root == Rc::as_ptr(map) as usize
-        {
-            active.reads.all = true;
-        }
-    });
-}
-pub(crate) fn clock() {
+fn record(add: impl FnOnce(&mut Reads)) {
     ACTIVE.with(|slot| {
         if let Some(active) = slot.borrow_mut().as_mut() {
-            active.reads.fields.insert("clock_ms".into());
+            add(&mut active.reads);
         }
+    });
+}
+/// `value[key]` was read.
+pub(crate) fn field(value: &Value, key: &str) {
+    if is_root(value, root()) {
+        record(|reads| {
+            if !reads.all {
+                reads.fields.insert(key.into());
+            }
+        });
+    }
+}
+/// `value` went where its reads are not seen.
+pub(crate) fn escape(value: &Value) {
+    if is_root(value, root()) {
+        record(|reads| reads.all = true);
+    }
+}
+pub(crate) fn clock() {
+    record(|reads| {
+        reads.fields.insert("clock_ms".into());
     });
 }
 /// The render printed the clock in `format` (a valid strftime format): it depends on that text.
 pub(crate) fn clock_format(format: &str) {
-    ACTIVE.with(|slot| {
-        if let Some(active) = slot.borrow_mut().as_mut() {
-            active.reads.formats.insert(format.into());
-        }
+    record(|reads| {
+        reads.formats.insert(format.into());
     });
 }

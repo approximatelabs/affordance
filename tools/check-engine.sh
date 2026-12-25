@@ -9,7 +9,9 @@ command -v python3 >/dev/null
 # Everything the later offline steps need, for every feature.
 cargo fetch --locked
 [ -f ref/tokenizers/zai-org__GLM-5.3.json ] || ./tools/fetch-test-tokenizers.sh
-cargo test --profile ci --features test-tokenizers --lib --bins --tests -- --test-threads="${AFFORDANCE_TEST_THREADS:-8}"
+# AFFORDANCE_RENDER_VERIFY lays out again from the start whatever went on from an earlier layout,
+# and compares the two.
+AFFORDANCE_RENDER_VERIFY=1 cargo test --profile ci --features test-tokenizers --lib --bins --tests -- --test-threads="${AFFORDANCE_TEST_THREADS:-8}"
 cargo fmt --all --check
 cargo clippy --offline --workspace --all-features --all-targets -- -D warnings
 cargo clippy --offline --workspace --no-default-features --all-targets -- -D warnings

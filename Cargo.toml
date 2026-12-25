@@ -5,7 +5,7 @@
 members = ["crates/*", "tools"]
 # What `cargo build` and `cargo test` work on. The development programs (tools/) are built
 # when asked for (`-p affordance-tools`) and by the checks, which take the whole workspace.
-default-members = [".", "crates/library", "crates/runtime", "crates/vm"]
+default-members = [".", "crates/library", "crates/runtime", "crates/tok", "crates/vm"]
 
 [workspace.package]
 version = "0.2.0"
@@ -21,11 +21,10 @@ repository = "https://github.com/approximatelabs/affordance"
 [workspace.dependencies]
 affordance-library = { version = "=0.2.0", path = "crates/library" }
 affordance-runtime = { version = "=0.2.0", path = "crates/runtime", default-features = false }
+affordance-tok = { version = "=0.2.0", path = "crates/tok" }
 affordance-vm = { version = "=0.2.0", path = "crates/vm" }
 # No version: a published crate does not name it.
 affordance-test-support = { path = "crates/test-support" }
-ahash = "0.8.12"
-aho-corasick = "1.1.5"
 bytes = "1"
 chrono = "0.4.45"
 # HTTP/1.1 is read and written by hyper. The rest of a client is crates/runtime/src/runtime/http/: connections
@@ -34,25 +33,22 @@ hyper = { version = "1.13.1", default-features = false, features = ["client", "s
 indexmap = "2.14.2"
 itoa = "1"
 libm = "0.2"
+memchr = "2"
 # Reading and writing a picture, to send it at the size layout gave it (crates/vm/src/media.rs).
 png = "0.18"
 zune-jpeg = "0.5"
 pprof = { version = "0.15", features = ["flamegraph"] }
-regex = "1"
+# All of its engines but the search for plain strings (`perf-literal`), which needs aho-corasick.
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-cache", "perf-dfa", "perf-onepass"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 stacker = "0.1.25"
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.10"
-# For the tests only: nothing a user builds includes it. Loading a tokenizer is hundreds of
-# thousands of small allocations, and the test programs load many on many threads: with the
-# system allocator 64 loads at once took 1,673 ms each, with mimalloc 453 ms.
-mimalloc = { version = "0.1", default-features = false }
 
 [workspace.lints.rust]
 # Kani proof harnesses (crates/vm/src/emit_proofs.rs) build only under `cargo kani`; the Verus
@@ -90,9 +86,8 @@ tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 affordance-test-support.workspace = true
-mimalloc.workspace = true
+affordance-tok.workspace = true
 regex.workspace = true
-tokenizers.workspace = true
 
 [features]
 # Generic HTTP host adapter. Renderer-only embedders can use --no-default-features.

@@ -5,13 +5,19 @@
 
 pub(crate) use crate::intrinsic::{Native, Prototype};
 use indexmap::IndexMap;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::rc::Rc;
 
 use crate::ast::Lambda;
 
 /// An object's properties, in insertion order.
-pub type Map = IndexMap<Rc<str>, Value, ahash::RandomState>;
+pub type Map = IndexMap<Rc<str>, Value, crate::hash::RandomState>;
+
+/// An empty map with room for `n` entries.
+pub(crate) fn map_with_room(n: usize) -> Map {
+    Map::with_capacity_and_hasher(n, Default::default())
+}
 
 /// An array's or an object's storage: shared by every reference to it, as in JavaScript.
 /// A write goes through `write`, which refuses a frozen object with
@@ -32,7 +38,7 @@ pub struct Obj<T: Contents> {
 pub struct Ext {
     pub(crate) class: Rc<Class>,
     pub(crate) private: std::cell::RefCell<PrivateMap>,
-    pub(crate) brands: std::cell::RefCell<ahash::AHashSet<ClassBrand>>,
+    pub(crate) brands: std::cell::RefCell<crate::hash::HashSet<ClassBrand>>,
     pub(crate) hidden: std::cell::RefCell<Map>,
 }
 
@@ -41,7 +47,7 @@ pub(crate) enum ClassBrand {
     Definition(usize),
     Evaluation(usize),
 }
-pub(crate) type PrivateMap = IndexMap<(ClassBrand, Rc<str>), Value, ahash::RandomState>;
+pub(crate) type PrivateMap = crate::hash::HashMap<(ClassBrand, Rc<str>), Value>;
 pub(crate) struct Field {
     pub name: Rc<str>,
     pub init: Option<Value>,
@@ -76,7 +82,7 @@ pub struct Class {
     pub(crate) setters: Map,
     /// Instance fields, in order: name and initializer (a function called with `this`).
     pub(crate) fields: Vec<Field>,
-    pub(crate) private_members: IndexMap<Rc<str>, PrivateMember, ahash::RandomState>,
+    pub(crate) private_members: crate::hash::HashMap<Rc<str>, PrivateMember>,
     pub(crate) private_statics: Rc<Object>,
     pub(crate) static_methods: Map,
     /// Static members (fields and methods), and static accessors.
@@ -357,7 +363,7 @@ impl<T: Contents> Drop for Obj<T> {
                 let mut d = d.borrow_mut();
                 data.drain_into(&mut d);
                 if let Some((private, hidden)) = ext {
-                    d.extend(private.drain(..).map(|(_, v)| v));
+                    d.extend(private.drain().map(|(_, v)| v));
                     hidden.drain_into(&mut d);
                 }
                 DEFERRING.set(true);
@@ -391,6 +397,14 @@ impl<T: Contents + std::fmt::Debug> std::fmt::Debug for Obj<T> {
 
 /// An array.
 pub type Arr = Obj<Vec<Value>>;
+
+impl Arr {
+    /// Its elements, moved out: for a list whose one handle the caller is about to drop.
+    pub(crate) fn take_items(&self) -> Vec<Value> {
+        self.data.take()
+    }
+}
+
 /// A plain object or a class instance.
 pub type Object = Obj<Map>;
 
@@ -403,7 +417,7 @@ pub struct Coll {
     pub set: bool,
     /// (key, value); a Set's value is its key.
     pub entries: Vec<Option<(Value, Value)>>,
-    index: std::collections::HashMap<Key, usize, ahash::RandomState>,
+    index: std::collections::HashMap<Key, usize, crate::hash::RandomState>,
     /// Iterations in progress (no compaction while one runs).
     pub iterating: u32,
 }
@@ -452,7 +466,7 @@ impl Key {
             Value::Func(f) => Key::Ref(Rc::as_ptr(&f.definition) as usize),
             Value::Regex(r) => Key::Ref(Rc::as_ptr(r) as usize),
             Value::Promise(p) => Key::Ref(Rc::as_ptr(p) as usize),
-            Value::Native(s) => Key::Native(s.clone()),
+            Value::Native(n) => Key::Native(n.clone()),
             Value::Setter(s) => Key::Setter(s.clone()),
             Value::Method(m) => Key::Method(Box::new(Key::of(&m.function)), m.home.brand()),
             Value::Bound(b) => Key::Ref(Rc::as_ptr(b) as usize),
@@ -588,7 +602,42 @@ pub const MAX_DATA_NESTING: usize = 128;
 
 /// Whether `v` can cross as JSON: it contains no cycle and nests at most `max_depth` levels.
 pub fn check_graph(v: &Value, max_depth: usize) -> Result<(), GraphFault> {
+    // A plain walk settles most values without remembering where it has been.
+    if walk_ends(v, max_depth.min(WALK_LEVELS), &mut { WALK_VALUES }) {
+        return Ok(());
+    }
     check_graph_marking(v, max_depth, None)
+}
+
+/// How far `walk_ends` goes before it gives up: levels of containers, and values in them.
+const WALK_LEVELS: usize = 64;
+const WALK_VALUES: usize = 1 << 16;
+
+/// Whether a walk through every container of `v`, a shared one as often as it is reached, ends
+/// within `levels` levels and `left` values. Such a value has no cycle, whose walk has no end.
+fn walk_ends(v: &Value, levels: usize, left: &mut usize) -> bool {
+    let mut enter = |len: usize| {
+        *left = left.saturating_sub(len);
+        levels > 0 && *left > 0
+    };
+    match v {
+        Value::List(_) | Value::Map(_) | Value::Coll(_) if checked_height(v).is_some_and(|h| h <= levels) => true,
+        Value::List(l) => {
+            let items = l.read();
+            enter(items.len()) && items.iter().all(|x| walk_ends(x, levels - 1, left))
+        }
+        Value::Map(m) => {
+            let m = m.read();
+            enter(m.len()) && m.values().all(|x| walk_ends(x, levels - 1, left))
+        }
+        Value::Coll(c) => {
+            let c = c.read();
+            enter(c.entries.len())
+                && c.iter()
+                    .all(|(k, x)| walk_ends(k, levels - 1, left) && walk_ends(x, levels - 1, left))
+        }
+        _ => true,
+    }
 }
 
 /// The checked height of a deeply frozen container, if a state check has passed it.
@@ -609,13 +658,13 @@ fn check_graph_marking(
     max_depth: usize,
     mut visited: Option<&mut Vec<(Value, usize)>>,
 ) -> Result<(), GraphFault> {
-    let mut path = std::collections::HashSet::new();
-    let mut heights = std::collections::HashMap::new();
+    let mut path = crate::hash::HashSet::default();
+    let mut heights = crate::hash::HashMap::default();
     // (value or exit marker, id, unchecked child ids, own purity, height of checked children)
     let mut work = vec![(Some(v.clone()), 0, Vec::new(), true, 0usize)];
-    let mut values = std::collections::HashMap::new();
+    let mut values = crate::hash::HashMap::default();
     // Plain data (no functions anywhere below): only those subtrees are marked checked.
-    let mut pure = std::collections::HashMap::new();
+    let mut pure = crate::hash::HashMap::default();
     while let Some((v, exit, children, own_pure, checked_max)) = work.pop() {
         let Some(v) = v else {
             let height = 1 + children
@@ -718,56 +767,41 @@ pub fn freeze_state(v: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Deeply freeze the reachable graph without native recursion. Mark before visiting children
-/// so cycles through closures, collections and private fields also terminate.
+/// Deeply freeze the reachable graph without native recursion. A node is marked before the ones
+/// it leads to are visited, so cycles through closures, collections and private fields end.
 pub fn freeze(v: &Value) {
-    // Frozen subtrees are skipped before any bookkeeping: freezing a new list of kept records
-    // costs the new containers, not a hash entry per record.
-    let mut work = crate::heap::Node::of(v)
-        .into_iter()
-        .filter(|n| !n.already_frozen())
-        .collect::<Vec<_>>();
-    if work.is_empty() {
-        return;
-    }
-    let mut seen = ahash::AHashSet::new();
-    while let Some(node) = work.pop() {
-        if !seen.insert(node.id()) || node.already_frozen() {
-            continue;
-        }
-        node.for_each_child(|child| {
-            if !child.already_frozen() {
-                work.push(child);
-            }
-        })
-        .expect("freezing a value while it is mutably borrowed");
-        node.freeze();
-    }
+    freeze_graph(v, |_| {});
 }
 
 /// `freeze`, marking every object it freezes as derived: what a cache step made. Objects already
 /// frozen (state the step only passed through) are not marked.
 pub fn freeze_derived(v: &Value) {
-    let mut work = crate::heap::Node::of(v)
-        .into_iter()
-        .filter(|n| !n.already_frozen())
-        .collect::<Vec<_>>();
-    if work.is_empty() {
+    freeze_graph(v, crate::heap::Node::mark_derived);
+}
+
+/// `frozen` sees each node that this froze.
+fn freeze_graph(v: &Value, frozen: impl Fn(&crate::heap::Node)) {
+    // Frozen subtrees are skipped before any bookkeeping: freezing a new list of kept records
+    // costs the new containers, not a visit per record.
+    if crate::heap::is_frozen_value(v) {
         return;
     }
-    let mut seen = ahash::AHashSet::new();
+    let mut work: Vec<_> = crate::heap::Node::of(v).into_iter().collect();
+    // The nodes visited that have no mark of their own to tell by.
+    let mut seen: Option<crate::hash::HashSet<usize>> = None;
     while let Some(node) = work.pop() {
-        if !seen.insert(node.id()) || node.already_frozen() {
+        let visited = if node.can_be_marked() {
+            node.already_frozen()
+        } else {
+            !seen.get_or_insert_default().insert(node.id())
+        };
+        if visited {
             continue;
         }
-        node.for_each_child(|child| {
-            if !child.already_frozen() {
-                work.push(child);
-            }
-        })
-        .expect("freezing a value while it is mutably borrowed");
+        node.for_each_unfrozen_child(|child| work.push(child))
+            .expect("freezing a value while it is mutably borrowed");
         node.freeze();
-        node.mark_derived();
+        frozen(&node);
     }
 }
 
@@ -870,11 +904,41 @@ pub fn with_host_text<R>(resolve: Option<HostResolver>, f: impl FnOnce() -> R) -
     f()
 }
 
+/// The code points of `s`.
+pub(crate) fn count_chars(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.chars().count() }
+}
+
+/// The byte where code point `n` of `s` starts; the end when there are no more than `n`.
+pub(crate) fn char_start(s: &str, n: usize) -> usize {
+    let is_start = |byte: &u8| (*byte as i8) >= -0x40;
+    let (mut at, mut left) = (0, n);
+    // A stretch at a time while the place is past it, and then a shorter one.
+    for size in [1024, 64] {
+        for stretch in s.as_bytes()[at..].chunks_exact(size) {
+            let starts = if stretch.is_ascii() {
+                size
+            } else {
+                stretch.iter().filter(|byte| is_start(byte)).count()
+            };
+            if starts > left {
+                break;
+            }
+            left -= starts;
+            at += size;
+        }
+    }
+    let rest = s.as_bytes()[at..].iter().enumerate();
+    rest.filter(|(_, byte)| is_start(byte))
+        .nth(left)
+        .map_or(s.len(), |(i, _)| at + i)
+}
+
 impl Text {
     /// Its length in code points.
     pub fn char_count(&self) -> usize {
         match self {
-            Text::Heap(s) => s.chars().count(),
+            Text::Heap(s) => count_chars(s),
             Text::Host(h) => h.char_count(),
         }
     }
@@ -891,35 +955,30 @@ impl Text {
         if b <= a {
             return "";
         }
-        if self.is_ascii_text() {
+        if self.is_ascii_host() {
             return &s[a.min(s.len())..b.min(s.len())];
         }
-        let mut bounds = s.char_indices().map(|(i, _)| i).chain(std::iter::once(s.len()));
-        let start = bounds.nth(a).unwrap_or(s.len());
-        let end = bounds.nth(b - a - 1).unwrap_or(s.len());
-        &s[start..end]
+        let from = &s[char_start(s, a)..];
+        &from[..char_start(from, b - a)]
     }
     /// The byte offset of char position `n` (clamped to the end).
     pub fn char_to_byte(&self, n: usize) -> usize {
-        let s: &str = self;
-        if self.is_ascii_text() {
-            return n.min(s.len());
+        if self.is_ascii_host() {
+            return n.min(self.len());
         }
-        s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)
+        char_start(self, n)
     }
     /// The char position of byte offset `b` (a char boundary).
     pub fn byte_to_char(&self, b: usize) -> usize {
-        if self.is_ascii_text() {
+        if self.is_ascii_host() {
             b
         } else {
-            self[..b].chars().count()
+            count_chars(&self[..b])
         }
     }
-    fn is_ascii_text(&self) -> bool {
-        match self {
-            Text::Heap(s) => s.is_ascii(),
-            Text::Host(h) => h.char_count() == h.as_str().len(),
-        }
+    /// Whether it is host text that is known to be ASCII, whose code points are its bytes.
+    fn is_ascii_host(&self) -> bool {
+        matches!(self, Text::Host(h) if h.char_count() == h.as_str().len())
     }
 }
 
@@ -1074,6 +1133,23 @@ impl Value {
     pub fn string(s: String) -> Value {
         Value::Str(Text::from(s))
     }
+    /// The string value that `write` writes. The text is put together in room this thread keeps
+    /// for it, so that the value is all there is to allocate.
+    pub(crate) fn written(write: impl FnOnce(&mut String)) -> Value {
+        thread_local! {
+            static ROOM: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+        }
+        /// Room that a long text needed is given back.
+        const KEPT: usize = 1 << 12;
+        let mut text = ROOM.take();
+        write(&mut text);
+        let value = Value::str(&text);
+        if text.capacity() <= KEPT {
+            text.clear();
+            ROOM.set(text);
+        }
+        value
+    }
     /// An array of `v`.
     pub fn list(v: Vec<Value>) -> Value {
         Value::List(Rc::new(Obj::new(v)))
@@ -1185,6 +1261,37 @@ impl Value {
     /// text is written out in full.
     pub fn to_json(&self) -> serde_json::Value {
         self.json(false)
+    }
+
+    /// Whether `json` is what `to_json` writes for this value, found without writing it. It may say
+    /// no where the answer is yes: of a value that JSON has no form for, and far down in a deep one.
+    pub(crate) fn is_json(&self, json: &serde_json::Value) -> bool {
+        self.is_json_within(json, 32)
+    }
+
+    fn is_json_within(&self, json: &serde_json::Value, depth: usize) -> bool {
+        use serde_json::{Number, Value as Json};
+        match (self, json) {
+            (Value::Undef | Value::None, Json::Null) => true,
+            (Value::Bool(a), Json::Bool(b)) => a == b,
+            (Value::Int(i), Json::Number(n)) => *n == Number::from(*i),
+            // (By their bits: 0 and -0 are written differently.)
+            (Value::Float(f), Json::Number(n)) => {
+                n.is_f64() && n.as_f64().is_some_and(|written| written.to_bits() == f.to_bits())
+            }
+            (Value::Str(s), Json::String(written)) => **s == **written,
+            (Value::List(l), Json::Array(written)) if depth > 0 => {
+                let l = l.read();
+                l.len() == written.len() && l.iter().zip(written).all(|(v, w)| v.is_json_within(w, depth - 1))
+            }
+            (Value::Map(m), Json::Object(written)) if depth > 0 => {
+                let m = m.read();
+                let mut fields = m.iter().zip(written);
+                m.len() == written.len()
+                    && fields.all(|((k, v), (key, w))| **k == **key && v.is_json_within(w, depth - 1))
+            }
+            _ => false,
+        }
     }
 
     /// The value as it crosses to the host (handler writes and results, effect arguments): host
@@ -1511,9 +1618,22 @@ impl<'a> JsonOpts<'a> {
     }
 }
 
-fn json_str(s: &str, ascii: bool, out: &mut String) {
+/// A string as JSON text, quoted; with `ascii`, every character past `~` is escaped too.
+pub(crate) fn json_quote(s: &str, ascii: bool, out: &mut String) {
+    let plain = |b: &u8| match b {
+        b'"' | b'\\' | 0..0x20 => false,
+        0x7f.. => !ascii,
+        _ => true,
+    };
+    out.reserve(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
+    let mut rest = s;
+    // The text up to the next character to escape is copied whole. That character begins at a
+    // character boundary: every byte of a longer character is past `~`, its first one included.
+    while let Some(at) = rest.bytes().position(|b| !plain(&b)) {
+        out.push_str(&rest[..at]);
+        let c = rest[at..].chars().next().expect("a byte was found here");
+        rest = &rest[at + c.len_utf8()..];
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -1522,19 +1642,69 @@ fn json_str(s: &str, ascii: bool, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c if ascii && (c as u32) > 0x7e => {
-                let mut buf = [0u16; 2];
-                for u in c.encode_utf16(&mut buf) {
-                    let _ = write!(out, "\\u{:04x}", u);
+            c => {
+                for u in c.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(out, "\\u{u:04x}");
                 }
             }
-            c => out.push(c),
         }
     }
+    out.push_str(rest);
     out.push('"');
+}
+
+/// How `formatJSON` writes, with the separators of its own that `JsonOpts` borrows.
+pub(crate) struct JsonFormat {
+    indent: Option<String>,
+    item_sep: Cow<'static, str>,
+    key_sep: Cow<'static, str>,
+    ascii: bool,
+    sort_keys: bool,
+}
+
+impl JsonFormat {
+    /// The options `{indent, separators: [item, key], ascii, sortKeys}`, by name.
+    pub(crate) fn read(option: impl Fn(&str) -> Option<Value>) -> Result<Self, String> {
+        let truthy = |name| option(name).is_some_and(|v| crate::jsvalue::truthy(&v));
+        let indent = match option("indent") {
+            Some(Value::Int(n)) if n > 64 => return Err("RangeError: formatJSON indent is at most 64".into()),
+            Some(Value::Int(n)) => Some(" ".repeat(n.max(0) as usize)),
+            Some(Value::Str(s)) => Some(s.to_string()),
+            _ => None,
+        };
+        let separators = match option("separators") {
+            Some(Value::List(l)) => match l.read().as_slice() {
+                [item, key] => Some((crate::jsvalue::to_string(item), crate::jsvalue::to_string(key))),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (item_sep, key_sep) = match separators {
+            Some((item, key)) => (item.into(), key.into()),
+            None => (if indent.is_some() { "," } else { ", " }.into(), ": ".into()),
+        };
+        Ok(JsonFormat {
+            indent,
+            item_sep,
+            key_sep,
+            ascii: truthy("ascii"),
+            sort_keys: truthy("sortKeys"),
+        })
+    }
+
+    /// `v` as JSON text.
+    pub(crate) fn text(self, v: &Value) -> Result<String, String> {
+        let options = JsonOpts {
+            indent: self.indent,
+            item_sep: &self.item_sep,
+            key_sep: &self.key_sep,
+            ensure_ascii: self.ascii,
+            sort_keys: self.sort_keys,
+        };
+        let mut text = String::with_capacity(256);
+        json_dumps(v, &options, 0, &mut text)?;
+        Ok(text)
+    }
 }
 
 /// Python `json.dumps` with the given options.
@@ -1563,14 +1733,15 @@ pub fn json_dumps(v: &Value, o: &JsonOpts, depth: usize, out: &mut String) -> Re
                 py_float_repr(*f, out)
             }
         }
-        Value::Str(s) => json_str(s, o.ensure_ascii, out),
+        Value::Str(s) => json_quote(s, o.ensure_ascii, out),
         Value::List(l) => {
-            if l.read().is_empty() {
+            let items = l.read();
+            if items.is_empty() {
                 out.push_str("[]");
                 return Ok(());
             }
             out.push('[');
-            for (i, x) in l.read().iter().enumerate() {
+            for (i, x) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(o.item_sep);
                 }
@@ -1581,24 +1752,28 @@ pub fn json_dumps(v: &Value, o: &JsonOpts, depth: usize, out: &mut String) -> Re
             out.push(']');
         }
         Value::Map(m) => {
-            if m.read().is_empty() {
+            let m = m.read();
+            if m.is_empty() {
                 out.push_str("{}");
                 return Ok(());
             }
             out.push('{');
-            let m = m.read();
-            let mut keys: Vec<&Rc<str>> = m.keys().collect();
-            if o.sort_keys {
-                keys.sort();
-            }
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
+            let mut first = true;
+            let mut entry = |(k, v): (&Rc<str>, &Value)| {
+                if !std::mem::take(&mut first) {
                     out.push_str(o.item_sep);
                 }
                 nl(out, depth + 1);
-                json_str(k, o.ensure_ascii, out);
+                json_quote(k, o.ensure_ascii, out);
                 out.push_str(o.key_sep);
-                json_dumps(&m[k], o, depth + 1, out)?;
+                json_dumps(v, o, depth + 1, out)
+            };
+            if o.sort_keys {
+                let mut entries: Vec<_> = m.iter().collect();
+                entries.sort_by_key(|(k, _)| *k);
+                entries.into_iter().try_for_each(&mut entry)?;
+            } else {
+                m.iter().try_for_each(&mut entry)?;
             }
             nl(out, depth);
             out.push('}');
@@ -1747,6 +1922,218 @@ mod tests {
         s.clear();
         py_str_repr("a\nb'\"", &mut s);
         assert_eq!(s, "'a\\nb\\'\"'");
+    }
+    #[test]
+    fn a_code_points_place_is_where_counting_them_one_by_one_finds_it() {
+        /// Text a host holds, with its code points counted.
+        struct Held(String, usize);
+        impl HostText for Held {
+            fn as_str(&self) -> &str {
+                &self.0
+            }
+            fn json(&self) -> &str {
+                "{}"
+            }
+            fn char_count(&self) -> usize {
+                self.1
+            }
+        }
+        let mut r = crate::emit::random::Rng::new(7);
+        for round in 0..400 {
+            // Runs of one width, so that stretches of 64 and 1,024 bytes start and end inside code
+            // points.
+            let longest = if round % 20 == 0 { 1500 } else { 90 };
+            let mut s = String::new();
+            for _ in 0..r.next(6) {
+                let c = ['a', 'é', '中', '😀', '\u{FFFC}'][r.next(5)];
+                s.extend(std::iter::repeat_n(c, r.next(longest)));
+            }
+            let mut starts: Vec<usize> = s.char_indices().map(|(at, _)| at).collect();
+            let count = starts.len();
+            starts.extend([s.len(); 3]);
+            let held = Held(s.clone(), count);
+            for text in [Text::Heap(s.as_str().into()), Text::Host(Rc::new(held))] {
+                assert_eq!(text.char_count(), count, "{s:?}");
+                for (n, at) in starts.iter().enumerate() {
+                    assert_eq!(text.char_to_byte(n), *at, "code point {n} of {s:?}");
+                    assert_eq!(text.byte_to_char(*at), n.min(count), "byte {at} of {s:?}");
+                    let end = r.next(starts.len());
+                    let slice = if end > n { &s[*at..starts[end]] } else { "" };
+                    assert_eq!(text.char_slice(n, end), slice, "{n} to {end} of {s:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn json_text_escapes_what_python_escapes() {
+        let quoted = |s: &str, ascii: bool| {
+            let mut out = String::new();
+            json_quote(s, ascii, &mut out);
+            out
+        };
+        let text = "a\"\\/ \n\r\t\u{8}\u{c}\0\u{1f} ~\u{7f}\u{80}é\u{2028}😀z";
+        assert_eq!(
+            quoted(text, true),
+            r#""a\"\\/ \n\r\t\b\f\u0000\u001f ~\u007f\u0080\u00e9\u2028\ud83d\ude00z""#
+        );
+        assert_eq!(
+            quoted(text, false),
+            "\"a\\\"\\\\/ \\n\\r\\t\\b\\f\\u0000\\u001f ~\u{7f}\u{80}é\u{2028}😀z\""
+        );
+        for (s, json) in [
+            ("", r#""""#),
+            ("plain", r#""plain""#),
+            ("é", r#""\u00e9""#),
+            ("\"", r#""\"""#),
+        ] {
+            assert_eq!(quoted(s, true), json);
+        }
+    }
+    #[test]
+    fn the_plain_walk_and_the_marked_walk_find_the_same_faults() {
+        // Containers joined at random: some share, some contain themselves, some nest deep.
+        let mut seed = 7u64;
+        let mut below = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut found = [0; 3];
+        for round in 0..3000 {
+            let kinds: Vec<Value> = (0..1 + below(9))
+                .map(|_| match below(3) {
+                    0 => Value::list(vec![Value::Int(1)]),
+                    1 => Value::map(Map::default()),
+                    _ => Value::Coll(Rc::new(Obj::new(Coll::new(false)))),
+                })
+                .collect();
+            for at in 0..kinds.len() {
+                for _ in 0..below(3) {
+                    // Mostly a later container, so that a good part of the graphs has no cycle.
+                    let to = if below(6) == 0 {
+                        below(kinds.len())
+                    } else {
+                        at + 1 + below(3)
+                    };
+                    let Some(child) = kinds.get(to).cloned() else { continue };
+                    match &kinds[at] {
+                        Value::List(l) => l.write().unwrap().push(child),
+                        Value::Map(m) => drop(m.write().unwrap().insert(Rc::from(format!("k{to}")), child)),
+                        Value::Coll(c) if below(2) == 0 => c.write().unwrap().insert(child, Value::Int(1)),
+                        Value::Coll(c) => c.write().unwrap().insert(Value::Int(to as i64), child),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let limit = [2, 3, 5, usize::MAX][round % 4];
+            let marked = check_graph_marking(&kinds[0], limit, None);
+            assert_eq!(check_graph(&kinds[0], limit), marked, "round {round}");
+            assert!(marked.is_ok() || !walk_ends(&kinds[0], limit.min(WALK_LEVELS), &mut { WALK_VALUES }));
+            found[match marked {
+                Ok(()) => 0,
+                Err(GraphFault::Cycle) => 1,
+                Err(GraphFault::Deep) => 2,
+            }] += 1;
+        }
+        assert!(found.iter().all(|&n| n > 200), "{found:?}");
+        // A chain of pairs whose walk has 2^40 ends is left to the marked walk.
+        let pairs = (0..40).fold(Value::list(vec![]), |v, _| Value::list(vec![v.clone(), v]));
+        assert!(!walk_ends(&pairs, WALK_LEVELS, &mut { WALK_VALUES }));
+        assert_eq!(check_graph(&pairs, 41), Ok(()));
+        assert_eq!(check_graph(&pairs, 40), Err(GraphFault::Deep));
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    /// Values that JSON writes alike, and values that differ in one place.
+    fn values() -> Vec<Value> {
+        let map =
+            |fields: &[(&str, Value)]| Value::map(fields.iter().map(|(k, v)| (Rc::from(*k), v.clone())).collect());
+        let mut values = vec![
+            Value::Undef,
+            Value::None,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(-1),
+            Value::Int(i64::MAX),
+            Value::Int(i64::MIN),
+            Value::Float(0.0),
+            Value::Float(-0.0),
+            Value::Float(1.0),
+            Value::Float(0.1),
+            Value::Float(i64::MAX as f64),
+            Value::Float(f64::MAX),
+            Value::Float(f64::MIN_POSITIVE),
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::BigInt("1".into()),
+            Value::BigInt("18446744073709551615".into()),
+            Value::BigInt("123456789012345678901234567890".into()),
+            Value::str(""),
+            Value::str("1"),
+            Value::str("a"),
+            Value::str("é\n\"\u{0}"),
+            Value::Token(7, "<|end|>".into()),
+            Value::Frag(Rc::default()),
+            Value::Setter(Rc::from("x")),
+            Value::list(vec![]),
+            map(&[]),
+        ];
+        // Each in a list and in an object, and those again.
+        let held = |values: &[Value]| -> Vec<Value> {
+            let holders = |v: &Value| [Value::list(vec![v.clone()]), map(&[("a", v.clone())])];
+            values.iter().flat_map(holders).collect()
+        };
+        let once = held(&values);
+        let twice = held(&once);
+        values.extend(once.into_iter().chain(twice));
+        let (one, two) = (Value::Int(1), Value::Int(2));
+        values.extend([
+            Value::list(vec![one.clone(), two.clone()]),
+            Value::list(vec![two.clone(), one.clone()]),
+            Value::list(vec![one.clone(), two.clone(), one.clone()]),
+            map(&[("a", one.clone()), ("b", two.clone())]),
+            map(&[("b", two.clone()), ("a", one.clone())]),
+            map(&[("a", two.clone()), ("b", one.clone())]),
+            map(&[("a", one), ("c", two)]),
+        ]);
+        values
+    }
+
+    #[test]
+    fn a_value_is_the_json_it_writes_and_no_other() {
+        let values = values();
+        let written: Vec<_> = values.iter().map(|v| (v.to_json(), v.to_json().to_string())).collect();
+        let mut alike = 0;
+        for (a, (own, text)) in values.iter().zip(&written) {
+            for (json, other) in &written {
+                // (JSON maps compare equal whatever the order of their keys, and 0 equals -0.)
+                if a.is_json(json) {
+                    assert_eq!(text, other, "{a:?}");
+                    alike += 1;
+                }
+            }
+            // What a program writes as JSON is recognized.
+            let plain = !["NaN", "inf", "BigInt", "Token", "Frag", "Setter"]
+                .iter()
+                .any(|kind| format!("{a:?}").contains(kind));
+            assert!(a.is_json(own) || !plain, "{a:?} is not found to be {own}");
+        }
+        assert!(alike > values.len() / 2);
+    }
+
+    #[test]
+    fn a_value_that_holds_itself_is_not_found_to_be_the_json_it_writes() {
+        let list = Value::list(vec![Value::Int(1)]);
+        let Value::List(items) = &list else { unreachable!() };
+        items.data_mut().unwrap().push(list.clone());
+        assert_eq!(list.to_json().to_string(), "[1,null]");
+        assert!(!list.is_json(&list.to_json()));
+        items.data_mut().unwrap().clear();
     }
 }
 

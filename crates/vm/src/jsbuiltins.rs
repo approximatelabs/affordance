@@ -3,7 +3,8 @@
 //! Supported operations follow `spec/LANGUAGE.md`; strings index by Unicode code points.
 use crate::interp::{Interp, RResult};
 use crate::jsvalue as js;
-use crate::value::{Map, Text, Value};
+use crate::regvm::Callback;
+use crate::value::{Map, Text, Value, json_quote};
 use std::rc::Rc;
 
 fn err<T>(m: impl Into<String>) -> RResult<T> {
@@ -32,7 +33,15 @@ pub fn rel_index(v: Option<&Value>, len: usize, default: usize) -> usize {
     }
 }
 
-/// A position clamped to `0..=len` (`substring`, `startsWith`, ...).
+/// A position from the start (`startsWith`, `indexOf`, ...), at least zero; zero when absent.
+fn from_start(v: Option<&Value>) -> usize {
+    match v {
+        None | Some(Value::Undef) => 0,
+        Some(v) => to_integer(v).max(0.0) as usize,
+    }
+}
+
+/// A position clamped to `0..=len` (`substring`).
 fn clamp_index(v: Option<&Value>, len: usize, default: usize) -> usize {
     match v {
         None | Some(Value::Undef) => default,
@@ -461,25 +470,6 @@ pub fn math(name: &str, a: &[Value]) -> Option<Value> {
         _ => return None,
     };
     Some(js::number(f))
-}
-
-/// JSON text for a string (`JSON.stringify`'s quoting).
-pub fn json_quote(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 /// `JSON.parse`'s grammar (ECMA-404): numbers are doubles (`-0` too), object keys in
@@ -1275,20 +1265,21 @@ impl<'p> Interp<'p> {
                 defined = keyed.into_iter().map(|(_, v)| v).collect();
             }
             Some(c) => {
-                let c = c.clone();
-                let mut call = |it: &mut Interp<'p>, x: &Value, y: &Value| -> RResult<f64> {
-                    let r = it.call_value(&c, vec![x.clone(), y.clone()])?;
-                    let n = js::to_number(&r);
-                    Ok(if n.is_nan() { 0.0 } else { n })
-                };
-                defined = TimSort {
-                    it: self,
-                    cmp: &mut call,
-                    work: defined,
-                    runs: vec![],
-                    min_gallop: MIN_GALLOP,
-                }
-                .sort()?;
+                defined = self.calling(c, Value::Undef, |it, compare| {
+                    let mut call = |it: &mut Interp<'p>, x: &Value, y: &Value| -> RResult<f64> {
+                        let r = it.call_back(compare, [x.clone(), y.clone()])?;
+                        let n = js::to_number(&r);
+                        Ok(if n.is_nan() { 0.0 } else { n })
+                    };
+                    TimSort {
+                        it,
+                        cmp: &mut call,
+                        work: defined,
+                        runs: vec![],
+                        min_gallop: MIN_GALLOP,
+                    }
+                    .sort()
+                })?;
             }
         }
         defined.extend(undefined);
@@ -1312,6 +1303,12 @@ impl<'p> Interp<'p> {
             return err("RangeError: array-like length exceeds iteration limit");
         }
         Ok(n as usize)
+    }
+    /// What an array method's callback gives for the item `x` at `i`.
+    #[inline]
+    fn visit(&mut self, f: &mut Callback, x: Value, i: usize, recv: &Value) -> RResult<Value> {
+        let list = if f.sees(2) { recv.clone() } else { Value::Undef };
+        self.call_back(f, [x, Value::Int(i as i64), list])
     }
     fn array_like_at(&mut self, recv: &Value, i: usize) -> RResult<Option<Value>> {
         match recv {
@@ -1375,6 +1372,109 @@ impl<'p> Interp<'p> {
         }
     }
 
+    /// A method of the list in the register `at`, for arguments that need no conversion, on the
+    /// registers as they are. `None` leaves everything as it was, for [`Interp::array_method`].
+    pub(crate) fn list_method_in_place(&self, name: &str, at: usize, args: std::ops::Range<usize>) -> Option<Value> {
+        let (list, args) = (&self.reg_stack[at], &self.reg_stack[args]);
+        let Value::List(l) = list else { return None };
+        if name == "push" {
+            let mut items = l.write().ok()?;
+            if args.len() > 1 {
+                js::bulk_array(items.len() + args.len()).ok()?;
+            }
+            for v in args {
+                crate::value::note_write(list, v);
+                items.push(v.clone());
+            }
+            return Some(Value::Int(items.len() as i64));
+        }
+        // Puts values in the place of some items, which it gives back.
+        let splice = |at: std::ops::Range<usize>, new: &[Value]| -> Option<Vec<Value>> {
+            let mut items = l.write().ok()?;
+            if new.len() > 1 {
+                js::bulk_array(items.len() - at.len() + new.len()).ok()?;
+            }
+            new.iter().for_each(|v| crate::value::note_write(list, v));
+            Some(items.splice(at, new.iter().cloned()).collect())
+        };
+        let len = l.read().len();
+        match (name, args) {
+            ("shift", []) => return Some(splice(0..len.min(1), &[])?.pop().unwrap_or(Value::Undef)),
+            ("unshift", _) => {
+                splice(0..0, args)?;
+                return Some(Value::Int((len + args.len()) as i64));
+            }
+            ("splice", [Value::Int(_)] | [Value::Int(_), Value::Int(_), ..]) => {
+                let start = rel_index(args.first(), len, 0);
+                let count = clamp_index(args.get(1), len - start, len - start);
+                let new = args.get(2..).unwrap_or(&[]);
+                return Some(Value::list(splice(start..start + count, new)?));
+            }
+            _ => {}
+        }
+        let items = l.read();
+        match (name, args) {
+            ("includes", [x]) => Some(Value::Bool(items.iter().any(|item| js::same_value_zero(item, x)))),
+            ("indexOf", [x]) => {
+                let i = items.iter().position(|item| js::strict_eq(item, x));
+                Some(Value::Int(i.map_or(-1, |i| i as i64)))
+            }
+            ("at", [Value::Int(i)]) => {
+                let i = if *i < 0 { *i + items.len() as i64 } else { *i };
+                let item = usize::try_from(i).ok().and_then(|i| items.get(i));
+                Some(item.cloned().unwrap_or(Value::Undef))
+            }
+            ("slice", [] | [Value::Int(_)] | [Value::Int(_), Value::Int(_)]) => {
+                let (from, to) = (
+                    rel_index(args.first(), items.len(), 0),
+                    rel_index(args.get(1), items.len(), items.len()),
+                );
+                Some(Value::list(items[from..to.max(from)].to_vec()))
+            }
+            ("join", [] | [Value::Str(_)]) => {
+                let separator = match args {
+                    [Value::Str(s)] => s,
+                    _ => ",",
+                };
+                let mut len = items.len().saturating_sub(1) * separator.len();
+                for item in items.iter() {
+                    let Value::Str(s) = item else { return None };
+                    len += s.len();
+                }
+                if len > js::MAX_STRING_LENGTH {
+                    return None;
+                }
+                let mut out = String::with_capacity(len);
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(separator);
+                    }
+                    if let Value::Str(s) = item {
+                        out.push_str(s);
+                    }
+                }
+                Some(Value::string(out))
+            }
+            _ => None,
+        }
+    }
+
+    /// A search in the string in the register `at` for the one string argument, or `None` for
+    /// what [`Interp::string_method`] handles.
+    pub(crate) fn text_method_in_place(&self, name: &str, at: usize, args: std::ops::Range<usize>) -> Option<Value> {
+        let (Value::Str(s), [Value::Str(needle)]) = (&self.reg_stack[at], &self.reg_stack[args]) else {
+            return None;
+        };
+        let needle: &str = needle;
+        Some(match name {
+            "includes" => Value::Bool(s.contains(needle)),
+            "startsWith" => Value::Bool(s.starts_with(needle)),
+            "endsWith" => Value::Bool(s.ends_with(needle)),
+            "indexOf" => Value::Int(s.find(needle).map_or(-1, |at| s.byte_to_char(at) as i64)),
+            _ => return None,
+        })
+    }
+
     pub(crate) fn array_method(&mut self, recv: &Value, name: &str, a: Vec<Value>) -> RResult<Value> {
         let a0 = a.first().cloned().unwrap_or(Value::Undef);
         if name == "toString" {
@@ -1420,89 +1520,93 @@ impl<'p> Interp<'p> {
         {
             return err(not_callable(&a0));
         }
-        let callback = |it: &mut Self, x: Value, i: usize| {
-            it.call_with_receiver(
-                &a0,
-                a.get(1).cloned().unwrap_or(Value::Undef),
-                vec![x, Value::Int(i as i64), recv.clone()],
-            )
-        };
+        let this = || a.get(1).cloned().unwrap_or(Value::Undef);
         Ok(match name {
-            "filter" | "map" | "flatMap" | "forEach" | "every" | "some" => {
+            "map" => self.calling(&a0, this(), |it, f| {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let Some(x) = it.array_like_at(recv, i)? else {
+                        return err("sparse array results are not supported");
+                    };
+                    out.push(it.visit(f, x, i, recv)?);
+                }
+                Ok(Value::list(out))
+            })?,
+            "filter" => self.calling(&a0, this(), |it, f| {
                 let mut out = vec![];
                 for i in 0..len {
-                    let Some(x) = self.array_like_at(recv, i)? else {
-                        if name == "map" {
-                            return err("sparse array results are not supported");
-                        }
-                        continue;
-                    };
-                    let result = callback(self, x.clone(), i)?;
-                    match name {
-                        "filter" if js::truthy(&result) => out.push(x),
-                        "map" => out.push(result),
-                        "flatMap" => {
-                            if let Value::List(l) = result {
-                                out.extend(l.read().iter().cloned())
-                            } else {
-                                out.push(result)
-                            }
-                        }
-                        "every" if !js::truthy(&result) => return Ok(Value::Bool(false)),
-                        "some" if js::truthy(&result) => return Ok(Value::Bool(true)),
-                        _ => {}
+                    if let Some(x) = it.array_like_at(recv, i)?
+                        && js::truthy(&it.visit(f, x.clone(), i, recv)?)
+                    {
+                        out.push(x);
                     }
                 }
-                match name {
-                    "every" => Value::Bool(true),
-                    "some" => Value::Bool(false),
-                    "forEach" => Value::Undef,
-                    _ => Value::list(out),
+                Ok(Value::list(out))
+            })?,
+            "flatMap" => self.calling(&a0, this(), |it, f| {
+                let mut out = vec![];
+                for i in 0..len {
+                    if let Some(x) = it.array_like_at(recv, i)? {
+                        match it.visit(f, x, i, recv)? {
+                            Value::List(l) => out.extend(l.read().iter().cloned()),
+                            v => out.push(v),
+                        }
+                    }
                 }
+                Ok(Value::list(out))
+            })?,
+            "forEach" => self.calling(&a0, this(), |it, f| {
+                for i in 0..len {
+                    if let Some(x) = it.array_like_at(recv, i)? {
+                        it.visit(f, x, i, recv)?;
+                    }
+                }
+                Ok(Value::Undef)
+            })?,
+            "every" | "some" => {
+                // The first item that answers otherwise ends it.
+                let every = name == "every";
+                self.calling(&a0, this(), |it, f| {
+                    for i in 0..len {
+                        if let Some(x) = it.array_like_at(recv, i)?
+                            && js::truthy(&it.visit(f, x, i, recv)?) != every
+                        {
+                            return Ok(Value::Bool(!every));
+                        }
+                    }
+                    Ok(Value::Bool(every))
+                })?
             }
             "find" | "findIndex" | "findLast" | "findLastIndex" => {
-                for offset in 0..len {
-                    let i = if name.starts_with("findLast") {
-                        len - 1 - offset
-                    } else {
-                        offset
-                    };
-                    let x = self.array_like_at(recv, i)?.unwrap_or(Value::Undef);
-                    if js::truthy(&callback(self, x.clone(), i)?) {
-                        return Ok(if name.ends_with("Index") {
-                            Value::Int(i as i64)
-                        } else {
-                            x
-                        });
+                let (last, index) = (name.starts_with("findLast"), name.ends_with("Index"));
+                self.calling(&a0, this(), |it, f| {
+                    for offset in 0..len {
+                        let i = if last { len - 1 - offset } else { offset };
+                        let x = it.array_like_at(recv, i)?.unwrap_or(Value::Undef);
+                        if js::truthy(&it.visit(f, x.clone(), i, recv)?) {
+                            return Ok(if index { Value::Int(i as i64) } else { x });
+                        }
                     }
-                }
-                if name.ends_with("Index") {
-                    Value::Int(-1)
-                } else {
-                    Value::Undef
-                }
+                    Ok(if index { Value::Int(-1) } else { Value::Undef })
+                })?
             }
             "reduce" | "reduceRight" => {
-                let mut acc = a.get(1).cloned();
-                for offset in 0..len {
-                    let i = if name == "reduceRight" {
-                        len - 1 - offset
-                    } else {
-                        offset
-                    };
-                    let Some(x) = self.array_like_at(recv, i)? else {
-                        continue;
-                    };
-                    acc = Some(match acc {
-                        None => x,
-                        Some(acc) => self.call_with_receiver(
-                            &a0,
-                            Value::Undef,
-                            vec![acc, x, Value::Int(i as i64), recv.clone()],
-                        )?,
-                    });
-                }
-                acc.ok_or("TypeError: Reduce of empty array with no initial value")?
+                let right = name == "reduceRight";
+                let first = a.get(1).cloned();
+                self.calling(&a0, Value::Undef, |it, f| {
+                    let mut acc = first;
+                    for offset in 0..len {
+                        let i = if right { len - 1 - offset } else { offset };
+                        let Some(x) = it.array_like_at(recv, i)? else {
+                            continue;
+                        };
+                        acc = Some(match acc {
+                            None => x,
+                            Some(acc) => it.call_back(f, [acc, x, Value::Int(i as i64), recv.clone()])?,
+                        });
+                    }
+                    Ok(acc.ok_or("TypeError: Reduce of empty array with no initial value")?)
+                })?
             }
             "flat" => {
                 let depth = if matches!(a0, Value::Undef) {
@@ -1532,9 +1636,7 @@ impl<'p> Interp<'p> {
                         }
                     }
                     drop(items);
-                    for _ in 0..steps {
-                        self.spend()?;
-                    }
+                    self.spend_n(steps as u64)?;
                     return Ok(Value::list(out));
                 }
                 let mut stack = vec![(recv.clone(), 0, len, depth, None)];
@@ -1825,6 +1927,14 @@ impl<'p> Interp<'p> {
             Ok(js::to_string(v))
         };
         let len = || s.char_count();
+        // Of its `n` code points those from `from` to `to`. (Its end is known without counting to it.)
+        let part = |n: usize, from: usize, to: usize| {
+            if to == n {
+                &s[s.char_to_byte(from)..]
+            } else {
+                s.char_slice(from, to)
+            }
+        };
         Ok(match name {
             "trim" | "trimStart" | "trimEnd" | "trimLeft" | "trimRight" => {
                 let (l, r) = (
@@ -1845,27 +1955,29 @@ impl<'p> Interp<'p> {
             "toString" | "valueOf" => Value::Str(s.clone()),
             "startsWith" => {
                 let needle = text(&a0)?;
-                let start = clamp_index(a1, len(), 0);
-                Value::Bool(s[s.char_to_byte(start)..].starts_with(needle.as_str()))
+                Value::Bool(s[s.char_to_byte(from_start(a1))..].starts_with(needle.as_str()))
             }
             "endsWith" => {
                 let needle = text(&a0)?;
-                let end = clamp_index(a1, len(), len());
-                Value::Bool(s[..s.char_to_byte(end)].ends_with(needle.as_str()))
+                let end = match a1 {
+                    None | Some(Value::Undef) => s.len(),
+                    end => s.char_to_byte(from_start(end)),
+                };
+                Value::Bool(s[..end].ends_with(needle.as_str()))
             }
             "includes" => {
                 let needle = text(&a0)?;
-                let start = clamp_index(a1, len(), 0);
-                Value::Bool(s[s.char_to_byte(start)..].contains(needle.as_str()))
+                Value::Bool(s[s.char_to_byte(from_start(a1))..].contains(needle.as_str()))
             }
             "indexOf" => {
                 let needle = js::to_string(&a0);
-                let from = s.char_to_byte(clamp_index(a1, len(), 0));
-                Value::Int(
-                    s[from..]
-                        .find(needle.as_str())
-                        .map_or(-1, |b| s.byte_to_char(from + b) as i64),
-                )
+                let start = from_start(a1);
+                let rest = &s[s.char_to_byte(start)..];
+                Value::Int(rest.find(needle.as_str()).map_or(-1, |at| {
+                    // (Past the end only an empty needle is found, at the end.)
+                    let start = if rest.is_empty() { len() } else { start };
+                    (start + crate::value::count_chars(&rest[..at])) as i64
+                }))
             }
             "lastIndexOf" => {
                 let needle = js::to_string(&a0);
@@ -1899,7 +2011,7 @@ impl<'p> Interp<'p> {
             "substring" => {
                 let n = len();
                 let (x, y) = (clamp_index(Some(&a0), n, 0), clamp_index(a1, n, n));
-                Value::str(s.char_slice(x.min(y), x.max(y)))
+                Value::str(part(n, x.min(y), x.max(y)))
             }
             "substr" => {
                 let n = len();
@@ -1908,12 +2020,12 @@ impl<'p> Interp<'p> {
                     None | Some(Value::Undef) => n - start,
                     Some(v) => to_integer(v).clamp(0.0, (n - start) as f64) as usize,
                 };
-                Value::str(s.char_slice(start, start + count))
+                Value::str(part(n, start, start + count))
             }
             "slice" => {
                 let n = len();
                 let (x, y) = (rel_index(Some(&a0), n, 0), rel_index(a1, n, n));
-                Value::str(s.char_slice(x, y))
+                Value::str(part(n, x, y))
             }
             "padStart" | "padEnd" => {
                 let width = to_integer(&a0).max(0.0);
@@ -2193,7 +2305,7 @@ impl<'p> Interp<'p> {
             }),
             Value::Str(s) => {
                 out.fits(s)?;
-                json_quote(s, out)
+                json_quote(s, false, out)
             }
             Value::Native(n) if n.is_namespace() => out.push_str("{}"),
             Value::Class(_)
@@ -2244,7 +2356,7 @@ impl<'p> Interp<'p> {
                 out.push('{');
                 let mut any = false;
                 for k in keys {
-                    let x = m.read().get(&*k).cloned().unwrap_or(Value::Undef);
+                    let x = m.read().get(&k).cloned().unwrap_or(Value::Undef);
                     let mark = out.len();
                     if any {
                         out.push(',');
@@ -2253,7 +2365,7 @@ impl<'p> Interp<'p> {
                         out.push('\n');
                         out.push_str(&inner);
                     }
-                    json_quote(&k, out);
+                    json_quote(&k, false, out);
                     out.push(':');
                     if !gap.is_empty() {
                         out.push(' ');
@@ -2322,7 +2434,7 @@ impl<'p> Interp<'p> {
                 for key in keys {
                     let item = self.revive(&value, &Value::Str((&key).into()), function)?;
                     if matches!(item, Value::Undef) {
-                        map.write()?.shift_remove(&*key);
+                        map.write()?.shift_remove(&key);
                     } else {
                         crate::value::note_write(&value, &item);
                         map.write()?.insert(key, item);
@@ -2736,27 +2848,86 @@ impl Interp<'_> {
     }
 }
 
-/// `Math.max`, `Object.keys`, ...: a built-in function under a namespace.
-pub(crate) fn is_global_function(ns: &str, name: &str) -> bool {
-    match ns {
-        "Math" => crate::jsbuiltins::math(&format!("Math.{name}"), &[]).is_some() || name == "random",
-        "Number" => matches!(
-            name,
-            "isInteger" | "isFinite" | "isNaN" | "isSafeInteger" | "parseFloat" | "parseInt"
-        ),
-        "Object" => matches!(
-            name,
-            "keys" | "values" | "entries" | "fromEntries" | "assign" | "is" | "freeze" | "isFrozen"
-        ),
-        "Map" => name == "groupBy",
-        "JSON" => matches!(name, "stringify" | "parse"),
-        "Array" => matches!(name, "isArray" | "of" | "from"),
-        "Promise" => matches!(name, "all" | "race" | "any" | "allSettled" | "resolve" | "reject"),
-        "String" => matches!(name, "fromCharCode" | "fromCodePoint"),
-        "Date" => name == "now",
-        "console" => crate::console::level(name).is_some(),
-        _ => false,
-    }
+/// The full names of the built-in functions under a namespace.
+const GLOBAL_FUNCTIONS: &[&str] = &[
+    "Math.max",
+    "Math.min",
+    "Math.floor",
+    "Math.ceil",
+    "Math.round",
+    "Math.trunc",
+    "Math.abs",
+    "Math.sign",
+    "Math.sqrt",
+    "Math.cbrt",
+    "Math.pow",
+    "Math.exp",
+    "Math.expm1",
+    "Math.log",
+    "Math.log1p",
+    "Math.log2",
+    "Math.log10",
+    "Math.sin",
+    "Math.cos",
+    "Math.tan",
+    "Math.asin",
+    "Math.acos",
+    "Math.atan",
+    "Math.atan2",
+    "Math.sinh",
+    "Math.cosh",
+    "Math.tanh",
+    "Math.asinh",
+    "Math.acosh",
+    "Math.atanh",
+    "Math.hypot",
+    "Math.fround",
+    "Math.clz32",
+    "Math.imul",
+    "Math.random",
+    "Number.isInteger",
+    "Number.isFinite",
+    "Number.isNaN",
+    "Number.isSafeInteger",
+    "Number.parseFloat",
+    "Number.parseInt",
+    "Object.keys",
+    "Object.values",
+    "Object.entries",
+    "Object.fromEntries",
+    "Object.assign",
+    "Object.is",
+    "Object.freeze",
+    "Object.isFrozen",
+    "Map.groupBy",
+    "JSON.stringify",
+    "JSON.parse",
+    "Array.isArray",
+    "Array.of",
+    "Array.from",
+    "Promise.all",
+    "Promise.race",
+    "Promise.any",
+    "Promise.allSettled",
+    "Promise.resolve",
+    "Promise.reject",
+    "String.fromCharCode",
+    "String.fromCodePoint",
+    "Date.now",
+    "console.log",
+    "console.info",
+    "console.warn",
+    "console.error",
+    "console.debug",
+];
+
+/// `Math.max`, `Object.keys`, ...: the full name of a built-in function under a namespace.
+pub(crate) fn global_function(ns: &str, name: &str) -> Option<&'static str> {
+    GLOBAL_FUNCTIONS.iter().copied().find(|full| {
+        full.strip_prefix(ns)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|rest| rest == name)
+    })
 }
 
 /// `Math.PI`, `Number.MAX_SAFE_INTEGER`, ...

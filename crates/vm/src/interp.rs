@@ -8,7 +8,7 @@ pub(crate) mod document;
 use crate::emit::{Item, Out, SpanKind, SpanSpec};
 use crate::modules::Binding;
 use crate::value::*;
-use document::Siblings;
+use document::{Path, Siblings};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,13 +16,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub type RResult<T> = Result<T, String>;
 /// Private unwind used only by resumable action dispatch.
 /// Turn maps a template was handed, by address: the log record index and kind each came from.
-type TurnOrigins = std::collections::HashMap<usize, (usize, Rc<str>), ahash::RandomState>;
+type TurnOrigins = std::collections::HashMap<usize, (usize, Rc<str>), crate::hash::RandomState>;
 
 pub const SUSPEND: &str = "\u{0}suspend";
 
+/// A module constant: its binding, its initializer, and the initializer's code once a render needed it.
+pub struct Constant {
+    pub binding: Binding,
+    pub init: Expr,
+    code: std::cell::OnceCell<Result<Rc<crate::regvm::Chunk>, String>>,
+}
+
+impl std::fmt::Debug for Constant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Constant")
+            .field("binding", &self.binding)
+            .field("init", &self.init)
+            .finish()
+    }
+}
+
+impl Constant {
+    pub(crate) fn new(binding: Binding, init: Expr) -> Self {
+        Self {
+            binding,
+            init,
+            code: Default::default(),
+        }
+    }
+    fn code(&self) -> Result<Rc<crate::regvm::Chunk>, String> {
+        self.code
+            .get_or_init(|| crate::regvm::compile_expr(&self.init, true))
+            .clone()
+    }
+}
+
 pub struct Program {
     pub funcs: HashMap<Binding, Rc<Func>>,
-    pub consts: Vec<(Binding, Expr)>,
+    pub consts: Vec<Constant>,
     pub entry: Sym,
     pub root: Sym,
     pub modules: HashMap<Sym, crate::modules::Scope>,
@@ -36,6 +67,14 @@ pub struct Program {
     pub roots: Vec<std::path::PathBuf>,
     /// The deployment's model templates: what `affordance:model` is made from.
     pub templates: Vec<String>,
+    /// Its modules as a run finds them, once a run needed them.
+    pub(crate) start: std::cell::OnceCell<crate::modules::Start>,
+}
+
+impl Program {
+    pub(crate) fn start(&self) -> &crate::modules::Start {
+        self.start.get_or_init(|| crate::modules::Start::of(self))
+    }
 }
 
 enum Call {
@@ -209,11 +248,11 @@ pub struct Snapshot {
     specials: Rc<Map>,
     consts: Map,
     now: chrono::NaiveDateTime,
-    path: Vec<String>,
+    path: Path,
     handlers: Vec<Value>,
     ui_seen: Map,
     consts_ready: bool,
-    instances: HashMap<Sym, Rc<crate::modules::Instance>>,
+    instances: crate::modules::Instances,
     scope: Rc<crate::modules::Instance>,
     turn_origins: Rc<TurnOrigins>,
     jinja: Option<Rc<crate::jinja_fast::JinjaClasses>>,
@@ -260,14 +299,17 @@ impl Snapshot {
 
 #[derive(Clone)]
 pub struct Interp<'p> {
-    /// Reusable contiguous register file for `regvm`.
+    /// Contiguous register file for `regvm` (a finished run's, reused: `regvm::room`).
     pub(crate) reg_stack: Vec<Value>,
+    /// Where the registers in use end while the instruction loop is in other code: a run that
+    /// starts there takes the ones above, all of them `undefined`.
+    pub(crate) reg_top: usize,
     /// Reusable `Vec<VmFrame>` pool for re-entrant `regvm` calls.
     pub(crate) vm_frame_pool: crate::regvm::VmFramePool,
     /// Per-run frozen module lookup cache `(module_id, sym) -> Value` for `regvm`.
-    pub(crate) mod_cache: ahash::AHashMap<(u64, Sym), Value>,
+    pub(crate) mod_cache: crate::hash::HashMap<(u64, Sym), Value>,
     /// Per-run frozen module property cache `(module_id, mod_sym, prop_sym) -> (recv, prop)`.
-    pub(crate) mod_prop_cache: ahash::AHashMap<(u64, Sym, Sym), (Value, Value)>,
+    pub(crate) mod_prop_cache: crate::hash::HashMap<(u64, Sym, Sym), (Value, Value)>,
     /// Per-run dense per-chunk inline caches for `regvm`.
     pub(crate) ic_store: crate::regvm::IcStore,
     pub(crate) realm: Option<crate::microtasks::Realm>,
@@ -276,7 +318,7 @@ pub struct Interp<'p> {
     /// This run's view of the instance's abort signals (the instance's own, in a handler step).
     pub(crate) signals: crate::effects::Signals,
     pub(crate) prog: &'p Program,
-    instances: HashMap<Sym, Rc<crate::modules::Instance>>,
+    instances: crate::modules::Instances,
     pub(crate) scope: Rc<crate::modules::Instance>,
     /// Steps taken by this run (`FUEL` bounds them).
     pub(crate) steps: u64,
@@ -292,9 +334,11 @@ pub struct Interp<'p> {
     pub(crate) ancestry: Vec<(Sym, Rc<Vec<(Sym, Value)>>)>,
     descendants: bool,
     /// Structural element path for local hook/viewport state (keyed or positional).
-    path: Vec<String>,
+    path: Path,
     /// Per element scope: sibling tag counts/keys, with rollback for abandoned construction.
     sibling_counts: Vec<Siblings>,
+    /// Those of elements that are done, emptied: the next elements use their room.
+    spare_siblings: Vec<Siblings>,
     /// Per path level: hooks used so far in this component call.
     hook_counts: Vec<usize>,
     /// Handlers of on* props, in render order; affordance spans carry their index.
@@ -322,6 +366,12 @@ pub struct Interp<'p> {
     pub(crate) encoder: Option<&'p crate::emit::Encoder>,
     pub(crate) window: Option<crate::emit::Window>,
     projection_cache: Option<(&'p std::cell::RefCell<crate::emit::RunCache>, bool)>,
+    /// What this agent's renders read last (`RunCache::reads`).
+    reads: Option<Rc<std::cell::RefCell<crate::emit::LastReads>>>,
+    /// How many spans of actions this render has opened (`action_span`).
+    action_spans: usize,
+    /// `LastReads::labels` of a render outside an agent.
+    label_spans: Vec<Rc<SpanSpec>>,
     /// Line of the statement running now (TSX), for error locations.
     pub(crate) line: u32,
     /// Turn maps handed to a template by `templateInput`, with the log record each came from.
@@ -338,7 +388,7 @@ pub struct Interp<'p> {
     pub(crate) jinja: Option<Rc<crate::jinja_fast::JinjaClasses>>,
     /// The agent's last tool table (`RunCache::tools`), bound with its memo store.
     tools: Option<crate::adapter::KeptTools>,
-    memo_counts: HashMap<(usize, String), usize>,
+    memo_counts: crate::hash::HashMap<(usize, String), usize>,
     /// This run's id (see `VarCell`): closures share the variables they capture within a run.
     pub(crate) run: u64,
     /// The arrays and objects `JSON.stringify` is inside (a value that contains itself throws).
@@ -452,11 +502,16 @@ impl<'p> Interp<'p> {
     /// Action forks share immutable values from one render, but keep each
     /// independent state's setter writes and interpreter stacks separate.
     pub fn fork_for_action(&self) -> Self {
-        let mut fork = self.clone();
-        fork.acting = true;
-        fork.ui_updates = Map::default();
-        fork.run = next_run();
-        fork
+        self.clone().into_action()
+    }
+
+    /// Itself as the interpreter of one action.
+    pub(crate) fn into_action(mut self) -> Self {
+        self.acting = true;
+        self.ui_updates = Map::default();
+        self.run = next_run();
+        self.reads = None;
+        self
     }
 
     pub fn new(prog: &'p Program, globals: Rc<Map>, specials: Rc<Map>, now: chrono::NaiveDateTime) -> RResult<Self> {
@@ -465,12 +520,14 @@ impl<'p> Interp<'p> {
         if !COLLECT_AT_INPUT_END.with(|c| c.get()) {
             crate::value::sweep();
         }
-        let mut it = Interp {
+        let (reg_stack, vm_frame_pool) = crate::regvm::room();
+        Ok(Interp {
             prog,
-            reg_stack: Vec::with_capacity(256),
-            vm_frame_pool: crate::regvm::VmFramePool::default(),
-            mod_cache: ahash::AHashMap::default(),
-            mod_prop_cache: ahash::AHashMap::default(),
+            reg_stack,
+            reg_top: 0,
+            vm_frame_pool,
+            mod_cache: crate::hash::HashMap::default(),
+            mod_prop_cache: crate::hash::HashMap::default(),
             ic_store: crate::regvm::IcStore::default(),
             realm: crate::microtasks::current(),
             task: if crate::microtasks::current().is_some() {
@@ -489,8 +546,9 @@ impl<'p> Interp<'p> {
             depth: 0,
             ancestry: vec![],
             descendants: prog.styles.iter().any(|r| !r.sel.ancestors.is_empty()),
-            path: vec![],
+            path: Path::default(),
             sibling_counts: vec![Siblings::default()],
+            spare_siblings: vec![],
             hook_counts: vec![0],
             handlers: vec![],
             acting: false,
@@ -504,11 +562,14 @@ impl<'p> Interp<'p> {
             ui_seen: Map::default(),
             effects: None,
             consts_ready: false,
-            instances: HashMap::new(),
-            scope: crate::modules::Instance::new(Rc::new(HashMap::new())),
+            instances: Default::default(),
+            scope: crate::modules::Instance::none(),
             encoder: None,
             window: None,
             projection_cache: None,
+            reads: None,
+            action_spans: 0,
+            label_spans: vec![],
             line: 0,
             turn_origins: Rc::default(),
             thrown: None,
@@ -520,11 +581,9 @@ impl<'p> Interp<'p> {
             memo: None,
             jinja: None,
             tools: None,
-            memo_counts: HashMap::new(),
+            memo_counts: Default::default(),
             run: next_run(),
-        };
-        let _ = &mut it;
-        Ok(it)
+        })
     }
 
     /// What a handler needs from the render that defined it (the state, consts, the hooks' values
@@ -580,7 +639,7 @@ impl<'p> Interp<'p> {
 
     /// Window drivers have separate local hook state while sharing explicit app fields.
     pub fn bind_hook_namespace(&mut self, name: &str) {
-        self.path.push(name.to_owned());
+        self.path.push(format_args!("{name}"));
     }
 
     /// Define a program-wide constant (e.g. the `tok` namespace of the bound tokenizer).
@@ -588,14 +647,12 @@ impl<'p> Interp<'p> {
         self.consts.insert(Rc::from(name), v);
     }
 
-    /// Keep `memoScan`s in `store` between renders (see `memo.rs`).
-    pub fn bind_memo(&mut self, store: Rc<std::cell::RefCell<crate::memo::MemoStore>>) {
-        self.memo = Some(store);
-    }
-
-    /// Keep the tool table `asChatTools` makes in the agent's cache (`RunCache::tools`).
-    pub fn bind_tools(&mut self, kept: crate::adapter::KeptTools) {
-        self.tools = Some(kept);
+    /// Keep between renders, in the agent's cache, what `memoScan` scanned (see `memo.rs`), the
+    /// tool table `asChatTools` made and what the readers of a conversation read last.
+    pub fn bind_agent(&mut self, cache: &crate::emit::RunCache) {
+        self.memo = Some(cache.memo.clone());
+        self.tools = Some(cache.tools.clone());
+        self.reads = Some(cache.reads.clone());
     }
 
     pub fn bind_encoder(&mut self, enc: &'p crate::emit::Encoder) {
@@ -617,33 +674,14 @@ impl<'p> Interp<'p> {
             return Ok(());
         }
         self.consts_ready = true;
-        for (id, module) in &self.prog.modules {
-            self.instances
-                .insert(id.clone(), crate::modules::Instance::new(module.types.clone()));
+        let prog = self.prog;
+        let start = prog.start();
+        let instances = Rc::new(start.instances());
+        self.instances = instances.clone();
+        for (constant, (module, at)) in prog.consts.iter().zip(&start.constants) {
+            self.initialize_value(&instances[*module], *at, constant.code())?;
         }
-        for (id, module) in &self.prog.modules {
-            let instance = &self.instances[id];
-            let mut bindings = instance.bindings.borrow_mut();
-            for (local, target) in &module.bindings {
-                let cell = if target.module == *id {
-                    match self.prog.funcs.get(target) {
-                        Some(f) => crate::modules::Cell::Function(f.clone()),
-                        None => crate::modules::Cell::Uninitialized,
-                    }
-                } else {
-                    crate::modules::Cell::Alias(self.instances[&target.module].clone(), target.name.clone())
-                };
-                bindings.insert(local.clone(), cell);
-            }
-        }
-        for (binding, expression) in &self.prog.consts {
-            self.initialize_value(
-                self.instances[&binding.module].clone(),
-                binding.name.clone(),
-                expression,
-            )?;
-        }
-        self.scope = self.instances[&self.prog.root].clone();
+        self.scope = instances[start.place(&prog.root).expect("the program has its root module")].clone();
         Ok(())
     }
 
@@ -698,7 +736,7 @@ impl<'p> Interp<'p> {
         }
         tail.extend(std::mem::take(&mut self.callback_decls));
         // A template app's screen actions when the entry function is the template app.
-        let mut carried = std::collections::HashSet::new();
+        let mut carried = crate::hash::HashSet::default();
         crate::turns::handlers_in(&v, &mut carried);
         for s in std::mem::take(&mut self.template_actions[0]) {
             if carried.insert(s.meta["handler"].as_u64().unwrap_or(u64::MAX)) {
@@ -709,12 +747,16 @@ impl<'p> Interp<'p> {
                 }));
             }
         }
+        if let Some(reads) = &self.reads {
+            reads.borrow_mut().actions.truncate(self.action_spans);
+        }
         Ok((v, tail))
     }
 
     fn binding_value(&self, key: &Binding) -> Value {
-        self.instances
-            .get(&key.module)
+        let module = self.prog.start().place(&key.module);
+        module
+            .and_then(|at| self.instances.get(at))
             .map_or(Value::Undef, |module| module.get(&key.name))
     }
 
@@ -822,7 +864,7 @@ impl<'p> Interp<'p> {
                 {
                     return self.start_regvm_activation(chunk, module, args, env, this, home, self_val, entry);
                 }
-                self.run_regvm_ex(chunk, module, args, env, this, home, self_val)
+                self.run_regvm(chunk, module, args, env, this, home, self_val)
             }
             Value::Func(f) => {
                 let f = f.clone();
@@ -850,9 +892,9 @@ impl<'p> Interp<'p> {
                     }
                     let cur = live
                         .borrow()
-                        .get(&**key)
+                        .get(key)
                         .cloned()
-                        .or_else(|| self.ui_seen.get(&**key).cloned())
+                        .or_else(|| self.ui_seen.get(key).cloned())
                         .or_else(|| self.ui_value(key))
                         .unwrap_or(Value::Undef);
                     let new = if arg.is_callable() {
@@ -866,9 +908,9 @@ impl<'p> Interp<'p> {
                 }
                 let cur = self
                     .ui_updates
-                    .get(&**key)
+                    .get(key)
                     .cloned()
-                    .or_else(|| self.ui_seen.get(&**key).cloned())
+                    .or_else(|| self.ui_seen.get(key).cloned())
                     .or_else(|| self.ui_value(key))
                     .unwrap_or(Value::Undef);
                 let new = if arg.is_callable() {
@@ -917,7 +959,7 @@ impl<'p> Interp<'p> {
         };
         let key: Rc<str> = match name {
             Some(name) => Rc::from(format!("@{name}")),
-            None => Rc::from(format!("{}/{}", self.path.join("/"), n)),
+            None => Rc::from(format!("{}/{}", self.path.text(), n)),
         };
         // In a task, components read the live hooks (a view evaluated now is current).
         let live = self.live_ui.as_ref().and_then(|l| l.borrow().get(&key).cloned());
@@ -952,7 +994,7 @@ impl<'p> Interp<'p> {
         };
         let key: Rc<str> = match name {
             Some(name) => Rc::from(format!("~{name}")),
-            None => Rc::from(format!("~{}/{}", self.path.join("/"), n)),
+            None => Rc::from(format!("~{}/{}", self.path.text(), n)),
         };
         let known = self.live_ui.as_ref().is_some_and(|l| l.borrow().contains_key(&key))
             || self.ui_updates.contains_key(&key)
@@ -971,7 +1013,7 @@ impl<'p> Interp<'p> {
             self.ui_seen.insert(key.clone(), v);
         }
         let read = Value::Bound(Rc::new((
-            Value::Native(Rc::<str>::from("\0refget").into()),
+            Value::Native("\0refget".into()),
             Value::Undef,
             vec![Value::Str(key.clone().into())],
         )));
@@ -1003,7 +1045,7 @@ impl<'p> Interp<'p> {
         {
             return self.start_regvm_activation(chunk, f.module.clone(), pos, None, this, home, None, entry);
         }
-        self.run_regvm_ex(chunk, f.module.clone(), pos, None, this, home, None)
+        self.run_regvm(chunk, f.module.clone(), pos, None, this, home, None)
     }
 
     /// One step of the run's fuel.
@@ -1225,18 +1267,38 @@ impl<'p> Interp<'p> {
         }
         Ok(value)
     }
+    /// `delete obj[key]`, which is `true` for every value that allows it.
+    pub(crate) fn delete_property(&mut self, obj: &Value, key: &Value) -> RResult<()> {
+        match obj {
+            Value::Map(m) => {
+                // The key may be the object itself: its text comes before the object is taken to be changed.
+                let key = crate::jsvalue::to_string(&self.primitive(key, true)?);
+                m.write()?.shift_remove(key.as_str());
+                Ok(())
+            }
+            Value::List(_) => {
+                err("deleting an array element leaves a hole (sparse arrays are not supported): use splice")
+            }
+            Value::Undef | Value::None => err(format!(
+                "TypeError: Cannot convert {} to object",
+                crate::jsvalue::to_string(obj)
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `memoScan(items, init, step, deps)`: see `memo.rs`.
     pub(crate) fn memo_scan(&mut self, site: usize, a: Vec<Value>) -> RResult<Value> {
         let Some(Value::List(items)) = a.first().cloned() else {
             return err("memoScan(items, init, step, deps): items must be a list");
         };
         let init = a.get(1).cloned().unwrap_or(Value::Undef);
-        let Some(step) = a.get(2).cloned() else {
+        let Some(step) = a.get(2) else {
             return err("memoScan(items, init, step, deps): no step");
         };
         let deps = a.get(3).cloned().unwrap_or(Value::Undef);
         let key = {
-            let path = self.path.join("/");
+            let path = self.path.text().to_string();
             let c = self.memo_counts.entry((site, path.clone())).or_insert(0);
             *c += 1;
             (site, path, *c - 1)
@@ -1267,29 +1329,35 @@ impl<'p> Interp<'p> {
                      states: &mut Vec<Value>,
                      outs: &mut Vec<Value>|
          -> RResult<Value> {
-            for i in from..items.read().len() {
-                let Some(item) = items.read().get(i).cloned() else {
-                    break;
-                };
-                let r = it.call_value(&step, vec![state, item, Value::Int(i as i64)])?;
-                let Value::List(pair) = r else {
-                    return err("memoScan: step must return [state, out]");
-                };
-                let (s, o) = match pair.read().as_slice() {
-                    [s, o] => (s.clone(), o.clone()),
-                    _ => return err("memoScan: step must return [state, out]"),
-                };
-                // What a step made is the cache's: a recovery image may not hold it, since a cold
-                // cache would make a new object where the original reuses this one.
-                if kept {
-                    crate::value::freeze_derived(&s);
-                    crate::value::freeze_derived(&o);
-                }
-                states.push(s.clone());
-                outs.push(o);
-                state = s;
+            let len = items.read().len();
+            if from == len {
+                return Ok(state);
             }
-            Ok(state)
+            it.calling(step, Value::Undef, |it, step| {
+                for i in from..len {
+                    let Some(item) = items.read().get(i).cloned() else {
+                        break;
+                    };
+                    let r = it.call_back(step, [state, item, Value::Int(i as i64)])?;
+                    let Value::List(pair) = r else {
+                        return err("memoScan: step must return [state, out]");
+                    };
+                    let (s, o) = match pair.read().as_slice() {
+                        [s, o] => (s.clone(), o.clone()),
+                        _ => return err("memoScan: step must return [state, out]"),
+                    };
+                    // What a step made is the cache's: a recovery image may not hold it, since a
+                    // cold cache would make a new object where the original reuses this one.
+                    if kept {
+                        crate::value::freeze_derived(&s);
+                        crate::value::freeze_derived(&o);
+                    }
+                    states.push(s.clone());
+                    outs.push(o);
+                    state = s;
+                }
+                Ok(state)
+            })
         };
         state = match steps(self, start, state, &mut states, &mut outs) {
             Ok(state) => state,
@@ -1377,15 +1445,18 @@ impl<'p> Interp<'p> {
         if let Some(value) = self.consts.get(name) {
             return value.clone();
         }
-        if let Some(v) = self.globals.get(name)
-            && matches!(intrinsic(name), Value::Undef)
-        {
+        let own = intrinsic(name);
+        if !matches!(own, Value::Undef) {
+            return self.prog.globals.get(name).map_or(own, |key| self.binding_value(key));
+        }
+        // A field of the state answers a name that nothing declares.
+        if let Some(v) = self.globals.get(name) {
             return v.clone();
         }
         self.prog
             .globals
             .get(name)
-            .map_or_else(|| intrinsic(name), |key| self.binding_value(key))
+            .map_or(Value::Undef, |key| self.binding_value(key))
     }
 
     pub(crate) fn is_declared_non_local(&self, name: &str) -> bool {
@@ -1460,58 +1531,6 @@ impl<'p> Interp<'p> {
         self.thrown = Some(v);
         self.thrown_text = text.clone();
         text
-    }
-
-    pub(crate) fn mutate_value(&mut self, recv: &Value, name: &str, pos: Vec<Value>) -> RResult<Value> {
-        match (name, recv) {
-            ("__delete", Value::Map(m)) => {
-                let key = crate::jsvalue::to_string(&self.primitive(&pos[0], true)?);
-                m.write()?.shift_remove(key.as_str());
-                Ok(Value::Bool(true))
-            }
-            ("__delete", Value::List(_)) => {
-                err("deleting an array element leaves a hole (sparse arrays are not supported): use splice")
-            }
-            ("__delete", Value::Undef | Value::None) => err(format!(
-                "TypeError: Cannot convert {} to object",
-                crate::jsvalue::to_string(recv)
-            )),
-            ("__delete", _) => Ok(Value::Bool(true)),
-            ("__assign", Value::Map(m)) => {
-                for src in &pos {
-                    match crate::jsbuiltins::object_global("Object.entries", std::slice::from_ref(src)) {
-                        _ if matches!(src, Value::Undef | Value::None) => {}
-                        Some(Ok(Value::List(entries))) => {
-                            let entries: Vec<Value> = entries.read().clone();
-                            for e in &entries {
-                                if let Value::List(kv) = e
-                                    && let Some(v) = kv.read().get(1)
-                                {
-                                    crate::value::note_write(recv, v)
-                                }
-                            }
-                            let mut w = m.write()?;
-                            for e in &entries {
-                                if let Value::List(kv) = e {
-                                    let kv = kv.read();
-                                    crate::jsvalue::obj_insert(
-                                        &mut w,
-                                        Rc::from(crate::jsvalue::to_string(&kv[0])),
-                                        kv[1].clone(),
-                                    );
-                                }
-                            }
-                        }
-                        Some(Err(e)) => return Err(e),
-                        _ => {}
-                    }
-                }
-                Ok(recv.clone())
-            }
-            ("__assign", Value::Undef | Value::None) => err("TypeError: Cannot convert undefined or null to object"),
-            ("__assign", _) => err("Object.assign: the target must be an object"),
-            _ => self.method(recv, name, pos),
-        }
     }
 
     // ---------------- builtins ----------------
@@ -1616,7 +1635,7 @@ impl<'p> Interp<'p> {
                         *c += 1;
                         *c - 1
                     };
-                    let key = format!("{}/effect{}", self.path.join("/"), n);
+                    let key = format!("{}/effect{}", self.path.text(), n);
                     if matches!(&a0, Value::Lambda(l, _) if l.is_async) || matches!(&a0, Value::Func(f) if f.is_async) {
                         return err(
                             "useEffect(setup): setup must be synchronous (start async work inside it and return a cleanup)",
@@ -1666,6 +1685,8 @@ impl<'p> Interp<'p> {
                     }
                     _ => return err("asChatTools: options must be an object"),
                 };
+                let mut reads = self.reads.as_ref().map(|reads| reads.borrow_mut());
+                let last = reads.as_mut().map(|reads| &mut reads.table);
                 if let Some((cache, enabled)) = self.projection_cache {
                     let mut cache = cache.borrow_mut();
                     cache.enabled = enabled;
@@ -1675,6 +1696,7 @@ impl<'p> Interp<'p> {
                         safe,
                         &mut cache,
                         self.tools.as_ref(),
+                        last,
                         callable,
                         self.window.map(crate::emit::Window::tokens),
                     )?
@@ -1685,6 +1707,7 @@ impl<'p> Interp<'p> {
                         safe,
                         &mut crate::emit::RunCache::new(false),
                         self.tools.as_ref(),
+                        last,
                         callable,
                         self.window.map(crate::emit::Window::tokens),
                     )?
@@ -1795,8 +1818,11 @@ impl<'p> Interp<'p> {
                 };
                 let names = crate::publisher::controls_of(enc);
                 let window = self.window.map(crate::emit::Window::tokens);
+                let mut reads = self.reads.as_ref().map(|reads| reads.borrow_mut());
+                let last = reads.as_mut().map(|reads| &mut reads.laid_text);
                 let run = |cache: &mut crate::emit::RunCache| {
-                    crate::turns::laid_text(&content, enc, self.safe_text(), window, &mut None, cache, Some(&*names))
+                    let safe = self.safe_text();
+                    crate::turns::laid_text(&content, enc, safe, window, &mut None, cache, last, Some(&*names))
                 };
                 let laid = match self.projection_cache {
                     Some((cache, enabled)) => {
@@ -1808,15 +1834,7 @@ impl<'p> Interp<'p> {
                 };
                 let mut m = Map::default();
                 m.insert(Rc::from("text"), laid.text);
-                m.insert(
-                    Rc::from("controls"),
-                    Value::list(
-                        laid.controls
-                            .into_iter()
-                            .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
-                            .collect(),
-                    ),
-                );
+                m.insert(Rc::from("controls"), crate::publisher::mark_pairs(&laid.controls));
                 m.insert(Rc::from("think"), laid.think.map_or(Value::Undef, Value::Bool));
                 m.insert(
                     Rc::from("generation"),
@@ -1832,12 +1850,7 @@ impl<'p> Interp<'p> {
             "pieceControls" => {
                 let enc = self.encoder.ok_or("pieceControls requires a bound encoder")?;
                 let pieces = iterate(&a0)?;
-                Value::list(
-                    crate::publisher::piece_controls(&pieces, enc)
-                        .into_iter()
-                        .map(|(at, s)| Value::list(vec![Value::Int(at as i64), Value::str(&s)]))
-                        .collect(),
-                )
+                crate::publisher::mark_pairs(&crate::publisher::piece_controls(&pieces, enc))
             }
             // thinkingMarks(syntax): the text that opens a reply's thinking and those that end it,
             // as the reply syntax reads them, or null (`reply::Syntax::thinking`).
@@ -1865,31 +1878,19 @@ impl<'p> Interp<'p> {
                 };
                 let splice = a.get(3).is_some_and(crate::jsvalue::truthy);
                 let cx = self.publisher_cx(enc);
-                match self.projection_cache {
-                    Some((cache, enabled)) if enabled => {
-                        let mut cache = cache.borrow_mut();
-                        crate::publisher::check(
-                            &parts,
-                            a.get(1).unwrap_or(&Value::None),
-                            &replies,
-                            splice,
-                            &cx,
-                            Some(&mut cache.publisher_cache),
-                        )?
-                    }
-                    _ => {
-                        crate::publisher::check(&parts, a.get(1).unwrap_or(&Value::None), &replies, splice, &cx, None)?
-                    }
-                }
+                let mut reads = self.reads.as_ref().map(|reads| reads.borrow_mut());
+                let last = reads.as_mut().map(|reads| &mut reads.publisher);
+                crate::publisher::check(&parts, a.get(1).unwrap_or(&Value::None), &replies, splice, &cx, last)?
             }
             // Token length of plain text under the bound tokenizer (special-token strings count as text).
             "countTokens" => {
                 let enc = self.encoder.ok_or("countTokens requires a bound encoder")?;
-                Value::Int(match &a0 {
-                    Value::Str(s) => enc.count_run(s),
-                    Value::Frag(f) => enc.count_run(&self.frag_text(f)?),
-                    v => enc.count_run(&crate::jsvalue::to_string(v)),
-                } as i64)
+                Value::Int(match (&a0, self.projection_cache) {
+                    (Value::Str(Text::Heap(s)), Some((cache, true))) => cache.borrow_mut().count(enc, s),
+                    (Value::Str(s), _) => enc.try_count_run(s),
+                    (Value::Frag(f), _) => enc.try_count_run(&self.frag_text(f)?),
+                    (v, _) => enc.try_count_run(&crate::jsvalue::to_string(v)),
+                }? as i64)
             }
             // textContent(content): the text laid-out content stands for, as the browser's
             // Node.textContent reads a node: for a template whose model tokenizes one whole string.
@@ -1898,21 +1899,20 @@ impl<'p> Interp<'p> {
             "textContent" => {
                 let enc = self.encoder.ok_or("textContent requires a bound encoder")?;
                 let window = self.window.map(crate::emit::Window::tokens);
-                match self.projection_cache {
+                let mut reads = self.reads.as_ref().map(|reads| reads.borrow_mut());
+                let last = reads.as_mut().map(|reads| &mut reads.text_content);
+                let read = |cache: &mut crate::emit::RunCache| {
+                    crate::turns::laid_text(&a0, enc, self.safe_text(), window, &mut None, cache, last, None)
+                };
+                let laid = match self.projection_cache {
                     Some((cache, enabled)) => {
                         let mut cache = cache.borrow_mut();
                         cache.enabled = enabled;
-                        crate::turns::flatten(&a0, enc, self.safe_text(), window, &mut None, &mut cache)?
+                        read(&mut cache)?
                     }
-                    None => crate::turns::flatten(
-                        &a0,
-                        enc,
-                        self.safe_text(),
-                        window,
-                        &mut None,
-                        &mut crate::emit::RunCache::new(false),
-                    )?,
-                }
+                    None => read(&mut crate::emit::RunCache::new(false))?,
+                };
+                laid.text
             }
             "messagesJson" => {
                 let enc = self.encoder.ok_or("messagesJson requires a bound encoder")?;
@@ -2110,7 +2110,7 @@ impl<'p> Interp<'p> {
         self.call_with_receiver(&function, recv.clone(), args)
     }
 
-    fn intrinsic_method(
+    pub(crate) fn intrinsic_method(
         &mut self,
         owner: crate::value::Prototype,
         recv: &Value,
@@ -2176,7 +2176,10 @@ impl<'p> Interp<'p> {
                 if matches!(name, "toString" | "valueOf") && !matches!(recv, Value::Str(_)) {
                     return err("TypeError: String method called on incompatible receiver");
                 }
-                let s = crate::value::Text::from(crate::jsvalue::try_to_string(recv)?);
+                let s = match recv {
+                    Value::Str(s) => s.clone(),
+                    recv => crate::value::Text::from(crate::jsvalue::try_to_string(recv)?),
+                };
                 let first = a.first().unwrap_or(&Value::Undef);
                 if matches!(
                     name,
@@ -2317,14 +2320,43 @@ impl<'p> Interp<'p> {
 
 /// Intrinsic names are deliberately resolved only after every app binding.
 fn intrinsic(name: &str) -> Value {
+    const FUNCTIONS: &[&str] = &[
+        "Math",
+        "JSON",
+        "Object",
+        "Array",
+        "Number",
+        "String",
+        "Boolean",
+        "Promise",
+        "Map",
+        "Set",
+        "RegExp",
+        "Function",
+        "Date",
+        "WeakMap",
+        "WeakSet",
+        "Error",
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "ReferenceError",
+        "URIError",
+        "EvalError",
+        "parseInt",
+        "parseFloat",
+        "isNaN",
+        "isFinite",
+        "structuredClone",
+        "console",
+    ];
     match name {
         "NaN" => Value::Float(f64::NAN),
         "Infinity" => Value::Float(f64::INFINITY),
-        "Math" | "JSON" | "Object" | "Array" | "Number" | "String" | "Boolean" | "Promise" | "Map" | "Set"
-        | "RegExp" | "Function" | "Date" | "WeakMap" | "WeakSet" | "Error" | "TypeError" | "RangeError"
-        | "SyntaxError" | "ReferenceError" | "URIError" | "EvalError" | "parseInt" | "parseFloat" | "isNaN"
-        | "isFinite" | "structuredClone" | "console" => Value::Native(Rc::<str>::from(name).into()),
-        _ => Value::Undef,
+        _ => match FUNCTIONS.iter().find(|known| **known == name) {
+            Some(known) => Value::Native((*known).into()),
+            None => Value::Undef,
+        },
     }
 }
 
@@ -2358,6 +2390,34 @@ pub const MAX_CHILD_NESTING: usize = 400;
 /// React's recursion would exhaust the stack).
 pub fn emit_child(v: &Value, out: &mut dyn Out) -> RResult<()> {
     emit_nested(v, out, None)
+}
+
+/// `emit_child` of a value that is not needed again: what only it holds is moved.
+pub(crate) fn emit_owned(v: Value, out: &mut dyn Out) -> RResult<()> {
+    emit_last(v, out, None)
+}
+
+/// `emit_nested` of a value that is not needed again.
+fn emit_last(v: Value, out: &mut dyn Out, open: Option<&Open>) -> RResult<()> {
+    match v {
+        Value::Frag(items) => match Rc::try_unwrap(items) {
+            Ok(items) => out.take(items),
+            Err(items) => out.replay(&items),
+        },
+        // (A list that nothing else holds is not inside itself.)
+        Value::List(list) if open.is_none() && Rc::strong_count(&list) == 1 => {
+            let here = Open {
+                list: &list,
+                depth: 1,
+                up: None,
+            };
+            for x in list.take_items() {
+                emit_last(x, out, Some(&here))?;
+            }
+            Ok(())
+        }
+        v => emit_nested(&v, out, open),
+    }
 }
 
 /// The lists being spliced, innermost first.
@@ -2426,8 +2486,8 @@ pub fn get_attr(v: &Value, k: &str) -> RResult<Value> {
         if let Some(v) = crate::jsbuiltins::global_constant(ns, k) {
             return Ok(v);
         }
-        if crate::jsbuiltins::is_global_function(ns, k) {
-            return Ok(Value::Native(Rc::<str>::from(format!("{ns}.{k}")).into()));
+        if let Some(function) = crate::jsbuiltins::global_function(ns, k) {
+            return Ok(Value::Native(function.into()));
         }
         if k == "name" {
             return Ok(Value::string(ns.rsplit('.').next().unwrap_or(ns).to_string()));
@@ -2444,9 +2504,6 @@ pub fn get_attr(v: &Value, k: &str) -> RResult<Value> {
             Some(x) => x.clone(),
             None => crate::intrinsic::member(v, k).unwrap_or(Value::Undef),
         }),
-        Value::List(_) | Value::Coll(_) if crate::intrinsic::member(v, k).is_some() => {
-            Ok(crate::intrinsic::member(v, k).unwrap())
-        }
         Value::Str(s) if k == "length" => Ok(Value::Int(s.char_count() as i64)),
         // tok.x.text: the token's string, for inspecting data (never emitted as text by itself)
         Value::Token(id, s) => Ok(match k {
@@ -2570,7 +2627,8 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> RResult<Value> {
         // Tokens and text concatenate into a fragment (a token is never text). Other values are
         // not silently printed into a prompt: convert them first (`String(x)`, `JSON.stringify(x)`).
         BinOp::Add if matches!(a, Token(..) | Frag(_)) || matches!(b, Token(..) | Frag(_)) => {
-            let mut items = vec![];
+            let room = |v: &Value| if let Frag(f) = v { f.len() } else { 1 };
+            let mut items = Vec::with_capacity(room(a) + room(b));
             for v in [a, b] {
                 match v {
                     Token(id, _) => items.push(crate::emit::Item::Tok(*id)),
@@ -2710,29 +2768,10 @@ fn js_global(name: &str, a: &[Value]) -> RResult<Value> {
         // `formatJSON(value, {indent, separators: [item, key], ascii, sortKeys})`: JSON text with
         // explicit formatting; defaults ", " / ": " (item / key separators), "," with an indent.
         "formatJSON" => {
-            let opt = |k: &str| match &a.get(1) {
-                Some(Value::Map(m)) => m.read().get(k).cloned(),
+            let format = crate::value::JsonFormat::read(|name| match a.get(1) {
+                Some(Value::Map(m)) => m.read().get(name).cloned(),
                 _ => None,
-            };
-            let indent = match opt("indent") {
-                Some(Value::Int(n)) if n > 64 => return err("RangeError: formatJSON indent is at most 64"),
-                Some(Value::Int(n)) => Some(" ".repeat(n.max(0) as usize)),
-                Some(Value::Str(s)) => Some(s.to_string()),
-                _ => None,
-            };
-            let (item_sep, key_sep) = match opt("separators") {
-                Some(Value::List(l)) if l.read().len() == 2 => {
-                    (js::to_string(&l.read()[0]), js::to_string(&l.read()[1]))
-                }
-                _ => (if indent.is_some() { ",".into() } else { ", ".into() }, ": ".into()),
-            };
-            let o = crate::value::JsonOpts {
-                indent,
-                item_sep: &item_sep,
-                key_sep: &key_sep,
-                ensure_ascii: opt("ascii").is_some_and(|v| js::truthy(&v)),
-                sort_keys: opt("sortKeys").is_some_and(|v| js::truthy(&v)),
-            };
+            })?;
             // The same bounds as JSON.stringify: a value that contains itself, or nests past 400
             // levels, is an error and never a native recursion without end.
             match crate::value::check_graph(&a0, 400) {
@@ -2742,9 +2781,7 @@ fn js_global(name: &str, a: &[Value]) -> RResult<Value> {
                 }
                 Err(_) => return err("RangeError: JSON nesting exceeds 400 levels"),
             }
-            let mut s = String::new();
-            crate::value::json_dumps(&a0, &o, 0, &mut s)?;
-            Value::string(s)
+            Value::string(format.text(&a0)?)
         }
         // The text the official (Python) templates print for a value: `True`, `None`, `1.0`, `{'a': 1}`.
         // `str(x)`. Laid-out text (a fragment, e.g. a template app's screen) is its own text: it
@@ -2982,7 +3019,7 @@ impl Interp<'_> {
             Map::default(),
             Map::default(),
         );
-        let mut private_members: indexmap::IndexMap<Rc<str>, PrivateMember, ahash::RandomState> = Default::default();
+        let mut private_members: crate::hash::HashMap<Rc<str>, PrivateMember> = Default::default();
         let mut fields = vec![];
         let mut static_fields = vec![];
         for member in &def.members {
@@ -3212,10 +3249,11 @@ impl Interp<'_> {
             return Ok((method_value(f, owner), this));
         }
         if name == "toString" && parent.error_kind().is_some() {
-            return Ok((
-                crate::intrinsic::Native::method(crate::intrinsic::Prototype::Error, "toString"),
-                this,
-            ));
+            let to_string = crate::intrinsic::Method {
+                owner: crate::intrinsic::Prototype::Error,
+                name: "toString",
+            };
+            return Ok((to_string.into(), this));
         }
         err(format!("TypeError: (intermediate value).{name} is not a function"))
     }

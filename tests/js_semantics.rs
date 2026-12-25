@@ -554,3 +554,34 @@ fn integer_keys_insert_in_linear_time() {
     eprintln!("integer keys: 20k {small:?}, 80k {large:?}");
     assert!(large < small * 8, "20k integer keys took {small:?}, 80k took {large:?}");
 }
+
+/// Calling a non-callable or TDZ global/captured binding with spread arguments clears the
+/// register stack before throwing, so later calls do not see stale values in uninitialized locals.
+#[test]
+fn failed_spread_call_on_non_callable_global_leaves_registers_clean() {
+    let enc = crate::tokenizer::encoder();
+    let src = r#"
+const notFn = 42;
+function checkLocals() {
+    let a, b, c;
+    return [typeof a, typeof b, typeof c].join(",");
+}
+function runCaptured() {
+    const cap = 7;
+    return () => {
+        try { cap(...[10, 20, 30]); } catch (e) {}
+        return checkLocals();
+    };
+}
+export default function Main() {
+    try { notFn(...[1, 2, 3]); } catch (e) {}
+    const r1 = checkLocals();
+    const r2 = runCaptured()();
+    return r1 + "|" + r2;
+}
+"#;
+    assert_eq!(
+        run(&enc, "spread_err", src).unwrap(),
+        "undefined,undefined,undefined|undefined,undefined,undefined"
+    );
+}

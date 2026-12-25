@@ -14,10 +14,10 @@ impl Interp<'_> {
         cell: u16,
         sym: u16,
     ) -> RResult<()> {
-        let v = frames[fi].extra.as_ref().unwrap().cells[cell as usize]
-            .value
-            .borrow()
-            .clone();
+        let v = match &frames[fi].extra.as_ref().unwrap().cells[cell as usize] {
+            Some(c) => c.value.borrow().clone(),
+            None => Value::Undef,
+        };
         if crate::interp::is_uninitialized(&v) {
             let name = &frames[fi].chunk.syms[sym as usize];
             return Err(format!("ReferenceError: Cannot access '{name}' before initialization"));
@@ -26,22 +26,458 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// A frame's variable that closures share, made on first use when no declaration made it.
+    fn cell<'f>(&self, frame: &'f mut VmFrame, cell: u16) -> &'f Rc<VarCell> {
+        let cells = &mut frame.extra.as_mut().expect("a frame with cells").cells;
+        cells[cell as usize].get_or_insert_with(|| Rc::new(VarCell::new(self.run, Value::Undef)))
+    }
+
+    /// Call what a name of no local variable stands for.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn regvm_call_global(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        dst: u16,
+        sym: &Sym,
+        args: Args,
+        ic_slot: Option<(usize, usize)>,
+        profiling: bool,
+    ) -> RResult<()> {
+        let frame = frames.last().expect("a call comes from a frame");
+        self.sync_frame(frame);
+        let callable = |v: &Value| v.is_callable() || matches!(v, Value::Map(m) if m.read().contains_key("__parent"));
+        if let Some(at) = captured(frame.env.as_ref(), sym) {
+            let callee = frame.env.as_ref().expect("it holds the variable").locals[at]
+                .1
+                .value
+                .borrow()
+                .clone();
+            if crate::interp::is_uninitialized(&callee) {
+                self.drop_args(args);
+                return Err(format!("ReferenceError: Cannot access '{sym}' before initialization"));
+            }
+            if !callable(&callee) {
+                self.drop_args(args);
+                return Err(format!(
+                    "TypeError: {sym} is not a function (it is {})",
+                    crate::jsvalue::type_of(&callee)
+                ));
+            }
+            return self.call_from(frames, dst, callee, None, args, profiling);
+        }
+        // Check per-run module cache first.
+        let key = (self.scope.id, sym.clone());
+        let callee = if self.initializing == 0
+            && let Some(cached) = self.mod_cache.get(&key)
+        {
+            cached.clone()
+        } else {
+            let v = self.lookup_raw(sym);
+            if self.initializing == 0 && !matches!(v, Value::Undef) && !crate::interp::is_uninitialized(&v) {
+                self.mod_cache.insert(key, v.clone());
+            }
+            v
+        };
+        if crate::interp::is_uninitialized(&callee) {
+            self.drop_args(args);
+            return Err(format!("ReferenceError: Cannot access '{sym}' before initialization"));
+        }
+        if callable(&callee) {
+            if let Some((ic_id, ic)) = ic_slot {
+                let entry = if let Some(compiled) = self.compiled_func_ic(&callee, true, None) {
+                    compiled
+                } else if let Value::Native(n) = &callee
+                    && n.owner.is_none()
+                    && let Some(native) = FastNative::from_name(n)
+                {
+                    IcEntry::FastNative(native)
+                } else {
+                    IcEntry::Val(callee.clone())
+                };
+                self.ic_store.arena[ic_id][ic] = entry;
+            }
+            return self.call_from(frames, dst, callee, None, args, profiling);
+        }
+        if self.is_declared_non_local(sym) {
+            self.drop_args(args);
+            return Err(format!("TypeError: {sym} is not a function"));
+        }
+        if let Some((ic_id, ic)) = ic_slot {
+            self.ic_store.arena[ic_id][ic] = match &**sym {
+                "isPlainObject" => IcEntry::FastNative(FastNative::IsPlainObject),
+                _ => IcEntry::Platform,
+            };
+        }
+        self.call_platform(frames, dst, sym, args)
+    }
+
+    /// Call a function of the platform (`laidText`, `formatJSON`, `isPlainObject`, `safeText`, etc.).
+    #[inline(never)]
+    pub(super) fn call_platform(&mut self, frames: &[VmFrame], dst: u16, name: &Sym, args: Args) -> RResult<()> {
+        let frame = frames.last().expect("a call comes from a frame");
+        self.sync_frame(frame);
+        let (at, site) = (frame.base + dst as usize, (frame.chunk.id as usize, frame.pc));
+        let args = self.take_args(args);
+        let v = match &**name {
+            "isPlainObject" => Value::Bool(matches!(args.first(), Some(Value::Map(_)))),
+            "memoScan" => self.memo_scan(site.0.wrapping_mul(1_000_003) ^ site.1, args)?,
+            _ => self.builtin(name, args)?,
+        };
+        set_reg(&mut self.reg_stack[at], v);
+        Ok(())
+    }
+
+    /// Call what the call site `ic` has cached, if it has something to call.
+    #[inline(never)]
+    pub(super) fn call_cached(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        dst: u16,
+        ic: u16,
+        args: Args,
+        profiling: bool,
+    ) -> RResult<bool> {
+        let frame = frames.last().expect("a call comes from a frame");
+        let (callee, receiver) = match self.cached(frame.ic_id, ic) {
+            Some(IcEntry::CompiledFunc {
+                chunk, module, ic_id, ..
+            }) => {
+                let call = Call {
+                    chunk: chunk.clone(),
+                    module: module.clone(),
+                    env: None,
+                    ic_id: *ic_id,
+                    dst,
+                    base: frame.top(),
+                    args,
+                    this_val: None,
+                };
+                self.push_call(frames, call, None, profiling)?;
+                return Ok(true);
+            }
+            Some(IcEntry::FastNative(FastNative::JinjaCall))
+                if args.count >= 1 && self.reg_stack[args.start].is_callable() =>
+            {
+                let callee = self.reg_stack[args.start].clone();
+                let args = Args {
+                    start: args.start + 1,
+                    count: args.count - 1,
+                    ..args
+                };
+                self.call_from(frames, dst, callee, None, args, profiling)?;
+                return Ok(true);
+            }
+            Some(IcEntry::FastNative(native)) => {
+                let callee = Value::Native(native.as_name().into());
+                self.call_outside(frames, dst, &callee, None, args)?;
+                return Ok(true);
+            }
+            Some(IcEntry::Val(callee)) => (callee.clone(), None),
+            Some(IcEntry::ModPair(recv, callee)) => (callee.clone(), Some(recv.clone())),
+            _ => return Ok(false),
+        };
+        self.call_from(frames, dst, callee, receiver, args, profiling)?;
+        Ok(true)
+    }
+
+    /// Lay a call's arguments, some of them spread, above the frame's registers.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn spread_args(&mut self, frame: &VmFrame, plan: u16) -> RResult<Args> {
+        let plan = &frame.chunk.spreads[plan as usize];
+        let from = frame.base + plan.start as usize;
+        let mut args = Args {
+            start: frame.top(),
+            count: 0,
+            moved: true,
+        };
+        for (i, &is_spread) in plan.flags.iter().enumerate() {
+            let item = take_reg(&mut self.reg_stack[from + i]);
+            let laid = if is_spread {
+                self.lay_spread(&mut args, &item)
+            } else {
+                self.lay_more(&mut args, [item].into_iter());
+                Ok(())
+            };
+            if let Err(e) = laid {
+                self.drop_args(args);
+                return Err(e);
+            }
+        }
+        Ok(args)
+    }
+
+    /// Lay every item of `iterable` after a call's arguments so far.
+    fn lay_spread(&mut self, args: &mut Args, iterable: &Value) -> RResult<()> {
+        if let Value::List(l) = iterable {
+            let items = l.read();
+            crate::jsvalue::bulk_array(args.count + items.len())?;
+            self.lay_more(args, items.iter().cloned());
+        } else {
+            let items = crate::interp::iterate(iterable)?;
+            crate::jsvalue::bulk_array(args.count + items.len())?;
+            self.lay_more(args, items.into_iter());
+        }
+        Ok(())
+    }
+
+    /// The class getter that answers `key` of an object, if calling it is all the read does: its
+    /// function, compiled, and the environment it runs in.
+    fn plain_getter(object: &crate::value::Object, key: &str) -> Option<(Rc<Chunk>, Rc<Env>)> {
+        let class = &object.ext()?.class;
+        let (owner, Value::Lambda(l, env)) = class.find(key, |c| &c.getters)? else {
+            return None;
+        };
+        let plain = class.private_members.is_empty()
+            && owner.private_members.is_empty()
+            && !l.is_async
+            && l.props.is_none()
+            && !l.uses_super
+            && l.self_name.is_none();
+        if !plain {
+            return None;
+        }
+        let chunk = l.reg.get_or_init(|| compile_lambda(&l)).as_ref().ok()?;
+        Some((chunk.clone(), env.clone()))
+    }
+
+    /// Read a property of the instance in `obj` when its class decides the answer without the
+    /// general lookup: a getter to call in a frame of its own, or a class that adds nothing.
+    /// Whether it did.
+    fn read_instance(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        dst: u16,
+        obj: usize,
+        key: &str,
+        profiling: bool,
+    ) -> RResult<bool> {
+        let recv @ Value::Map(m) = &self.reg_stack[obj] else {
+            return Ok(false);
+        };
+        let Some(e) = m.ext() else { return Ok(false) };
+        if e.hidden.borrow().contains_key(key) {
+            return Ok(false);
+        }
+        let class = &e.class;
+        let frame = frames.last().expect("a read comes from a frame");
+        if class.parent.is_none()
+            && class.getters.is_empty()
+            && class.methods.is_empty()
+            && class.error.is_none()
+            && key != "constructor"
+        {
+            let v = crate::intrinsic::member(recv, key).unwrap_or(Value::Undef);
+            set_reg(&mut self.reg_stack[frame.base + dst as usize], v);
+            return Ok(true);
+        }
+        let Some((chunk, env)) = Self::plain_getter(m, key) else {
+            return Ok(false);
+        };
+        let this_val = Some(recv.clone());
+        let top = frame.top();
+        let call = Call {
+            ic_id: self.sites(&chunk, &env.module),
+            chunk,
+            module: env.module.clone(),
+            env: Some(env),
+            dst,
+            base: top,
+            args: Args {
+                start: top,
+                count: 0,
+                moved: true,
+            },
+            this_val,
+        };
+        self.push_call(frames, call, None, profiling)?;
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_get_attr_miss(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        chunk: &Chunk,
+        base: usize,
+        dst: u16,
+        obj: u16,
+        sym: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        let key = &chunk.syms[sym as usize];
+        if self.read_instance(frames, dst, base + obj as usize, key, profiling)? {
+            return Ok(());
+        }
+        self.sync_frame(frames.last().expect("a read comes from a frame"));
+        let o = self.reg_stack[base + obj as usize].clone();
+        let v = self.get_prop(&o, key)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], v);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_get_index_miss(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        base: usize,
+        dst: u16,
+        obj: u16,
+        key: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        let k = self.reg_stack[base + key as usize].clone();
+        if let Value::Str(key) = &k
+            && self.read_instance(frames, dst, base + obj as usize, key, profiling)?
+        {
+            return Ok(());
+        }
+        self.sync_frame(frames.last().expect("a read comes from a frame"));
+        let o = self.reg_stack[base + obj as usize].clone();
+        let v = self.get_dynamic(&o, &k)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], v);
+        Ok(())
+    }
+
+    /// `obj.name(..args)` with spread arguments.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_call_method_spread(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        chunk: &Chunk,
+        base: usize,
+        dst: u16,
+        obj: u16,
+        sym: u16,
+        plan: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        let frame = frames.last().expect("a call comes from a frame");
+        self.sync_frame(frame);
+        let name = &chunk.syms[sym as usize];
+        let recv = self.reg_stack[base + obj as usize].clone();
+        if &**name == "call"
+            && let Value::Map(m) = &recv
+            && m.read().contains_key("__machine")
+        {
+            let role = m.read()["__machine"].clone();
+            let args = self.spread_args(frame, plan)?;
+            let args = self.take_args(args);
+            let v = self.machine_call(role, args)?;
+            set_reg(&mut self.reg_stack[base + dst as usize], v);
+            return Ok(());
+        }
+        let callee = self.get_prop(&recv, name)?;
+        if !callee.is_callable() {
+            let args = self.spread_args(frame, plan)?;
+            self.drop_args(args);
+            return Err(crate::interp::not_a_function_msg(&recv, name));
+        }
+        self.call_spread(frames, dst, callee, Some(recv), plan, profiling)
+    }
+
+    /// `new Class(args)`, with the constructor in a frame of its own where the class needs nothing
+    /// else done first.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_new(
+        &mut self,
+        frames: &mut Vec<VmFrame>,
+        base: usize,
+        dst: u16,
+        ctor: u16,
+        arg_base: u16,
+        argc: u16,
+        profiling: bool,
+    ) -> RResult<()> {
+        let args = Args::of_frame(base, arg_base, argc);
+        let frame = frames.last().expect("a call comes from a frame");
+        if let Value::Class(c) = &self.reg_stack[base + ctor as usize]
+            && c.parent.is_none()
+            && c.error.is_none()
+            && c.fields.is_empty()
+            && c.private_members.is_empty()
+        {
+            let new = || Value::Map(Rc::new(crate::value::Obj::instance(Map::default(), c.clone())));
+            match &c.ctor {
+                None => {
+                    let new = new();
+                    set_reg(&mut self.reg_stack[base + dst as usize], new);
+                    return Ok(());
+                }
+                Some(Value::Lambda(l, env))
+                    if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() =>
+                {
+                    let chunk = l.reg.get_or_init(|| compile_lambda(l)).clone()?;
+                    let (new, env) = (new(), env.clone());
+                    let call = Call {
+                        ic_id: self.sites(&chunk, &env.module),
+                        chunk,
+                        module: env.module.clone(),
+                        env: Some(env),
+                        dst,
+                        base: frame.top(),
+                        args,
+                        this_val: Some(new.clone()),
+                    };
+                    let more = More {
+                        ctor_this: Some(new),
+                        ..More::default()
+                    };
+                    return self.push_call(frames, call, Some(more), profiling);
+                }
+                _ => {}
+            }
+        }
+        self.sync_frame(frame);
+        let ctor = self.reg_stack[base + ctor as usize].clone();
+        let args = self.take_args(args);
+        let v = self.construct_value(&ctor, args)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], v);
+        Ok(())
+    }
+
+    /// `delete obj[key]`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_delete(&mut self, frame: &VmFrame, dst: u16, obj: u16, key: u16) -> RResult<()> {
+        let (obj, key) = (frame.base + obj as usize, frame.base + key as usize);
+        if let (Value::Map(m), Value::Str(k)) = (&self.reg_stack[obj], &self.reg_stack[key])
+            && !m.is_frozen()
+        {
+            m.write()?.shift_remove(&**k);
+        } else {
+            self.sync_frame(frame);
+            let (obj, key) = (self.reg_stack[obj].clone(), self.reg_stack[key].clone());
+            self.delete_property(&obj, &key)?;
+        }
+        set_reg(&mut self.reg_stack[frame.base + dst as usize], Value::Bool(true));
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn exec_store_cell(
         &mut self,
-        frames: &[VmFrame],
+        frames: &mut [VmFrame],
         fi: usize,
         base: usize,
         cell: u16,
         src: u16,
         sym: u16,
     ) -> RResult<()> {
-        let c = &frames[fi].extra.as_ref().unwrap().cells[cell as usize];
+        let c = self.cell(&mut frames[fi], cell).clone();
         if crate::interp::is_uninitialized(&c.value.borrow()) {
             let name = &frames[fi].chunk.syms[sym as usize];
             return Err(format!("ReferenceError: Cannot access '{name}' before initialization"));
         }
+        let c = &c;
         let v = self.reg_stack[base + src as usize].clone();
         crate::value::note_cell_write(c, &v);
         *c.value.borrow_mut() = v;
@@ -50,19 +486,23 @@ impl Interp<'_> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn exec_init_cell(&mut self, frames: &[VmFrame], fi: usize, base: usize, cell: u16, src: u16) {
-        let c = &frames[fi].extra.as_ref().unwrap().cells[cell as usize];
+    pub(super) fn exec_init_cell(&mut self, frames: &mut [VmFrame], fi: usize, base: usize, cell: u16, src: u16) {
+        let c = self.cell(&mut frames[fi], cell);
         let v = self.reg_stack[base + src as usize].clone();
         crate::value::note_cell_write(c, &v);
         *c.value.borrow_mut() = v;
     }
 
+    #[inline(never)]
+    pub(super) fn exec_new_cell(&mut self, frames: &mut [VmFrame], fi: usize, cell: u16, v: Value) {
+        frames[fi].extra.as_mut().unwrap().cells[cell as usize] = Some(Rc::new(VarCell::new(self.run, v)));
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn exec_fork_cell(&mut self, frames: &mut [VmFrame], fi: usize, cell: u16) {
-        let cells = &mut frames[fi].extra.as_mut().unwrap().cells;
-        let v = cells[cell as usize].value.borrow().clone();
-        cells[cell as usize] = Rc::new(VarCell::new(self.run, v));
+        let v = self.cell(&mut frames[fi], cell).value.borrow().clone();
+        self.exec_new_cell(frames, fi, cell, v);
     }
 
     #[cold]
@@ -144,12 +584,11 @@ impl Interp<'_> {
         fi: usize,
         base: usize,
         dst: u16,
-        idx_reg: u16,
-        rs: usize,
-        rl: usize,
+        key: u16,
+        rest: std::ops::Range<usize>,
     ) -> RResult<()> {
-        let k = self.reg_stack[base + idx_reg as usize].clone();
-        let list = Value::list(self.reg_stack[rs..rs + rl].to_vec());
+        let k = self.reg_stack[base + key as usize].clone();
+        let list = Value::list(self.reg_stack[rest].to_vec());
         self.sync_frame(&frames[fi]);
         let v = self.get_dynamic(&list, &k)?;
         set_reg(&mut self.reg_stack[base + dst as usize], v);
@@ -166,12 +605,11 @@ impl Interp<'_> {
         tail_hops: &mut usize,
         profiling: bool,
     ) -> RResult<bool> {
-        let callee = std::mem::replace(&mut self.reg_stack[base + callee_reg as usize], Value::Undef);
-        let rs = frames[fi].rest_start as usize;
-        let rl = frames[fi].rest_len as usize;
+        let callee = take_reg(&mut self.reg_stack[base + callee_reg as usize]);
+        let args = frames[fi].rest_args();
         if fi > 0
             && frames[fi].extra.is_none()
-            && rs + rl <= frames[fi - 1].base + frames[fi - 1].chunk.num_regs as usize
+            && args.start + args.count <= frames[fi - 1].base + frames[fi - 1].chunk.num_regs as usize
         {
             if self.depth + *tail_hops >= 400 {
                 return Err("RangeError: Maximum call stack size exceeded (recursion deeper than 400 calls)".into());
@@ -179,74 +617,14 @@ impl Interp<'_> {
             *tail_hops += 1;
             let popped = frames.pop().unwrap();
             self.depth -= 1;
-            let end = (popped.base + popped.chunk.num_regs as usize).min(self.reg_stack.len());
-            for slot in &mut self.reg_stack[popped.base..end] {
+            for slot in &mut self.reg_stack[popped.base..popped.base + popped.chunk.num_regs as usize] {
                 set_reg(slot, Value::Undef);
             }
-            let parent_fi = frames.len() - 1;
-            self.regvm_dispatch_call_ex(frames, parent_fi, popped.dst, callee, None, rs, rl, false, profiling)?;
+            self.call_from(frames, popped.dst, callee, None, args, profiling)?;
             return Ok(true);
         }
-        self.regvm_dispatch_call_ex(frames, fi, callee_reg, callee, None, rs, rl, false, profiling)?;
+        self.call_from(frames, callee_reg, callee, None, args, profiling)?;
         Ok(frames.len() - 1 != fi)
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_list_push_slow(
-        &mut self,
-        frames: &[VmFrame],
-        fi: usize,
-        base: usize,
-        dst: u16,
-        l_idx: usize,
-        arg_base: u16,
-        argc: u16,
-    ) -> RResult<()> {
-        self.sync_frame(&frames[fi]);
-        let recv = self.reg_stack[l_idx].clone();
-        let a_start = base + arg_base as usize;
-        let args = self.reg_stack[a_start..a_start + argc as usize].to_vec();
-        let res = self.method(&recv, "push", args)?;
-        set_reg(&mut self.reg_stack[base + dst as usize], res);
-        Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_call_with_recv(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        base: usize,
-        dst: u16,
-        callee_reg: u16,
-        recv_reg: u16,
-        arg_base: u16,
-        argc: u16,
-        profiling: bool,
-    ) -> RResult<()> {
-        let callee = std::mem::replace(&mut self.reg_stack[base + callee_reg as usize], Value::Undef);
-        let recv = match &callee {
-            Value::Func(f) if !f.uses_this => None,
-            Value::Lambda(l, _) if !l.uses_this && !l.uses_super => None,
-            _ => Some(std::mem::replace(
-                &mut self.reg_stack[base + recv_reg as usize],
-                Value::Undef,
-            )),
-        };
-        self.regvm_dispatch_call(
-            frames,
-            fi,
-            dst,
-            callee,
-            recv,
-            base + arg_base as usize,
-            argc as usize,
-            profiling,
-        )
     }
 
     #[cold]
@@ -272,27 +650,6 @@ impl Interp<'_> {
         let v = self.reg_stack[base + src as usize].clone();
         frames[fi].extra.as_mut().unwrap().iters[slot as usize] = Some(IterState::new(v)?);
         Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn exec_iter_next(
-        &mut self,
-        frames: &mut [VmFrame],
-        fi: usize,
-        base: usize,
-        slot: u16,
-        dst: u16,
-    ) -> bool {
-        if let Some(v) = frames[fi].extra.as_mut().unwrap().iters[slot as usize]
-            .as_mut()
-            .and_then(IterState::next)
-        {
-            set_reg(&mut self.reg_stack[base + dst as usize], v);
-            true
-        } else {
-            false
-        }
     }
 
     #[cold]
@@ -381,72 +738,6 @@ impl Interp<'_> {
         Ok(())
     }
 
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_get_attr_miss(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        base: usize,
-        dst: u16,
-        obj: u16,
-        sym: u16,
-        profiling: bool,
-    ) -> RResult<()> {
-        let sym_ref = &frames[fi].chunk.syms[sym as usize];
-        if let Value::Map(m) = &self.reg_stack[base + obj as usize]
-            && let Some(e) = m.ext()
-            && !e.hidden.borrow().contains_key(&**sym_ref)
-        {
-            if e.class.parent.is_none()
-                && e.class.getters.is_empty()
-                && e.class.methods.is_empty()
-                && e.class.error.is_none()
-                && &**sym_ref != "constructor"
-            {
-                let v = crate::intrinsic::member(&self.reg_stack[base + obj as usize], sym_ref).unwrap_or(Value::Undef);
-                self.reg_stack[base + dst as usize] = v;
-                return Ok(());
-            }
-            if e.class.private_members.is_empty()
-                && let Some((owner, Value::Lambda(l, env))) = e.class.find(sym_ref, |c| &c.getters)
-                && owner.private_members.is_empty()
-                && !l.is_async
-                && l.props.is_none()
-                && !l.uses_super
-                && l.self_name.is_none()
-                && let Ok(chunk) = l.reg.get_or_init(|| compile_lambda(&l))
-            {
-                let chunk = chunk.clone();
-                let module = env.module.clone();
-                let env = Some(env.clone());
-                let recv = self.reg_stack[base + obj as usize].clone();
-                let new_base = base + frames[fi].chunk.num_regs as usize;
-                return self.push_vm_frame(
-                    frames,
-                    chunk,
-                    module,
-                    env,
-                    dst,
-                    new_base,
-                    Some((0, 0, true)),
-                    None,
-                    FrameInit {
-                        this_val: Some(recv),
-                        ..FrameInit::default()
-                    },
-                    profiling,
-                );
-            }
-        }
-        self.sync_frame(&frames[fi]);
-        let k = sym_ref.clone();
-        let o = self.reg_stack[base + obj as usize].clone();
-        let v = self.get_prop(&o, &k)?;
-        self.reg_stack[base + dst as usize] = v;
-        Ok(())
-    }
-
     #[cold]
     #[inline(never)]
     pub(super) fn exec_get_attr_tok_check(
@@ -487,351 +778,6 @@ impl Interp<'_> {
         self.set_prop_value(&o, &k, v)
     }
 
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_get_index_miss(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        base: usize,
-        dst: u16,
-        obj: u16,
-        key: u16,
-        profiling: bool,
-    ) -> RResult<()> {
-        if let (Value::Map(m), Value::Str(k)) = (
-            &self.reg_stack[base + obj as usize],
-            &self.reg_stack[base + key as usize],
-        ) && let Some(e) = m.ext()
-            && !e.hidden.borrow().contains_key(&**k)
-        {
-            if e.class.parent.is_none()
-                && e.class.getters.is_empty()
-                && e.class.methods.is_empty()
-                && e.class.error.is_none()
-                && &**k != "constructor"
-            {
-                let v = crate::intrinsic::member(&self.reg_stack[base + obj as usize], k).unwrap_or(Value::Undef);
-                self.reg_stack[base + dst as usize] = v;
-                return Ok(());
-            }
-            if e.class.private_members.is_empty()
-                && let Some((owner, Value::Lambda(l, env))) = e.class.find(k, |c| &c.getters)
-                && owner.private_members.is_empty()
-                && !l.is_async
-                && l.props.is_none()
-                && !l.uses_super
-                && l.self_name.is_none()
-                && let Ok(chunk) = l.reg.get_or_init(|| compile_lambda(&l))
-            {
-                let chunk = chunk.clone();
-                let module = env.module.clone();
-                let env = Some(env.clone());
-                let recv = self.reg_stack[base + obj as usize].clone();
-                let new_base = base + frames[fi].chunk.num_regs as usize;
-                return self.push_vm_frame(
-                    frames,
-                    chunk,
-                    module,
-                    env,
-                    dst,
-                    new_base,
-                    Some((0, 0, true)),
-                    None,
-                    FrameInit {
-                        this_val: Some(recv),
-                        ..FrameInit::default()
-                    },
-                    profiling,
-                );
-            }
-        }
-        self.sync_frame(&frames[fi]);
-        let o = self.reg_stack[base + obj as usize].clone();
-        let k = self.reg_stack[base + key as usize].clone();
-        let v = self.get_dynamic(&o, &k)?;
-        self.reg_stack[base + dst as usize] = v;
-        Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_list_push_cell(
-        &mut self,
-        frames: &[VmFrame],
-        fi: usize,
-        base: usize,
-        dst: u16,
-        cell_idx: u16,
-        arg_base: u16,
-        argc: u16,
-    ) -> RResult<()> {
-        let recv = frames[fi].extra.as_ref().unwrap().cells[cell_idx as usize]
-            .value
-            .borrow()
-            .clone();
-        if let Value::List(l) = &recv {
-            let a_start = base + arg_base as usize;
-            let count = argc as usize;
-            let new_len = {
-                let mut w = l.write()?;
-                if count > 1 {
-                    crate::jsvalue::bulk_array(w.len() + count)?;
-                }
-                for i in 0..count {
-                    let v = self.reg_stack[a_start + i].clone();
-                    crate::value::note_write(&recv, &v);
-                    w.push(v);
-                }
-                w.len()
-            };
-            self.reg_stack[base + dst as usize] = Value::Int(new_len as i64);
-        } else {
-            self.sync_frame(&frames[fi]);
-            let a_start = base + arg_base as usize;
-            let args = self.reg_stack[a_start..a_start + argc as usize].to_vec();
-            let res = self.method(&recv, "push", args)?;
-            self.reg_stack[base + dst as usize] = res;
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_call_method(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        base: usize,
-        dst: u16,
-        obj_reg: u16,
-        sym: u16,
-        arg_base: u16,
-        argc: u16,
-        profiling: bool,
-        observing: bool,
-    ) -> RResult<()> {
-        let sym_ref = &frames[fi].chunk.syms[sym as usize];
-        let a_start = base + arg_base as usize;
-        let ac = argc as usize;
-        let fast_map_callee = match &self.reg_stack[base + obj_reg as usize] {
-            Value::Func(_) | Value::Lambda(..) if &**sym_ref == "bind" && ac <= 1 => {
-                let recv = self.reg_stack[base + obj_reg as usize].clone();
-                let this_arg = if ac == 1 {
-                    std::mem::replace(&mut self.reg_stack[a_start], Value::Undef)
-                } else {
-                    Value::Undef
-                };
-                self.reg_stack[base + dst as usize] = Value::Bound(Rc::new((recv, this_arg, Vec::new())));
-                return Ok(());
-            }
-            Value::Native(n) if &**n == "Array" && &**sym_ref == "isArray" => {
-                let is_arr = ac > 0 && matches!(self.reg_stack[a_start], Value::List(_));
-                self.reg_stack[base + dst as usize] = Value::Bool(is_arr);
-                return Ok(());
-            }
-            Value::Str(s) if ac == 1 => match (&**sym_ref, &self.reg_stack[a_start]) {
-                ("includes", Value::Str(sub)) => {
-                    let b = s.contains(&**sub);
-                    self.reg_stack[base + dst as usize] = Value::Bool(b);
-                    return Ok(());
-                }
-                ("startsWith", Value::Str(sub)) => {
-                    let b = s.starts_with(&**sub);
-                    self.reg_stack[base + dst as usize] = Value::Bool(b);
-                    return Ok(());
-                }
-                ("endsWith", Value::Str(sub)) => {
-                    let b = s.ends_with(&**sub);
-                    self.reg_stack[base + dst as usize] = Value::Bool(b);
-                    return Ok(());
-                }
-                ("indexOf", Value::Str(sub)) => {
-                    let idx = s.find(&**sub).map_or(-1, |b| {
-                        if s.is_ascii() {
-                            b as i64
-                        } else {
-                            s[..b].chars().count() as i64
-                        }
-                    });
-                    self.reg_stack[base + dst as usize] = Value::Int(idx);
-                    return Ok(());
-                }
-                _ => None,
-            },
-            Value::List(l) if &**sym_ref == "join" && ac <= 1 => {
-                let sep_opt: Option<Option<&str>> = if ac == 0 {
-                    Some(Some(","))
-                } else {
-                    match &self.reg_stack[a_start] {
-                        Value::Undef => Some(Some(",")),
-                        Value::Str(sep) => Some(Some(&**sep)),
-                        _ => None,
-                    }
-                };
-                if let Some(Some(sep)) = sep_opt {
-                    let r = l.read();
-                    if r.iter().all(|v| matches!(v, Value::Str(_))) {
-                        let mut total = r.len().saturating_sub(1) * sep.len();
-                        for v in r.iter() {
-                            if let Value::Str(st) = v {
-                                total += st.len();
-                            }
-                        }
-                        if total <= crate::jsvalue::MAX_STRING_LENGTH {
-                            let mut out = String::with_capacity(total);
-                            for (i, v) in r.iter().enumerate() {
-                                if i > 0 {
-                                    out.push_str(sep);
-                                }
-                                if let Value::Str(st) = v {
-                                    out.push_str(st);
-                                }
-                            }
-                            drop(r);
-                            self.reg_stack[base + dst as usize] = Value::string(out);
-                            return Ok(());
-                        }
-                    }
-                }
-                None
-            }
-            Value::Map(m) if &**sym_ref == "call" && m.read().contains_key("__machine") => {
-                let role = m.read()["__machine"].clone();
-                let args = self.reg_stack[a_start..a_start + ac].to_vec();
-                self.sync_frame(&frames[fi]);
-                let res = self.machine_call(role, args)?;
-                self.reg_stack[base + dst as usize] = res;
-                return Ok(());
-            }
-            Value::Map(m) if m.ext().is_none() => {
-                if observing {
-                    crate::observe::field(&self.reg_stack[base + obj_reg as usize], sym_ref);
-                }
-                m.read().get(&**sym_ref).cloned()
-            }
-            _ => None,
-        };
-        if let Some(callee) = fast_map_callee {
-            let recv = self.reg_stack[base + obj_reg as usize].clone();
-            if !callee.is_callable() {
-                return Err(crate::interp::not_a_function_msg(&recv, sym_ref));
-            }
-            return self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling);
-        }
-        self.sync_frame(&frames[fi]);
-        let method_name = sym_ref.clone();
-        let recv = self.reg_stack[base + obj_reg as usize].clone();
-        let callee = self.get_prop(&recv, &method_name)?;
-        if !callee.is_callable() {
-            return Err(crate::interp::not_a_function_msg(&recv, &method_name));
-        }
-        self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling)
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_call_method_spread(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        base: usize,
-        dst: u16,
-        obj_reg: u16,
-        sym: u16,
-        plan_idx: u16,
-        profiling: bool,
-    ) -> RResult<()> {
-        self.sync_frame(&frames[fi]);
-        let method_name = frames[fi].chunk.syms[sym as usize].clone();
-        let recv = self.reg_stack[base + obj_reg as usize].clone();
-        if &*method_name == "call"
-            && let Value::Map(m) = &recv
-            && m.read().contains_key("__machine")
-        {
-            let role = m.read()["__machine"].clone();
-            let args = self.collect_spread_args(frames, fi, plan_idx)?;
-            let res = self.machine_call(role, args)?;
-            self.reg_stack[base + dst as usize] = res;
-            return Ok(());
-        }
-        let callee = self.get_prop(&recv, &method_name)?;
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
-        if !callee.is_callable() {
-            return Err(crate::interp::not_a_function_msg(&recv, &method_name));
-        }
-        self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_new(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        base: usize,
-        dst: u16,
-        ctor_reg: u16,
-        arg_base: u16,
-        argc: u16,
-        profiling: bool,
-    ) -> RResult<()> {
-        let a_start = base + arg_base as usize;
-        let ac = argc as usize;
-        if let Value::Class(c) = &self.reg_stack[base + ctor_reg as usize]
-            && c.parent.is_none()
-            && c.error.is_none()
-            && c.fields.is_empty()
-            && c.private_members.is_empty()
-        {
-            let obj = Value::Map(Rc::new(crate::value::Obj::instance(Map::default(), c.clone())));
-            match &c.ctor {
-                None => {
-                    self.reg_stack[base + dst as usize] = obj;
-                    return Ok(());
-                }
-                Some(Value::Lambda(l, env))
-                    if !l.is_async && l.props.is_none() && !l.uses_super && l.self_name.is_none() =>
-                {
-                    match l.reg.get_or_init(|| compile_lambda(l)) {
-                        Ok(chunk) => {
-                            let chunk = chunk.clone();
-                            let module = env.module.clone();
-                            let env = env.clone();
-                            let new_base = base + frames[fi].chunk.num_regs as usize;
-                            return self.push_vm_frame(
-                                frames,
-                                chunk,
-                                module,
-                                Some(env),
-                                dst,
-                                new_base,
-                                Some((a_start, ac, true)),
-                                None,
-                                FrameInit {
-                                    this_val: Some(obj.clone()),
-                                    ctor_this: Some(obj),
-                                    ..FrameInit::default()
-                                },
-                                profiling,
-                            );
-                        }
-                        Err(msg) => return Err(msg.clone()),
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.sync_frame(&frames[fi]);
-        let ctor = self.reg_stack[base + ctor_reg as usize].clone();
-        let args = self.reg_stack[a_start..a_start + ac].to_vec();
-        let res = self.construct_value(&ctor, args)?;
-        self.reg_stack[base + dst as usize] = res;
-        Ok(())
-    }
-
     #[cold]
     #[inline(never)]
     pub(super) fn exec_new_spread(
@@ -845,69 +791,9 @@ impl Interp<'_> {
     ) -> RResult<()> {
         self.sync_frame(&frames[fi]);
         let ctor = self.reg_stack[base + ctor_reg as usize].clone();
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        let args = self.spread_args(&frames[fi], plan_idx)?;
+        let args = self.take_args(args);
         let res = self.construct_value(&ctor, args)?;
-        self.reg_stack[base + dst as usize] = res;
-        Ok(())
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_mutate_val(
-        &mut self,
-        frames: &[VmFrame],
-        fi: usize,
-        base: usize,
-        dst: u16,
-        recv_reg: u16,
-        sym: u16,
-        arg_base: u16,
-        argc: u16,
-    ) -> RResult<()> {
-        let a_start = base + arg_base as usize;
-        let ac = argc as usize;
-        let name_ref = &*frames[fi].chunk.syms[sym as usize];
-        if name_ref == "__assign" && self.fast_object_assign(base + recv_reg as usize, a_start, ac, base + dst as usize)
-        {
-            return Ok(());
-        }
-        if name_ref == "__delete"
-            && ac == 1
-            && let (Value::Map(m), Value::Str(k)) =
-                (&self.reg_stack[base + recv_reg as usize], &self.reg_stack[a_start])
-            && !m.is_frozen()
-        {
-            m.write()?.shift_remove(&**k);
-            self.reg_stack[base + dst as usize] = Value::Bool(true);
-            return Ok(());
-        }
-        self.sync_frame(&frames[fi]);
-        let name = frames[fi].chunk.syms[sym as usize].clone();
-        let recv = self.reg_stack[base + recv_reg as usize].clone();
-        let args = self.reg_stack[a_start..a_start + ac].to_vec();
-        let res = self.mutate_value(&recv, &name, args)?;
-        self.reg_stack[base + dst as usize] = res;
-        Ok(())
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn exec_mutate_val_spread(
-        &mut self,
-        frames: &[VmFrame],
-        fi: usize,
-        base: usize,
-        dst: u16,
-        recv_reg: u16,
-        sym: u16,
-        plan_idx: u16,
-    ) -> RResult<()> {
-        self.sync_frame(&frames[fi]);
-        let name = frames[fi].chunk.syms[sym as usize].clone();
-        let recv = self.reg_stack[base + recv_reg as usize].clone();
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
-        let res = self.mutate_value(&recv, &name, args)?;
         self.reg_stack[base + dst as usize] = res;
         Ok(())
     }
@@ -923,15 +809,18 @@ impl Interp<'_> {
         dst: u16,
         sym: u16,
         ic: u16,
-        observing: bool,
+        observed: usize,
     ) -> RResult<()> {
         let ic_id = frames[fi].ic_id;
         self.sync_scope(&frames[fi].module);
         let sym_ref = &frames[fi].chunk.syms[sym as usize];
         let env_ref = frames[fi].env.as_ref();
-        let v = self.regvm_load_global(sym_ref, env_ref, observing)?;
-        if ic_id != usize::MAX && self.initializing == 0 && !env_has(env_ref, sym_ref) {
-            self.ic_store.arena[ic_id][ic as usize] = IcEntry::Val(v.clone());
+        let v = self.regvm_load_global(sym_ref, env_ref, observed)?;
+        if ic_id != usize::MAX && self.initializing == 0 {
+            self.ic_store.arena[ic_id][ic as usize] = match captured(env_ref, sym_ref) {
+                None => IcEntry::Val(v.clone()),
+                Some(at) => u16::try_from(at).map_or(IcEntry::Empty, IcEntry::Captured),
+            };
         }
         self.reg_stack[base + dst as usize] = v;
         Ok(())
@@ -950,17 +839,17 @@ impl Interp<'_> {
         mod_sym: u16,
         prop_sym: u16,
         ic: u16,
-        observing: bool,
+        observed: usize,
     ) -> RResult<()> {
         let ic_id = frames[fi].ic_id;
         self.sync_frame(&frames[fi]);
         let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
         let p_ref = &frames[fi].chunk.syms[prop_sym as usize];
         let env_ref = frames[fi].env.as_ref();
-        let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observing)?;
+        let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observed)?;
         let cacheable = ic_id != usize::MAX
             && self.initializing == 0
-            && !env_has(env_ref, m_ref)
+            && captured(env_ref, m_ref).is_none()
             && (matches!(&recv, Value::Native(_))
                 || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
         if cacheable {
@@ -984,43 +873,6 @@ impl Interp<'_> {
         }
         self.reg_stack[base + recv_dst as usize] = recv;
         self.reg_stack[base + callee_dst as usize] = callee;
-        Ok(())
-    }
-
-    #[inline]
-    pub(super) fn push_list_regs(
-        &mut self,
-        l: &Rc<crate::value::Arr>,
-        l_idx: usize,
-        a_start: usize,
-        count: usize,
-    ) -> RResult<i64> {
-        let mut w = l.write()?;
-        if count > 1 {
-            crate::jsvalue::bulk_array(w.len() + count)?;
-        }
-        for i in 0..count {
-            let v = std::mem::replace(&mut self.reg_stack[a_start + i], Value::Undef);
-            crate::value::note_write(&self.reg_stack[l_idx], &v);
-            w.push(v);
-        }
-        Ok(w.len() as i64)
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn exec_prep_list_push_miss(
-        &mut self,
-        frames: &[VmFrame],
-        fi: usize,
-        base: usize,
-        callee_dst: u16,
-        recv_reg: u16,
-    ) -> RResult<()> {
-        let obj_val = self.reg_stack[base + recv_reg as usize].clone();
-        self.sync_frame(&frames[fi]);
-        let v = self.get_prop(&obj_val, "push")?;
-        set_reg(&mut self.reg_stack[base + callee_dst as usize], v);
         Ok(())
     }
 
@@ -1055,17 +907,17 @@ impl Interp<'_> {
         mod_sym: u16,
         prop_sym: u16,
         ic: u16,
-        observing: bool,
+        observed: usize,
     ) -> RResult<()> {
         let ic_id = frames[fi].ic_id;
         self.sync_frame(&frames[fi]);
         let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
         let p_ref = &frames[fi].chunk.syms[prop_sym as usize];
         let env_ref = frames[fi].env.as_ref();
-        let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observing)?;
+        let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observed)?;
         let cacheable = ic_id != usize::MAX
             && self.initializing == 0
-            && !env_has(env_ref, m_ref)
+            && captured(env_ref, m_ref).is_none()
             && (matches!(&recv, Value::Native(_))
                 || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
         if cacheable && callee.is_callable() {
@@ -1088,36 +940,33 @@ impl Interp<'_> {
         &mut self,
         frames: &mut Vec<VmFrame>,
         fi: usize,
-        base: usize,
         dst: u16,
         mod_sym: u16,
         prop_sym: u16,
-        a_start: usize,
-        ac: usize,
+        args: Args,
         ic: u16,
         profiling: bool,
-        observing: bool,
+        observed: usize,
     ) -> RResult<()> {
-        let _ = base;
         let ic_id = frames[fi].ic_id;
         self.sync_frame(&frames[fi]);
         let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
         let p_ref = &frames[fi].chunk.syms[prop_sym as usize];
         let env_ref = frames[fi].env.as_ref();
-        let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observing)?;
+        let (recv, callee) = self.regvm_load_mod_prop(m_ref, p_ref, env_ref, observed)?;
         if !callee.is_callable() {
             return Err(crate::interp::not_a_function_msg(&recv, p_ref));
         }
         let cacheable = ic_id != usize::MAX
             && self.initializing == 0
-            && !env_has(env_ref, m_ref)
+            && captured(env_ref, m_ref).is_none()
             && (matches!(&recv, Value::Native(_))
                 || matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()));
         if cacheable {
             let entry = self.mod_method_ic_entry(&recv, &callee);
             self.ic_store.arena[ic_id][ic as usize] = entry;
         }
-        self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling)
+        self.call_from(frames, dst, callee, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1134,19 +983,24 @@ impl Interp<'_> {
         key_reg: u16,
         def_reg: u16,
         ic: u16,
-        observing: bool,
+        observed: usize,
     ) -> RResult<()> {
         let ic_id = frames[fi].ic_id;
         self.sync_frame(&frames[fi]);
         let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
         let env_ref = frames[fi].env.as_ref();
-        let recv = self.regvm_load_global(m_ref, env_ref, observing)?;
+        let recv = self.regvm_load_global(m_ref, env_ref, observed)?;
         let is_fast_j = matches!(&recv, Value::Map(m) if m.ext().is_none() && m.is_frozen()
             && matches!(m.read().get("attr"), Some(Value::Native(a)) if a.owner.is_none() && &**a == "\0jinja_attr")
             && matches!(m.read().get("call"), Some(Value::Native(c)) if c.owner.is_none() && &**c == "\0jinja_call"));
-        if is_fast_j && ic_id != usize::MAX && self.initializing == 0 && !env_has(env_ref, m_ref) {
+        if is_fast_j && ic_id != usize::MAX && self.initializing == 0 && captured(env_ref, m_ref).is_none() {
             self.ic_store.arena[ic_id][ic as usize] = IcEntry::FastNative(FastNative::JinjaCall);
-            if self.exec_jinja_dict_get_fast(base, dst, obj_reg, key_reg, def_reg) {
+            let reg = |r: u16| &self.reg_stack[base + r as usize];
+            let default = (def_reg != u16::MAX).then(|| reg(def_reg));
+            if let Some(jc) = self.jinja.as_deref()
+                && let Some(v) = crate::jinja_fast::fast_get(jc, reg(obj_reg), reg(key_reg), default)
+            {
+                set_reg(&mut self.reg_stack[base + dst as usize], v);
                 return Ok(());
             }
         }
@@ -1176,40 +1030,28 @@ impl Interp<'_> {
         key_sym: u16,
         rhs_reg: u16,
         replace_last: u8,
-        observing: bool,
+        observed: usize,
     ) -> RResult<()> {
         let m_ref = &frames[fi].chunk.syms[mod_sym as usize];
         let k_ref = &frames[fi].chunk.syms[key_sym as usize];
         let env_ref = frames[fi].env.as_ref();
-        if !env_has(env_ref, m_ref) {
+        if captured(env_ref, m_ref).is_none() {
             let is_fast_j = |v: &Value| {
                 matches!(v, Value::Map(m) if m.ext().is_none()
                     && m.is_frozen()
                     && matches!(m.read().get("setattr"), Some(Value::Native(n)) if &**n == "\0jinja_setattr")
                     && matches!(m.read().get("add"), Some(Value::Native(n)) if &**n == "\0jinja_add"))
             };
-            let j_ok = frames[fi]
-                .module
-                .bindings
-                .borrow()
-                .get(m_ref)
-                .is_some_and(|cell| match cell {
-                    crate::modules::Cell::Ready(v) => is_fast_j(v),
-                    crate::modules::Cell::Alias(inst, target) => inst
-                        .bindings
-                        .borrow()
-                        .get(target)
-                        .is_some_and(|c| matches!(c, crate::modules::Cell::Ready(v) if is_fast_j(v))),
-                    _ => false,
-                });
-            if j_ok && self.try_jinja_ns_append_in_place(base, dst, ns_reg, k_ref, rhs_reg, replace_last)? {
+            if frames[fi].module.is_ready(m_ref, is_fast_j)
+                && self.try_jinja_ns_append_in_place(base, dst, ns_reg, k_ref, rhs_reg, replace_last)?
+            {
                 return Ok(());
             }
         }
         self.sync_frame(&frames[fi]);
         let m_ref = frames[fi].chunk.syms[mod_sym as usize].clone();
         let k_ref = frames[fi].chunk.syms[key_sym as usize].clone();
-        let recv = self.regvm_load_global(&m_ref, frames[fi].env.as_ref(), observing)?;
+        let recv = self.regvm_load_global(&m_ref, frames[fi].env.as_ref(), observed)?;
         let ns = self.reg_stack[base + ns_reg as usize].clone();
         let rhs = self.reg_stack[base + rhs_reg as usize].clone();
         let attr_fn = self.get_prop(&recv, "attr")?;
@@ -1266,12 +1108,43 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// Add what a register holds to the end of the fragment in another, if nothing else holds that
+    /// fragment. The left side of the second `+` in `a + b + c` is one that nothing else holds.
+    pub(super) fn append(&mut self, base: usize, to: u16, piece: u16) -> bool {
+        use crate::emit::Item;
+        let places = [base + to as usize, base + piece as usize];
+        let Ok([Value::Frag(items), piece]) = self.reg_stack.get_disjoint_mut(places) else {
+            return false;
+        };
+        let Some(items) = Rc::get_mut(items) else {
+            return false;
+        };
+        match piece {
+            Value::Token(id, _) => items.push(Item::Tok(*id)),
+            Value::Str(s) => items.push(Item::Text(s.to_rc())),
+            Value::Frag(more) => items.extend(more.iter().cloned()),
+            _ => return false,
+        }
+        true
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn exec_bin_slow(&mut self, op: BinOp, base: usize, a: u16, b: u16) -> RResult<Value> {
-        let va = self.reg_stack[base + a as usize].clone();
-        let vb = self.reg_stack[base + b as usize].clone();
+        let (va, vb) = (&self.reg_stack[base + a as usize], &self.reg_stack[base + b as usize]);
+        let object = |v: &Value| matches!(v, Value::Map(_) | Value::List(_));
+        if !object(va) && !object(vb) {
+            return crate::interp::binop(op, va, vb);
+        }
+        let (va, vb) = (va.clone(), vb.clone());
         self.bin(op, &va, &vb)
+    }
+
+    #[inline(never)]
+    pub(super) fn exec_bin(&mut self, op: BinOp, base: usize, dst: u16, a: u16, b: u16) -> RResult<()> {
+        let v = self.exec_bin_slow(op, base, a, b)?;
+        set_reg(&mut self.reg_stack[base + dst as usize], v);
+        Ok(())
     }
 
     pub(super) fn spread_cap(&self, start: usize, flags: &[bool]) -> usize {
@@ -1297,8 +1170,13 @@ impl Interp<'_> {
         plan_idx: u16,
     ) -> RResult<()> {
         let plan = &frames[fi].chunk.spreads[plan_idx as usize];
-        let start = base + plan.start as usize;
-        let flags = &plan.flags;
+        let items = self.spread_values(base + plan.start as usize, &plan.flags)?;
+        self.reg_stack[base + dst as usize] = Value::list(items);
+        Ok(())
+    }
+
+    /// The values that a plan gathers, some of them spread, as one list.
+    pub(super) fn spread_values(&mut self, start: usize, flags: &[bool]) -> RResult<Vec<Value>> {
         let mut v = Vec::with_capacity(self.spread_cap(start, flags));
         for (i, &is_spread) in flags.iter().enumerate() {
             let item = std::mem::replace(&mut self.reg_stack[start + i], Value::Undef);
@@ -1323,15 +1201,15 @@ impl Interp<'_> {
                 v.push(item);
             }
         }
-        self.reg_stack[base + dst as usize] = Value::list(v);
-        Ok(())
+        Ok(v)
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn exec_make_map(&mut self, base: usize, dst: u16, start: u16, pairs: u16) -> RResult<()> {
         let s = base + start as usize;
-        let mut m = Map::with_capacity_and_hasher(pairs as usize, Default::default());
+        // (Room for one more: an object that names a macro's arguments is marked as one.)
+        let mut m = crate::value::map_with_room(pairs as usize + 1);
         for i in 0..pairs as usize {
             let k = std::mem::replace(&mut self.reg_stack[s + i * 2], Value::Undef);
             let k: Rc<str> = match k {
@@ -1371,17 +1249,13 @@ impl Interp<'_> {
             }
         }
         let mut r = start;
-        let mut m = Map::with_capacity_and_hasher(cap, Default::default());
+        let mut m = crate::value::map_with_room(cap);
         for &sp in &plan.is_spread {
             if sp {
                 let val = std::mem::replace(&mut self.reg_stack[r], Value::Undef);
                 r += 1;
                 match val {
-                    Value::Map(o) => {
-                        for (k, v) in o.read().iter() {
-                            crate::jsvalue::obj_insert(&mut m, k.clone(), v.clone());
-                        }
-                    }
+                    Value::Map(o) => crate::jsvalue::obj_spread(&mut m, &o.read()),
                     v @ (Value::List(_) | Value::Str(_)) => {
                         for (i, x) in crate::interp::iterate(&v)?.into_iter().enumerate() {
                             crate::jsvalue::obj_insert(&mut m, Rc::from(i.to_string()), x);
@@ -1433,15 +1307,13 @@ impl Interp<'_> {
     }
 
     #[inline]
-    fn build_capture_env(&self, frames: &[VmFrame], fi: usize, cap_idx: u16) -> Rc<Env> {
-        let spec = &frames[fi].chunk.captures[cap_idx as usize];
+    fn build_capture_env(&self, frames: &mut [VmFrame], fi: usize, cap_idx: u16) -> Rc<Env> {
+        let chunk = frames[fi].chunk.clone();
+        let spec = &chunk.captures[cap_idx as usize];
         let mut locals = Vec::with_capacity(spec.slots.len() + spec.outer_names.len());
         for (name, slot) in &spec.slots {
             match *slot {
-                LocalSlot::Cell(c) => locals.push((
-                    name.clone(),
-                    frames[fi].extra.as_ref().unwrap().cells[c as usize].clone(),
-                )),
+                LocalSlot::Cell(c) => locals.push((name.clone(), self.cell(&mut frames[fi], c).clone())),
                 LocalSlot::Reg(_) => unreachable!("captured local must be Cell"),
             }
         }
@@ -1464,7 +1336,7 @@ impl Interp<'_> {
     #[inline(never)]
     pub(super) fn exec_make_closure(
         &mut self,
-        frames: &[VmFrame],
+        frames: &mut [VmFrame],
         fi: usize,
         base: usize,
         dst: u16,
@@ -1481,7 +1353,7 @@ impl Interp<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn exec_make_class(
         &mut self,
-        frames: &[VmFrame],
+        frames: &mut [VmFrame],
         fi: usize,
         base: usize,
         dst: u16,
@@ -1526,10 +1398,10 @@ impl Interp<'_> {
         if let Some(s) = slot {
             return Some(match s {
                 LocalSlot::Reg(r) => self.reg_stack[frames[fi].base + r as usize].clone(),
-                LocalSlot::Cell(c) => frames[fi].extra.as_ref().unwrap().cells[c as usize]
-                    .value
-                    .borrow()
-                    .clone(),
+                LocalSlot::Cell(c) => match &frames[fi].extra.as_ref().unwrap().cells[c as usize] {
+                    Some(c) => c.value.borrow().clone(),
+                    None => Value::Undef,
+                },
             });
         }
         frames[fi].env.as_ref().and_then(|env| {
@@ -1603,16 +1475,8 @@ impl Interp<'_> {
         let owner = self.private_owner_from_val(ctx.as_ref(), &name)?;
         let recv = self.reg_stack[base + obj_reg as usize].clone();
         let callee = self.get_private(&recv, &owner, &name)?;
-        self.regvm_dispatch_call(
-            frames,
-            fi,
-            dst,
-            callee,
-            Some(recv),
-            base + arg_base as usize,
-            argc as usize,
-            profiling,
-        )
+        let args = Args::of_frame(base, arg_base, argc);
+        self.call_from(frames, dst, callee, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1635,8 +1499,8 @@ impl Interp<'_> {
         let owner = self.private_owner_from_val(ctx.as_ref(), &name)?;
         let recv = self.reg_stack[base + obj_reg as usize].clone();
         let callee = self.get_private(&recv, &owner, &name)?;
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
-        self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)
+        let args = self.spread_args(&frames[fi], plan_idx)?;
+        self.call_from(frames, dst, callee, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1681,7 +1545,8 @@ impl Interp<'_> {
         let this = self
             .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
             .unwrap_or(Value::Undef);
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        let args = self.spread_args(&frames[fi], plan_idx)?;
+        let args = self.take_args(args);
         let res = self.super_call_with(sup, this, args)?;
         set_reg(&mut self.reg_stack[base + dst as usize], res);
         Ok(())
@@ -1733,16 +1598,8 @@ impl Interp<'_> {
             .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
             .unwrap_or(Value::Undef);
         let (f, recv) = self.super_reference_with(sup, this, &name)?;
-        self.regvm_dispatch_call(
-            frames,
-            fi,
-            dst,
-            f,
-            Some(recv),
-            base + arg_base as usize,
-            argc as usize,
-            profiling,
-        )
+        let args = Args::of_frame(base, arg_base, argc);
+        self.call_from(frames, dst, f, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1767,8 +1624,8 @@ impl Interp<'_> {
             .frame_special_val(frames, fi, frames[fi].chunk.this_slot, "this")
             .unwrap_or(Value::Undef);
         let (f, recv) = self.super_reference_with(sup, this, &name)?;
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
-        self.regvm_dispatch_call_vec(frames, fi, dst, f, Some(recv), args, profiling)
+        let args = self.spread_args(&frames[fi], plan_idx)?;
+        self.call_from(frames, dst, f, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1806,7 +1663,8 @@ impl Interp<'_> {
             self.call_value(&ctor, vec![count])?
         };
         let callee = self.get_prop(&recv, "fill")?;
-        self.regvm_dispatch_call(frames, fi, dst, callee, Some(recv), a_start, ac, profiling)
+        let args = Args::of_frame(base, arg_base, argc);
+        self.call_from(frames, dst, callee, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1827,7 +1685,8 @@ impl Interp<'_> {
         self.sync_frame(&frames[fi]);
         let ctor = self.reg_stack[base + ctor_reg as usize].clone();
         let count = self.reg_stack[base + cnt_reg as usize].clone();
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        let args = self.spread_args(&frames[fi], plan_idx)?;
+        let args = self.take_args(args);
         if matches!(&ctor, Value::Native(n) if &**n == "Array") {
             let mut pos = Vec::with_capacity(1 + args.len());
             pos.push(count);
@@ -1842,7 +1701,8 @@ impl Interp<'_> {
             self.call_value(&ctor, vec![count])?
         };
         let callee = self.get_prop(&recv, "fill")?;
-        self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling)
+        let args = self.lay_args(base + frames[fi].chunk.num_regs as usize, args.into_iter());
+        self.call_from(frames, dst, callee, Some(recv), args, profiling)
     }
 
     #[cold]
@@ -1882,11 +1742,7 @@ impl Interp<'_> {
         self.sync_frame(&frames[fi]);
         let mut m = Map::default();
         match &self.reg_stack[base + src as usize] {
-            Value::Map(o) => {
-                for (k, v) in o.read().iter() {
-                    crate::jsvalue::obj_insert(&mut m, k.clone(), v.clone());
-                }
-            }
+            Value::Map(o) => crate::jsvalue::obj_spread(&mut m, &o.read()),
             v @ (Value::List(_) | Value::Str(_)) => {
                 for (i, x) in crate::interp::iterate(v)?.into_iter().enumerate() {
                     crate::jsvalue::obj_insert(&mut m, Rc::from(i.to_string()), x);
@@ -1910,9 +1766,7 @@ impl Interp<'_> {
         match &self.reg_stack[base + src as usize] {
             Value::Map(m) => {
                 let mut copy = Map::default();
-                for (k, x) in m.read().iter() {
-                    crate::jsvalue::obj_insert(&mut copy, k.clone(), x.clone());
-                }
+                crate::jsvalue::obj_spread(&mut copy, &m.read());
                 self.reg_stack[base + dst as usize] = Value::map(copy);
                 Ok(())
             }
@@ -1931,7 +1785,7 @@ impl Interp<'_> {
     #[inline(never)]
     pub(super) fn exec_object_rest(&mut self, base: usize, dst: u16, src: u16, keys_base: u16, n_keys: u16) {
         let k_start = base + keys_base as usize;
-        let mut exclude = ahash::AHashSet::with_capacity(n_keys as usize);
+        let mut exclude = crate::hash::HashSet::default();
         for i in 0..n_keys as usize {
             exclude.insert(crate::jsvalue::to_string(&self.reg_stack[k_start + i]));
         }
@@ -1944,420 +1798,6 @@ impl Interp<'_> {
             }
         }
         self.reg_stack[base + dst as usize] = Value::map(out);
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn collect_spread_args(&mut self, frames: &[VmFrame], fi: usize, plan_idx: u16) -> RResult<Vec<Value>> {
-        let plan = &frames[fi].chunk.spreads[plan_idx as usize];
-        let start = frames[fi].base + plan.start as usize;
-        let flags = &plan.flags;
-        let mut args = Vec::with_capacity(self.spread_cap(start, flags));
-        for (i, &is_spread) in flags.iter().enumerate() {
-            let item = std::mem::replace(&mut self.reg_stack[start + i], Value::Undef);
-            if is_spread {
-                match item {
-                    Value::List(l) => {
-                        let r = l.read();
-                        crate::jsvalue::bulk_array(args.len() + r.len())?;
-                        args.extend_from_slice(&r);
-                    }
-                    other => {
-                        let items = crate::interp::iterate(&other)?;
-                        crate::jsvalue::bulk_array(args.len() + items.len())?;
-                        args.extend(items);
-                    }
-                }
-            } else {
-                args.push(item);
-            }
-        }
-        Ok(args)
-    }
-
-    /// Resolve and invoke a non-local call `sym(args...)`, matching `Interp::call` resolution
-    /// order: captured `env.locals` -> module/const/global/intrinsic (via `mod_cache`) ->
-    /// platform `builtin(sym, args)`.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn regvm_call_global(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        dst: u16,
-        sym: &Sym,
-        arg_src: Option<(usize, usize)>,
-        arg_vec: Option<Vec<Value>>,
-        ic_slot: Option<(usize, usize)>,
-        profiling: bool,
-    ) -> RResult<()> {
-        self.sync_frame(&frames[fi]);
-        if let Some(env) = &frames[fi].env {
-            for (n, c) in env.locals.iter().rev() {
-                if n == sym {
-                    let lv = c.value.borrow().clone();
-                    if crate::interp::is_uninitialized(&lv) {
-                        return Err(format!("ReferenceError: Cannot access '{sym}' before initialization"));
-                    }
-                    let callable =
-                        lv.is_callable() || matches!(&lv, Value::Map(m) if m.read().contains_key("__parent"));
-                    if !callable {
-                        return Err(format!(
-                            "TypeError: {sym} is not a function (it is {})",
-                            crate::jsvalue::type_of(&lv)
-                        ));
-                    }
-                    return match arg_src {
-                        Some((start, argc)) => {
-                            self.regvm_dispatch_call(frames, fi, dst, lv, None, start, argc, profiling)
-                        }
-                        None => self.regvm_dispatch_call_vec(
-                            frames,
-                            fi,
-                            dst,
-                            lv,
-                            None,
-                            arg_vec.unwrap_or_default(),
-                            profiling,
-                        ),
-                    };
-                }
-            }
-        }
-        // Check per-run module cache first.
-        let key = (self.scope.id, sym.clone());
-        let lv = if self.initializing == 0
-            && let Some(cached) = self.mod_cache.get(&key)
-        {
-            cached.clone()
-        } else {
-            let v = self.lookup_raw(sym);
-            if self.initializing == 0 && !matches!(v, Value::Undef) && !crate::interp::is_uninitialized(&v) {
-                self.mod_cache.insert(key, v.clone());
-            }
-            v
-        };
-        if crate::interp::is_uninitialized(&lv) {
-            return Err(format!("ReferenceError: Cannot access '{sym}' before initialization"));
-        }
-        let callable = lv.is_callable() || matches!(&lv, Value::Map(m) if m.read().contains_key("__parent"));
-        if callable {
-            if let Some((ic_id, ic)) = ic_slot {
-                let entry = if let Some(compiled) = self.compiled_func_ic(&lv, true, None) {
-                    compiled
-                } else if let Value::Native(n) = &lv
-                    && n.owner.is_none()
-                    && let Some(nat) = FastNative::from_name(n)
-                {
-                    IcEntry::FastNative(nat)
-                } else {
-                    IcEntry::Val(lv.clone())
-                };
-                self.ic_store.arena[ic_id][ic] = entry;
-            }
-            return match arg_src {
-                Some((start, argc)) => self.regvm_dispatch_call(frames, fi, dst, lv, None, start, argc, profiling),
-                None => self.regvm_dispatch_call_vec(frames, fi, dst, lv, None, arg_vec.unwrap_or_default(), profiling),
-            };
-        }
-        if self.is_declared_non_local(sym) {
-            return Err(format!("TypeError: {sym} is not a function"));
-        }
-        // Platform builtin (`laidText`, `formatJSON`, `isPlainObject`, `safeText`, etc.).
-        if &**sym == "isPlainObject" {
-            if let Some((ic_id, ic)) = ic_slot {
-                self.ic_store.arena[ic_id][ic] = IcEntry::FastNative(FastNative::IsPlainObject);
-            }
-            let b = match arg_src {
-                Some((start, argc)) => argc > 0 && matches!(self.reg_stack[start], Value::Map(_)),
-                None => arg_vec
-                    .as_ref()
-                    .is_some_and(|v| matches!(v.first(), Some(Value::Map(_)))),
-            };
-            self.reg_stack[frames[fi].base + dst as usize] = Value::Bool(b);
-            return Ok(());
-        }
-        let args = match arg_src {
-            Some((start, argc)) => self.reg_stack[start..start + argc].to_vec(),
-            None => arg_vec.unwrap_or_default(),
-        };
-        let res = if &**sym == "memoScan" {
-            let site = ((frames[fi].chunk.id as usize).wrapping_mul(1_000_003)) ^ frames[fi].pc;
-            self.memo_scan(site, args)
-        } else {
-            self.builtin(sym, args)
-        };
-        self.reg_stack[frames[fi].base + dst as usize] = res?;
-        Ok(())
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn regvm_dispatch_call(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        dst: u16,
-        callee: Value,
-        receiver: Option<Value>,
-        arg_start: usize,
-        argc: usize,
-        profiling: bool,
-    ) -> RResult<()> {
-        self.regvm_dispatch_call_ex(frames, fi, dst, callee, receiver, arg_start, argc, true, profiling)
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn regvm_dispatch_call_ex(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        dst: u16,
-        callee: Value,
-        receiver: Option<Value>,
-        arg_start: usize,
-        argc: usize,
-        move_args: bool,
-        profiling: bool,
-    ) -> RResult<()> {
-        // Ultra-hot inline native fast paths (zero Vec allocation!).
-        if let Value::Native(ref n) = callee
-            && n.owner.is_none()
-            && let Some(nat) = FastNative::from_name(n)
-            && self.exec_fast_native(nat, frames[fi].base, dst, arg_start, argc)
-        {
-            return Ok(());
-        }
-        // Direct VM-to-VM call for compiled Func / Lambda / Method / Bound (zero Rust recursion, zero Vec!).
-        let new_base = frames[fi].base + frames[fi].chunk.num_regs as usize;
-        let resolved: Option<(Rc<Chunk>, Rc<crate::modules::Instance>, Option<Rc<Env>>, FrameInit)> = match callee {
-            Value::Func(ref f) if !f.is_async => Some((
-                f.reg.get_or_init(|| compile_func(f)).clone()?,
-                f.module.clone(),
-                None,
-                FrameInit {
-                    this_val: receiver.clone(),
-                    ..FrameInit::default()
-                },
-            )),
-            Value::Lambda(ref l, ref env) if !l.is_async => Some((
-                l.reg.get_or_init(|| compile_lambda(l)).clone()?,
-                env.module.clone(),
-                Some(env.clone()),
-                FrameInit {
-                    this_val: receiver.clone(),
-                    self_val: l.self_name.is_some().then(|| callee.clone()),
-                    ..FrameInit::default()
-                },
-            )),
-            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
-                Value::Func(f) if !f.is_async => Some((
-                    f.reg.get_or_init(|| compile_func(f)).clone()?,
-                    f.module.clone(),
-                    None,
-                    FrameInit {
-                        this_val: Some(b.1.clone()),
-                        ..FrameInit::default()
-                    },
-                )),
-                Value::Lambda(l, env) if !l.is_async => Some((
-                    l.reg.get_or_init(|| compile_lambda(l)).clone()?,
-                    env.module.clone(),
-                    Some(env.clone()),
-                    FrameInit {
-                        this_val: Some(b.1.clone()),
-                        self_val: l.self_name.is_some().then(|| b.0.clone()),
-                        ..FrameInit::default()
-                    },
-                )),
-                _ => None,
-            },
-            Value::Method(ref m) => match &m.function {
-                Value::Lambda(l, env) if !l.is_async => Some((
-                    l.reg.get_or_init(|| compile_lambda(l)).clone()?,
-                    env.module.clone(),
-                    Some(env.clone()),
-                    FrameInit {
-                        this_val: receiver.clone(),
-                        home: Some(m.home.clone()),
-                        self_val: l.self_name.is_some().then(|| m.function.clone()),
-                        ..FrameInit::default()
-                    },
-                )),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((chunk, module, env, init)) = resolved {
-            if chunk.fast_frame && !profiling {
-                let callee_ic = if self.initializing == 0 && chunk.num_ic > 0 {
-                    self.ic_store.get_or_alloc(chunk.id, module.id, chunk.num_ic)
-                } else {
-                    usize::MAX
-                };
-                return self.push_fast_frame(
-                    frames,
-                    chunk,
-                    module,
-                    env,
-                    dst,
-                    new_base,
-                    arg_start,
-                    argc,
-                    move_args,
-                    init.this_val,
-                    callee_ic,
-                );
-            }
-            return self.push_vm_frame(
-                frames,
-                chunk,
-                module,
-                env,
-                dst,
-                new_base,
-                Some((arg_start, argc, move_args)),
-                None,
-                init,
-                profiling,
-            );
-        }
-        // General fallback (builtins, intrinsic methods, async/JSX/class/bound functions).
-        self.sync_frame(&frames[fi]);
-        let args = self.reg_stack[arg_start..arg_start + argc].to_vec();
-        let res = if let Some(recv) = receiver {
-            self.call_with_receiver(&callee, recv, args)
-        } else {
-            self.call_value(&callee, args)
-        };
-        self.reg_stack[frames[fi].base + dst as usize] = res?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn regvm_dispatch_call_vec(
-        &mut self,
-        frames: &mut Vec<VmFrame>,
-        fi: usize,
-        dst: u16,
-        callee: Value,
-        receiver: Option<Value>,
-        args: Vec<Value>,
-        profiling: bool,
-    ) -> RResult<()> {
-        let new_base = frames[fi].base + frames[fi].chunk.num_regs as usize;
-        match callee {
-            Value::Func(ref f) if !f.is_async => {
-                let chunk = f.reg.get_or_init(|| compile_func(f)).clone()?;
-                return self.push_vm_frame(
-                    frames,
-                    chunk,
-                    f.module.clone(),
-                    None,
-                    dst,
-                    new_base,
-                    None,
-                    Some(args),
-                    FrameInit {
-                        this_val: receiver,
-                        ..FrameInit::default()
-                    },
-                    profiling,
-                );
-            }
-            Value::Lambda(ref l, ref env) if !l.is_async => {
-                let chunk = l.reg.get_or_init(|| compile_lambda(l)).clone()?;
-                return self.push_vm_frame(
-                    frames,
-                    chunk,
-                    env.module.clone(),
-                    Some(env.clone()),
-                    dst,
-                    new_base,
-                    None,
-                    Some(args),
-                    FrameInit {
-                        this_val: receiver,
-                        self_val: l.self_name.is_some().then(|| callee.clone()),
-                        ..FrameInit::default()
-                    },
-                    profiling,
-                );
-            }
-            Value::Bound(ref b) if b.2.is_empty() => match &b.0 {
-                Value::Func(f) if !f.is_async => {
-                    let chunk = f.reg.get_or_init(|| compile_func(f)).clone()?;
-                    return self.push_vm_frame(
-                        frames,
-                        chunk,
-                        f.module.clone(),
-                        None,
-                        dst,
-                        new_base,
-                        None,
-                        Some(args),
-                        FrameInit {
-                            this_val: Some(b.1.clone()),
-                            ..FrameInit::default()
-                        },
-                        profiling,
-                    );
-                }
-                Value::Lambda(l, env) if !l.is_async => {
-                    let chunk = l.reg.get_or_init(|| compile_lambda(l)).clone()?;
-                    return self.push_vm_frame(
-                        frames,
-                        chunk,
-                        env.module.clone(),
-                        Some(env.clone()),
-                        dst,
-                        new_base,
-                        None,
-                        Some(args),
-                        FrameInit {
-                            this_val: Some(b.1.clone()),
-                            self_val: l.self_name.is_some().then(|| b.0.clone()),
-                            ..FrameInit::default()
-                        },
-                        profiling,
-                    );
-                }
-                _ => {}
-            },
-            Value::Method(ref m) => match &m.function {
-                Value::Lambda(l, env) if !l.is_async => {
-                    let chunk = l.reg.get_or_init(|| compile_lambda(l)).clone()?;
-                    return self.push_vm_frame(
-                        frames,
-                        chunk,
-                        env.module.clone(),
-                        Some(env.clone()),
-                        dst,
-                        new_base,
-                        None,
-                        Some(args),
-                        FrameInit {
-                            this_val: receiver,
-                            home: Some(m.home.clone()),
-                            self_val: l.self_name.is_some().then(|| m.function.clone()),
-                            ..FrameInit::default()
-                        },
-                        profiling,
-                    );
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        self.sync_frame(&frames[fi]);
-        let res = if let Some(recv) = receiver {
-            self.call_with_receiver(&callee, recv, args)
-        } else {
-            self.call_value(&callee, args)
-        };
-        self.reg_stack[frames[fi].base + dst as usize] = res?;
-        Ok(())
     }
 
     #[cold]
@@ -2381,7 +1821,7 @@ impl Interp<'_> {
             || self.scope.contains("harness");
         if shadowed {
             let h_sym: Sym = Rc::from("harness");
-            let mut recv = self.regvm_load_global(&h_sym, frames[fi].env.as_ref(), crate::observe::active())?;
+            let mut recv = self.regvm_load_global(&h_sym, frames[fi].env.as_ref(), crate::observe::root())?;
             let mname = if let Some((ns, m)) = method.split_once('.') {
                 recv = self.get_prop(&recv, ns)?;
                 m
@@ -2392,7 +1832,8 @@ impl Interp<'_> {
             if !callee.is_callable() {
                 return Err(crate::interp::not_a_function_msg(&recv, mname));
             }
-            return self.regvm_dispatch_call_vec(frames, fi, dst, callee, Some(recv), args, profiling);
+            let args = self.lay_args(base + frames[fi].chunk.num_regs as usize, args.into_iter());
+            return self.call_from(frames, dst, callee, Some(recv), args, profiling);
         }
         let res = if &*method == "machine.get" {
             let role = args
@@ -2444,7 +1885,8 @@ impl Interp<'_> {
         profiling: bool,
     ) -> RResult<()> {
         self.sync_frame(&frames[fi]);
-        let args = self.collect_spread_args(frames, fi, plan_idx)?;
+        let args = self.spread_args(&frames[fi], plan_idx)?;
+        let args = self.take_args(args);
         self.exec_call_harness_inner(frames, fi, base, dst, sym, args, profiling)
     }
 
@@ -2486,7 +1928,7 @@ impl Interp<'_> {
             .as_mut()
             .unwrap()
             .cap;
-        Interp::emit_child_val(&self.reg_stack[base + val_reg as usize], cap)
+        Interp::emit_child_val(take_reg(&mut self.reg_stack[base + val_reg as usize]), cap)
     }
 
     #[cold]
@@ -2503,7 +1945,7 @@ impl Interp<'_> {
             .as_mut()
             .unwrap()
             .cap;
-        crate::interp::emit_child(&self.reg_stack[base + val_reg as usize], cap)
+        crate::interp::emit_owned(take_reg(&mut self.reg_stack[base + val_reg as usize]), cap)
     }
 
     #[cold]
@@ -2541,8 +1983,7 @@ impl Interp<'_> {
         Interp::emit_tok_id(&self.reg_stack[base + val_reg as usize], cap)
     }
 
-    #[cold]
-    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn exec_resolve_component(
         &mut self,
         frames: &[VmFrame],
@@ -2551,12 +1992,20 @@ impl Interp<'_> {
         dst: u16,
         name_sym: u16,
         base_reg: u16,
+        ic: u16,
     ) -> RResult<()> {
+        let local = base_reg != u16::MAX;
+        if !local && let Some(IcEntry::Val(f)) = self.cached(frames[fi].ic_id, ic) {
+            let f = f.clone();
+            set_reg(&mut self.reg_stack[base + dst as usize], f);
+            return Ok(());
+        }
         self.sync_frame(&frames[fi]);
         let name = frames[fi].chunk.syms[name_sym as usize].clone();
         let mut path = name.split('.');
         let first = path.next().unwrap();
-        let mut f = if base_reg != u16::MAX {
+        let mut declared = false;
+        let mut f = if local {
             self.reg_stack[base + base_reg as usize].clone()
         } else if let Some(v) = frames[fi].env.as_ref().and_then(|e| {
             e.locals
@@ -2567,6 +2016,7 @@ impl Interp<'_> {
         }) {
             v
         } else {
+            declared = *name == *first;
             self.lookup_raw(first)
         };
         for prop in path {
@@ -2578,6 +2028,9 @@ impl Interp<'_> {
                 name,
                 f.type_name()
             ));
+        }
+        if declared && self.cached(frames[fi].ic_id, ic).is_some() {
+            self.ic_store.arena[frames[fi].ic_id][ic as usize] = IcEntry::Val(f.clone());
         }
         set_reg(&mut self.reg_stack[base + dst as usize], f);
         Ok(())
