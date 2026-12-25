@@ -158,12 +158,14 @@ incremental = false
 codegen-units = 1
 lto = "fat"
 
-# The tests, here and in CI: Affordance's own code optimized lightly and built incrementally, so the
-# compiler's saved work (kept in CI's cache from main) is redone only where a change reaches; its
-# dependencies optimized fully (built once and cached).
+# The tests, here and in CI: Affordance's own code built incrementally, so the compiler's saved work
+# (kept in CI's cache from main) is redone only where a change reaches; its dependencies optimized
+# fully (built once and cached). At level 1 the compiler lets a crate use generic code compiled for
+# another one. An edit that needs some for a new type, such as a sort in the engine, would then have
+# much of the crates above it compiled again.
 [profile.ci]
 inherits = "dev"
-opt-level = 1
+opt-level = 2
 debug = false
 incremental = true
 lto = "off"

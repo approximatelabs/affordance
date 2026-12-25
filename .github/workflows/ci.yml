@@ -2,8 +2,8 @@
 # write access or secrets.
 #
 # Five jobs run side by side: the checks, and the tests in two halves on Linux and on macOS. Each
-# compiles once. The tests are built in the `ci` profile (Cargo.toml): Affordance's own code
-# lightly optimized and built incrementally, its dependencies fully optimized. Compiled
+# compiles once. The tests are built in the `ci` profile (Cargo.toml): Affordance's own code is
+# built incrementally, and its dependencies are fully optimized. Compiled
 # dependencies are kept between runs (rust-cache), and so is the compiler's saved work on
 # Affordance's own code (from main), so a run recompiles what changed. Releases build from scratch.
 name: ci
