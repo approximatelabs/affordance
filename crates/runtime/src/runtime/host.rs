@@ -1782,6 +1782,17 @@ pub(super) fn wait_timeout<'a, T>(
     cv.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner())
 }
 
+/// Wait while `condition` holds, at most `dur`.
+pub(super) fn wait_timeout_while<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+    condition: impl FnMut(&mut T) -> bool,
+) -> (MutexGuard<'a, T>, std::sync::WaitTimeoutResult) {
+    cv.wait_timeout_while(guard, dur, condition)
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Run an instance's own code (loading its app, starting it, replaying its journal, handling an
 /// input) with a panic in it as its error. Like a crashed tab, the instance fails and nothing
 /// else does: an error stops it for good, so the state a panic left half-updated is never run
@@ -1792,7 +1803,8 @@ fn contained<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     })
 }
 
-fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
+/// What a caught panic said.
+pub(super) fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
     let text = panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())

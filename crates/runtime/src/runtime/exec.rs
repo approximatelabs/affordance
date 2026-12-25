@@ -8,6 +8,10 @@ use std::process::{Command as Proc, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod child;
+#[cfg(test)]
+mod tests;
+
 /// Who is calling, as the runtime knows it (never taken from the app's arguments).
 #[derive(Debug, Clone)]
 pub struct CallContext {
@@ -248,6 +252,15 @@ fn instance_of(ctx: &CallContext) -> String {
     }
 }
 
+/// Those of the runtime's own environment variables `names` that are set: what a command on this
+/// host is given of it.
+fn inherited(names: &[&str]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
+        .collect()
+}
+
 /// A machine's directory for the calling instance: `base` itself, or with `per_instance` the
 /// instance's own under it (`base/<instance id>`): named by its id, never by its name.
 fn place(base: &str, per_instance: bool, ctx: &CallContext) -> String {
@@ -276,6 +289,7 @@ pub fn instance_component(id: &str) -> String {
 impl Executor for Exec {
     fn call(&self, ctx: &CallContext, args: &J) -> Result<J, String> {
         let cmd = args["cmd"].as_str().ok_or("exec needs cmd")?;
+        ctx.cancel.check()?;
         // Any number of seconds (a model may write 0.5 or 30.0), from one second to a week.
         let timeout_s = match &args["timeout_s"] {
             J::Null => self.default_timeout_s,
@@ -310,7 +324,6 @@ impl Executor for Exec {
             let v = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
             prelude.push_str(&format!("export {k}='{}'\n", v.replace('\'', "'\\''")));
         }
-        use std::os::unix::process::CommandExt;
         if matches!(self.target, Target::Bwrap { .. }) && !cfg!(target_os = "linux") {
             return Err("a bwrap machine needs Linux (bubblewrap); use kind: local, docker or ssh here".into());
         }
@@ -324,58 +337,87 @@ impl Executor for Exec {
             Target::Docker { .. } => timeout_s.saturating_add(60),
         };
         let started = Instant::now();
-        let mut child = match &self.target {
+        let command = match &self.target {
             // A local command sees the agent's environ, never the runtime's own environment.
-            // The shell leads its own process group, so a SIGTERM to that group stops everything
-            // the command started.
             Target::Local { home, per_instance } => {
-                let mut c = Proc::new("bash");
-                c.env_clear();
-                for k in ["PATH", "HOME", "LANG"] { if let Ok(v) = std::env::var(k) { c.env(k, v); } }
-                if let Some(home) = home {
-                    let home = place(home, *per_instance, ctx);
-                    std::fs::create_dir_all(&home).map_err(|e| format!("local home {home}: {e}"))?;
-                    c.env("HOME", &home).current_dir(&home);
+                let mut env = inherited(&["PATH", "HOME", "LANG"]);
+                let home = home.as_ref().map(|home| place(home, *per_instance, ctx));
+                if let Some(home) = &home {
+                    std::fs::create_dir_all(home).map_err(|e| format!("local home {home}: {e}"))?;
+                    env.insert("HOME".into(), home.clone());
                 }
-                c.envs(&ctx.env);
-                c.args(["-l", "-s"]).process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+                env.extend(ctx.env.clone());
+                let mut c = child::program("bash", &env);
+                if let Some(home) = &home {
+                    c.current_dir(home);
+                }
+                c.args(["-l", "-s"]);
+                c
             }
-            Target::Ssh { target, key, control_dir, known_hosts } => {
+            Target::Ssh {
+                target,
+                key,
+                control_dir,
+                known_hosts,
+            } => {
                 let mut c = Proc::new("ssh");
                 // A guest sharing a CPU quota with thousands of others can take tens of seconds to
                 // answer a handshake or a keepalive; those are not dead hosts, so the limits are loose.
-                c.args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-                        "-o", &format!("UserKnownHostsFile={known_hosts}"), "-o", "ConnectTimeout=30", "-o", "ControlMaster=auto",
-                        "-o", &format!("ControlPath={control_dir}/%r@%h:%p"), "-o", "ControlPersist=600", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]);
-                if let Some(k) = key { c.args(["-i", k]); }
+                for option in [
+                    "BatchMode=yes",
+                    "StrictHostKeyChecking=accept-new",
+                    &format!("UserKnownHostsFile={known_hosts}"),
+                    "ConnectTimeout=30",
+                    "ControlMaster=auto",
+                    &format!("ControlPath={control_dir}/%r@%h:%p"),
+                    "ControlPersist=600",
+                    "ServerAliveInterval=30",
+                    "ServerAliveCountMax=6",
+                ] {
+                    c.args(["-o", option]);
+                }
+                if let Some(k) = key {
+                    c.args(["-i", k]);
+                }
                 // `--` before the host: a target that starts with `-` is a host name, never an option.
-                c.arg("--").arg(target).arg(&remote).process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+                c.arg("--").arg(target).arg(&remote);
+                c
             }
             Target::Docker { image, name } => {
                 let name = format!("{name}-{}", instance_of(ctx));
-                if name.is_empty() || !name.as_bytes()[0].is_ascii_alphanumeric()
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+                if name.is_empty()
+                    || !name.as_bytes()[0].is_ascii_alphanumeric()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                {
                     return Err("docker: invalid container name".into());
                 }
                 // This program is constant. Names, images and limits are separate argv values;
                 // quoted positional parameters are never evaluated as host shell source.
                 let script = "docker start -- \"$1\" >/dev/null 2>&1 || docker run -d --name \"$1\" -- \"$2\" sleep infinity >/dev/null || exit 125\nexec docker exec -i -- \"$1\" timeout -k 5 \"$3\" bash -l -s";
                 let mut c = Proc::new("bash");
-                c.args(["-c", script,
-                    "affordance-docker", &name, image, &timeout_s.to_string()])
-                    .process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+                c.args(["-c", script, "affordance-docker", &name, image, &timeout_s.to_string()]);
+                c
             }
-            Target::Bwrap { home, per_instance, network, read } => {
+            Target::Bwrap {
+                home,
+                per_instance,
+                network,
+                read,
+            } => {
                 let home = place(home, *per_instance, ctx);
                 std::fs::create_dir_all(&home).map_err(|e| format!("bwrap home {home}: {e}"))?;
-                let mut c = Proc::new("bwrap");
-                c.env_clear();
-                for k in ["PATH", "LANG"] { if let Ok(v) = std::env::var(k) { c.env(k, v); } }
-                c.env("HOME", &home).envs(&ctx.env);
+                let mut env = inherited(&["PATH", "LANG"]);
+                env.insert("HOME".into(), home.clone());
+                env.extend(ctx.env.clone());
+                let mut c = child::program("bwrap", &env);
                 // What a command needs to run, and no more of the host: the system's programs
                 // and their configuration, never a home directory or mounted data. A path that
                 // is a link on this host (`/bin` to `usr/bin`) is shown as the same link.
-                for path in ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt"] {
+                for path in [
+                    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
+                ] {
                     match std::fs::read_link(path) {
                         Ok(to) => {
                             c.args(["--symlink", &to.to_string_lossy(), path]);
@@ -389,12 +431,16 @@ impl Executor for Exec {
                     let path = path.replace("{client}", &instance_of(ctx));
                     c.args(["--ro-bind", &path, &path]);
                 }
-                c.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                        "--bind", &home, &home, "--chdir", &home, "--die-with-parent", "--unshare-all"]);
-                if *network { c.arg("--share-net"); }
-                c.args(["bash", "-l", "-s"]).process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+                c.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+                c.args(["--bind", &home, &home, "--chdir", &home]);
+                c.args(["--die-with-parent", "--unshare-all"]);
+                if *network {
+                    c.arg("--share-net");
+                }
+                c.args(["bash", "-l", "-s"]);
+                c
             }
-        }.map_err(|e| format!("exec: {e}"))?;
+        };
         let mut script = prelude.into_bytes();
         match input {
             // `bash -s` reads its script from a pipe a byte at a time, so a command it runs reads
@@ -425,113 +471,42 @@ impl Executor for Exec {
                 script.extend_from_slice(b"eval \"$__aff_cmd\" </dev/null\n");
             }
         }
-        // Written on its own thread: a large input fills the pipe, and this thread has to watch.
-        if let Some(mut stdin) = child.stdin.take() {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&script);
-            });
-        }
-        // Output is read on its own threads (bounded); this thread watches for exit, cancel and
-        // the backstop deadline, so a cancelled command is stopped, not abandoned.
-        let captured = Arc::new(Mutex::new(Capture {
+        let mut capture = Capture {
             mem: Vec::new(),
             file: None,
             len: 0,
             truncated: false,
             error: None,
-        }));
-        let mut readers = vec![];
-        for pipe in [
-            child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
-            child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let (captured, cap, blobs, output) = (
-                captured.clone(),
-                self.max_capture,
-                ctx.blobs.clone(),
-                ctx.output.clone(),
-            );
-            readers.push(std::thread::spawn(move || {
-                let mut pipe = pipe;
-                let mut buf = [0u8; 65536];
-                loop {
-                    match pipe.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if let Some(output) = &output {
-                                (output.0)(&buf[..n]);
-                            }
-                            captured.lock().unwrap().push(&buf[..n], cap, blobs.as_deref());
-                        }
-                    }
-                }
-            }));
-        }
-        let deadline = started + Duration::from_secs(limit);
-        let mut cancelled = None;
-        let mut timed_out = false;
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|e| format!("exec: {e}"))? {
-                // The shell has gone, but what it started may ignore SIGTERM: a cancelled or
-                // timed-out command leaves nothing of its group running.
-                if cancelled.is_some() {
-                    let _ = Proc::new("kill")
-                        .args(["-KILL", "--", &format!("-{}", child.id())])
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                break Some(status);
-            }
-            if cancelled.is_none() && (ctx.cancel.is_cancelled() || Instant::now() > deadline) {
-                // SIGTERM to the command's process group, then SIGKILL after a grace.
-                cancelled = Some(Instant::now());
-                timed_out = !ctx.cancel.is_cancelled();
-                let pid = child.id().to_string();
-                let _ = Proc::new("kill")
-                    .args(["-TERM", "--", &format!("-{pid}")])
-                    .stderr(Stdio::null())
-                    .status();
-                let _ = Proc::new("kill").args(["-TERM", &pid]).stderr(Stdio::null()).status();
-            }
-            if cancelled.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
-                let _ = Proc::new("kill")
-                    .args(["-KILL", "--", &format!("-{}", child.id())])
-                    .stderr(Stdio::null())
-                    .status();
-                let _ = child.kill();
-                break child.wait().ok();
-            }
-            std::thread::sleep(Duration::from_millis(20));
         };
-        // Readers end when the pipes close; a stray grandchild holding them open is not waited for.
-        let until = Instant::now() + Duration::from_secs(2);
-        for r in readers {
-            while !r.is_finished() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
+        let show = |output: &Option<Output>, bytes: &[u8]| {
+            if let Some(output) = output {
+                (output.0)(bytes);
             }
+        };
+        let deadline = started + Duration::from_secs(limit);
+        let ended = child::start(command)
+            .and_then(|running| {
+                running.finish(&script, &ctx.cancel, deadline, child::GRACE, |bytes| {
+                    show(&ctx.output, bytes);
+                    capture.push(bytes, self.max_capture, ctx.blobs.as_deref());
+                })
+            })
+            .map_err(|e| format!("exec: {e}"))?;
+        // The result does not wait for a process the command left in the background; what that
+        // process prints is still shown.
+        if let Some(open) = ended.open {
+            let output = ctx.output.clone();
+            child::drain(open, move |bytes| show(&output, bytes));
         }
-        let capture = std::mem::replace(
-            &mut *captured.lock().unwrap(),
-            Capture {
-                mem: Vec::new(),
-                file: None,
-                len: 0,
-                truncated: false,
-                error: None,
-            },
-        );
         let truncated = capture.truncated;
-        if cancelled.is_some() && ctx.cancel.is_cancelled() {
+        if ended.stopped && ctx.cancel.is_cancelled() {
             return Err(format!("cancelled: {}", ctx.cancel.reason()));
         }
         // 124 is the exit of a command that ran past its limit, as coreutils `timeout` reports it.
-        let exit = if timed_out {
+        let exit = if ended.timed_out {
             124
         } else {
-            status.and_then(|s| s.code()).unwrap_or(255)
+            ended.status.and_then(|s| s.code()).unwrap_or(255)
         };
         let output = capture.finish(ctx.blobs.as_deref())?;
         Ok(
@@ -594,7 +569,10 @@ pub fn with_deadline(
 ) -> Result<J, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     run_on_pool(Box::new(move || {
-        let _ = tx.send(f());
+        // A panic is the call's failure, said at once.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|panic| Err(format!("the machine {}", super::host::panicked(panic))));
+        let _ = tx.send(result);
     }));
     rx.recv_timeout(limit).unwrap_or_else(|_| {
         cancel.cancel(&format!("did not finish within {}s", limit.as_secs()));
@@ -629,134 +607,6 @@ impl CommandMachine {
 /// What a failed command's error keeps of its stderr.
 const STDERR_KEPT: usize = 64 << 10;
 
-/// A process by pid, with its start time, so a reused pid is never taken for it.
-#[derive(Clone, Debug)]
-struct Process {
-    pid: u32,
-    start: u64,
-    group: u32,
-}
-
-#[cfg(target_os = "linux")]
-fn process(pid: u32) -> Option<Process> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name can contain spaces and parentheses; the fields follow its final ')'.
-    let fields: Vec<&str> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
-    Some(Process {
-        pid,
-        group: fields.get(2)?.parse().ok()?,
-        start: fields.get(19)?.parse().ok()?,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn group_members(owner: &Process) -> Vec<Process> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter_map(process)
-        .filter(|p| p.group == owner.group)
-        .collect()
-}
-
-/// Without `/proc` (macOS, the BSDs) the process table is read with `ps`: each line a pid, its
-/// group, and when it started (hashed: only equality matters).
-#[cfg(not(target_os = "linux"))]
-fn processes(selector: &[&str]) -> Vec<Process> {
-    let Ok(out) = Proc::new("ps")
-        .args(selector)
-        .args(["-o", "pid=,pgid=,lstart="])
-        .output()
-    else {
-        return vec![];
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let (pid, group) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
-            let started: Vec<&str> = fields.collect();
-            let start = started.join(" ").bytes().fold(1469598103934665603u64, |h, b| {
-                (h ^ b as u64).wrapping_mul(1099511628211)
-            });
-            Some(Process { pid, start, group })
-        })
-        .collect()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process(pid: u32) -> Option<Process> {
-    processes(&["-p", &pid.to_string()]).into_iter().next()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn group_members(owner: &Process) -> Vec<Process> {
-    processes(&["-ax"])
-        .into_iter()
-        .filter(|p| p.group == owner.group)
-        .collect()
-}
-
-/// Stop the call's process group synchronously (SIGTERM, poll until gone or `grace` elapses,
-/// then SIGKILL). Used both by the async `terminate` wrapper and by synchronous `Drop` cleanup.
-fn terminate_sync(owned: &Arc<Mutex<Option<Process>>>, grace: Duration) {
-    let members = {
-        let guard = owned.lock().unwrap();
-        let Some(owner) = guard.as_ref() else { return };
-        if !process(owner.pid).is_some_and(|live| live.start == owner.start && live.group == owner.group) {
-            return;
-        }
-        // Note the members while the leader still owns the group, so a stubborn descendant
-        // is found even after a cooperative leader has exited.
-        let members = group_members(owner);
-        let _ = Proc::new("kill")
-            .args(["-TERM", "--", &format!("-{}", owner.group)])
-            .stderr(Stdio::null())
-            .status();
-        members
-    };
-    let deadline = std::time::Instant::now() + grace;
-    loop {
-        let still_alive = {
-            let guard = owned.lock().unwrap();
-            let Some(owner) = guard.as_ref() else { return };
-            members
-                .iter()
-                .any(|m| process(m.pid).is_some_and(|live| live.start == m.start && live.group == owner.group))
-        };
-        if !still_alive {
-            return;
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10).min(deadline - now));
-    }
-    let guard = owned.lock().unwrap();
-    let Some(owner) = guard.as_ref() else { return };
-    if members
-        .iter()
-        .any(|m| process(m.pid).is_some_and(|live| live.start == m.start && live.group == owner.group))
-    {
-        let _ = Proc::new("kill")
-            .args(["-KILL", "--", &format!("-{}", owner.group)])
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-/// Stop the call's process group on its own thread: a cancel (a fleet closing cancels many calls at
-/// once) must never wait or scan /proc.
-fn terminate(owned: std::sync::Weak<Mutex<Option<Process>>>, grace: Duration) {
-    std::thread::spawn(move || {
-        let Some(state) = owned.upgrade() else { return };
-        terminate_sync(&state, grace);
-    });
-}
-
 impl Executor for CommandMachine {
     fn call(&self, ctx: &CallContext, args: &J) -> Result<J, String> {
         use std::os::unix::process::CommandExt;
@@ -769,9 +619,9 @@ impl Executor for CommandMachine {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("{}: {e}", self.argv[0]))?;
-        let owned = Arc::new(Mutex::new(process(child.id())));
-        let weak = Arc::downgrade(&owned);
-        ctx.cancel.on_cancel(move || terminate(weak, Duration::from_secs(5)));
+        let group = child::Group::of(&child);
+        let stop = group.clone();
+        ctx.cancel.on_cancel(move || stop.stop_soon(Duration::from_secs(5)));
         // The command is deployment code: it keeps the runtime's environment and gets the client's
         // environ in the payload.
         // Written on its own thread (a large `stdin` must not wait on a command that writes first),
@@ -801,11 +651,11 @@ impl Executor for CommandMachine {
         let over = reply.len() > self.max_reply;
         if over {
             reply = Vec::new();
-            terminate(Arc::downgrade(&owned), Duration::from_secs(5));
+            group.stop_soon(Duration::from_secs(5));
         }
-        let status = child.wait().map_err(|e| e.to_string())?;
+        // A process it left running may hold its stderr, and can be stopped until the command is waited for.
         let stderr = errors.join().unwrap_or_default();
-        *owned.lock().unwrap() = None;
+        let status = group.wait(&mut child).map_err(|e| e.to_string())?;
         ctx.cancel.check()?;
         if over {
             return Err(format!(
@@ -870,7 +720,7 @@ struct LiveWorker {
     /// stdin without ever blocking on a stalled child pipe.
     writer: Arc<Mutex<Option<std::sync::mpsc::Sender<String>>>>,
     pending: PendingReplies,
-    owned: Arc<Mutex<Option<Process>>>,
+    group: child::Group,
     alive: Arc<std::sync::atomic::AtomicBool>,
     reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -939,7 +789,7 @@ impl PersistentCommandMachine {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("{}: {e}", self.argv[0]))?;
-        let owned = Arc::new(Mutex::new(process(child.id())));
+        let group = child::Group::of(&child);
         let mut child_stdin = child.stdin.take().unwrap();
         let (writer_tx, writer_rx) = std::sync::mpsc::channel::<String>();
         let writer = Arc::new(Mutex::new(Some(writer_tx)));
@@ -959,7 +809,7 @@ impl PersistentCommandMachine {
         let worker = Arc::new(LiveWorker {
             writer: writer.clone(),
             pending: pending.clone(),
-            owned: owned.clone(),
+            group: group.clone(),
             alive: alive.clone(),
             reaper: Mutex::new(None),
         });
@@ -994,7 +844,7 @@ impl PersistentCommandMachine {
                             Ok(v) => v,
                             Err(e) => {
                                 bad_json = Some(format!("{program}: stdout line is not JSON ({e})"));
-                                terminate(Arc::downgrade(&owned), Duration::from_secs(2));
+                                group.stop_soon(Duration::from_secs(2));
                                 break;
                             }
                         };
@@ -1053,7 +903,7 @@ impl PersistentCommandMachine {
                     }
                     Err(Err(())) => {
                         over_limit = true;
-                        terminate(Arc::downgrade(&owned), Duration::from_secs(2));
+                        group.stop_soon(Duration::from_secs(2));
                         break;
                     }
                     Err(Ok(_)) => break,
@@ -1061,8 +911,7 @@ impl PersistentCommandMachine {
             }
             alive.store(false, std::sync::atomic::Ordering::Release);
             *writer.lock().unwrap() = None;
-            let status = child.wait().ok();
-            *owned.lock().unwrap() = None;
+            let status = group.wait(&mut child).ok();
             let err_msg = if over_limit {
                 format!("{program}: result exceeds {max_reply} bytes (max_reply_bytes)")
             } else if let Some(msg) = bad_json {
@@ -1102,7 +951,7 @@ impl Drop for PersistentCommandMachine {
             // synchronously terminate the process group and join the reaper so no subprocess can
             // outlive the host.
             *worker.writer.lock().unwrap() = None;
-            terminate_sync(&worker.owned, Duration::from_millis(500));
+            worker.group.stop(Duration::from_millis(500));
             if let Some(handle) = worker.reaper.lock().unwrap().take()
                 && handle.thread().id() != std::thread::current().id()
             {
