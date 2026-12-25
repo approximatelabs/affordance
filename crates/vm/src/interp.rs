@@ -1289,9 +1289,11 @@ impl<'p> Interp<'p> {
 
     /// `memoScan(items, init, step, deps)`: see `memo.rs`.
     pub(crate) fn memo_scan(&mut self, site: usize, a: Vec<Value>) -> RResult<Value> {
-        let Some(Value::List(items)) = a.first().cloned() else {
+        let Some(Value::List(items)) = a.first() else {
             return err("memoScan(items, init, step, deps): items must be a list");
         };
+        // (The items as they are now: a step may write to the list.)
+        let items = items.read().clone();
         let init = a.get(1).cloned().unwrap_or(Value::Undef);
         let Some(step) = a.get(2) else {
             return err("memoScan(items, init, step, deps): no step");
@@ -1303,19 +1305,16 @@ impl<'p> Interp<'p> {
             *c += 1;
             (site, path, *c - 1)
         };
-        // What the store keeps never changes: its init, deps, items, and each step's state and out
-        // are frozen.
+        // What a scan keeps never changes: its init, deps, items, and each step's state and out are
+        // frozen. With no store to keep them in they are frozen all the same, so that a program that
+        // writes to one of them fails in every render and not only in an agent's.
         let kept = self.memo.is_some();
-        if kept {
-            crate::value::freeze(&init);
-            crate::value::freeze(&deps);
-            for x in items.read().iter() {
-                crate::value::freeze(x)
-            }
-        }
+        crate::value::freeze(&init);
+        crate::value::freeze(&deps);
+        items.iter().for_each(crate::value::freeze);
         // The kept prefix: items equal to a kept variant's.
         let (start, mut states, mut outs) = match &self.memo {
-            Some(m) => m.borrow_mut().resume(&key, &deps, &init, &items.read()),
+            Some(m) => m.borrow_mut().resume(&key, &deps, &init, &items),
             None => (0, vec![], vec![]),
         };
         let mut state = if start == 0 {
@@ -1329,16 +1328,12 @@ impl<'p> Interp<'p> {
                      states: &mut Vec<Value>,
                      outs: &mut Vec<Value>|
          -> RResult<Value> {
-            let len = items.read().len();
-            if from == len {
+            if from == items.len() {
                 return Ok(state);
             }
             it.calling(step, Value::Undef, |it, step| {
-                for i in from..len {
-                    let Some(item) = items.read().get(i).cloned() else {
-                        break;
-                    };
-                    let r = it.call_back(step, [state, item, Value::Int(i as i64)])?;
+                for (i, item) in items.iter().enumerate().skip(from) {
+                    let r = it.call_back(step, [state, item.clone(), Value::Int(i as i64)])?;
                     let Value::List(pair) = r else {
                         return err("memoScan: step must return [state, out]");
                     };
@@ -1348,10 +1343,12 @@ impl<'p> Interp<'p> {
                     };
                     // What a step made is the cache's: a recovery image may not hold it, since a
                     // cold cache would make a new object where the original reuses this one.
-                    if kept {
-                        crate::value::freeze_derived(&s);
-                        crate::value::freeze_derived(&o);
-                    }
+                    let freeze = match kept {
+                        true => crate::value::freeze_derived,
+                        false => crate::value::freeze,
+                    };
+                    freeze(&s);
+                    freeze(&o);
                     states.push(s.clone());
                     outs.push(o);
                     state = s;
@@ -1367,7 +1364,7 @@ impl<'p> Interp<'p> {
                 if let Some(m) = &self.memo
                     && !states.is_empty()
                 {
-                    let prefix = items.read()[..states.len()].to_vec();
+                    let prefix = items[..states.len()].to_vec();
                     m.borrow_mut().put(
                         key,
                         crate::memo::Entry {
@@ -1387,7 +1384,7 @@ impl<'p> Interp<'p> {
             {
                 let mut m = m.borrow_mut();
                 m.reused += start;
-                m.computed += items.read().len() - start;
+                m.computed += items.len() - start;
             }
             if m.borrow().verify && start > 0 {
                 let (mut s2, mut o2) = (vec![], vec![]);
@@ -1407,7 +1404,7 @@ impl<'p> Interp<'p> {
                     _module: self.scope.clone(),
                     deps,
                     init,
-                    items: items.read().to_vec(),
+                    items,
                     states,
                     outs: outs.clone(),
                 },
