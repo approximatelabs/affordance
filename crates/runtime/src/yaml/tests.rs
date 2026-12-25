@@ -95,6 +95,88 @@ fn a_merge_key_never_replaces_a_key_with_the_same_text_in_json() {
     }
 }
 
+/// Every pair of keys that YAML tells apart and JSON does not, and pairs that both tell apart, each merged into a mapping
+/// that has the other: before its own entries and after them, by one `<<` and through several.
+#[test]
+fn a_mappings_own_entry_stays_whatever_is_merged_into_it() {
+    /// Each key as it is written, and its text in JSON.
+    const KEYS: [(&str, &str); 26] = [
+        ("1", "1"),
+        ("\"1\"", "1"),
+        ("'1'", "1"),
+        ("!!str 1", "1"),
+        ("!!binary MQ==", "1"),
+        ("0x1", "0x1"),
+        ("+1", "+1"),
+        ("01", "01"),
+        ("1.0", "1.0"),
+        ("true", "true"),
+        ("\"true\"", "true"),
+        ("!!str true", "true"),
+        ("false", "false"),
+        ("\"false\"", "false"),
+        ("!own false", "false"),
+        ("\"null\"", "null"),
+        ("!!str null", "null"),
+        ("!!binary bnVsbA==", "null"),
+        ("-0", "-0"),
+        ("\"-0\"", "-0"),
+        ("0", "0"),
+        ("-0.0", "-0.0"),
+        ("\"-0.0\"", "-0.0"),
+        ("0.0", "0.0"),
+        ("\"<<\"", "<<"),
+        ("a", "a"),
+    ];
+    // Whole numbers are the same key when they are the same number.
+    let number = |key: &str| match key {
+        "1" | "0x1" | "+1" => Some(1),
+        "-0" | "0" => Some(0),
+        _ => None,
+    };
+    for ((own, name), (merged, other)) in KEYS.iter().flat_map(|own| KEYS.iter().map(move |merged| (own, merged))) {
+        for text in [
+            format!("{{{own}: own, <<: {{{merged}: merged}}}}"),
+            format!("{{<<: {{{merged}: merged}}, {own}: own}}"),
+            format!("{{<<: [{{}}, {{{merged}: merged}}, {{{merged}: later}}], {own}: own}}"),
+            format!("{{{own}: own, <<: {{<<: {{{merged}: merged}}}}}}"),
+            format!("<<: &base\n  {merged}: merged\n{own}: own\n"),
+        ] {
+            let value = from_str(&text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!(value[name], "own", "{text:?}: {value}");
+            let same = name == other || number(own).is_some() && number(own) == number(merged);
+            let entries = if same {
+                json!({*name: "own"})
+            } else {
+                json!({*name: "own", *other: "merged"})
+            };
+            assert_eq!(value, entries, "{text:?}");
+        }
+    }
+    // Two explicit entries are never one in the other's place: the second is refused.
+    for (first, second) in [
+        ("\"1\"", "1"),
+        ("\"true\"", "true"),
+        ("\"false\"", "false"),
+        ("\"-0\"", "-0"),
+        ("0", "-0"),
+    ] {
+        for text in [
+            format!("{{{first}: a, {second}: b}}"),
+            format!("{{{second}: a, {first}: b}}"),
+        ] {
+            assert!(refused(&text).2.starts_with("duplicate mapping key"), "{text}");
+        }
+    }
+    // A null is no key, merged or not.
+    for text in [
+        "{\"null\": own, <<: {null: merged}}",
+        "{<<: {~: merged}, \"null\": own}",
+    ] {
+        assert!(refused(text).2.starts_with("a key cannot be null"), "{text}");
+    }
+}
+
 #[test]
 fn a_document_may_have_directives_and_markers_around_it() {
     assert_eq!(
