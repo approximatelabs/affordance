@@ -136,7 +136,8 @@ fn mapping(entries: &[(Node, Node)]) -> Result<Value, Bad> {
             continue;
         }
         let (name, same) = name(key)?;
-        if !seen.insert(same) {
+        // Two keys can also differ in YAML and be one key in JSON: `1` and `"1"`.
+        if !seen.insert(same) || out.contains_key(&*name) {
             return Err(duplicate(&name, key.at));
         }
         out.insert(name.into_owned(), value(node)?);
@@ -144,7 +145,7 @@ fn mapping(entries: &[(Node, Node)]) -> Result<Value, Bad> {
     // What `<<` brings in comes after the mapping's own entries, and never replaces one.
     for (key, node) in merged {
         let (name, same) = name(key)?;
-        if seen.insert(same) {
+        if seen.insert(same) && !out.contains_key(&*name) {
             out.insert(name.into_owned(), value(node)?);
         }
     }
@@ -166,7 +167,7 @@ fn merge<'n>(node: &'n Node, out: &mut Vec<(&'n Node, &'n Node)>) -> Result<(), 
         Body::Scalar(text, plain) if is_null(text, *plain, &node.data.tag) => Ok(()),
         Body::Seq(items) => items.iter().try_for_each(|item| merge(item, out)),
         Body::Map(entries) => {
-            let mut seen = HashSet::new();
+            let (mut seen, mut names) = (HashSet::new(), HashSet::new());
             let mut deeper = Vec::new();
             for (key, node) in entries {
                 if is_merge(key) {
@@ -174,7 +175,7 @@ fn merge<'n>(node: &'n Node, out: &mut Vec<(&'n Node, &'n Node)>) -> Result<(), 
                     continue;
                 }
                 let (name, same) = name(key)?;
-                if !seen.insert(same) {
+                if !seen.insert(same) || !names.insert(name.clone()) {
                     return Err(duplicate(&name, key.at));
                 }
                 out.push((key, node));

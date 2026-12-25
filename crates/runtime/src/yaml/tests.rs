@@ -75,6 +75,26 @@ fn an_alias_repeats_its_node_and_a_merge_key_adds_what_a_mapping_lacks() {
     );
 }
 
+/// `1` and `"1"` are two keys in YAML and one in JSON.
+#[test]
+fn a_merge_key_never_replaces_a_key_with_the_same_text_in_json() {
+    for (text, json) in [
+        ("{\"1\": own, <<: {1: merged, 2: new}}", r#"{"1":"own","2":"new"}"#),
+        ("{<<: {1: merged, 2: new}, \"1\": own}", r#"{"1":"own","2":"new"}"#),
+        ("{1: own, <<: {\"1\": merged}}", r#"{"1":"own"}"#),
+        (
+            "{!!binary MQ==: own, <<: [{1: merged}, {\"1\": later}]}",
+            r#"{"1":"own"}"#,
+        ),
+        ("{<<: [{1: first}, {\"1\": later}]}", r#"{"1":"first"}"#),
+        ("{\"1\": own, <<: {<<: {1: deeper}}}", r#"{"1":"own"}"#),
+        // The same whole number, whose text differs.
+        ("{0x1: own, <<: {1: merged}}", r#"{"0x1":"own"}"#),
+    ] {
+        assert_eq!(read(text), json, "{text}");
+    }
+}
+
 #[test]
 fn a_document_may_have_directives_and_markers_around_it() {
     assert_eq!(
@@ -113,6 +133,8 @@ fn a_document_that_has_no_value_is_refused_at_its_mistake() {
     for (text, line, column, message) in [
         ("a: 1\na: 2", 2, 1, "duplicate mapping key: a"),
         ("0x1: a\n1: b\n", 2, 1, "duplicate mapping key: 1"),
+        ("\"1\": a\n1: b\n", 2, 1, "duplicate mapping key: 1"),
+        ("<<: {1: a, \"1\": b}\n", 1, 12, "duplicate mapping key: 1"),
         ("a: [1, 2\nb: 3\n", 2, 2, "the '[' from line 1 is still open here"),
         ("a: [1, 2\n", 1, 4, "nothing closes this '['"),
         ("a: [1, 2}\n", 1, 4, "'[' closed by '}'"),
