@@ -12,6 +12,7 @@ use affordance_test_support::tape::{Tape, check};
 use serde_json::{Value as J, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// A directory of the test's own, gone with it.
@@ -292,6 +293,16 @@ fn answers() -> Vec<J> {
 /// Runs the agent to its end in `dir`, from its start or from its files. Gives why it failed, or
 /// what it has seen.
 fn run(app: &Path, dir: &Path, restore: bool) -> Result<J, String> {
+    run_asking(app, dir, restore).0
+}
+
+/// `run`, and the first answer that the agent asked its machine for.
+fn run_asking(app: &Path, dir: &Path, restore: bool) -> (Result<J, String>, usize) {
+    let asked = Arc::new(AtomicUsize::new(usize::MAX));
+    (run_with(app, dir, restore, asked.clone()), asked.load(Ordering::SeqCst))
+}
+
+fn run_with(app: &Path, dir: &Path, restore: bool, asked: Arc<AtomicUsize>) -> Result<J, String> {
     let answers = answers();
     let mut config = RuntimeConfig::new(app);
     config.workers = 1;
@@ -311,7 +322,11 @@ fn run(app: &Path, dir: &Path, restore: bool) -> Result<J, String> {
         runtime.add_instance(spec)?;
         runtime
     };
-    let machine = move |_: &CallContext, args: &J| Ok(answers[args["i"].as_u64().unwrap() as usize].clone());
+    let machine = move |_: &CallContext, args: &J| {
+        let i = args["i"].as_u64().unwrap() as usize;
+        asked.fetch_min(i, Ordering::SeqCst);
+        Ok(answers[i].clone())
+    };
     runtime.bind_machine("m", Arc::new(machine));
     let report = runtime.run()?;
     let agent = report.instances.first().ok_or("no instance")?;
@@ -405,6 +420,85 @@ fn a_committed_last_line_that_lost_its_end_is_refused_and_every_byte_is_kept() {
     }
 }
 
+/// How many records a journal has, when each of its lines is one.
+fn records(journal: &[u8]) -> Option<usize> {
+    let lines = journal.split_inclusive(|b| *b == b'\n');
+    let record = |line: &[u8]| {
+        let line = line.strip_suffix(b"\n")?;
+        serde_json::from_slice::<Input>(line).ok()
+    };
+    lines.map(|line| record(line).map(|_| 1)).sum()
+}
+
+/// `bytes` with something in its first `keep` changed: what a disk or another program can do to a file.
+fn damage(t: &mut Tape, bytes: &[u8], keep: usize) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    let at = t.pick(keep);
+    let line = bytes[..at].iter().rposition(|b| *b == b'\n').map_or(0, |end| end + 1);
+    let end = at + bytes[at..keep].iter().position(|b| *b == b'\n').unwrap();
+    match t.pick(7) {
+        // It ends early.
+        0 => bytes.truncate(at),
+        // One byte has another value.
+        1 => bytes[at] ^= 1 + t.pick(255) as u8,
+        // A record lost its end, and the next one follows on its line.
+        2 => bytes[end - 1..=end].fill(b' '),
+        // A record, or the rest of it, is blank or zero.
+        3 => bytes[line..=end].fill(*t.choose(b"\n \0\r")),
+        4 => bytes[at..end].fill(*t.choose(b"\n \0\r")),
+        // There is something else in the middle of a record, in its place or before it.
+        5 => {
+            let to = t.usize_range(at, end);
+            bytes[at..=to].fill_with(|| t.u8());
+        }
+        _ => {
+            let more = [vec![t.u8()], t.bytes(12)].concat();
+            bytes.splice(at..at, more);
+        }
+    }
+    bytes
+}
+
+/// Whatever happens to the bytes that a commit covers, a restore keeps every one of them as it finds it, and it goes
+/// on only when each line there is still a record. (A line has no checksum: a record with another number in it is
+/// one too, and it is taken as it is. None is passed over.)
+#[test]
+fn a_journal_damaged_anywhere_in_its_commit_is_refused_and_keeps_every_committed_byte() {
+    let dir = Scratch::new("damaged");
+    let app = dir.0.join("app.tsx");
+    std::fs::write(&app, CALLS).unwrap();
+    let whole = dir.0.join("whole");
+    run(&app, &whole, false).unwrap();
+    let committed = std::fs::read(crate::shared::inst(&whole, "a/journal.jsonl")).unwrap();
+    let count = records(&committed).unwrap();
+    assert_eq!(count, answers().len());
+    check(|t| {
+        let dir = dir.0.join("copy");
+        let _ = std::fs::remove_dir_all(&dir);
+        copy(&whole, &dir);
+        let journal = crate::shared::inst(&dir, "a/journal.jsonl");
+        for rebuilt in ["checkpoint.json", "snapshot.json"] {
+            let _ = std::fs::remove_file(journal.with_file_name(rebuilt));
+        }
+        if t.bool() {
+            reopen(&dir);
+        }
+        let bytes = damage(t, &committed, committed.len());
+        t.assume(bytes != committed);
+        std::fs::write(&journal, &bytes).unwrap();
+        let kept = &bytes[..committed.len().min(bytes.len())];
+        for _ in 0..2 {
+            let ended = run(&app, &dir, true);
+            let after = std::fs::read(&journal).unwrap();
+            let said = || format!("{:?}, which ends in {ended:?}", String::from_utf8_lossy(&bytes));
+            assert!(after.starts_with(kept), "{}", said());
+            // (A longer file can still have its lines where the commit has them.)
+            let whole = kept.len() == committed.len() && records(kept) == Some(count);
+            assert!(whole || ended.is_err(), "a restore goes on from {}", said());
+        }
+    });
+}
+
 /// A run stopped by a crash is its last commit and whatever was written after it: restored from
 /// any commit, with its journal cut at any byte past that one, it ends as a run that was never
 /// stopped. A journal that lost or changed what was committed keeps its bytes, refused or not.
@@ -466,17 +560,21 @@ fn a_run_cut_at_any_byte_ends_as_if_it_had_not_been_and_a_damaged_one_is_kept() 
                 refuses(&app, &dir, &journal, &bytes, &short(bytes.len()));
                 continue;
             }
-            let ended = run(&app, &dir, true);
+            let (ended, asked) = run_asking(&app, &dir, true);
+            // What follows the last commit may be cut off; what was committed stays as it was.
+            assert!(std::fs::read(&journal).unwrap().starts_with(&bytes[..keep]));
             if !damaged {
+                let answered = records(&bytes[..keep]).unwrap();
+                assert!(
+                    asked >= answered,
+                    "answer {asked} was asked for again, of {answered} committed"
+                );
                 assert_eq!(
                     ended.as_ref(),
                     Ok(&want),
                     "commit {last}, {} bytes of {keep}",
                     bytes.len()
                 );
-            } else {
-                // What follows the last commit may be cut off; what was committed stays as it was.
-                assert!(std::fs::read(&journal).unwrap().starts_with(&bytes[..keep]));
             }
             // The run may have crashed before it closed its log.
             if t.bool() {
