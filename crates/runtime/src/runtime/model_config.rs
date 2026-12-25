@@ -39,10 +39,7 @@ impl ModelTemplate {
                     false => Err("template_options must be an object".into()),
                 };
             }
-            return Err(format!(
-                "unknown model template {:?}; use a template app (a key of views/template_apps/index.json) or a registered model's name (org/name, a key of views/index.json)",
-                self.name
-            ));
+            return Err("unknown model template; use a template app (a key of views/template_apps/index.json) or a registered model's name (org/name, a key of views/index.json)".into());
         }
         let options = self.options.as_object().ok_or("template_options must be an object")?;
         if let Some(key) = options.keys().find(|k| matches!(k.as_str(), "children" | "system")) {
@@ -441,6 +438,18 @@ pub(crate) fn validate_url(url: &str, chat: bool) -> Result<(), ModelError> {
     }
     Ok(())
 }
+/// The most data-parallel ranks a binding may state. The queue of model calls keeps a lane for each.
+const MAX_RANKS: usize = 65_536;
+
+pub(crate) fn check_ranks(ranks: usize) -> Result<(), ModelError> {
+    if ranks > MAX_RANKS {
+        return Err(ModelError::fatal(format!(
+            "ranks is over the limit of {MAX_RANKS}: give the model server's data-parallel size"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_native(
     url: &str,
     ranks: usize,
@@ -454,6 +463,7 @@ pub(crate) fn validate_native(
             "ranks, request_timeout_s and stall_s must be positive",
         ));
     }
+    check_ranks(ranks)?;
     if let Some(a) = auth {
         a.read()?;
     }
@@ -482,9 +492,7 @@ pub fn from_config(m: &J, enc: Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
         "anthropic" => &["model", "headers", "key_header", "stream", "stall_s", "cache_ttl"],
         "responses" => &["model", "headers", "key_header", "stream", "stall_s", "strict_tools"],
         _ => {
-            return Err(format!(
-                "model.kind {kind:?}: use sglang, completions, chat, anthropic or responses"
-            ));
+            return Err("model.kind must be sglang, completions, chat, anthropic or responses".into());
         }
     };
     const COMMON: &[&str] = &[

@@ -364,11 +364,12 @@ impl Store {
 
     /// Load an agent's persisted blobs at generation 0 (on restore).
     pub fn load(&self, agent: &str) -> Result<(), String> {
-        self.load_gen(agent, 0)
+        self.load_gen(agent, 0, 0)
     }
 
-    /// Load an agent's persisted blobs at generation `generation` (on restore).
-    pub fn load_gen(&self, agent: &str, generation: u64) -> Result<(), String> {
+    /// Load an agent's persisted blobs at generation `generation` (on restore). The first
+    /// `committed` bytes of the file are refused if they are damaged, and never repaired.
+    pub fn load_gen(&self, agent: &str, generation: u64, committed: u64) -> Result<(), String> {
         let handle = self.space(agent);
         let mut current = handle.lock().unwrap();
         let mut space = Space {
@@ -376,7 +377,7 @@ impl Store {
             ..Space::default()
         };
         if let Some(path) = self.file_for(agent, generation)
-            && let Some(reader) = super::jsonl::JsonLines::<Record>::open(&path, "store")?
+            && let Some(reader) = super::jsonl::JsonLines::<Record>::open(&path, "store", committed)?
         {
             for row in reader {
                 let row = row?;

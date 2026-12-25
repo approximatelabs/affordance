@@ -1627,7 +1627,7 @@ impl Instance {
                     }
                     self.note(record);
                     if let Some(wait) = wait {
-                        let at = self.clock_ms + wait as i64;
+                        let at = self.clock_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
                         self.open.entry((h, i)).or_default().retry = Some(Retry {
                             at: Some(at),
                             failures,

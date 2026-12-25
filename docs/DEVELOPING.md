@@ -24,6 +24,8 @@ The Promise suite runs the same small programs in Node, a live `Instance`, and t
 then checks journal restoration. It includes FIFO await/reaction/adoption ordering, expression
 evaluation across awaits, loops, destructuring and exception/finally behavior. Lifecycle checks
 also exercise promises shared by handlers, cancellation and suspended markup.
+The gate runs its tests with `AFFORDANCE_RENDER_VERIFY=1`. Whatever layout reuses from an earlier
+render is then also laid out from the start, and a test fails if the two differ.
 Run this gate before every commit. The complete gate below also generates independent
 model/template oracles, installs the published MCP SDK oracle, and audits the lockfile.
 
@@ -145,9 +147,25 @@ For another reproducible differential run:
 JS_FUZZ_SEED=20261023 JS_FUZZ_COUNT=2000 cargo test --release --test suite js_differential::
 ```
 
-Documented differences from JavaScript are listed in the language specification. The generator
+Documented differences from JavaScript are listed in the language specification. This generator
 excludes those operations from exact comparisons; fixed corpus cases test their declared
 behavior separately.
+
+The files `tests/prop_*.rs` hold property tests, which check a rule on generated input. A generator
+takes its choices from a `Tape`, a list of bytes (`crates/test-support/src/tape.rs`). The same bytes
+always make the same input. Each property runs on a tape of zeros and on 96 tapes with fixed seeds,
+so a test gives the same result until the code changes. When a property fails, the test shortens the
+tape and lowers its bytes to find a small case. It then prints the command that runs that case alone.
+Three variables control the search:
+
+```sh
+# 1,000 seeds for each property
+AFFORDANCE_PROP_RUNS=1000 cargo test --profile ci --test suite -- prop_
+# one case, by the tape that a failure printed
+AFFORDANCE_PROP_SEED=tape:07ff cargo test --profile ci --test suite prop_fit::
+# up to 20,000 attempts to make a failing case smaller
+AFFORDANCE_PROP_SHRINK_STEPS=20000 cargo test --profile ci --test suite prop_fit::
+```
 
 When fixing a bug, reproduce it first and identify the shared invariant it violates. Add an
 adjacent case that would expose another copy of the same mistake: reference kinds plus live
@@ -176,7 +194,7 @@ introduces no names.
 
 ## Rebuild times
 
-The repository is a workspace of four published crates ([ARCHITECTURE.md](ARCHITECTURE.md), "The
+The repository is a workspace of five published crates ([ARCHITECTURE.md](ARCHITECTURE.md), "The
 crates"). An edit compiles again the crate it is in and the crates that use it. This table gives the
 time a command takes after one function was edited, in layout (`crates/vm`) and in the runtime
 (`crates/runtime`).
@@ -251,7 +269,7 @@ supported Rust version is 1.89.
 | Agent runtime / model clients | Unix: file APIs, process groups and signals, `bash` and (for SSH machines) `ssh`. Nothing needs Linux: a command's time limit is the runtime's own, and without `/proc` the process table is read with `ps`. |
 | Machines | `local`, `ssh`, `docker` and `command` run on any Unix. `bwrap` (bubblewrap) is Linux only and says so elsewhere. A guest or container still needs coreutils `timeout`. |
 | macOS | Written to run there and built and tested by CI (`.github/workflows/ci.yml`, the `macos` job); less exercised than Linux. Two tests that read `/proc` are Linux only. |
-| Windows / WASM | No support. The engine is a crate of its own, without the host and the runtime, but it has not been built for WASM: its tokenizers use Oniguruma, a C library. |
+| Windows / WASM | No support. The engine is a crate of its own, without the host and the runtime, and its tokenizer (`affordance-tok`) calls no C code. It has not been built for WASM. |
 
 ## Releases
 
@@ -263,19 +281,19 @@ commit SHA, and no registry token is stored.
 | `ci.yml` | A pull request, or a push to `main` | The gate (`tools/check-engine.sh`) on Linux, a check on the minimum Rust version, build and test on macOS. Never tags or publishes. |
 | `release.yml` | A version tag is pushed | Builds the binary for Linux and macOS (x86_64 and arm64) in the `dist` profile and attaches the archives and checksums to a **draft** GitHub release. |
 | `release.yml`, by hand | Actions > release > Run workflow | A dry run: the same builds, kept as workflow artifacts. Nothing is tagged or released. |
-| `publish.yml` | The draft release is published | Publishes to the registries, after approval in the `release` environment: the four crates to crates.io, and the prebuilt binary to PyPI (`affordance`, one wheel a platform) and npm (`affordance-rs`, one package with every platform's binary). `tools/package-registries.mjs` builds those from the release's archives; the dry run builds and tries them too. |
+| `publish.yml` | The draft release is published | Publishes to the registries, after approval in the `release` environment: the five crates to crates.io, and the prebuilt binary to PyPI (`affordance`, one wheel a platform) and npm (`affordance-rs`, one package with every platform's binary). `tools/package-registries.mjs` builds those from the release's archives; the dry run builds and tries them too. |
 
 Before a merge to `main` and before a tag, a maintainer runs the full suite with the reference
 data (`./tools/test-parallel.sh`, then `affordance check` on the case sets): GitHub's runs do
 not have that data and skip the tests that need it.
 
-To release: bump the version in `Cargo.toml` (`[workspace.package]`, and the three crates under
+To release: bump the version in `Cargo.toml` (`[workspace.package]`, and the four crates under
 `[workspace.dependencies]`) and add the entry to `CHANGELOG.md` in an ordinary commit;
 `git tag vX.Y.Z && git push origin vX.Y.Z`; read the draft release and its archives; publish it;
 approve the `publish` run. There is no schedule: a release is cut when it is ready.
 
 One-time setup (repository settings and registries, not code): an environment named `release`
-with required reviewers; a tag protection rule for `v*`; and on crates.io, for each of the four
+with required reviewers; a tag protection rule for `v*`; and on crates.io, for each of the five
 crates, a trusted publisher for this repository, the workflow `publish.yml` and the environment
 `release`; the same on PyPI for the project `affordance`, and on npm for the package `affordance-rs`.
 crates.io lets an owner add a trusted publisher only to a crate that exists, so the first version of
@@ -311,11 +329,13 @@ or how a journal replays; they add capture, checking, diagnostics or test target
 |---|---|
 | `AFFORDANCE_CAPTURE_DIR` | Write every model request and response (and stream event) there, per instance ([model bindings](MODEL_BINDINGS.md)). |
 | `AFFORDANCE_ROOT` | The source checkout `affordance`'s development commands use. |
-| `AFFORDANCE_RENDER_VERIFY` | Check every reused render against a fresh one. |
+| `AFFORDANCE_RENDER_VERIFY` | Check every reused render and layout against a fresh one. `tools/check-engine.sh` sets it for its tests. |
 | `AFFORDANCE_MEMO_VERIFY` | Recompute reused scans and compare them ([harness guide](HARNESS_GUIDE.md)). |
 | `AFFORDANCE_INPUT_TIMING`, `AFFORDANCE_RESTORE_TIMING` | Print where replay and restore time goes. |
 | `AFFORDANCE_FLAMEGRAPH` | With `--features profile`: write a flame graph of the run to this path (`AFFORDANCE_FLAMEGRAPH_HZ` sets the rate in `turn_bench`). |
-| `AFFORDANCE_NO_FASTTOK` | Use the tokenizers crate's pre-tokenizer instead of the fast path (for benchmarks). |
+| `AFFORDANCE_PROP_RUNS` | How many seeds each property test tries (default 96, or 1 when `AFFORDANCE_PROP_SEED` is a number). |
+| `AFFORDANCE_PROP_SEED` | Where the property tests start: a number is the first seed, and `tape:` with hexadecimal digits is one case. |
+| `AFFORDANCE_PROP_SHRINK_STEPS` | How many attempts a property test makes to find a smaller failing case (default 2,000). |
 | `AFFORDANCE_TEST_THREADS` | Test threads for `tools/check-engine.sh` (default 8) and `tools/check.sh` (default 2). |
 | `AFFORDANCE_SGLANG_URL`, `AFFORDANCE_STREAM`, `AFFORDANCE_MCP_SDK_DIR`, `AFFORDANCE_ANTHROPIC_SMOKE`, `AFFORDANCE_RESPONSES_SMOKE` (with `..._KEY_FILE`) | Opt-in live tests against a server, SDK or hosted API. |
 | `AFFORDANCE_RUSTSEC_DB`, `AFFORDANCE_SECURITY_OFFLINE` | `tools/check-security.py`'s advisory database and offline mode. |

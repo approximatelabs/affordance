@@ -722,3 +722,357 @@ fn a_run_raises_its_open_file_limit_to_the_hard_limit() {
     let hard: u64 = limits[1].parse().unwrap_or(u64::MAX);
     assert_eq!(limits[0], hard.min(65_536).to_string(), "{output}");
 }
+
+/// A Unix command line may hold any bytes. An argument that is not UTF-8 is an error that says which
+/// one it is, for every command, wherever it stands.
+#[test]
+#[cfg(unix)]
+fn an_argument_that_is_not_utf_8_is_an_error_that_gives_its_place() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = temp("not-utf-8");
+    let odd = std::ffi::OsStr::from_bytes(b"app-\xff.tsx");
+    for (before, place) in [
+        (&[][..], "argument 1"),
+        (&["run"], "argument 2"),
+        (&["lint"], "argument 2"),
+        (&["config", "--set"], "argument 3"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_affordance"))
+            .args(before)
+            .arg(odd)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{before:?}: {said}");
+        assert!(
+            said.starts_with(&format!("affordance: {place} is not valid UTF-8")),
+            "{before:?}: {said}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--output results.json` writes the file in the current directory, and a path in a directory that
+/// does not exist yet makes that directory.
+#[test]
+fn an_output_file_may_be_a_bare_name_or_in_a_new_directory() {
+    let dir = temp("output");
+    std::fs::create_dir_all(dir.join("views")).unwrap();
+    std::fs::write(dir.join("views/index.json"), "{}").unwrap();
+    for output in ["results.json", "new/deep/results.json"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_affordance"))
+            .env("AFFORDANCE_ROOT", &dir)
+            .args(["bench", "--output", output])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        stdout(&out);
+        assert_eq!(std::fs::read_to_string(dir.join(output)).unwrap(), "{}", "{output}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A deployment whose one agent runs a command on the machine `home` and stops with its output.
+fn runs_a_command(dir: &Path) {
+    std::fs::write(
+        dir.join("app.tsx"),
+        "export default function Main() { useEffect(() => { const go = async () => { \
+         const r = await harness.machine.get('home').call({cmd: 'echo ran'}); \
+         harness.stop({output: r.output}); }; go(); }, []); return 'x'; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("affordance.yaml"),
+        "instances: [{id: root, app: app.tsx}]\nmodel: {kind: chat, url: \"http://127.0.0.1:9/v1\", model: x, context: 1000}\nmachines: {home: {kind: local}}\n",
+    )
+    .unwrap();
+}
+
+/// A number that no run can work with is refused when the deployment is read, by `config` and by
+/// `run`, with the field and the range it takes.
+#[test]
+fn a_limit_or_count_out_of_range_is_refused_with_the_range_it_takes() {
+    let dir = temp("ranges");
+    runs_a_command(&dir);
+    let limit = "must be a whole number from 1 to 1000000000";
+    let copies = "must be a whole number from 0 to 1000000";
+    for (set, field, range) in [
+        ("workers=0", "workers", "must be a whole number from 1 to 1024"),
+        ("workers=1025", "workers", "from 1 to 1024"),
+        ("workers=18446744073709551615", "workers", "from 1 to 1024"),
+        ("workers=two", "workers", "from 1 to 1024"),
+        ("input_batch=0", "input_batch", "must be a whole number from 1 to 64"),
+        ("input_batch=65", "input_batch", "from 1 to 64"),
+        ("exec_threads=-1", "exec_threads", "must be a whole number from 0"),
+        ("call_timeout_s=0", "call_timeout_s", limit),
+        ("call_timeout_s=-1", "call_timeout_s", limit),
+        ("call_timeout_s=9223372036854775807", "call_timeout_s", limit),
+        ("max_wall_s=-0.5", "max_wall_s", "must be a number from 0 to 1000000000"),
+        ("max_wall_s=1e300", "max_wall_s", "from 0 to 1000000000"),
+        ("machines.home.timeout_s=0", "machine home: timeout_s", limit),
+        ("machines.home.timeout_s=1.5", "machine home: timeout_s", limit),
+        ("machines.home.timeout_s=1e300", "machine home: timeout_s", limit),
+        (
+            "machines.home.timeout_s=18446744073709551615",
+            "machine home: timeout_s",
+            limit,
+        ),
+        ("machines.home.count=4294967296", "machine home: count", copies),
+        ("machines.home.count=many", "machine home: count", copies),
+        ("instances[0].count=4294967296", "instance 0: count", copies),
+        ("instances[0].count=-1", "instance 0: count", copies),
+        (
+            "instances[0].max_new=many",
+            "instance 0: max_new",
+            "must be a whole number from 0",
+        ),
+        ("serve.timeout_s=18446744073709551615", "serve.timeout_s", limit),
+        ("serve.timeout_s=soon", "serve.timeout_s", limit),
+        (
+            "serve.max_body_bytes=8MB",
+            "serve.max_body_bytes",
+            "must be a whole number",
+        ),
+    ] {
+        for command in ["config", "run"] {
+            let said = stderr(&affordance(&dir, &[command, "--set", set]));
+            assert!(
+                said.starts_with(&format!("affordance: {field}")) && said.contains(range),
+                "{command} --set {set}: {said}"
+            );
+        }
+    }
+    // Not numbers of JSON, which a deployment is.
+    for set in ["call_timeout_s=.nan", "machines.home.timeout_s=.inf"] {
+        let said = stderr(&affordance(&dir, &["run", "--set", set]));
+        assert!(
+            said.starts_with("affordance: argument 3 (--set): VALUE is not YAML with a value in JSON"),
+            "{said}"
+        );
+    }
+    // Together, over the limit that each entry is within.
+    for (section, entries) in [
+        ("instances", "[{id: a, count: 600000}, {id: b, count: 600000}]"),
+        (
+            "machines",
+            "{\"a-{n}\": {kind: local, count: 600000}, \"b-{n}\": {kind: local, count: 600000}}",
+        ),
+    ] {
+        std::fs::write(dir.join("many.yaml"), format!("{section}: {entries}\n")).unwrap();
+        for command in ["config", "run"] {
+            let said = stderr(&affordance(&dir, &[command, "-f", "many.yaml"]));
+            assert!(
+                said.starts_with(&format!("affordance: {section}: ")) && said.contains("at most 1000000"),
+                "{said}"
+            );
+        }
+    }
+    // Nothing ran.
+    assert!(!dir.join(".affordance").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The longest limits a deployment takes are limits like any other: the command runs.
+#[test]
+fn a_run_with_the_longest_limits_and_most_workers_works() {
+    let dir = temp("longest");
+    runs_a_command(&dir);
+    let mut args = vec!["run"];
+    for set in [
+        "workers=1024",
+        "call_timeout_s=1000000000",
+        "max_wall_s=1000000000",
+        "machines.home.timeout_s=1000000000",
+    ] {
+        args.extend(["--set", set]);
+    }
+    let report: serde_json::Value = serde_json::from_str(&stdout(&affordance(&dir, &args))).unwrap();
+    assert_eq!(
+        report["per_instance"][0]["stopped"],
+        json!({"output": "ran\n"}),
+        "{report}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model binding's time limits are any positive seconds (spec/HARNESS.md), also ones that end
+/// after the last moment a clock can hold. Its `ranks` are at most 65,536.
+#[test]
+fn a_model_binding_takes_a_time_limit_without_end_and_refuses_ranks_no_server_has() {
+    let dir = temp("binding");
+    stdout(&affordance(&dir, &["init", "agent"]));
+    let answer = json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "c1", "type": "function",
+        "function": {"name": "answer", "arguments": "{\"text\": \"done\"}"}}]}, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5}});
+    let url = format!("model.url={}", server(vec![answer]));
+    let long = ["--set", "model.request_timeout_s=1e19", "--set", "model.stall_s=1e19"];
+    let agent = dir.join("agent");
+    let out = affordance(&agent, &[&["run", "--set", &url][..], &long].concat());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        report["per_instance"][0]["stopped"],
+        json!({"answer": "done"}),
+        "{report}"
+    );
+    let tokenizer = crate::tokenizer::path();
+    let tokenizer = Path::new(&tokenizer).canonicalize().unwrap();
+    for kind in ["sglang", "completions"] {
+        for ranks in ["65537", "4294967295", "18446744073709551615"] {
+            let model = format!(
+                "model={{kind: {kind}, url: \"http://127.0.0.1:9\", ranks: {ranks}, tokenizer: \"{}\"}}",
+                tokenizer.display()
+            );
+            let said = stderr(&affordance(
+                &agent,
+                &["run", "--fresh", "--set", "model=null", "--set", &model],
+            ));
+            assert!(said.contains("ranks is over the limit of 65536"), "{said}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A KEY of `--set` has at most 64 names, however many are written: more is an error, never a
+/// program that runs out of stack.
+#[test]
+fn a_set_key_that_names_nothing_or_goes_too_deep_is_an_error() {
+    let dir = temp("set-keys");
+    std::fs::write(dir.join("affordance.yaml"), "app: {view: x.tsx}\n").unwrap();
+    let nested = |names: usize| format!("env.{}=1", vec!["a"; names - 1].join("."));
+    stdout(&affordance(&dir, &["config", "--set", &nested(64)]));
+    for names in [65, 32_768] {
+        let said = stderr(&affordance(&dir, &["config", "--set", &nested(names)]));
+        assert!(
+            said.contains("at most 64 names") && said.contains(&names.to_string()) && said.len() < 200,
+            "{said}"
+        );
+    }
+    for (set, why) in [
+        ("workers", "expected KEY=VALUE"),
+        ("=1", "empty key"),
+        ("env..A=1", "empty key"),
+        ("[0]=1", "names no list"),
+        ("instances[x].id=a", "bad index"),
+        ("instances[-1].id=a", "bad index"),
+        ("instances[99999999999999999999].id=a", "bad index"),
+        ("instances[0=a", "bad index"),
+    ] {
+        let said = stderr(&affordance(&dir, &["config", "--set", set]));
+        assert!(
+            said.starts_with("affordance: argument 3 (--set): ") && said.contains(why),
+            "{set}: {said}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An error about an argument or a field says which one it is and what it takes. What was given is
+/// not repeated: it may be a secret, and nothing has hidden the deployment's secrets yet.
+#[test]
+#[cfg(unix)]
+fn an_error_never_repeats_an_argument_or_a_refused_value() {
+    use std::os::unix::ffi::OsStringExt;
+    const SECRET: &str = "sk-5en71ne1";
+    let dir = temp("no-echo");
+    runs_a_command(&dir);
+    let refused = |args: &[&str], why: &str| {
+        // `\u{1}` stands for the byte 0xff, which a `&str` cannot hold.
+        let bytes = |arg: &&str| {
+            let arg = arg.replace("SECRET", SECRET).into_bytes().into_iter();
+            std::ffi::OsString::from_vec(arg.map(|b| if b == 1 { 0xff } else { b }).collect())
+        };
+        let out = Command::new(env!("CARGO_BIN_EXE_affordance"))
+            .args(args.iter().map(bytes))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let said = stderr(&out);
+        assert!(said.contains(why), "{args:?}: expected {why:?}: {said}");
+        assert!(!said.contains(SECRET), "{args:?}: {said}");
+    };
+    refused(&["SECRET"], "argument 1 is not a command");
+    refused(
+        &["run", "--set", "env.TOKEN=SECRET\u{1}"],
+        "argument 3 is not valid UTF-8",
+    );
+    refused(&["run", "--set=env.TOKEN=SECRET"], "argument 2 is not an option");
+    refused(&["run", "env.TOKEN=SECRET"], "argument 2 is not one this command takes");
+    refused(&["run", ".", "SECRET"], "argument 3 is not one this command takes");
+    refused(
+        &["run", "--flag", "cache-warn=SECRET"],
+        "flag cache-warn: expected on, off or auto",
+    );
+    refused(&["run", "--flag", "SECRET=on"], "--flag: unknown flag");
+    for (set, why) in [
+        ("SECRET", "expected KEY=VALUE"),
+        ("env.TOKEN: SECRET", "expected KEY=VALUE"),
+        ("env..TOKEN=SECRET", "empty key"),
+        ("env[TOKEN]=SECRET", "bad index"),
+        ("env[SECRET].TOKEN=1", "bad index"),
+        ("[0]=SECRET", "an index names no list"),
+        ("env.TOKEN='SECRET", "VALUE is not YAML"),
+        ("env.TOKEN=*SECRET", "VALUE is not YAML"),
+        ("env.TOKEN=!!int SECRET", "VALUE is not YAML"),
+        ("env.TOKEN={SECRET: 1, SECRET: 2}", "VALUE is not YAML"),
+    ] {
+        for command in ["config", "run"] {
+            refused(&[command, "--set", set], &format!("argument 3 (--set): {why}"));
+        }
+    }
+    for (field, why) in [
+        ("workers", "must be a whole number from 1 to 1024"),
+        ("input_batch", "must be a whole number from 1 to 64"),
+        ("call_timeout_s", "must be a whole number from 1 to 1000000000"),
+        ("max_wall_s", "must be a number from 0 to 1000000000"),
+        ("serve.timeout_s", "must be a whole number from 1 to 1000000000"),
+        ("machines.home.count", "must be a whole number from 0 to 1000000"),
+        (
+            "machines.home.kind",
+            "kind must be local, ssh, docker, bwrap, command or http",
+        ),
+        ("instances[0].max_new", "max_new must be a whole number"),
+    ] {
+        for command in ["config", "run"] {
+            refused(&[command, "--set", &format!("{field}=SECRET")], why);
+        }
+    }
+    for (set, why) in [
+        ("dir=[SECRET]", "dir must be a path"),
+        ("persistence=SECRET", "persistence: a value has the wrong type or range"),
+        (
+            "compact.every_inputs=SECRET",
+            "compact: a value has the wrong type or range",
+        ),
+        ("secrets=SECRET", "secrets: a value has the wrong type or range"),
+        (
+            "instances[0].machines=SECRET",
+            "instance root: a value has the wrong type or range",
+        ),
+        (
+            "machines.home={kind: command, argv: [{a: SECRET}]}",
+            "machine home: argv must be",
+        ),
+        (
+            "machines.home={kind: http, url: \"http://127.0.0.1:9\", timeout_ms: SECRET}",
+            "machine home: a value has the wrong type or range: expected u64",
+        ),
+        ("model.context=SECRET", "model.context must be a positive integer"),
+        (
+            "model.request_timeout_s=SECRET",
+            "model.request_timeout_s must be finite positive seconds",
+        ),
+        ("model.retry.on=[SECRET]", "model.retry.on: each kind must be"),
+    ] {
+        refused(&["run", "--set", set], why);
+    }
+    // A binding of an unknown kind has to name a tokenizer before its kind is read.
+    let tokenizer = Path::new(&crate::tokenizer::path()).canonicalize().unwrap();
+    let tokenizer = format!("model.tokenizer={}", tokenizer.display());
+    refused(
+        &["run", "--set", "model.kind=SECRET", "--set", &tokenizer],
+        "model.kind must be",
+    );
+    assert!(!dir.join(".affordance").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

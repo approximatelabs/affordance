@@ -395,10 +395,11 @@ struct Shared {
     tsx_profile: Mutex<HashMap<String, crate::profile::FunctionProfile>>,
     /// Instances whose start the recovered commit log names (`Cut::registered`): restored.
     registered: HashSet<String>,
-    /// Active journal generation per restored instance from `Cut::journals`.
-    generations: HashMap<String, u64>,
-    /// Active store generation per restored instance from `Cut::stores`.
-    store_generations: HashMap<String, u64>,
+    /// Active journal generation per restored instance, and how many of its bytes are committed,
+    /// from `Cut::journals`.
+    generations: HashMap<String, (u64, u64)>,
+    /// The same of each restored instance's store, from `Cut::stores`.
+    store_generations: HashMap<String, (u64, u64)>,
     /// Active pool jobs and the blob epoch recorded before each job started, pinning any blobs
     /// they may create until their completion message is posted to a worker.
     active_jobs: Mutex<BTreeMap<u64, u64>>,
@@ -932,20 +933,19 @@ impl Runtime {
                 .and_then(|c| c.journals.get(&spec.id))
                 .map_or(0, |&(_, g, _)| g);
             let journal_path = path.join(durable::journal_filename(active_gen));
+            let registered = rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id));
+            let last_clock =
+                journal_last_clock(&journal_path).or_else(|| super::checkpoint::read_clock_ms(&path, active_gen));
             // Every committed agent's start and last clock bound the logical clock from below.
-            if rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id)) {
+            if registered {
                 let start = std::fs::read(path.join("instance.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice::<J>(&b).ok())
                     .and_then(|v| v["start_ms"].as_i64());
-                let last = journal_last_clock(&journal_path)
-                    .ok()
-                    .flatten()
-                    .or_else(|| super::checkpoint::read_clock_ms(&path, active_gen));
                 // Its journal's last clock, or with none yet its start: an input comes after the
                 // start, so a start later than the journal is damage. A time later than the
                 // present is damage too: the logical clock never runs ahead of the wall clock.
-                if let Some(at) = last.or(start).filter(|&t| (0..=now_ms()).contains(&t)) {
+                if let Some(at) = last_clock.or(start).filter(|&t| (0..=now_ms()).contains(&t)) {
                     rt.clock_floor = Some(rt.clock_floor.map_or(at, |f| f.max(at)));
                 }
             }
@@ -960,17 +960,11 @@ impl Runtime {
                     spec.id
                 ));
             }
-            let last_clock = journal_last_clock(&journal_path)
-                .unwrap_or_else(|e| {
-                    eprintln!("{}: journal clock unreadable: {e}", spec.id);
-                    None
-                })
-                .or_else(|| super::checkpoint::read_clock_ms(&path, active_gen));
             // Restored if its start was committed (a committed journal that is missing is then
             // damage, which fails its restore). Otherwise nothing it did left the process and
             // its record may not be what it was started with: it is not restored, and a
             // deployment that names it starts it anew (`affordance run` adds missing roots).
-            if !rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id)) {
+            if !registered {
                 eprintln!("{}: its start was never committed; not restored", spec.id);
                 continue;
             }
@@ -995,6 +989,7 @@ impl Runtime {
         }
         for (name, (_, model)) in &self.models {
             model.validate().map_err(|e| format!("model binding {name:?}: {e}"))?;
+            super::model_config::check_ranks(model.ranks()).map_err(|e| format!("model binding {name:?}: {e}"))?;
         }
         let mut resolved_quota_groups = BTreeMap::new();
         for (name, (_, model)) in &self.models {
@@ -1149,11 +1144,11 @@ impl Runtime {
                 .unwrap_or_default(),
             generations: cut
                 .as_ref()
-                .map(|c| c.journals.iter().map(|(id, &(_, g, _))| (id.clone(), g)).collect())
+                .map(|c| c.journals.iter().map(|(id, &(_, g, n))| (id.clone(), (g, n))).collect())
                 .unwrap_or_default(),
             store_generations: cut
                 .as_ref()
-                .map(|c| c.stores.iter().map(|(id, &(_, g, _))| (id.clone(), g)).collect())
+                .map(|c| c.stores.iter().map(|(id, &(_, g, n))| (id.clone(), (g, n))).collect())
                 .unwrap_or_default(),
             active_jobs: Mutex::new(BTreeMap::new()),
             next_job_id: AtomicU64::new(1),
@@ -1223,8 +1218,8 @@ impl Runtime {
             // deployments pay zero boot-time scan cost.
             let needs_startup_gc = self.cfg.persistence == Persistence::Compact
                 || self.specs.iter().any(|s| s.persistence == Some(Persistence::Compact))
-                || shared.generations.values().any(|&g| g > 0)
-                || shared.store_generations.values().any(|&g| g > 0);
+                || shared.generations.values().any(|&(g, _)| g > 0)
+                || shared.store_generations.values().any(|&(g, _)| g > 0);
             if needs_startup_gc && let Some(blobs) = shared.store.blobs() {
                 let mut roots = BTreeSet::new();
                 if let Err(e) = gc::collect_disk_blob_roots(dir, &mut roots) {
@@ -1297,7 +1292,7 @@ impl Runtime {
         // that moment forward, never put it back.
         let mut closing: Option<(Instant, Ended)> = None;
         let close = |closing: &mut Option<(Instant, Ended)>, timeout: Duration, why: Ended| {
-            let deadline = Instant::now() + timeout;
+            let deadline = after(timeout);
             match closing {
                 Some((at, _)) => *at = (*at).min(deadline),
                 None => {
@@ -1745,6 +1740,14 @@ pub(crate) fn restore_timing() -> String {
         .map(|(n, p)| format!("{n}={:.1}s", p.load(Ordering::Relaxed) as f64 / 1e6))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The moment `limit` from now. A limit past what an [`Instant`] can hold ends in 30 years, which no
+/// call outlives.
+pub(super) fn after(limit: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+    let now = Instant::now();
+    now.checked_add(limit).unwrap_or(now + FAR)
 }
 
 /// Lock a host mutex or rwlock, recovering the inner value and clearing poison if a contained

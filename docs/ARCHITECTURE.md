@@ -34,24 +34,30 @@ in the engine. Apps choose which discovered tools become affordances. See
 
 ## The crates
 
-The repository is one Cargo workspace. Each crate uses the ones above it in this table, so an edit
-compiles its own crate and those below it.
+The repository is one Cargo workspace with five published crates. An edit compiles the crate it is in
+and the crates that use it, directly or through another one.
 
-| Crate | Directory | What it holds |
-|---|---|---|
-| `affordance-library` | `crates/library/` | The TSX library (`views/`) and the default tokenizer, as data |
-| `affordance-vm` | `crates/vm/` | The engine: language, layout, tokenizing and reply parsing. It does no I/O beyond loading an app's files. |
-| `affordance-runtime` | `crates/runtime/` | Instances, the host that runs them, model and machine bindings, journals and recovery, connectors, and scenario tests |
-| `affordance` | the root | The public API, re-exported from the three crates above, and the `affordance` command |
+| Crate | Directory | Uses | What it holds |
+|---|---|---|---|
+| `affordance-tok` | `crates/tok/` | none | The tokenizer. It reads a `tokenizer.json`, then encodes text and decodes tokens as the `tokenizers` crate does. |
+| `affordance-library` | `crates/library/` | none | The TSX library (`views/`) and the default tokenizer's file, as data |
+| `affordance-vm` | `crates/vm/` | `affordance-tok`, `affordance-library` | The engine: language, layout and reply parsing. It does no I/O beyond loading an app's files. |
+| `affordance-runtime` | `crates/runtime/` | `affordance-vm`, `affordance-library` | Instances, the host that runs them, model and machine bindings, journals and recovery, connectors, and scenario tests |
+| `affordance` | the root | `affordance-runtime`, `affordance-vm`, `affordance-library` | The public API, re-exported from the crates above, and the `affordance` command |
+
+`affordance-tok` is written in Rust and calls no C code. Its only dependency is `memchr`, a crate that
+searches for bytes. Many tokenizers split text with regular expressions in the syntax of Oniguruma, a
+C library. The crate has its own matcher for them, in `crates/tok/src/onig/`.
 
 Programs that embed Affordance depend on `affordance`, whose paths (`affordance::View`,
-`affordance::runtime::Runtime`) are the supported ones. The other three crates are published because
+`affordance::runtime::Runtime`) are the supported ones. The other four crates are published because
 a registry package can only name other registry packages, and their own paths may change in any
 release. What the runtime needs of the engine beyond the public API is in `affordance_vm::internal`,
 which is hidden from the documentation.
 
-Two more crates are never published. `crates/test-support/` holds what the tests share, and `tools/`
-holds the benchmarks and the programs that measure models.
+Two more crates are never published. `crates/test-support/` holds what the tests share, including the
+generator of input for the property tests. `tools/` holds the benchmarks and the programs that
+measure models.
 
 ## Repository boundary
 

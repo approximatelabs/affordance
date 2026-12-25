@@ -6,7 +6,7 @@
 use affordance::connectors::http::{Http, HttpConfig};
 use affordance::emit::Encoder;
 use affordance::runtime::{
-    CommandMachine, CompactConfig, Exec, Executor, InstanceSpec, Model, Persistence, PersistentCommandMachine, Runtime,
+    CommandMachine, CompactConfig, Exec, Executor, InstanceSpec, Model, PersistentCommandMachine, Runtime,
     RuntimeConfig, Target,
 };
 use serde_json::{Value as J, json};
@@ -189,7 +189,7 @@ fn machine(
         Some("http") => {
             let mut config = spec.clone();
             config.as_object_mut().unwrap().remove("kind");
-            let config: HttpConfig = serde_json::from_value(config).map_err(|e| format!("machine {role}: {e}"))?;
+            let config: HttpConfig = crate::format::typed(config, &format!("machine {role}"))?;
             return Ok(Arc::new(Http::new(config)?));
         }
         #[cfg(not(feature = "http"))]
@@ -204,7 +204,9 @@ fn machine(
                 .map(|a| match a {
                     J::String(s) => Ok(s.clone()),
                     J::Number(_) | J::Bool(_) => Ok(a.to_string()),
-                    other => Err(format!("machine {role}: argv holds {other}, which is not an argument")),
+                    _ => Err(format!(
+                        "machine {role}: argv must be a list of texts, numbers and booleans"
+                    )),
                 })
                 .collect::<Result<_, _>>()?;
             if argv.is_empty() {
@@ -233,47 +235,42 @@ fn machine(
             }
             return Ok(Arc::new(m));
         }
-        Some(kind @ ("local" | "ssh" | "docker" | "bwrap")) => {
-            if !spec["timeout_s"].is_null() && spec["timeout_s"].as_u64().is_none() {
-                return Err(format!("machine {role}: timeout_s must be a whole number of seconds"));
-            }
-            match kind {
-                "local" => Target::Local {
-                    home: s("home"),
-                    per_instance: spec["per_instance"].as_bool().unwrap_or(false),
+        Some(kind @ ("local" | "ssh" | "docker" | "bwrap")) => match kind {
+            "local" => Target::Local {
+                home: s("home"),
+                per_instance: spec["per_instance"].as_bool().unwrap_or(false),
+            },
+            "ssh" => Target::Ssh {
+                target: s("target").ok_or("an ssh machine needs target")?,
+                key: s("key"),
+                control_dir: match s("control_dir") {
+                    Some(dir) => dir,
+                    None => private_ssh_dir()?,
                 },
-                "ssh" => Target::Ssh {
-                    target: s("target").ok_or("an ssh machine needs target")?,
-                    key: s("key"),
-                    control_dir: match s("control_dir") {
-                        Some(dir) => dir,
-                        None => private_ssh_dir()?,
-                    },
-                    known_hosts: match s("known_hosts") {
-                        Some(file) => file,
-                        None => format!("{}/known_hosts", private_ssh_dir()?),
-                    },
+                known_hosts: match s("known_hosts") {
+                    Some(file) => file,
+                    None => format!("{}/known_hosts", private_ssh_dir()?),
                 },
-                "docker" => Target::Docker {
-                    image: s("image").ok_or("a docker machine needs image")?,
-                    name: s("name").unwrap_or_else(|| "aff".into()),
-                },
-                _ => Target::Bwrap {
-                    home: s("home").ok_or("a bwrap machine needs home")?,
-                    per_instance: spec["per_instance"].as_bool().unwrap_or(false),
-                    network: spec["network"].as_bool().unwrap_or(false),
-                    read: spec["read"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|p| p.as_str().map(String::from))
-                        .collect(),
-                },
-            }
-        }
-        other => {
+            },
+            "docker" => Target::Docker {
+                image: s("image").ok_or("a docker machine needs image")?,
+                name: s("name").unwrap_or_else(|| "aff".into()),
+            },
+            _ => Target::Bwrap {
+                home: s("home").ok_or("a bwrap machine needs home")?,
+                per_instance: spec["per_instance"].as_bool().unwrap_or(false),
+                network: spec["network"].as_bool().unwrap_or(false),
+                read: spec["read"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.as_str().map(String::from))
+                    .collect(),
+            },
+        },
+        _ => {
             return Err(format!(
-                "machine {role}: unknown kind {other:?} (local, ssh, docker, bwrap, command, http)"
+                "machine {role}: kind must be local, ssh, docker, bwrap, command or http"
             ));
         }
     };
@@ -311,11 +308,6 @@ fn model_client(m: &J, enc: &Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
 const WORKERS: u64 = 4;
 const MAX_NEW: u64 = 4096;
 
-fn duration(value: &J, name: &str) -> Result<Duration, String> {
-    let seconds = value.as_f64().ok_or_else(|| format!("{name} must be a number"))?;
-    Duration::try_from_secs_f64(seconds).map_err(|_| format!("{name} must be finite and nonnegative"))
-}
-
 /// Run a loaded deployment (`deploy::load`): fresh, or `restore` from its journals. `prepare` sees
 /// the runtime before it starts (`serve` binds its `client` machine and takes its control there).
 /// The summary at the end goes to stdout, or to stderr when stdout is a protocol's (`host`).
@@ -333,22 +325,6 @@ pub fn run(
         && !matches!(replay.as_str(), Some("strict" | "warn"))
     {
         return Err("replay must be strict or warn".into());
-    }
-    for key in [
-        "workers",
-        "input_batch",
-        "long_input_ms",
-        "model_threads",
-        "exec_threads",
-        "model_inflight",
-        "restore_concurrency",
-        "spill_bytes",
-        "max_trace_bytes",
-        "call_timeout_s",
-    ] {
-        if cfg.get(key).is_some_and(|v| !v.is_u64()) {
-            return Err(format!("{key} must be a nonnegative integer"));
-        }
     }
     if cfg.get("keep_running").is_some_and(|v| !v.is_boolean()) {
         return Err("keep_running must be a boolean".into());
@@ -403,16 +379,10 @@ pub fn run(
     rc.dir = match &cfg["dir"] {
         J::Null => None,
         J::String(dir) => Some(dir.into()),
-        other => return Err(format!("dir must be a path, not {other}")),
+        _ => return Err("dir must be a path".into()),
     };
     rc.workers = cfg["workers"].as_u64().unwrap_or(WORKERS) as usize;
     rc.input_batch = cfg["input_batch"].as_u64().unwrap_or(1) as usize;
-    if cfg
-        .get("input_batch")
-        .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=64).contains(&n)))
-    {
-        return Err("input_batch must be an integer from 1 to 64".into());
-    }
     rc.syncfs = cfg["syncfs"].as_bool().unwrap_or(true);
     rc.fsync = cfg["fsync"].as_bool().unwrap_or(true);
     // 0 turns long-input records off.
@@ -427,13 +397,10 @@ pub fn run(
         rc.spill_bytes = n as usize;
     }
     if let Some(p) = cfg.get("persistence") {
-        let s = p
-            .as_str()
-            .ok_or("persistence must be \"full\", \"compact\", or \"ephemeral\"")?;
-        rc.persistence = Persistence::parse(s)?;
+        rc.persistence = crate::format::typed(p.clone(), "persistence")?;
     }
     if let Some(c) = cfg.get("compact") {
-        let parsed: CompactConfig = serde_json::from_value(c.clone()).map_err(|e| format!("compact: {e}"))?;
+        let parsed: CompactConfig = crate::format::typed(c.clone(), "compact")?;
         if parsed.every_inputs == 0 || parsed.max_journal_bytes == 0 {
             return Err("compact: every_inputs and max_journal_bytes must be positive integers".into());
         }
@@ -444,7 +411,7 @@ pub fn run(
     }
     rc.strict_replay = cfg["replay"].as_str() == Some("strict");
     rc.call_timeout = Duration::from_secs(cfg["call_timeout_s"].as_u64().unwrap_or(3600));
-    rc.max_wall = cfg.get("max_wall_s").map(|v| duration(v, "max_wall_s")).transpose()?;
+    rc.max_wall = cfg["max_wall_s"].as_f64().map(Duration::from_secs_f64);
     // Keep running (stay up while instances are idle), or run the batch until nothing is left to do.
     // The summary printed at the end reads no state (each agent's snapshot.json has it).
     rc.report_state = false;
@@ -461,8 +428,7 @@ pub fn run(
             )
         })
         .collect();
-    rc.secrets = serde_json::from_value(cfg.get("secrets").cloned().unwrap_or(json!([])))
-        .map_err(|e| format!("secrets: {e}"))?;
+    rc.secrets = crate::format::typed(cfg.get("secrets").cloned().unwrap_or(json!([])), "secrets")?;
     let model = model_client(&cfg["model"], &enc)?;
     // Validate every binding before opening journals. Bindings with the same tokenizer
     // share its immutable encoder while keeping distinct clients and credentials.
@@ -486,10 +452,9 @@ pub fn run(
         let id = entry["id"]
             .as_str()
             .ok_or_else(|| format!("instance {n}: id missing"))?;
-        let copies: Vec<String> = match &entry["count"] {
-            J::Null => vec![id.to_string()],
-            J::Number(c) if c.as_u64().is_some() => (0..c.as_u64().unwrap()).map(|i| format!("{id}-{i}")).collect(),
-            other => return Err(format!("instance {id}: count must be a whole number, not {other}")),
+        let copies: Vec<String> = match entry["count"].as_u64() {
+            None => vec![id.to_string()],
+            Some(count) => (0..count).map(|i| format!("{id}-{i}")).collect(),
         };
         for name in copies {
             let mut base = json!({"max_new": MAX_NEW, "props": {}, "seed": specs.len() + 1});
@@ -499,7 +464,7 @@ pub fn run(
                 }
             }
             base["id"] = json!(name);
-            specs.push(serde_json::from_value(base).map_err(|e| format!("instance {name}: {e}"))?);
+            specs.push(crate::format::typed(base, &format!("instance {name}"))?);
         }
     }
     // Checked when the deployment was loaded, and again by the runtime under the directory's lock.

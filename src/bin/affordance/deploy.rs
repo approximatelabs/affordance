@@ -17,7 +17,8 @@ pub const STATE: &str = ".affordance";
 #[derive(Default)]
 pub struct Overrides {
     pub files: Vec<PathBuf>,
-    pub sets: Vec<String>,
+    /// Each `KEY=VALUE`, and which argument it is.
+    pub sets: Vec<(usize, String)>,
     pub dir: Option<PathBuf>,
     pub app: Option<PathBuf>,
 }
@@ -75,8 +76,8 @@ pub fn load(base: &Path, overrides: &Overrides) -> Result<Deployment, String> {
         merge(&mut config, read(file)?);
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    for set in &overrides.sets {
-        let mut layer = assignment(set)?;
+    for (n, set) in &overrides.sets {
+        let mut layer = assignment(set).map_err(|e| format!("argument {n} (--set): {e}"))?;
         resolve(&mut layer, &cwd);
         merge(&mut config, layer);
     }
@@ -165,31 +166,48 @@ pub fn merge(into: &mut J, layer: J) {
     }
 }
 
-/// `KEY=VALUE` as a layer: KEY a dotted path (`[N]` indexes a list), VALUE parsed as YAML.
+/// The most names a KEY of `--set` may have, which is also how deep a YAML file may nest. Layers are
+/// merged one call a level.
+const MAX_KEYS: usize = 64;
+
+/// `KEY=VALUE` as a layer: KEY a dotted path (`[N]` indexes a list), VALUE parsed as YAML. An error
+/// repeats nothing of either, for a secret can be in what was mistyped.
 fn assignment(set: &str) -> Result<J, String> {
-    let (key, raw) = set
-        .split_once('=')
-        .ok_or_else(|| format!("--set {set}: expected KEY=VALUE"))?;
+    let (key, raw) = set.split_once('=').ok_or("expected KEY=VALUE")?;
+    let names = key.split('.').count();
+    if names > MAX_KEYS {
+        return Err(format!(
+            "a KEY has at most {MAX_KEYS} names with dots between them, and this one has {names}"
+        ));
+    }
     let value = if raw.trim().is_empty() {
         J::String(String::new())
     } else {
-        yaml::from_str(raw).map_err(|e| format!("--set {set}: {e}"))?
+        yaml::from_str(raw).map_err(|e| {
+            format!(
+                "VALUE is not YAML with a value in JSON (its line {}, column {}); quote it if it is text",
+                e.line, e.column
+            )
+        })?
     };
     let mut layer = value;
     for part in key.split('.').rev() {
         if part.is_empty() {
-            return Err(format!("--set {set}: empty key in {key:?}"));
+            return Err("empty key: a KEY is names with one dot between them".into());
         }
         let (name, index) = match part.split_once('[') {
             Some((name, rest)) => {
                 let n: usize = rest
                     .strip_suffix(']')
                     .and_then(|n| n.parse().ok())
-                    .ok_or_else(|| format!("--set {set}: bad index in {part:?}"))?;
+                    .ok_or("bad index: a list element is KEY[N], as in instances[0].id")?;
                 (name, Some(n))
             }
             None => (part, None),
         };
+        if name.is_empty() {
+            return Err("an index names no list: a list element is KEY[N], as in instances[0].id".into());
+        }
         if let Some(n) = index {
             // A list element: the other elements are kept by merging into the existing list.
             layer = J::Object(Map::from_iter([(format!("[{n}]"), layer)]));

@@ -94,21 +94,22 @@ impl StatusWriter {
     }
 }
 
-/// The clock of a journal's last record (None: no journal, or no record). Read from the tail
-/// when the journal ends in a whole record; otherwise (a torn or unterminated tail) the
-/// recovering reader runs over the journal as before. The prefix is validated by the agent's
-/// own restore (`restore_instance`), on its worker, not here on the one restore thread.
-pub(super) fn journal_last_clock(file: &std::path::Path) -> Result<Option<i64>, String> {
+/// The clock of a journal's last whole record (None: no journal, or no record). Read from the
+/// tail when the journal ends in one, and otherwise past what is torn or damaged. The file stays
+/// as it is: its agent's own restore (`restore_instance`) validates and repairs it, or refuses it
+/// and has to find the same journal the next time.
+pub(super) fn journal_last_clock(file: &std::path::Path) -> Option<i64> {
+    use std::io::BufRead;
     if let Some(clock) = tail_clock(file) {
-        return Ok(Some(clock));
+        return Some(clock);
     }
-    let mut last_clock = None;
-    if let Some(reader) = super::super::jsonl::JsonLines::<Input>::open(file, "journal")? {
-        for row in reader {
-            last_clock = Some(row?.value.clock_ms());
-        }
+    let mut reader = std::io::BufReader::new(std::fs::File::open(file).ok()?);
+    let (mut line, mut last) = (vec![], None);
+    while reader.read_until(b'\n', &mut line).ok()? > 0 {
+        last = line_clock(line.strip_suffix(b"\n").unwrap_or(&line)).or(last);
+        line.clear();
     }
-    Ok(last_clock)
+    last
 }
 
 /// The clock of the last record of a journal that ends with a newline, or None.
@@ -174,7 +175,7 @@ mod journal_clock_tests {
             text.push_str(&tick(ms));
         }
         std::fs::write(&file, &text).unwrap();
-        assert_eq!(journal_last_clock(&file).unwrap(), Some(12));
+        assert_eq!(journal_last_clock(&file), Some(12));
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             text,
@@ -186,32 +187,30 @@ mod journal_clock_tests {
             "x".repeat(200_000)
         );
         std::fs::write(&file, format!("{text}{long}")).unwrap();
-        assert_eq!(journal_last_clock(&file).unwrap(), Some(44));
+        assert_eq!(journal_last_clock(&file), Some(44));
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A torn tail is not trusted: the full reader recovers it as before (the torn bytes are
-    /// saved aside and the journal ends at its last whole record).
+    /// The clock is read past a torn or damaged end, and nothing is written.
     #[test]
-    pub(super) fn a_torn_tail_falls_back_to_the_recovering_reader() {
-        let d = dir("torn");
+    pub(super) fn a_journal_with_a_damaged_end_gives_its_clock_and_stays_as_it_is() {
+        let d = dir("damaged-end");
         let file = d.join("journal.jsonl");
-        std::fs::write(&file, format!("{}{}{{\"input\":\"tick\",\"clo", tick(5), tick(9))).unwrap();
-        assert_eq!(journal_last_clock(&file).unwrap(), Some(9));
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            format!("{}{}", tick(5), tick(9))
-        );
-        assert!(
-            std::fs::read_dir(&d)
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("torn-journal-"))
-        );
-        // An empty or missing journal has no clock.
-        std::fs::write(&file, "").unwrap();
-        assert_eq!(journal_last_clock(&file).unwrap(), None);
-        assert_eq!(journal_last_clock(&d.join("missing.jsonl")).unwrap(), None);
+        let whole = format!("{}{}", tick(5), tick(9));
+        for (text, clock) in [
+            (format!("{whole}{{\"input\":\"tick\",\"clo"), Some(9)),
+            (whole.trim_end().to_string(), Some(9)),
+            (format!("{}  ", whole.trim_end().trim_end_matches('}')), Some(5)),
+            (format!("{whole}not a record\n"), Some(9)),
+            ("{\"input\"".to_string(), None),
+            (String::new(), None),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            assert_eq!(journal_last_clock(&file), clock, "{text}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "{text}");
+        }
+        assert_eq!(journal_last_clock(&d.join("missing.jsonl")), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -299,3 +299,35 @@ fn a_command_machine_reports_what_its_command_said() {
         .unwrap_err();
     assert!(e.contains("broken"), "{e}");
 }
+
+/// A command that is given no input finds its standard input at its end, and one that reads it does
+/// not wait.
+#[test]
+fn a_command_without_input_reads_the_end_at_once() {
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "cat; echo read"]);
+    let mut printed = vec![];
+    let ended = child::start(command)
+        .unwrap()
+        .finish(
+            &[],
+            &CancelToken::new(),
+            Instant::now() + Duration::from_secs(60),
+            child::GRACE,
+            |bytes| printed.extend_from_slice(bytes),
+        )
+        .unwrap();
+    assert_eq!(String::from_utf8(printed).unwrap(), "read\n");
+    assert!(ended.status.unwrap().success() && !ended.timed_out);
+}
+
+/// A machine with a limit that ends after the last moment a clock can hold runs its command.
+#[test]
+fn a_machine_with_a_limit_without_end_runs_its_command() {
+    let machine = Exec {
+        default_timeout_s: u64::MAX,
+        ..Exec::local()
+    };
+    let r = machine.call(&context(&[]), &json!({"cmd": "echo ran"})).unwrap();
+    assert_eq!((&r["output"], &r["exit"]), (&json!("ran\n"), &json!(0)));
+}

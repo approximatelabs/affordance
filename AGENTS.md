@@ -9,6 +9,7 @@ says how the tree is laid out, how to check a change, and what a change must not
 |---|---|
 | `src/lib.rs` | The `affordance` crate as its users see it: its public API, re-exported from the crates below |
 | `src/bin/affordance/` | The `affordance` command: `run` a deployment (`affordance.yaml`), `serve` it over HTTP, `host` it for a frontend over stdio, `config`, `init`, and `render`, `test`, `lint`, `check` |
+| `crates/tok/` | `affordance-tok`, the tokenizer: it reads a `tokenizer.json` and has its own matcher for Oniguruma's regular expressions (`onig/`). It calls no C code, and `memchr` is its only dependency |
 | `crates/vm/` | The engine: parser, register bytecode VM (`regvm/`), and interpreter for the TSX subset (`parser.rs`, `interp.rs`, `js*.rs`), layout and token emission (`emit.rs`, `style.rs`, `turns.rs`), reply parsing (`reply.rs`) |
 | `crates/runtime/` | The runtime, in `src/runtime/`: one instance's event loop (`instance.rs`), the host that runs many (`host.rs`, `host/`), model bindings (`model.rs`), machines (`exec.rs`), journals and recovery images |
 | `crates/library/` | `views/` and the default tokenizer, compiled in |

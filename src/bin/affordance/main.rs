@@ -61,8 +61,25 @@ Development (in a source checkout): check, render-case, bench.
 Deployment format: docs/RUNTIME.md. A deployment's local paths are relative to its file.
 ";
 
+/// The command's arguments, the program's name first. Each is UTF-8, as every file name in a
+/// deployment is; the name is only repeated, so any will do. An argument that is refused, here or
+/// later, is named by its place: it may hold a secret (`--set env.KEY=...`).
+fn arguments() -> Result<Vec<String>, String> {
+    let text = |(n, arg): (usize, std::ffi::OsString)| match arg.into_string() {
+        Ok(arg) => Ok(arg),
+        Err(name) if n == 0 => Ok(name.to_string_lossy().into_owned()),
+        Err(_) => Err(format!(
+            "argument {n} is not valid UTF-8 (rename the file, or give another path to it)"
+        )),
+    };
+    std::env::args_os().enumerate().map(text).collect()
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args = arguments().unwrap_or_else(|e| {
+        eprintln!("affordance: {e}");
+        std::process::exit(1)
+    });
     let mut command = args.get(1).map(String::as_str).unwrap_or("--help");
     if args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         command = "--help";
@@ -124,7 +141,7 @@ fn main() {
             dev::main(a);
             Ok(())
         }
-        other => Err(format!("unknown command {other:?} (affordance --help)")),
+        _ => Err("argument 1 is not a command (affordance --help)".into()),
     };
     if let Err(e) = result {
         eprintln!("affordance: {e}");
@@ -165,21 +182,33 @@ fn select(args: &[String], allowed_flags: &[&str]) -> Result<Selection, String> 
         control: None,
         machine_flags: vec![],
     };
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
+    // The command is argument 1, and `args` is what follows it.
+    let mut it = (2..).zip(args);
+    while let Some((n, a)) = it.next() {
+        let mut value = |name: &str| {
+            let next = it.next().map(|(_, value)| value.clone());
+            next.ok_or_else(|| format!("{name} needs a value"))
+        };
         match a.as_str() {
             "-f" | "--file" => s.overrides.files.push(value(a)?.into()),
-            "--set" => s.overrides.sets.push(value(a)?),
+            "--set" => s.overrides.sets.push((n + 1, value(a)?)),
             "--dir" => s.overrides.dir = Some(value(a)?.into()),
             "--app" => s.overrides.app = Some(value(a)?.into()),
             "--flag" => s.machine_flags.push(value(a)?),
             "--listen" if allowed_flags.contains(&"--listen") => s.listen = Some(value(a)?),
             "--control" if allowed_flags.contains(&"--control") => s.control = Some(value(a)?.into()),
             f if allowed_flags.contains(&f) => s.flags.push(f.to_string()),
-            f if f.starts_with('-') => return Err(format!("unknown option {f} (affordance --help)")),
-            p if s.path.is_none() => s.path = Some(p.into()),
-            p => return Err(format!("unexpected argument {p:?}")),
+            f if f.starts_with('-') => {
+                return Err(format!(
+                    "argument {n} is not an option of this command (affordance --help)"
+                ));
+            }
+            p if s.path.is_none() && (!p.contains('=') || Path::new(p).exists()) => s.path = Some(p.into()),
+            _ => {
+                return Err(format!(
+                    "argument {n} is not one this command takes (KEY=VALUE follows --set; affordance --help)"
+                ));
+            }
         }
     }
     Ok(s)

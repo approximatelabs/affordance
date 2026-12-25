@@ -12,7 +12,7 @@ fn restore_instance(
     view: &View,
     enc: &Encoder,
     dir: &std::path::Path,
-    generation: u64,
+    (generation, committed): (u64, u64),
     persistence: Persistence,
     allow_cache: bool,
 ) -> Result<(Instance, Vec<Command>, super::super::checkpoint::Seed, ReplayMode), String> {
@@ -73,7 +73,7 @@ fn restore_instance(
     // were checked when it loaded), or all of it for a full replay. An image does not excuse an
     // incomplete journal; a full replay, when one happens, still reads every record.
     let validate = Instant::now();
-    if let Some(reader) = super::super::jsonl::JsonLines::<Input>::open_at(&path, "journal", offset)? {
+    if let Some(reader) = super::super::jsonl::JsonLines::<Input>::open_at(&path, "journal", offset, committed)? {
         for row in reader {
             let input = serde_json::to_value(&row?.value).unwrap_or_default();
             if let Some(missing) = shared.store.blobs().and_then(|b| b.missing(&input)) {
@@ -85,7 +85,7 @@ fn restore_instance(
         }
     }
     PHASES[4].fetch_add(validate.elapsed().as_micros() as u64, Ordering::Relaxed);
-    let journal = super::super::jsonl::JsonLines::<Input>::open_at(&path, "journal", offset)?
+    let journal = super::super::jsonl::JsonLines::<Input>::open_at(&path, "journal", offset, committed)?
         .into_iter()
         .flatten();
     if let Some((mut agent, _, from, mut seen, compacted, base_inputs)) = cached {
@@ -113,7 +113,7 @@ fn restore_instance(
             }
             eprintln!("{}: checkpoint suffix failed ({error}); retrying full replay", cfg.id);
             drop(agent);
-            return restore_instance(shared, cfg, view, enc, dir, generation, persistence, false);
+            return restore_instance(shared, cfg, view, enc, dir, (generation, committed), persistence, false);
         }
         let bytes = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
         let commands = agent.outstanding();
@@ -380,15 +380,19 @@ pub(super) fn start_instance(
         Err(e) => return fail(slots, cfg, spec, app, e),
     };
     let (mut journal_file, mut trace_file) = (None, None);
-    let active_gen = if restored {
-        shared.generations.get(&spec.id).copied().unwrap_or(0)
+    let (active_gen, committed) = if restored {
+        shared.generations.get(&spec.id).copied().unwrap_or((0, 0))
     } else {
-        0
+        (0, 0)
     };
-    let active_store_gen = if restored {
-        shared.store_generations.get(&spec.id).copied().unwrap_or(active_gen)
+    let (active_store_gen, committed_store) = if restored {
+        shared
+            .store_generations
+            .get(&spec.id)
+            .copied()
+            .unwrap_or((active_gen, 0))
     } else {
-        0
+        (0, 0)
     };
     if !restored {
         shared.store.forget_tree(&spec.id);
@@ -510,7 +514,7 @@ pub(super) fn start_instance(
         };
         journal_file = Some(open(durable::journal_filename(active_gen))?);
         trace_file = Some(TraceWriter::open(d.join("trace.jsonl"), shared.cfg.max_trace_bytes)?);
-        if let Err(e) = timed(0, || shared.store.load_gen(&spec.id, active_store_gen)) {
+        if let Err(e) = timed(0, || shared.store.load_gen(&spec.id, active_store_gen, committed_store)) {
             return fail(slots, cfg, spec, app, format!("store recovery failed: {e}"));
         }
     }
@@ -541,7 +545,7 @@ pub(super) fn start_instance(
                         &view,
                         &enc,
                         d,
-                        active_gen,
+                        (active_gen, committed),
                         persistence,
                         allow_checkpoint,
                     )

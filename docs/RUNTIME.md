@@ -44,8 +44,14 @@ deployment is valid YAML too); unknown keys are errors.
   the earlier run's files move under `retired/`). A run directory belongs to the version of
   Affordance that wrote it (`run.json` says which): a run of another version is refused, with what
   to do (finish it with that version, or `--fresh`); nothing in it is read or converted.
+- **Time limits** (`call_timeout_s`, `serve.timeout_s` and a machine's `timeout_s`) are whole seconds
+  from 1 to 1,000,000,000. A model binding's `request_timeout_s` is any positive number of seconds, up
+  to about 1.8e19.
 - **`affordance config`** prints the resolved deployment (same arguments as `run`), with the
-  values of `secrets` hidden.
+  values of `secrets` hidden. It refuses unknown fields and numbers out of range as `run` does, and
+  leaves a model binding's own fields to `run`. An error about an argument or a field says which one it
+  is and what it takes, and leaves out what was given. An error in the YAML of a file shows the lines
+  around it.
 
 ## Writing an app
 
@@ -379,7 +385,9 @@ to run it.
   commits everything and closes the log, so the next restore truncates nothing. Only the log's
   last line may be torn: a bad line before it is damage, not an older commit, and recovery
   refuses it (naming its byte offset) rather than cut every journal back. Each truncation is
-  printed with the instance id and byte counts.
+  printed with the instance id and byte counts. A file that is shorter than its last commit, or
+  whose last committed line lost its end, is damaged: the restore refuses that instance and leaves
+  its journal and store as they are.
 - **Restore.** `--restore` rebuilds every instance from its journal (same renders, same state) and
   resubmits its outstanding work. An instance whose start no commit recorded did nothing that
   left the process; it starts anew, in a new directory (the old one is set aside under

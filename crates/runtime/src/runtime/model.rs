@@ -646,11 +646,7 @@ impl RetryPolicy {
                                     name.as_str()
                                         .and_then(FailureKind::named)
                                         .filter(|kind| kind.may_pass())
-                                        .ok_or_else(|| {
-                                            format!(
-                                                "retry.on: {name} is not one of unreachable, interrupted, busy, server"
-                                            )
-                                        })
+                                        .ok_or("retry.on: each kind must be unreachable, interrupted, busy or server")
                                 })
                                 .collect::<Result<_, _>>()?;
                         }
@@ -692,7 +688,7 @@ impl RetryPolicy {
             FailureKind::Refused => (failures <= self.refused).then_some(wait),
             kind if self.on.contains(&kind) => self
                 .for_ms
-                .is_none_or(|limit| (now_ms - since_ms).max(0) as u64 + wait <= limit)
+                .is_none_or(|limit| ((now_ms - since_ms).max(0) as u64).saturating_add(wait) <= limit)
                 .then_some(wait),
             _ => None,
         }

@@ -80,10 +80,19 @@ fn token_ids(ids: &J) -> Option<Vec<u32>> {
 }
 
 fn write_file(path: &Path, text: String) -> Result<(), String> {
+    // The parent of a bare file name is the empty path, which stands for the current directory.
     path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(path, text))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The value of the option `name` on the command line. `main` has refused arguments that are not
+/// UTF-8.
+fn given(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args_os().filter_map(|a| a.into_string().ok()).collect();
+    arg(&args, name)
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -488,7 +497,7 @@ fn check(
     // `--only`: a part that is a model's whole name selects that model alone; any other part
     // selects every model whose name contains it.
     // `--tier hand` or `--tier converted`: the hand-written views alone, or the converted ones.
-    let tier = std::env::args().skip_while(|a| a != "--tier").nth(1);
+    let tier = given("--tier");
     let all: Vec<Entry> = index()?
         .into_iter()
         .filter(|e| match tier.as_deref() {
@@ -765,10 +774,7 @@ fn check(
     let done: Vec<std::sync::Mutex<Option<Done>>> = references_ready.iter().map(|_| Default::default()).collect();
     // `--threads N`; by default at most 32 at once, since the test suite runs several checks
     // side by side, beside tests that measure time.
-    let asked = std::env::args()
-        .skip_while(|a| a != "--threads")
-        .nth(1)
-        .and_then(|n| n.parse::<usize>().ok());
+    let asked = given("--threads").and_then(|n| n.parse::<usize>().ok());
     let threads = asked
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(32))
         .clamp(1, references_ready.len().max(1));

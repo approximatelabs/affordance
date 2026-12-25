@@ -440,7 +440,7 @@ pub fn exchange(request: Request<'_>, timing: Timing, cancel: &CancelToken) -> R
     if cancel.is_cancelled() {
         return Err(cancelled(cancel));
     }
-    let deadline = timing.whole.then(|| Instant::now() + timing.timeout);
+    let deadline = timing.whole.then(|| super::host::after(timing.timeout));
     #[cfg(feature = "http")]
     {
         let net::Head {
@@ -710,6 +710,14 @@ mod net {
         ) -> Result<Option<Vec<u8>>, HttpError> {
             if self.done {
                 return Ok(None);
+            }
+            // A caller that was cancelled, or has no time left, gets nothing more, also of what has
+            // already arrived.
+            if cancel.is_cancelled() {
+                return Err(cancelled(cancel));
+            }
+            if wait.is_zero() {
+                return Err(late());
             }
             match self.pieces.recv_timeout(wait) {
                 Ok(Piece::Data(b)) => {

@@ -333,7 +333,7 @@ impl Executor for Exec {
         // to report its own timeout first.
         let limit = match &self.target {
             Target::Local { .. } | Target::Bwrap { .. } => timeout_s,
-            Target::Ssh { .. } => timeout_s + 40,
+            Target::Ssh { .. } => timeout_s.saturating_add(40),
             Target::Docker { .. } => timeout_s.saturating_add(60),
         };
         let started = Instant::now();
@@ -483,7 +483,7 @@ impl Executor for Exec {
                 (output.0)(bytes);
             }
         };
-        let deadline = started + Duration::from_secs(limit);
+        let deadline = super::host::after(Duration::from_secs(limit));
         let ended = child::start(command)
             .and_then(|running| {
                 running.finish(&script, &ctx.cancel, deadline, child::GRACE, |bytes| {
@@ -645,7 +645,7 @@ impl Executor for CommandMachine {
             .stdout
             .take()
             .unwrap()
-            .take(self.max_reply as u64 + 1)
+            .take((self.max_reply as u64).saturating_add(1))
             .read_to_end(&mut reply)
             .map_err(|e| e.to_string())?;
         let over = reply.len() > self.max_reply;

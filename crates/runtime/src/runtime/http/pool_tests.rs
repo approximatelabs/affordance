@@ -1,5 +1,5 @@
 //! A connection is used again. Here, where a test can see when the pool has one.
-use super::{net, post_json, post_sse};
+use super::{Exchange, Request, Timing, exchange, net, post_json, post_sse};
 use crate::runtime::cancel::CancelToken;
 use serde_json::json;
 use std::io::{Read, Write};
@@ -89,4 +89,38 @@ fn a_finished_event_stream_keeps_its_connection() {
         assert_eq!(events, vec![json!({"token":1})]);
     }
     assert_eq!(peer.join().unwrap(), (2, true), "two streams on one connection");
+}
+
+/// A caller that was cancelled, or whose deadline has passed, gets nothing of a response that has
+/// arrived in full.
+#[test]
+fn a_cancelled_or_late_caller_is_not_given_what_has_arrived() {
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    let (url, peer) = server(&[ANSWER, ANSWER, ANSWER]);
+    // The connection is idle again once the whole body is queued for the caller.
+    let arrived = |timing: Timing, cancel: &CancelToken| -> Exchange {
+        let request = Request {
+            method: "POST",
+            url: &url,
+            headers: &[],
+            body: b"{}".to_vec(),
+        };
+        let response = exchange(request, timing, cancel).unwrap();
+        wait_until_idle(&url);
+        response
+    };
+    let cancel = CancelToken::new();
+    let mut response = arrived(Timing::stall(LIMIT), &cancel);
+    cancel.cancel("the run is closing");
+    assert_eq!(
+        response.next_chunk().unwrap_err().message,
+        "cancelled: the run is closing"
+    );
+    let mut response = arrived(Timing::deadline(LIMIT), &CancelToken::new());
+    response.deadline = Some(Instant::now());
+    let error = response.next_chunk().unwrap_err();
+    assert!(error.message.starts_with("timed out"), "{error}");
+    let answer = post_json(&url, b"{}", &[], LIMIT, &CancelToken::new());
+    assert_eq!(answer.unwrap(), (200, json!({})));
+    assert_eq!(peer.join().unwrap(), (3, true), "three requests on one connection");
 }
