@@ -34,24 +34,56 @@ struct Entry {
     converted: bool,
 }
 
-fn index() -> Vec<Entry> {
+/// The models of a source checkout's `views/index.json`.
+fn index() -> Result<Vec<Entry>, String> {
     let p = root().join("views/index.json");
-    let j: J = serde_json::from_str(&std::fs::read_to_string(&p).expect("views/index.json")).unwrap();
+    let bad = |e: String| {
+        format!(
+            "{}: {e} (this command needs a source checkout: run it in one, or set AFFORDANCE_ROOT)",
+            p.display()
+        )
+    };
+    let text = std::fs::read_to_string(&p).map_err(|e| bad(e.to_string()))?;
+    let j: J = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
     let mut v = vec![];
-    for (model, e) in j.as_object().unwrap() {
+    for (model, e) in j.as_object().ok_or_else(|| bad("not an object of models".into()))? {
         if model.starts_with('_') {
             continue;
         }
+        let text = |key: &str| e[key].as_str().ok_or_else(|| bad(format!("{model:?} has no `{key}`")));
         v.push(Entry {
             model: model.clone(),
-            view: root().join("views").join(e["view"].as_str().unwrap()),
-            entry: e["entry"].as_str().unwrap().to_string(),
+            view: root().join("views").join(text("view")?),
+            entry: text("entry")?.to_string(),
             // (A model registered with another model's view is in the converted tier too: the
             // hand tier is the models the hand-written views were written for.)
             converted: e["converted"] == true || e["shared"].is_string(),
         });
     }
-    v
+    Ok(v)
+}
+
+/// A tokenizer file, loaded; an error names the file.
+fn load_encoder(path: &Path) -> Result<Encoder, String> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| format!("{}: the path is not UTF-8", path.display()))?;
+    Encoder::from_file(name).map_err(|e| if e.contains(name) { e } else { format!("{name}: {e}") })
+}
+
+/// A reference's token ids, when that is what `ids` holds.
+fn token_ids(ids: &J) -> Option<Vec<u32>> {
+    ids.as_array()?
+        .iter()
+        .map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
+        .collect()
+}
+
+fn write_file(path: &Path, text: String) -> Result<(), String> {
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, text))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -130,17 +162,19 @@ fn first_diff(a: &[u32], b: &[u32]) -> usize {
 
 /// `args` as the process received them, with the command name second (as `afr` took them).
 pub fn main(args: Vec<String>) {
+    if let Err(error) = command(args) {
+        eprintln!("ERROR {error}");
+        std::process::exit(1);
+    }
+}
+
+fn command(args: Vec<String>) -> Result<(), String> {
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
     let set = arg(&args, "--set").unwrap_or_else(|| "dev".into());
     let only = arg(&args, "--only");
     let verbose = args.iter().any(|a| a == "-v");
     match cmd {
-        "app" => {
-            if let Err(error) = render_app(&args) {
-                eprintln!("ERROR {error}");
-                std::process::exit(1);
-            }
-        }
+        "app" => render_app(&args)?,
         // affordance lint [PATH..]: parse errors and non-JavaScript idioms in views. Default: in a
         // source checkout, its views, fixtures and docs (lint::default_paths); elsewhere, here.
         "lint" => {
@@ -183,51 +217,13 @@ pub fn main(args: Vec<String>) {
                     args.iter().any(|a| a == "--pieces"),
                     args.iter().any(|a| a == "--msg"),
                     &references,
-                );
+                )?;
             }
             if !ok {
                 std::process::exit(1);
             }
         }
-        "render" => {
-            let model = arg(&args, "--model").expect("--model");
-            let case = arg(&args, "--case").expect("--case");
-            let e = index()
-                .into_iter()
-                .find(|e| e.model == model)
-                .expect("model not in views/index.json");
-            let enc =
-                Encoder::from_file(root().join(format!("ref/tokenizers/{}.json", model)).to_str().unwrap()).unwrap();
-            let view = View::load(&e.view, &e.entry, &enc).unwrap_or_else(|er| panic!("{}", er));
-            let cases = load_cases(&root().join(format!("ref/cases_{}.json", set)));
-            let c = cases
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|c| c["id"] == case.as_str())
-                .expect("case");
-            let sp = load_json(&root().join(format!("ref/tokenizers/{}.special.json", model)));
-            let mut cache = RunCache::new(false);
-            match view.render(&enc, state_from_json_exact(c, &sp), &mut cache, now()) {
-                Ok(r) => {
-                    println!("{:?}", r.ids);
-                    println!("{}", enc.tok.decode(&r.ids, false).unwrap());
-                    for s in &r.spans {
-                        println!("{}", span_line(s));
-                    }
-                }
-                Err(er) => println!("ERROR {}", er),
-            }
-            let refj = load_json(&root().join(format!("ref/out/{}/{}.json", set, model)));
-            println!("--- reference:");
-            let r = &refj[&case];
-            if let Some(t) = r.get("text") {
-                println!("{:?}", r["ids"]);
-                println!("{}", t.as_str().unwrap());
-            } else {
-                println!("ERROR {}", r["error"]);
-            }
-        }
+        "render" => render_case(&args, &set)?,
         // affordance test APP.tsx SCENARIO.json [--entry Main] [--tokenizer FILE|NAME] [-v]: run an
         // app against a scripted model and check what it did (src/scenario.rs). A NAME is a cached
         // tokenizer of a source checkout (ref/tokenizers/NAME.json).
@@ -259,7 +255,7 @@ pub fn main(args: Vec<String>) {
                     std::process::exit(2)
                 }),
             };
-            let enc = Encoder::from_file(file.to_str().unwrap()).unwrap_or_else(|e| {
+            let enc = load_encoder(&file).unwrap_or_else(|e| {
                 eprintln!("ERROR tokenizer {tok}: {e}");
                 std::process::exit(2)
             });
@@ -296,18 +292,65 @@ pub fn main(args: Vec<String>) {
         "bench" => bench(
             &set,
             only.as_deref(),
-            arg(&args, "--threads")
-                .map(|t| t.split(',').map(|x| x.parse().unwrap()).collect())
-                .unwrap_or(vec![1]),
+            thread_counts(arg(&args, "--threads"))?,
             arg(&args, "--output")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| root().join("target/bench/results_rust.json")),
-        ),
+        )?,
         _ => {
             eprintln!("unknown command: {cmd} (affordance --help)");
             std::process::exit(2);
         }
     }
+    Ok(())
+}
+
+/// The numbers of threads `bench --threads 1,8` measures.
+fn thread_counts(list: Option<String>) -> Result<Vec<usize>, String> {
+    let list = list.unwrap_or_else(|| "1".into());
+    list.split(',')
+        .map(|n| n.trim().parse().ok().filter(|n| *n > 0))
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("--threads needs whole numbers above zero, separated by commas: {list:?}"))
+}
+
+/// One case of one model, printed beside its reference.
+fn render_case(args: &[String], set: &str) -> Result<(), String> {
+    let required = |name: &str| arg(args, name).ok_or_else(|| format!("missing {name}"));
+    let (model, case) = (required("--model")?, required("--case")?);
+    let e = index()?
+        .into_iter()
+        .find(|e| e.model == model)
+        .ok_or_else(|| format!("{model:?} is not a model in views/index.json"))?;
+    let enc = load_encoder(&root().join(format!("ref/tokenizers/{model}.json")))?;
+    let view = View::load(&e.view, &e.entry, &enc)?;
+    let cases = load_cases(&root().join(format!("ref/cases_{set}.json")));
+    let c = cases
+        .as_array()
+        .and_then(|cases| cases.iter().find(|c| c["id"] == case.as_str()))
+        .ok_or_else(|| format!("no case {case:?} in ref/cases_{set}.json"))?;
+    let sp = load_json(&root().join(format!("ref/tokenizers/{model}.special.json")));
+    let mut cache = RunCache::new(false);
+    match view.render(&enc, state_from_json_exact(c, &sp), &mut cache, now()) {
+        Ok(r) => {
+            println!("{:?}", r.ids);
+            println!("{}", enc.tok.decode(&r.ids, false).map_err(|e| e.to_string())?);
+            for s in &r.spans {
+                println!("{}", span_line(s));
+            }
+        }
+        Err(er) => println!("ERROR {er}"),
+    }
+    let refj = load_json(&root().join(format!("ref/out/{set}/{model}.json")));
+    println!("--- reference:");
+    let r = &refj[&case];
+    if let Some(t) = r["text"].as_str() {
+        println!("{:?}", r["ids"]);
+        println!("{t}");
+    } else {
+        println!("ERROR {}", r["error"]);
+    }
+    Ok(())
 }
 
 /// Render app props directly, without routing them through the chat-case schema.
@@ -344,7 +387,7 @@ fn render_app(args: &[String]) -> Result<(), String> {
     if states.is_empty() {
         return Err("app state batch is empty".into());
     }
-    let enc = Encoder::from_file(tokenizer.to_str().ok_or("tokenizer path is not UTF-8")?)?;
+    let enc = load_encoder(&tokenizer)?;
     let library = match arg(args, "--library") {
         Some(dir) => PathBuf::from(dir),
         None => affordance::library::for_app(&path)?,
@@ -415,15 +458,15 @@ fn render_app(args: &[String]) -> Result<(), String> {
 
 /// A tokenizer, loaded once per process and shared by the threads and sets that use it
 /// (loading one costs far more than rendering a set's cases with it).
-fn shared_encoder(path: &str) -> std::sync::Arc<Encoder> {
-    static LOADED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Encoder>>>> =
+fn shared_encoder(path: &Path) -> Result<std::sync::Arc<Encoder>, String> {
+    static LOADED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Encoder>>>> =
         std::sync::OnceLock::new();
     let loaded = LOADED.get_or_init(Default::default);
     if let Some(enc) = loaded.lock().unwrap().get(path) {
-        return enc.clone();
+        return Ok(enc.clone());
     }
-    let enc = std::sync::Arc::new(Encoder::from_file(path).unwrap());
-    loaded.lock().unwrap().entry(path.to_string()).or_insert(enc).clone()
+    let enc = std::sync::Arc::new(load_encoder(path)?);
+    Ok(loaded.lock().unwrap().entry(path.into()).or_insert(enc).clone())
 }
 
 fn check(
@@ -434,9 +477,11 @@ fn check(
     pieces: bool,
     msg_log: bool,
     references: &Path,
-) -> bool {
+) -> Result<bool, String> {
     let cases = load_cases(&root().join(format!("ref/cases_{}.json", set)));
-    let cases = cases.as_array().unwrap();
+    let cases = cases
+        .as_array()
+        .ok_or_else(|| format!("ref/cases_{set}.json is not an array of cases"))?;
     let mut table: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut total = Tally::default();
     let mut invalid = 0usize;
@@ -444,7 +489,7 @@ fn check(
     // selects every model whose name contains it.
     // `--tier hand` or `--tier converted`: the hand-written views alone, or the converted ones.
     let tier = std::env::args().skip_while(|a| a != "--tier").nth(1);
-    let all: Vec<Entry> = index()
+    let all: Vec<Entry> = index()?
         .into_iter()
         .filter(|e| match tier.as_deref() {
             Some("hand") => !e.converted,
@@ -472,16 +517,16 @@ fn check(
     for case in cases {
         let Some(id) = case["id"].as_str() else {
             eprintln!("INVALID CASE: missing string id");
-            return false;
+            return Ok(false);
         };
         if !case_ids.insert(id) {
             eprintln!("INVALID CASE: duplicate id {id}");
-            return false;
+            return Ok(false);
         }
     }
     if entries.is_empty() || cases.is_empty() {
         eprintln!("conformance selection contains no models or cases");
-        return false;
+        return Ok(false);
     }
     // Validate the declared inventory before rendering. A partially downloaded oracle is
     // not evidence for the models that happened to remain on disk.
@@ -498,10 +543,7 @@ fn check(
                 continue;
             }
         };
-        let valid_ids = |ids: &J| {
-            ids.as_array()
-                .is_some_and(|xs| xs.iter().all(|x| x.as_u64().is_some_and(|n| n <= u32::MAX as u64)))
-        };
+        let valid_ids = |ids: &J| token_ids(ids).is_some();
         for id in &case_ids {
             let row = &reference[*id];
             let valid = match (row.get("ids"), row.get("error")) {
@@ -520,7 +562,7 @@ fn check(
         references_ready.push((e, reference));
     }
     if invalid != 0 {
-        return false;
+        return Ok(false);
     }
     println!(
         "Reference coverage: {} selected models, {} cases per model",
@@ -541,7 +583,13 @@ fn check(
         let mut bad = 0usize;
         let tokp = root().join(format!("ref/tokenizers/{}.json", e.model));
         // One process may check several sets (`--set a,b,c`): each tokenizer is loaded once.
-        let enc = shared_encoder(tokp.to_str().unwrap());
+        let enc = match shared_encoder(&tokp) {
+            Ok(enc) => enc,
+            Err(er) => {
+                outln!(out, "{:50} LOAD ERROR {}", e.model, er);
+                return (out, None);
+            }
+        };
         let enc: &Encoder = &enc;
         let sp = load_json(&root().join(format!("ref/tokenizers/{}.special.json", e.model)));
         let view = match View::load(&e.view, &e.entry, enc) {
@@ -552,25 +600,35 @@ fn check(
             }
         };
         // Second tokenizer: the repo's own tokenizer.json, when it differs from HF's.
-        let raw_enc = if also_raw {
-            let p = root().join(format!("ref/models/{}/tokenizer.json", e.model));
-            if cases
-                .iter()
-                .any(|c| refj[c["id"].as_str().unwrap()].get("ids_raw").is_some())
-                && p.exists()
-            {
-                Some(Encoder::from_file(p.to_str().unwrap()).unwrap())
-            } else {
-                None
+        let raw = root().join(format!("ref/models/{}/tokenizer.json", e.model));
+        let has_raw = |c: &J| c["id"].as_str().is_some_and(|id| refj[id].get("ids_raw").is_some());
+        let raw_enc = if also_raw && cases.iter().any(has_raw) && raw.exists() {
+            match load_encoder(&raw) {
+                Ok(enc) => Some(enc),
+                Err(er) => {
+                    outln!(out, "{:50} LOAD ERROR {}", e.model, er);
+                    return (out, None);
+                }
             }
         } else {
             None
+        };
+        let raw_view = match raw_enc
+            .as_ref()
+            .map(|enc| View::load(&e.view, &e.entry, enc))
+            .transpose()
+        {
+            Ok(view) => view,
+            Err(er) => {
+                outln!(out, "{:50} LOAD ERROR {}", e.model, er);
+                return (out, None);
+            }
         };
         let mut t = Tally::default();
         let mut row = BTreeMap::new();
         let mut cache = RunCache::new(false);
         for c in cases {
-            let id = c["id"].as_str().unwrap();
+            let id = c["id"].as_str().unwrap_or_default();
             let r = &refj[id];
             if r.get("ids").is_none() && r.get("error").is_none() {
                 eprintln!("INVALID REFERENCE {} / {}: no ids or error", e.model, id);
@@ -584,12 +642,8 @@ fn check(
                 .map_err(|e| affordance::error_message(&e).to_string());
             let verdict = match (r.get("ids"), &got) {
                 (Some(want), Ok(g)) => {
-                    let want: Vec<u32> = want
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|x| x.as_u64().unwrap() as u32)
-                        .collect();
+                    // (The references were checked to hold token ids before any was rendered.)
+                    let want = token_ids(want).unwrap_or_default();
                     if want == g.ids {
                         t.ok += 1;
                         "match".to_string()
@@ -598,14 +652,18 @@ fn check(
                         let d = first_diff(&want, &g.ids);
                         if verbose {
                             let lo = d.saturating_sub(8);
+                            let near = |ids: &[u32]| {
+                                let text = enc.tok.decode(&ids[lo..(d + 8).min(ids.len())], false);
+                                text.unwrap_or_else(|e| format!("(ids with no text: {e})"))
+                            };
                             outln!(
                                 out,
                                 "  MISMATCH {} / {} at token {}:\n    want ...{:?}\n    got  ...{:?}",
                                 e.model,
                                 id,
                                 d,
-                                enc.tok.decode(&want[lo..(d + 8).min(want.len())], false).unwrap(),
-                                enc.tok.decode(&g.ids[lo..(d + 8).min(g.ids.len())], false).unwrap()
+                                near(&want),
+                                near(&g.ids)
                             );
                         }
                         format!("MISMATCH@{}", d)
@@ -673,16 +731,9 @@ fn check(
                 }
             };
             row.insert(id.to_string(), verdict.clone());
-            if let (Some(re), true) = (&raw_enc, verdict == "match") {
-                let want = r.get("ids_raw").unwrap_or(&r["ids"]);
-                let want: Vec<u32> = want
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|x| x.as_u64().unwrap() as u32)
-                    .collect();
+            if let (Some(re), Some(rv), true) = (&raw_enc, &raw_view, verdict == "match") {
+                let want = token_ids(r.get("ids_raw").unwrap_or(&r["ids"])).unwrap_or_default();
                 let mut c2 = RunCache::new(false);
-                let rv = View::load(&e.view, &e.entry, re).unwrap();
                 let g = rv.render(re, state, &mut c2, now()).map(|r| r.ids).unwrap_or_default();
                 row.insert(
                     format!("{}#raw", id),
@@ -783,23 +834,21 @@ fn check(
         if pieces { "_pieces" } else { "" },
         suffix
     ));
-    std::fs::create_dir_all(outp.parent().unwrap()).unwrap();
-    std::fs::write(&outp, serde_json::to_string_pretty(&json!(table)).unwrap()).unwrap();
+    write_file(&outp, format!("{:#}", json!(table)))?;
     // Exact means the same ids, or the same error: of the same kind, and a template's own raise
     // (`raise_exception`) with the same message. A library's error text (pydantic's) is not ours.
-    invalid == 0
+    Ok(invalid == 0
         && total.ok + total.ok_err > 0
         && total.mismatch + total.extra_err + total.missing_err == 0
         && total.kind_agree == total.ok_err
-        && total.template_agree == total.template_raises
+        && total.template_agree == total.template_raises)
 }
 
 /// The reference prompt text for a case (from ref/out), falling back to the decoded ids.
-fn load_text_cache(key: &str, model: &str, fallback: &str) -> String {
+fn load_text_cache(set: &str, id: &str, model: &str, fallback: &str) -> String {
     thread_local! {
         static CACHE: std::cell::RefCell<std::collections::HashMap<String, J>> = Default::default();
     }
-    let (set, id) = key.split_once('/').unwrap();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         let k = format!("{}/{}", set, model);
@@ -822,47 +871,50 @@ fn median(mut v: Vec<u128>) -> u128 {
 /// Timing of the view renderer on the cases whose reference has ids (same filter as bench_hf.py).
 ///  cold: no run cache; incr: cache warmed by rendering the conversation without its last message
 ///  (the agent loop: re-render after one new message). Also multi-thread throughput (cold).
-fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) {
+fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) -> Result<(), String> {
     use std::time::Instant;
     const REPS: usize = 5;
     let mut out = serde_json::Map::new();
-    for e in index() {
+    for e in index()? {
         if let Some(o) = only
             && !o.split(',').any(|x| e.model == x || e.model.contains(x))
         {
             continue;
         }
         let tokp = root().join(format!("ref/tokenizers/{}.json", e.model));
-        let enc = Encoder::from_file(tokp.to_str().unwrap()).unwrap();
+        let enc = load_encoder(&tokp)?;
         let sp = load_json(&root().join(format!("ref/tokenizers/{}.special.json", e.model)));
-        let view = View::load(&e.view, &e.entry, &enc).unwrap();
-        let mut work: Vec<(String, serde_json::Value, Vec<u32>)> = vec![];
+        let view = View::load(&e.view, &e.entry, &enc)?;
+        let mut work: Vec<(&str, String, J, Vec<u32>)> = vec![];
         for set in sets.split(',') {
             let cases = load_cases(&root().join(format!("ref/cases_{}.json", set)));
             let refj = load_json(&root().join(format!("ref/out/{}/{}.json", set, e.model)));
-            for c in cases.as_array().unwrap() {
-                let id = c["id"].as_str().unwrap();
+            let bad = |what: &str| format!("ref/cases_{set}.json: {what}");
+            for c in cases.as_array().ok_or_else(|| bad("not an array of cases"))? {
+                let id = c["id"].as_str().ok_or_else(|| bad("a case has no `id`"))?;
+                if !c["messages"].is_array() {
+                    return Err(bad(&format!("case {id:?} has no `messages`")));
+                }
                 if let Some(ids) = refj[id].get("ids") {
-                    let ids: Vec<u32> = ids
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|x| x.as_u64().unwrap() as u32)
-                        .collect();
-                    work.push((format!("{}/{}", set, id), c.clone(), ids));
+                    let ids = token_ids(ids).ok_or_else(|| {
+                        format!("ref/out/{set}/{}.json: the ids of {id:?} are not token ids", e.model)
+                    })?;
+                    work.push((set, id.to_string(), c.clone(), ids));
                 }
             }
         }
+        let model = &e.model;
         let mut per = serde_json::Map::new();
         let (mut sum_cold, mut sum_incr, mut ok, mut sum_tok) = (0u128, 0u128, 0usize, 0u128);
-        for (key, c, want) in &work {
+        for (set, id, c, want) in &work {
+            let failed = |e: String| format!("{model} / {set}/{id}: {e}");
             let state = state_from_json_exact(c, &sp);
             let mut cold = vec![];
             let mut got = vec![];
             for _ in 0..REPS {
                 let mut cache = RunCache::new(false);
                 let t = Instant::now();
-                let r = view.render(&enc, state.clone(), &mut cache, now()).unwrap();
+                let r = view.render(&enc, state.clone(), &mut cache, now()).map_err(failed)?;
                 cold.push(t.elapsed().as_nanos());
                 got = r.ids;
             }
@@ -871,8 +923,7 @@ fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) {
             }
             // previous turn: same conversation without its last message
             let mut prev = c.clone();
-            let msgs = prev["messages"].as_array_mut().unwrap();
-            if msgs.len() > 1 {
+            if let Some(msgs) = prev["messages"].as_array_mut().filter(|msgs| msgs.len() > 1) {
                 msgs.pop();
             }
             let prev_state = state_from_json_exact(&prev, &sp);
@@ -881,17 +932,22 @@ fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) {
                 let mut cache = RunCache::new(true);
                 let _ = view.render(&enc, prev_state.clone(), &mut cache, now());
                 let t = Instant::now();
-                let r = view.render(&enc, state.clone(), &mut cache, now()).unwrap();
+                let r = view.render(&enc, state.clone(), &mut cache, now()).map_err(failed)?;
                 incr.push(t.elapsed().as_nanos());
-                assert_eq!(&r.ids, want, "cached render differs on {}", key);
+                if &r.ids != want {
+                    return Err(failed("its cached render differs from the reference".into()));
+                }
             }
             // floor: tokenizers crate encoding the finished reference string in one call
             let text = enc.tok.decode(want, false).unwrap_or_default();
-            let ref_text = load_text_cache(key, &e.model, &text);
+            let ref_text = load_text_cache(set, id, model, &text);
             let mut tokf = vec![];
             for _ in 0..REPS {
                 let t = Instant::now();
-                let _ = enc.tok.encode_fast(ref_text.as_str(), false).unwrap();
+                let _ = enc
+                    .tok
+                    .encode_fast(ref_text.as_str(), false)
+                    .map_err(|e| failed(e.to_string()))?;
                 tokf.push(t.elapsed().as_nanos());
             }
             let (mc, mi) = (median(cold), median(incr));
@@ -899,7 +955,7 @@ fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) {
             sum_cold += mc;
             sum_incr += mi;
             per.insert(
-                key.clone(),
+                format!("{set}/{id}"),
                 json!({"tokens": want.len(), "cold_ns": mc as u64, "incr_ns": mi as u64}),
             );
         }
@@ -916,13 +972,14 @@ fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) {
                     e.entry.clone(),
                     tokp.clone(),
                     sp.clone(),
-                    work.iter().map(|w| w.1.clone()).collect::<Vec<_>>(),
+                    work.iter().map(|w| w.2.clone()).collect::<Vec<_>>(),
                 );
-                hs.push(std::thread::spawn(move || {
-                    let enc = Encoder::from_file(tokp.to_str().unwrap()).unwrap();
-                    let view = View::load(&view_path, &entry, &enc).unwrap();
+                hs.push(std::thread::spawn(move || -> Result<usize, String> {
+                    // Every thread comes to the barrier, one that failed to load too: the rest wait for it.
+                    let loaded = load_encoder(&tokp).and_then(|enc| Ok((View::load(&view_path, &entry, &enc)?, enc)));
                     let states: Vec<_> = work.iter().map(|c| state_from_json_exact(c, &sp)).collect();
                     b.wait();
+                    let (view, enc) = loaded?;
                     let mut renders = 0usize;
                     for _ in 0..3 {
                         for s in &states {
@@ -931,12 +988,15 @@ fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) {
                             renders += 1;
                         }
                     }
-                    renders
+                    Ok(renders)
                 }));
             }
             barrier.wait();
             let t0 = Instant::now();
-            let total: usize = hs.into_iter().map(|h| h.join().unwrap()).sum();
+            let mut total = 0;
+            for h in hs {
+                total += h.join().map_err(|_| "a benchmark thread died")??;
+            }
             let secs = t0.elapsed().as_secs_f64();
             tp.insert(t.to_string(), json!(total as f64 / secs));
         }
@@ -949,15 +1009,12 @@ fn bench(sets: &str, only: Option<&str>, threads: Vec<usize>, output: PathBuf) {
             sum_incr as f64 / n / 1000.0,
             sum_tok as f64 / n / 1000.0,
             tp.iter()
-                .map(|(k, v)| format!("{}t: {:.0}/s", k, v.as_f64().unwrap()))
+                .map(|(k, v)| format!("{}t: {:.0}/s", k, v.as_f64().unwrap_or(0.0)))
                 .collect::<Vec<_>>()
         );
         out.insert(e.model.clone(), json!({"cases": per, "throughput": tp}));
     }
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(output, serde_json::to_string(&serde_json::Value::Object(out)).unwrap()).unwrap();
+    write_file(&output, J::Object(out).to_string())
 }
 
 /// A span as one line: its token range, kind and label, and what it does. An `<aff>` element has

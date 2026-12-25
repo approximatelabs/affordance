@@ -9,7 +9,23 @@
 //! Everything here is a pure function of the file's bytes and the box: integer arithmetic, no
 //! clock, the same bytes on every machine.
 
-use serde_json::Value as J;
+use serde_json::{Value as J, json};
+
+/// The most tokens one picture, clip or video is laid out as. A file's header can claim any size
+/// and a rule is an app's to write, so a layout past this is not made: the alt text stands in.
+pub const MAX_LAYOUT_TOKENS: usize = 1 << 28;
+
+/// The most parts a layout is listed as: a picture's tiles or rows of cells, a video's timed pairs
+/// of frames. Processors cut a picture into a few dozen tiles at most.
+pub const MAX_PARTS: u32 = 100_000;
+
+/// The longest side of a picture given to a named rule, which lists a run for each row of cells.
+const MAX_NAMED_SIDE: u32 = 1_000_000;
+
+/// Whether a layout of `tokens` is made under a cap.
+fn shown(tokens: usize, cap: Option<usize>) -> bool {
+    tokens <= cap.unwrap_or(MAX_LAYOUT_TOKENS).min(MAX_LAYOUT_TOKENS)
+}
 
 /// How a model's processor turns a picture into tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +147,19 @@ impl Metrics {
                 .as_u64()
                 .ok_or_else(|| format!("media metrics need a whole number `{key}`: {v}"))
         };
+        // Pixels, milliseconds or a rate, which layout divides by.
+        let divisor = |key: &str| {
+            u32::try_from(number(key)?)
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("media metrics need `{key}` above zero and at most {}: {v}", u32::MAX))
+        };
+        // A limit on a side: no picture has a side past 32 bits, so a larger one limits nothing.
+        let limit = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        let tiles = |key: &str| match u32::try_from(number(key)?) {
+            Ok(n) if n <= MAX_PARTS => Ok(n),
+            _ => Err(too_many_tiles()),
+        };
         match v["kind"].as_str() {
             Some("grid") => {
                 let (cell, min, max) = (number("cell")?, number("min")?, number("max")?);
@@ -156,13 +185,9 @@ impl Metrics {
                         .map(String::from)
                         .ok_or_else(|| format!("media metrics need `{key}`: {v}"))
                 };
-                let tile = number("tile")?;
-                if tile == 0 {
-                    return Err(format!("media metrics need a tile above zero: {v}"));
-                }
                 Ok(Metrics::Canvas {
-                    tile: tile as u32,
-                    max_tiles: number("max_tiles")?.max(1) as u32,
+                    tile: divisor("tile")?,
+                    max_tiles: tiles("max_tiles")?.max(1),
                     per_tile: number("per_tile")? as usize,
                     start: text("start")?,
                     end: text("end")?,
@@ -174,55 +199,39 @@ impl Metrics {
             }
             Some("dyntiles") => {
                 let text = |key: &str| v[key].as_str().unwrap_or_default().to_string();
-                let tile = number("tile")?;
-                if tile == 0 {
-                    return Err(format!("media metrics need a tile above zero: {v}"));
-                }
                 Ok(Metrics::DynTiles {
-                    tile: tile as u32,
+                    tile: divisor("tile")?,
                     per_tile: number("per_tile")? as usize,
-                    min_tiles: number("min_tiles")?.max(1) as u32,
-                    max_tiles: number("max_tiles")?.max(1) as u32,
+                    min_tiles: tiles("min_tiles")?.max(1),
+                    max_tiles: tiles("max_tiles")?.max(1),
                     tie_more: v["tie"] == "more",
                     start: text("start"),
                     end: text("end"),
                 })
             }
-            Some("ovis_grid") => {
-                let cell = number("cell")?;
-                if cell == 0 {
-                    return Err(format!("media metrics need a cell above zero: {v}"));
-                }
-                Ok(Metrics::OvisGrid {
-                    cell: cell as u32,
-                    min: number("min")?,
-                    max: number("max")?,
-                    wrap: v["wrap"].as_u64().unwrap_or(0) as usize,
-                })
-            }
-            Some("lines") => {
-                let (patch, downsample) = (number("patch")?, number("downsample")?);
-                if patch == 0 || downsample == 0 {
-                    return Err(format!("media metrics need a patch and a downsample above zero: {v}"));
-                }
-                Ok(Metrics::Lines {
-                    patch: patch as u32,
-                    downsample: downsample as u32,
-                    max_tokens: number("max_tokens")?.max(3) as usize,
-                    min_pixels: number("min_pixels")?,
-                    max_wh_ratio: v["max_wh_ratio"].as_u64().map(|r| r as u32),
-                })
-            }
+            Some("ovis_grid") => Ok(Metrics::OvisGrid {
+                cell: divisor("cell")?,
+                min: number("min")?,
+                max: number("max")?,
+                wrap: v["wrap"].as_u64().unwrap_or(0) as usize,
+            }),
+            Some("lines") => Ok(Metrics::Lines {
+                patch: divisor("patch")?,
+                downsample: divisor("downsample")?,
+                max_tokens: number("max_tokens")?.max(3) as usize,
+                min_pixels: number("min_pixels")?,
+                max_wh_ratio: v["max_wh_ratio"].as_u64().map(limit),
+            }),
             Some("rows") => {
-                let (cell, longest) = (number("cell")?, number("longest")?);
-                if cell == 0 || longest < cell {
+                let (cell, longest) = (divisor("cell")?, limit(number("longest")?));
+                if longest < cell {
                     return Err(format!(
                         "media metrics need a cell above zero within the longest side: {v}"
                     ));
                 }
                 Ok(Metrics::Rows {
-                    cell: cell as u32,
-                    longest: longest as u32,
+                    cell,
+                    longest,
                     row_end: v["row_end"].as_str().unwrap_or_default().into(),
                     end: v["end"].as_str().unwrap_or_default().into(),
                 })
@@ -234,17 +243,13 @@ impl Metrics {
                         .map(String::from)
                         .ok_or_else(|| format!("media metrics need `{key}`: {v}"))
                 };
-                let cell = number("cell")?;
-                if cell == 0 || number("tile")? == 0 {
-                    return Err(format!("media metrics need a cell and a tile above zero: {v}"));
-                }
                 Ok(Metrics::Tiles {
-                    cell: cell as u32,
+                    cell: divisor("cell")?,
                     min: number("min")?,
                     max: number("max")?,
-                    tile: number("tile")? as u32,
-                    min_tiles: number("min_tiles")? as u32,
-                    max_tiles: number("max_tiles")? as u32,
+                    tile: divisor("tile")?,
+                    min_tiles: tiles("min_tiles")?,
+                    max_tiles: tiles("max_tiles")?,
                     split_over: number("split_over")?,
                     start: text("start")?,
                     end: text("end")?,
@@ -260,20 +265,14 @@ impl Metrics {
                 Ok(Metrics::Patches {
                     patch: patch as u32,
                     limit: number("limit")?.max(4),
-                    side: v["side"].as_u64().map(|n| n as u32),
+                    side: v["side"].as_u64().map(limit),
                 })
             }
-            Some("rate") => {
-                let ms = number("ms")?;
-                if ms == 0 {
-                    return Err(format!("media metrics need a rate above zero: {v}"));
-                }
-                Ok(Metrics::Rate {
-                    ms: ms as u32,
-                    extra: v["extra"].as_u64().unwrap_or(0) as usize,
-                    most: v["most"].as_u64().map(|n| n as usize),
-                })
-            }
+            Some("rate") => Ok(Metrics::Rate {
+                ms: divisor("ms")?,
+                extra: v["extra"].as_u64().unwrap_or(0) as usize,
+                most: v["most"].as_u64().map(|n| n as usize),
+            }),
             Some("frames") => {
                 let text = |key: &str| {
                     v[key]
@@ -281,31 +280,38 @@ impl Metrics {
                         .map(String::from)
                         .ok_or_else(|| format!("media metrics need `{key}`: {v}"))
                 };
-                let cell = number("cell")?;
-                if cell == 0 || number("fps")? == 0 {
-                    return Err(format!("media metrics need a cell and a frame rate above zero: {v}"));
-                }
                 Ok(Metrics::Frames {
-                    cell: cell as u32,
+                    cell: divisor("cell")?,
                     min: number("min")?,
                     max: number("max")?,
                     total: number("total")?,
-                    fps: number("fps")? as u32,
+                    fps: divisor("fps")?,
                     min_frames: number("min_frames")?,
                     max_frames: number("max_frames")?,
                     open: text("open")?,
                     close: text("close")?,
                 })
             }
-            Some(name) if crate::media_kinds::known(name) => Ok(Metrics::Named {
-                name: name.to_string(),
-                params: v.clone(),
-            }),
+            Some(name) if crate::media_kinds::known(name) => {
+                // A named rule reads its own parameters, and goes through every grid of its tiles.
+                let most = |key: &str| v[key].as_u64().unwrap_or(0);
+                if most("max_tiles").max(most("max_crops")) > MAX_PARTS as u64 {
+                    return Err(too_many_tiles());
+                }
+                Ok(Metrics::Named {
+                    name: name.to_string(),
+                    params: v.clone(),
+                })
+            }
             _ => Err(format!(
                 "media metrics need kind \"grid\", \"fixed\", \"rate\" or \"frames\": {v}"
             )),
         }
     }
+}
+
+fn too_many_tiles() -> String {
+    format!("RangeError: a picture is cut into at most {MAX_PARTS} tiles")
 }
 
 /// A model's size rules for the files it takes: part of its tokenizer, as its vocabulary is.
@@ -348,6 +354,8 @@ impl Rules {
         } else {
             &both["image_processor"]
         };
+        // A configuration file can say anything: its rule is checked as an app's own is.
+        let rule = |v: J| Metrics::parse(&v).ok();
         let mut rules = Rules::default();
         match image["image_processor_type"].as_str().unwrap_or("") {
             // A grid of patch x merge cells, after the picture's sides are rounded to the grid
@@ -365,15 +373,13 @@ impl Rules {
                 if let (Some(patch), Some(merge), Some(min), Some(max)) =
                     (image["patch_size"].as_u64(), image["merge_size"].as_u64(), least, most)
                 {
-                    rules.image = Metrics::parse(
-                        &serde_json::json!({"kind": "grid", "cell": patch * merge, "min": min, "max": max}),
-                    )
-                    .ok();
+                    let cell = patch.saturating_mul(merge);
+                    rules.image = rule(json!({"kind": "grid", "cell": cell, "min": min, "max": max}));
                 }
             }
             // A count that follows the picture's shape (measured on a real server, 11 sizes).
             "Gemma4ImageProcessor" | "Gemma4UnifiedImageProcessor" => {
-                rules.image = image["max_soft_tokens"].as_u64().map(|most| Metrics::Shape { most });
+                rules.image = rule(json!({"kind": "shape", "most": image["max_soft_tokens"]}));
             }
             // Pixtral's rows (measured on a real server with fourteen sizes).
             "PixtralImageProcessor" | "PixtralImageProcessorFast"
@@ -386,20 +392,14 @@ impl Rules {
                     // Measured on real servers: Pixtral's own models ([IMG]) write a break after
                     // each row and an end; LightOnOCR (<|image_pad|>) writes the cells alone.
                     let plain = both["image_token"] != "[IMG]";
-                    rules.image = Some(Metrics::Rows {
-                        cell: (patch * merge) as u32,
-                        longest: longest as u32,
-                        row_end: if plain {
-                            String::new()
-                        } else {
-                            both["image_break_token"].as_str().unwrap_or_default().into()
-                        },
-                        end: if plain {
-                            String::new()
-                        } else {
-                            both["image_end_token"].as_str().unwrap_or_default().into()
-                        },
-                    });
+                    let marker = |key: &str| if plain { J::Null } else { both[key].clone() };
+                    rules.image = rule(json!({
+                        "kind": "rows",
+                        "cell": patch.saturating_mul(merge),
+                        "longest": longest,
+                        "row_end": marker("image_break_token"),
+                        "end": marker("image_end_token"),
+                    }));
                 }
             }
             // LFM2-VL's tiles (measured on a real server with fourteen sizes).
@@ -426,30 +426,29 @@ impl Rules {
                     n("max_tiles"),
                     n("max_num_patches"),
                 ) {
-                    let cell = patch * down;
+                    let cell = patch.saturating_mul(down);
+                    let pixels = |cells: u64| cells.saturating_mul(cell).saturating_mul(cell);
                     let tolerance = image["max_pixels_tolerance"].as_f64().unwrap_or(2.0);
-                    rules.image = Some(Metrics::Tiles {
-                        cell: cell as u32,
-                        min: least * cell * cell,
-                        max: most * cell * cell,
-                        tile: tile as u32,
-                        min_tiles: min_tiles as u32,
-                        max_tiles: max_tiles as u32,
-                        split_over: (patches as f64 * (patch * patch) as f64 * tolerance) as u64,
-                        start: "<|image_start|>".into(),
-                        end: "<|image_end|>".into(),
-                        marker: "<|img_row_{r}_col_{c}|>".into(),
-                        thumbnail: "<|img_thumbnail|>".into(),
-                    });
+                    rules.image = rule(json!({
+                        "kind": "tiles",
+                        "cell": cell,
+                        "min": pixels(least),
+                        "max": pixels(most),
+                        "tile": tile,
+                        "min_tiles": min_tiles,
+                        "max_tiles": max_tiles,
+                        "split_over": (patches as f64 * patch.saturating_mul(patch) as f64 * tolerance) as u64,
+                        "start": "<|image_start|>",
+                        "end": "<|image_end|>",
+                        "marker": "<|img_row_{r}_col_{c}|>",
+                        "thumbnail": "<|img_thumbnail|>",
+                    }));
                 }
             }
             // Kimi-VL's patches (no processor type named; these keys are its).
             "" if image["in_token_limit"].is_u64() && image["patch_size"].is_u64() && image["pad_input"] == true => {
-                rules.image = Some(Metrics::Patches {
-                    patch: image["patch_size"].as_u64().unwrap_or(14) as u32,
-                    limit: image["in_token_limit"].as_u64().unwrap_or(4096),
-                    side: None,
-                });
+                let (patch, limit) = (&image["patch_size"], &image["in_token_limit"]);
+                rules.image = rule(json!({"kind": "patches", "patch": patch, "limit": limit}));
             }
             // Gemma 3n: the same count for every picture (measured on a real server).
             _ if both["processor_class"] == "Gemma3nProcessor" && both["image_seq_length"].is_u64() => {
@@ -492,24 +491,21 @@ impl Rules {
         // DeepSeek V4.1's lines of cells, from its vision settings (SGLang's own sizing code).
         let vision = &config["vision_config"];
         if vision["model_type"] == "deepseek_v41_vision" {
-            let n = |key: &str| vision[key].as_u64();
-            rules.image = Some(Metrics::Lines {
-                patch: n("patch_size").unwrap_or(14) as u32,
-                downsample: n("downsample_ratio").unwrap_or(3) as u32,
-                max_tokens: n("max_image_tokens").unwrap_or(1024) as usize,
-                min_pixels: n("min_pixels").unwrap_or(295_936),
-                max_wh_ratio: n("max_wh_ratio").map(|r| r as u32),
-            });
+            let n = |key: &str, default: u64| vision[key].as_u64().unwrap_or(default);
+            rules.image = rule(json!({
+                "kind": "lines",
+                "patch": n("patch_size", 14),
+                "downsample": n("downsample_ratio", 3),
+                "max_tokens": n("max_image_tokens", 1024),
+                "min_pixels": n("min_pixels", 295_936),
+                "max_wh_ratio": vision["max_wh_ratio"],
+            }));
         }
         // Gemma 4's sound: measured on a real server (40 ms a token, rounded up, 2 around).
         if both["feature_extractor"]["feature_extractor_type"] == "Gemma4AudioFeatureExtractor"
             && let (Some(ms), Some(most)) = (both["audio_ms_per_token"].as_u64(), both["audio_seq_length"].as_u64())
         {
-            rules.audio = Some(Metrics::Rate {
-                ms: ms as u32,
-                extra: 2,
-                most: Some(most as usize),
-            });
+            rules.audio = rule(json!({"kind": "rate", "ms": ms, "extra": 2, "most": most}));
         }
         rules
     }
@@ -546,9 +542,7 @@ pub fn fit(
 ) -> Option<Placed> {
     let (cell, min, max) = match *metrics {
         Metrics::Fixed { tokens } => {
-            return max_tokens
-                .is_none_or(|cap| tokens <= cap)
-                .then_some(Placed { tokens, size: None });
+            return shown(tokens, max_tokens).then_some(Placed { tokens, size: None });
         }
         // The largest whole grid of the picture's proportions within `most` cells: each side
         // is the square root of `most` times that side over the other, rounded down.
@@ -557,7 +551,7 @@ pub fn fit(
             // scaled to `most` cells of 48 by 48 pixels, each side floored in floating point; a
             // picture too thin for one cell across is one cell by its proportion, at most `most`.
             let (w, h) = (natural.0.max(1) as u64, natural.1.max(1) as u64);
-            let f = ((most * 48 * 48) as f64 / (w * h) as f64).sqrt();
+            let f = (most as f64 * 2304.0 / (w * h) as f64).sqrt();
             let (mut rows, mut cols) = (
                 (f * h as f64 / 48.0).floor() as u64,
                 (f * w as f64 / 48.0).floor() as u64,
@@ -567,25 +561,19 @@ pub fn fit(
             } else if cols == 0 {
                 (cols, rows) = (1, (h / w).min(most));
             }
-            let tokens = (rows * cols) as usize;
-            return max_tokens
-                .is_none_or(|cap| tokens <= cap)
-                .then_some(Placed { tokens, size: None });
+            let tokens = rows.saturating_mul(cols) as usize;
+            return shown(tokens, max_tokens).then_some(Placed { tokens, size: None });
         }
         // The processor's own count; the file goes as it is. Over a cap it is not shown.
         Metrics::Lines { .. } => {
             let tokens = lines_tokens(metrics, natural);
-            return max_tokens
-                .is_none_or(|cap| tokens <= cap)
-                .then_some(Placed { tokens, size: None });
+            return shown(tokens, max_tokens).then_some(Placed { tokens, size: None });
         }
         // As it is: the processor's own rule. Under a cap: sent on the two-patch grid, inside
         // the patch limit, where the processor leaves it as it is.
         Metrics::Patches { patch, limit, side } => {
             let natural_tokens = patches_tokens(patch, limit, side, natural);
-            if max_tokens.is_none_or(|cap| natural_tokens <= cap)
-                && min_tokens.is_none_or(|floor| natural_tokens >= floor)
-            {
+            if shown(natural_tokens, max_tokens) && min_tokens.is_none_or(|floor| natural_tokens >= floor) {
                 return Some(Placed {
                     tokens: natural_tokens,
                     size: None,
@@ -595,7 +583,7 @@ pub fn fit(
             let grid = Metrics::Grid {
                 cell: cell as u32,
                 min: cell * cell,
-                max: limit * patch as u64 * patch as u64,
+                max: limit.saturating_mul(patch as u64 * patch as u64),
             };
             let placed = fit(&grid, natural, max_tokens, min_tokens, object_fit)?;
             return Some(Placed {
@@ -616,13 +604,12 @@ pub fn fit(
         }
         Metrics::OvisGrid { .. } => {
             let tokens = ovis_tokens(metrics, natural);
-            return max_tokens
-                .is_none_or(|cap| tokens <= cap)
-                .then_some(Placed { tokens, size: None });
+            return shown(tokens, max_tokens).then_some(Placed { tokens, size: None });
         }
     };
     let (w0, h0) = (natural.0.max(1) as u64, natural.1.max(1) as u64);
-    let cells = |w: u64, h: u64| (w / cell) * (h / cell);
+    let cells = |w: u64, h: u64| (w / cell).saturating_mul(h / cell);
+    let pixels = |cells: u64| cells.saturating_mul(cell).saturating_mul(cell);
     // Python's round(): a half goes to the even neighbour (720 / 32 = 22.5 is 22 cells).
     let multiple = |n: u64| {
         let (whole, rest) = (n / cell, n % cell);
@@ -638,7 +625,13 @@ pub fn fit(
             (exact / cell).max(1) * cell
         };
         let (mut w, mut h) = (scale(w0, h0), scale(h0, w0));
-        while w * h > area && (w > cell || h > cell) {
+        // One cell across: as long as the area allows (the loop below, all its steps at once).
+        if h == cell {
+            w = w.min((area / h / cell).max(1) * cell);
+        } else if w == cell {
+            h = h.min((area / w / cell).max(1) * cell);
+        }
+        while w.saturating_mul(h) > area && (w > cell || h > cell) {
             if w >= h && w > cell { w -= cell } else { h -= cell }
         }
         (w, h)
@@ -648,13 +641,13 @@ pub fn fit(
     // and floored to the grid; under `min`, both scaled up and rounded up (nothing taken back).
     let (mut w, mut h) = (multiple(w0), multiple(h0));
     let c = cell as f64;
-    if w * h > max {
+    if w.saturating_mul(h) > max {
         let beta = ((w0 * h0) as f64 / max as f64).sqrt();
         (w, h) = (
             (((w0 as f64 / beta) / c).floor() as u64).max(1) * cell,
             (((h0 as f64 / beta) / c).floor() as u64).max(1) * cell,
         );
-    } else if w * h < min {
+    } else if w.saturating_mul(h) < min {
         let beta = (min as f64 / (w0 * h0) as f64).sqrt();
         (w, h) = (
             (((w0 as f64 * beta) / c).ceil() as u64) * cell,
@@ -662,7 +655,7 @@ pub fn fit(
         );
     }
     let smallest = at_least(w0.min(cell), h0.min(cell), min, cell);
-    let smallest = if w * h <= smallest.0 * smallest.1 {
+    let smallest = if w.saturating_mul(h) <= smallest.0.saturating_mul(smallest.1) {
         (w, h)
     } else {
         smallest
@@ -672,8 +665,8 @@ pub fn fit(
             if object_fit == ObjectFit::None || cells(smallest.0, smallest.1) > cap {
                 return None;
             }
-            (w, h) = within((cap * cell * cell).min(max));
-            if w * h < min {
+            (w, h) = within(pixels(cap).min(max));
+            if w.saturating_mul(h) < min {
                 // The shape cannot be kept inside both the cap and the bounds: the smallest.
                 (w, h) = smallest;
             }
@@ -681,7 +674,7 @@ pub fn fit(
                 return None;
             }
         } else if object_fit == ObjectFit::Contain {
-            let (cw, ch) = within((cap * cell * cell).min(max));
+            let (cw, ch) = within(pixels(cap).min(max));
             if cells(cw, ch) > cells(w, h) {
                 (w, h) = (cw, ch);
             }
@@ -690,15 +683,16 @@ pub fn fit(
     if let Some(floor) = min_tokens.map(|f| f as u64)
         && cells(w, h) < floor
     {
-        let most = max_tokens.map_or(max, |cap| (cap as u64 * cell * cell).min(max));
-        let (fw, fh) = at_least(w0, h0, (floor * cell * cell).min(most), cell);
-        if fw * fh <= most {
+        let most = max_tokens.map_or(max, |cap| pixels(cap as u64).min(max));
+        let (fw, fh) = at_least(w0, h0, pixels(floor).min(most), cell);
+        if fw.saturating_mul(fh) <= most {
             (w, h) = (fw, fh);
         }
     }
-    let size = (w as u32, h as u32);
-    Some(Placed {
-        tokens: cells(w, h) as usize,
+    let size = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let tokens = cells(w, h) as usize;
+    shown(tokens, None).then_some(Placed {
+        tokens,
         size: (size != natural).then_some(size),
     })
 }
@@ -724,17 +718,18 @@ pub fn fit_clip(metrics: &Metrics, length_ms: u64, max_tokens: Option<usize>) ->
         .into_iter()
         .flatten()
         .min();
-    match allowed {
-        Some(0) => None,
-        Some(allowed) if natural > allowed => Some(PlacedClip {
-            tokens: allowed + extra,
-            keep_ms: Some(allowed as u64 * ms as u64),
-        }),
-        _ => Some(PlacedClip {
-            tokens: natural + extra,
+    let placed = match allowed {
+        Some(0) => return None,
+        Some(allowed) if natural > allowed => PlacedClip {
+            tokens: allowed.saturating_add(extra),
+            keep_ms: Some((allowed as u64).saturating_mul(ms as u64)),
+        },
+        _ => PlacedClip {
+            tokens: natural.saturating_add(extra),
             keep_ms: None,
-        }),
-    }
+        },
+    };
+    shown(placed.tokens, None).then_some(placed)
 }
 
 /// What a video file says about itself: its frames, its frames a second, and a frame's size.
@@ -784,11 +779,11 @@ pub fn fit_video(metrics: &Metrics, video: Video) -> Option<PlacedVideo> {
         }
     };
     // How many frames: `fps` a second, within the least and the most, an even number.
-    let least = (*min_frames).div_ceil(2) * 2;
+    let least = (*min_frames).div_ceil(2).saturating_mul(2);
     let most = (*max_frames).min(frames) / 2 * 2;
     let wanted = frames as f64 / video.fps * *fps as f64;
     let count = ((wanted.max(least as f64).min(most as f64).min(frames as f64) / 2.0).floor() * 2.0) as u64;
-    if count < 2 || count > frames {
+    if count < 2 || count > frames || count / 2 > MAX_PARTS as u64 {
         return None;
     }
     // Which frames: evenly from the first to the last (numpy's linspace, cut to whole numbers,
@@ -824,14 +819,12 @@ pub fn fit_video(metrics: &Metrics, video: Video) -> Option<PlacedVideo> {
     // The time before each pair: the middle of its two frames' times (a last frame alone is
     // paired with itself), to a tenth of a second.
     let times: Vec<f64> = taken.iter().map(|&i| i as f64 / video.fps).collect();
-    let stamps = times
+    let stamps: Vec<String> = times
         .chunks(2)
         .map(|pair| format!("<{:.1} seconds>", (pair[0] + pair[pair.len() - 1]) / 2.0))
         .collect();
-    Some(PlacedVideo {
-        stamps,
-        cells: ((hb / cell) * (wb / cell)) as usize,
-    })
+    let cells = ((hb / cell) * (wb / cell)) as usize;
+    shown(stamps.len().saturating_mul(cells), None).then_some(PlacedVideo { stamps, cells })
 }
 
 /// A video's frames, frame rate and size, read from an MP4 or MOV file's own tables.
@@ -852,7 +845,7 @@ pub fn video_info(src: &str) -> Result<Video, String> {
                 0 => (8, to - at),
                 n => (8, n),
             };
-            if size < head || at + size > to {
+            if size < head || size > to - at {
                 break;
             }
             found.push((kind, at + head, at + size));
@@ -980,7 +973,7 @@ pub fn clip_length_ms(src: &str) -> Result<u64, String> {
 pub fn clipped(src: &str, keep_ms: u64, from_end: bool) -> Result<String, String> {
     let data = bytes(src)?;
     let w = wav(&data)?;
-    let frames = (w.len / w.frame).min((keep_ms * w.rate as u64 / 1000) as usize);
+    let frames = (w.len / w.frame).min((keep_ms.saturating_mul(w.rate as u64) / 1000) as usize);
     let start = if from_end {
         w.at + w.len / w.frame * w.frame - frames * w.frame
     } else {
@@ -995,7 +988,7 @@ pub fn clipped(src: &str, keep_ms: u64, from_end: bool) -> Result<String, String
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&w.channels.to_le_bytes());
     out.extend_from_slice(&w.rate.to_le_bytes());
-    out.extend_from_slice(&(w.rate * w.frame as u32).to_le_bytes());
+    out.extend_from_slice(&w.rate.saturating_mul(w.frame as u32).to_le_bytes());
     out.extend_from_slice(&(w.frame as u16).to_le_bytes());
     out.extend_from_slice(&w.bits.to_le_bytes());
     out.extend_from_slice(b"data");
@@ -1044,24 +1037,12 @@ pub fn tiles_layout(
         min: *min,
         max: *max,
     };
-    let tokens = |pieces: &[Piece]| pieces.iter().map(piece_tokens).sum::<usize>();
     let (w, h) = (natural.0.max(1) as u64, natural.1.max(1) as u64);
     let mut pieces = vec![Piece::Marker(start.clone())];
     if w * h > *split_over {
         // The tile layout nearest the picture's proportions, among those with min..=max tiles,
         // fewer tiles first; on a tie, more tiles when the picture is over half their area.
-        let mut layouts: Vec<(u64, u64)> = vec![];
-        for n in *min_tiles as u64..=*max_tiles as u64 {
-            for cols in 1..=n {
-                for rows in 1..=n {
-                    let count = cols * rows;
-                    if count >= *min_tiles as u64 && count <= *max_tiles as u64 && !layouts.contains(&(cols, rows)) {
-                        layouts.push((cols, rows));
-                    }
-                }
-            }
-        }
-        layouts.sort_by_key(|&(c, r)| c * r);
+        let layouts = tile_layouts(*min_tiles, *max_tiles);
         let aspect = w as f64 / h as f64;
         let side = *tile as u64;
         let (mut best, mut best_diff) = ((1u64, 1u64), f64::INFINITY);
@@ -1069,7 +1050,7 @@ pub fn tiles_layout(
             let diff = (aspect - cols as f64 / rows as f64).abs();
             if diff < best_diff {
                 (best, best_diff) = ((cols, rows), diff);
-            } else if diff == best_diff && (w * h) as f64 > 0.5 * (side * side * cols * rows) as f64 {
+            } else if diff == best_diff && (w * h) as f64 > 0.5 * (side * side).saturating_mul(cols * rows) as f64 {
                 best = (cols, rows);
             }
         }
@@ -1087,9 +1068,11 @@ pub fn tiles_layout(
             fit(&block, natural, None, None, ObjectFit::ScaleDown)?.tokens,
         ));
         pieces.push(Piece::Marker(end.clone()));
-        if max_tokens.is_none_or(|cap| tokens(&pieces) <= cap) {
+        if shown(total_tokens(&pieces), max_tokens) {
             return Some((pieces, None));
         }
+        // With no cap it is laid out as the processor lays it out or not at all.
+        max_tokens?;
         pieces.truncate(1);
     }
     // One block: as it is, or, over a cap, shrunk on the grid (2 tokens are the markers).
@@ -1126,8 +1109,12 @@ pub fn rows_layout(
         return None;
     };
     let cell = *cell as u64;
-    let layout = |w: u64, h: u64| -> Vec<Piece> {
-        let (cols, rows) = (w.div_ceil(cell).max(1), h.div_ceil(cell).max(1));
+    // Whether a grid is laid out under the cap, counted before a piece of it is made.
+    let fits = |cols: u64, rows: u64| {
+        let ends = (rows - 1) * u64::from(!row_end.is_empty()) + u64::from(!end.is_empty());
+        rows <= MAX_PARTS as u64 && shown(rows.saturating_mul(cols).saturating_add(ends) as usize, max_tokens)
+    };
+    let layout = |cols: u64, rows: u64| -> Vec<Piece> {
         let mut pieces = vec![];
         for r in 0..rows {
             pieces.push(Piece::Cells(cols as usize));
@@ -1139,7 +1126,6 @@ pub fn rows_layout(
         }
         pieces
     };
-    let tokens = |pieces: &[Piece]| pieces.iter().map(piece_tokens).sum::<usize>();
     // As the processor takes it: its longest side brought down to `longest`, cut to whole
     // pixels.
     let (w0, h0) = (natural.0.max(1) as u64, natural.1.max(1) as u64);
@@ -1149,25 +1135,30 @@ pub fn rows_layout(
     } else {
         (w0, h0)
     };
-    let pieces = layout(w.max(1), h.max(1));
-    if max_tokens.is_none_or(|cap| tokens(&pieces) <= cap) {
-        return Some((pieces, None));
+    let (cols, rows) = (w.div_ceil(cell).max(1), h.div_ceil(cell).max(1));
+    if fits(cols, rows) {
+        return Some((layout(cols, rows), None));
     }
-    let cap = max_tokens.unwrap_or(usize::MAX);
+    max_tokens?;
     // Smaller, on the grid: the largest whole number of cells across that fits, keeping the
-    // shape as closely as the grid allows.
-    let mut best = None;
-    let mut cols = w.div_ceil(cell);
-    while cols >= 1 {
-        let rows = ((h as f64 * cols as f64 / w as f64).round() as u64).max(1);
-        let pieces = layout(cols * cell, rows * cell);
-        if tokens(&pieces) <= cap {
-            best = Some((pieces, Some(((cols * cell) as u32, (rows * cell) as u32))));
-            break;
+    // shape as closely as the grid allows. Fewer cells across are never more tokens, so it is
+    // found by halving.
+    let rows_of = |cols: u64| ((h as f64 * cols as f64 / w as f64).round() as u64).max(1);
+    let (mut cols, mut over) = (0, w.div_ceil(cell) + 1);
+    while over - cols > 1 {
+        let middle = cols + (over - cols) / 2;
+        if fits(middle, rows_of(middle)) {
+            cols = middle
+        } else {
+            over = middle
         }
-        cols -= 1;
     }
-    best
+    if cols == 0 {
+        return None;
+    }
+    let rows = rows_of(cols);
+    let size = (u32::try_from(cols * cell).ok()?, u32::try_from(rows * cell).ok()?);
+    Some((layout(cols, rows), Some(size)))
 }
 
 /// A picture on a canvas of tiles (Llama 4's processor, checked against its code and two hosted
@@ -1195,10 +1186,8 @@ pub fn canvas_layout(
     // Every grid's scale; the smallest that is at least 1, else the largest; on a tie, fewer tiles.
     let mut grids: Vec<(f64, u32, u32)> = vec![];
     for rows in 1..=*max_tiles {
-        for cols in 1..=*max_tiles {
-            if rows * cols <= *max_tiles {
-                grids.push(((cols as f64 * t / w).min(rows as f64 * t / h), rows, cols));
-            }
+        for cols in 1..=*max_tiles / rows {
+            grids.push(((cols as f64 * t / w).min(rows as f64 * t / h), rows, cols));
         }
     }
     let fitting: Vec<_> = grids.iter().filter(|g| g.0 >= 1.0).copied().collect();
@@ -1231,8 +1220,7 @@ pub fn canvas_layout(
     pieces.push(Piece::Marker(global.clone()));
     pieces.push(Piece::Run(patch.clone(), *per_tile));
     pieces.push(Piece::Marker(end.clone()));
-    let total: usize = pieces.iter().map(piece_tokens).sum();
-    max_tokens.is_none_or(|cap| total <= cap).then_some((pieces, None))
+    shown(total_tokens(&pieces), max_tokens).then_some((pieces, None))
 }
 
 /// A picture under a named rule (`src/media_kinds`): its layout, as pieces. `None` over a cap:
@@ -1245,6 +1233,9 @@ pub fn named_layout(
     let Metrics::Named { name, params } = metrics else {
         return Ok(None);
     };
+    if natural.0.max(natural.1) > MAX_NAMED_SIDE {
+        return Ok(None);
+    }
     let runs = crate::media_kinds::layout(name, params, natural.0.max(1), natural.1.max(1))?;
     let pieces: Vec<Piece> = runs
         .into_iter()
@@ -1255,8 +1246,24 @@ pub fn named_layout(
             Some(name) => Piece::Run(name, n),
         })
         .collect();
-    let total: usize = pieces.iter().map(piece_tokens).sum();
-    Ok(max_tokens.is_none_or(|cap| total <= cap).then_some(pieces))
+    Ok(shown(total_tokens(&pieces), max_tokens).then_some(pieces))
+}
+
+/// How many tokens a layout is.
+fn total_tokens(pieces: &[Piece]) -> usize {
+    pieces.iter().map(piece_tokens).fold(0, usize::saturating_add)
+}
+
+/// Every layout of `least` to `most` tiles, as columns and rows: by their number, and among those
+/// of one number in the order the processors list them (for each count up from `least`, the
+/// layouts with no side longer than it).
+fn tile_layouts(least: u32, most: u32) -> Vec<(u64, u64)> {
+    let (least, most) = (least as u64, most as u64);
+    let mut layouts: Vec<(u64, u64)> = (1..=most)
+        .flat_map(|cols| (least.div_ceil(cols).max(1)..=most / cols).map(move |rows| (cols, rows)))
+        .collect();
+    layouts.sort_unstable_by_key(|&(cols, rows)| (cols * rows, least.max(cols).max(rows), cols));
+    layouts
 }
 
 /// How many tokens a piece of a layout is.
@@ -1303,7 +1310,7 @@ pub fn ovis_tokens(metrics: &Metrics, size: (u32, u32)) -> usize {
         let beta = (min as f64 / (w * h)).sqrt();
         (gw, gh) = ((w * beta / c).ceil() * c, (h * beta / c).ceil() * c);
     }
-    ((gw / c) * (gh / c)) as usize + wrap
+    (((gw / c) * (gh / c)) as usize).saturating_add(wrap)
 }
 
 /// A picture in dynamic tiles (InternVL's processor, checked against its code): its layout.
@@ -1326,18 +1333,7 @@ pub fn dyntiles_layout(
         return None;
     };
     let (w, h) = (natural.0.max(1) as u64, natural.1.max(1) as u64);
-    let mut layouts: Vec<(u64, u64)> = vec![];
-    for n in *min_tiles as u64..=*max_tiles as u64 {
-        for cols in 1..=n {
-            for rows in 1..=n {
-                let count = cols * rows;
-                if count >= *min_tiles as u64 && count <= *max_tiles as u64 && !layouts.contains(&(cols, rows)) {
-                    layouts.push((cols, rows));
-                }
-            }
-        }
-    }
-    layouts.sort_by_key(|&(c, r)| c * r);
+    let layouts = tile_layouts(*min_tiles, *max_tiles);
     let aspect = w as f64 / h as f64;
     let side = *tile as u64;
     let (mut best, mut best_diff) = ((1u64, 1u64), f64::INFINITY);
@@ -1349,7 +1345,7 @@ pub fn dyntiles_layout(
             let more = if *tie_more {
                 cols * rows > best.0 * best.1
             } else {
-                (w * h) as f64 > 0.5 * (side * side * cols * rows) as f64
+                (w * h) as f64 > 0.5 * (side * side).saturating_mul(cols * rows) as f64
             };
             if more {
                 best = (cols, rows);
@@ -1362,12 +1358,11 @@ pub fn dyntiles_layout(
     if !start.is_empty() {
         pieces.push(Piece::Marker(start.clone()));
     }
-    pieces.push(Piece::Cells(*per_tile * pieces_count as usize));
+    pieces.push(Piece::Cells(per_tile.saturating_mul(pieces_count as usize)));
     if !end.is_empty() {
         pieces.push(Piece::Marker(end.clone()));
     }
-    let total: usize = pieces.iter().map(piece_tokens).sum();
-    max_tokens.is_none_or(|cap| total <= cap).then_some((pieces, None))
+    shown(total_tokens(&pieces), max_tokens).then_some((pieces, None))
 }
 
 /// The tokens DeepSeek V4.1's processor gives a picture, as SGLang's `plan_image_grid` and
@@ -1455,13 +1450,20 @@ fn at_least(w0: u64, h0: u64, area: u64, cell: u64) -> (u64, u64) {
         exact.div_ceil(cell).max(1) * cell
     };
     let (mut w, mut h) = (scale(w0, h0), scale(h0, w0));
+    // One cell across: only as long as the area needs (the loop below, all its steps at once).
+    if h == cell {
+        w = w.min(area.div_ceil(h).div_ceil(cell).max(1) * cell);
+    } else if w == cell {
+        h = h.min(area.div_ceil(w).div_ceil(cell).max(1) * cell);
+    }
+    let enough = |w: u64, h: u64| w.saturating_mul(h) >= area;
     // Rounding both sides up can overshoot by a row or a column: take back what is spare.
     loop {
-        if w >= h && w > cell && (w - cell) * h >= area {
+        if w >= h && w > cell && enough(w - cell, h) {
             w -= cell;
-        } else if h > cell && w * (h - cell) >= area {
+        } else if h > cell && enough(w, h - cell) {
             h -= cell;
-        } else if w > cell && (w - cell) * h >= area {
+        } else if w > cell && enough(w - cell, h) {
             w -= cell;
         } else {
             return (w, h);
@@ -2199,6 +2201,148 @@ mod tests {
         let (pieces, _) = canvas_layout(&rule, (672, 336), None).unwrap();
         assert_eq!(pieces.iter().map(piece_tokens).sum::<usize>(), 147 + 145 * 2);
         assert_eq!(pieces[2], Piece::Marker("<|tile_x_separator|>".into()));
+    }
+
+    /// The tile layouts in the order the processors' own code comes to them.
+    #[test]
+    fn tile_layouts_are_listed_as_going_through_every_count_lists_them() {
+        for least in 0..8 {
+            for most in 0..24 {
+                let mut listed: Vec<(u64, u64)> = vec![];
+                for n in least..=most {
+                    for (cols, rows) in (1..=n).flat_map(|cols| (1..=n).map(move |rows| (cols, rows))) {
+                        if (least..=most).contains(&(cols * rows)) && !listed.contains(&(cols, rows)) {
+                            listed.push((cols, rows));
+                        }
+                    }
+                }
+                listed.sort_by_key(|&(cols, rows)| cols * rows);
+                assert_eq!(tile_layouts(least as u32, most as u32), listed, "{least} to {most}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_a_few_pixels_wide_is_sent_at_its_longest() {
+        let grid = |cell: u32| Metrics::Grid {
+            cell,
+            min: 1,
+            max: u64::MAX,
+        };
+        let fitted = |rule: &Metrics, size, most, least| {
+            fit(rule, size, most, least, ObjectFit::ScaleDown).map(|p| (p.tokens, p.size.unwrap()))
+        };
+        assert_eq!(
+            fitted(&GRID, (1, u32::MAX), Some(1000), None),
+            Some((1000, (32, 32_000)))
+        );
+        assert_eq!(
+            fitted(&grid(1), (u32::MAX, 3), Some(1_000_000), None),
+            Some((1_000_000, (1_000_000, 1)))
+        );
+        assert_eq!(
+            fitted(&grid(4096), (100_000, 1), None, Some(1000)),
+            Some((1000, (4_096_000, 4096)))
+        );
+    }
+
+    #[test]
+    fn a_picture_of_too_many_rows_is_laid_out_only_when_a_cap_makes_it_smaller() {
+        let rule = Metrics::Rows {
+            cell: 1,
+            longest: u32::MAX,
+            row_end: "[IMG_BREAK]".into(),
+            end: "[IMG_END]".into(),
+        };
+        assert!(rows_layout(&rule, (1, 100_000), None).is_some());
+        assert_eq!(rows_layout(&rule, (1, 100_001), None), None);
+        let (pieces, size) = rows_layout(&rule, (300_000, 200_000), Some(1000)).unwrap();
+        assert_eq!((size, total_tokens(&pieces)), (Some((38, 25)), 975));
+    }
+
+    #[test]
+    fn a_clip_or_a_video_past_the_most_tokens_is_not_shown() {
+        let rate = |extra: usize| Metrics::Rate {
+            ms: 1,
+            extra,
+            most: None,
+        };
+        assert_eq!(
+            fit_clip(&rate(0), MAX_LAYOUT_TOKENS as u64, None).map(|c| c.tokens),
+            Some(MAX_LAYOUT_TOKENS)
+        );
+        assert_eq!(fit_clip(&rate(1), MAX_LAYOUT_TOKENS as u64, None), None);
+        assert_eq!(fit_clip(&rate(usize::MAX), u64::MAX, None), None);
+        let rule = json!({"kind": "frames", "cell": 28, "min": 784, "max": 602_112, "total": u64::MAX, "fps": 30,
+            "min_frames": u64::MAX, "max_frames": u64::MAX, "open": "", "close": ""});
+        let rule = Metrics::parse(&rule).unwrap();
+        let video = |frames: u64| Video {
+            frames,
+            fps: 30.0,
+            width: 28,
+            height: 28,
+        };
+        assert_eq!(fit_video(&rule, video(200_000)).map(|v| v.stamps.len()), Some(100_000));
+        assert_eq!(fit_video(&rule, video(u32::MAX as u64)), None);
+    }
+
+    /// A processor's configuration is a file like any other: one of sizes no picture can be cut to
+    /// gives no rule.
+    #[test]
+    fn a_processor_configuration_of_cells_nothing_wide_or_of_too_many_tiles_gives_no_rule() {
+        let dir = std::env::temp_dir().join(format!("aff-media-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules = |pre: &J, both: &J| {
+            std::fs::write(dir.join("preprocessor_config.json"), pre.to_string()).unwrap();
+            std::fs::write(dir.join("processor_config.json"), both.to_string()).unwrap();
+            Rules::beside(&dir.join("tokenizer.json"))
+        };
+        let with = |base: &J, key: &str, value: u64| {
+            let mut changed = base.clone();
+            changed[key] = json!(value);
+            changed
+        };
+        let none = json!({});
+        let pixtral =
+            json!({"image_processor_type": "PixtralImageProcessor", "patch_size": 14, "size": {"longest_edge": 1540}});
+        let names = json!({"image_break_token": "[B]", "image_end_token": "[E]", "image_token": "[IMG]", "spatial_merge_size": 2});
+        let lfm = json!({"image_processor_type": "Lfm2VlImageProcessor", "encoder_patch_size": 16, "downsample_factor": 2,
+            "min_image_tokens": 64, "max_image_tokens": 256, "tile_size": 512, "min_tiles": 2, "max_tiles": 10, "max_num_patches": 1024});
+        let kimi = json!({"in_token_limit": 4096, "patch_size": 14, "pad_input": true});
+        let rows = Metrics::Rows {
+            cell: 28,
+            longest: 1540,
+            row_end: "[B]".into(),
+            end: "[E]".into(),
+        };
+        assert_eq!(rules(&pixtral, &names).image, Some(rows));
+        assert_eq!(
+            rules(&kimi, &none).image,
+            Some(Metrics::Patches {
+                patch: 14,
+                limit: 4096,
+                side: None
+            })
+        );
+        let Some(Metrics::Tiles {
+            cell: 32,
+            min: 65_536,
+            max: 262_144,
+            split_over: 524_288,
+            ..
+        }) = rules(&lfm, &none).image
+        else {
+            panic!("{:?}", rules(&lfm, &none).image)
+        };
+        for value in [0, 1 << 32, u64::MAX] {
+            assert_eq!(rules(&with(&pixtral, "patch_size", value), &names).image, None);
+            assert_eq!(rules(&pixtral, &with(&names, "spatial_merge_size", value)).image, None);
+            assert_eq!(rules(&with(&lfm, "downsample_factor", value), &none).image, None);
+            assert_eq!(rules(&with(&lfm, "tile_size", value), &none).image, None);
+            assert_eq!(rules(&with(&kimi, "patch_size", value), &none).image, None);
+        }
+        assert_eq!(rules(&with(&lfm, "max_tiles", 100_001), &none).image, None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
