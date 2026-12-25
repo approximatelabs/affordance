@@ -575,6 +575,7 @@ impl<'p> Interp<'p> {
         out: &mut dyn Out,
         mark: DocumentMark,
     ) -> RResult<Option<Element>> {
+        self.spend_n(COMPONENT_STEPS)?;
         let style = crate::style::compute(&self.prog.styles, name, &attrs, false, &self.ancestry)?;
         self.enter_element(name, &attrs)?;
         if style.hidden {

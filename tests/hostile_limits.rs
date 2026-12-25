@@ -238,6 +238,28 @@ fn a_program_that_makes_more_text_than_memory_holds_is_an_error() {
     }
 }
 
+/// A component takes about five times as long as a plain call, and counts as that many steps.
+#[test]
+fn a_component_counts_as_the_calls_it_takes_as_long_as() {
+    // Seven of the ten million steps a render has are taken by plain calls: one for each, and one
+    // for the function around it.
+    let then = |body: &str, times: u32| {
+        let source = format!(
+            "function C() {{ return null; }}
+            export default function Main() {{
+              Array(3500000).fill(0).forEach(() => {{ C(); }});
+              Array({times}).fill(0).forEach(() => {{ {body}; }});
+              return 'done';
+            }}"
+        );
+        render("components", &source)
+    };
+    assert_eq!(then("C()", 1_490_000).unwrap(), "done");
+    assert_eq!(then("<C/>", 490_000).unwrap(), "done");
+    let error = then("<C/>", 510_000).unwrap_err();
+    assert!(error.contains("out of fuel"), "{error}");
+}
+
 /// What a program's source is read as is sometimes told only by its end. However deep such text nests,
 /// it is read about once for each level, not twice as often for each.
 #[test]

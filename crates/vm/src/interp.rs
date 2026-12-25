@@ -86,6 +86,10 @@ enum Call {
 /// view is an error, never a hung worker that hosts other instances.
 pub const FUEL: u64 = 10_000_000;
 
+/// The steps a component element takes besides the call it makes: its styles, its place among its
+/// siblings and what it lays out take about as long as this many calls.
+pub(crate) const COMPONENT_STEPS: u64 = 4;
+
 thread_local! {
     static COLLECT_AT_INPUT_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
