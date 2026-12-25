@@ -30,7 +30,7 @@ const SYNTAXES: [&str; 13] = [
 const MARK: &str = "Zqxj reply text.";
 
 fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
 }
 fn load(p: PathBuf) -> Option<J> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()

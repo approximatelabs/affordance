@@ -22,6 +22,7 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
     let result = f();
     #[cfg(feature = "profile")]
     if let Some(profile) = profiler {
+        const RUNTIME: &str = "affordance_runtime::runtime::";
         let samples = profile.finish();
         let mut own: std::collections::HashMap<String, usize> = Default::default();
         let mut all: std::collections::HashMap<String, usize> = Default::default();
@@ -32,7 +33,7 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
                 *own.entry(f.clone()).or_default() += n;
             }
             for name in names.iter().collect::<std::collections::BTreeSet<_>>() {
-                if name.starts_with("affordance::") {
+                if name.starts_with("affordance") {
                     *all.entry(name.clone()).or_default() += n;
                 }
             }
@@ -58,8 +59,8 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
             ),
             ("handler start (snapshot)", &["Interp::from_snapshot", "Interp::new"]),
             ("scan steps (app code in memoScan)", &["Interp::memo_scan"]),
-            ("app code", &["affordance::interp::"]),
-            ("runtime", &["affordance::runtime::"]),
+            ("app code", &["affordance_vm::interp::"]),
+            ("runtime", &[RUNTIME]),
         ];
         let mut by_phase: std::collections::BTreeMap<&str, usize> = Default::default();
         for &(ref names, n) in &samples {
@@ -84,11 +85,11 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
                 };
             }
             if phase == "runtime"
-                && let Some(f) = names.iter().find(|f| f.starts_with("affordance::runtime::"))
+                && let Some(f) = names.iter().find(|f| f.starts_with(RUNTIME))
             {
                 *by_phase
                     .entry(Box::leak(
-                        format!("runtime: {}", f.trim_start_matches("affordance::runtime::")).into_boxed_str(),
+                        format!("runtime: {}", f.trim_start_matches(RUNTIME)).into_boxed_str(),
                     ))
                     .or_default() += n;
                 continue;
@@ -106,7 +107,7 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
             let names: Vec<&str> = names
                 .iter()
                 .map(String::as_str)
-                .filter(|n| n.starts_with("affordance::") && !n.contains("{{closure}}"))
+                .filter(|n| n.starts_with("affordance") && !n.contains("{{closure}}"))
                 .take(6)
                 .collect();
             *stacks.entry(names.join(" < ")).or_default() += n;
@@ -117,7 +118,11 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
             eprintln!(
                 "stack {:5.1}% {}",
                 100.0 * *n as f64 / total.max(1) as f64,
-                name.replace("affordance::", "").chars().take(330).collect::<String>()
+                name.replace("affordance_vm::", "")
+                    .replace("affordance_runtime::", "")
+                    .chars()
+                    .take(330)
+                    .collect::<String>()
             );
         }
         for (label, map) in [("self", own), ("incl", all)] {

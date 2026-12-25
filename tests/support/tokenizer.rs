@@ -1,9 +1,7 @@
-//! Integration-test wrapper around the same fixture the library's unit tests use.
+//! The small byte tokenizer the library's unit tests use too.
 #![allow(dead_code)] // Each integration-test binary uses a different subset of the fixture.
-#[path = "../../src/test_support.rs"]
-mod fixture;
 use affordance::emit::Encoder;
-pub use fixture::path;
+pub use affordance_test_support::tokenizer as path;
 
 pub fn encoder() -> Encoder {
     Encoder::from_file(path().to_str().unwrap()).unwrap()

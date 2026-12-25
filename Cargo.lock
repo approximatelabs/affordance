@@ -21,31 +21,98 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "affordance"
 version = "0.2.0"
 dependencies = [
- "ahash",
- "aho-corasick",
+ "affordance-library",
+ "affordance-runtime",
+ "affordance-test-support",
+ "affordance-vm",
  "bytes",
  "chrono",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mimalloc",
+ "regex",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+]
+
+[[package]]
+name = "affordance-library"
+version = "0.2.0"
+dependencies = [
  "include_dir",
- "indexmap",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "affordance-runtime"
+version = "0.2.0"
+dependencies = [
+ "affordance-library",
+ "affordance-test-support",
+ "affordance-vm",
+ "bytes",
+ "chrono",
+ "http-body-util",
+ "hyper",
  "itoa",
- "libm",
  "memmap2",
+ "mimalloc",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stacker",
+ "tokio",
+]
+
+[[package]]
+name = "affordance-test-support"
+version = "0.2.0"
+dependencies = [
+ "num-traits",
+ "serde_core",
+ "serde_json",
+ "smallvec",
+ "syn 3.0.6",
+ "tokenizers",
+]
+
+[[package]]
+name = "affordance-tools"
+version = "0.2.0"
+dependencies = [
+ "affordance",
+ "chrono",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
+name = "affordance-vm"
+version = "0.2.0"
+dependencies = [
+ "affordance-library",
+ "affordance-test-support",
+ "ahash",
+ "aho-corasick",
+ "chrono",
+ "indexmap",
+ "libm",
  "mimalloc",
  "png",
  "pprof",
  "regex",
- "reqwest",
- "rustls",
  "serde",
- "serde-saphyr",
  "serde_json",
  "sha2",
  "stacker",
  "tokenizers",
- "tokio",
  "zune-jpeg",
 ]
 

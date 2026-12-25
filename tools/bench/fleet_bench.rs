@@ -125,7 +125,7 @@ fn main() {
     // (the common case); otherwise a trailing space before `</think>` makes the template rewrite
     // each past reply.
     let exact = args.get(5).is_some_and(|a| a == "exact");
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let enc = Arc::new(
         Encoder::from_file(
             root.join("ref/tokenizers/deepseek-ai__DeepSeek-V4.1-Flash.json")
@@ -285,7 +285,7 @@ fn main() {
             }) {
                 let caller: Vec<String> = names
                     .iter()
-                    .filter(|n| n.starts_with("affordance::"))
+                    .filter(|n| n.starts_with("affordance"))
                     .take(2)
                     .cloned()
                     .collect();

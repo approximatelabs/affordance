@@ -1,0 +1,28 @@
+[package]
+name = "affordance-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+serde_json.workspace = true
+tokenizers.workspace = true
+# The rest are here for their features. The tests of one crate (`cargo test -p affordance-vm`)
+# would otherwise need fewer features of these than the whole workspace does, and Cargo would
+# compile them, and every crate above them, a second time. tools/check-features.sh compares the two.
+num-traits = "0.2"
+serde_core = "1"
+smallvec = { version = "1", features = ["const_generics", "const_new"] }
+
+[build-dependencies]
+# What the derive macros parse with.
+syn = { version = "3", features = ["extra-traits", "fold", "full", "visit"] }
+
+[lints]
+workspace = true

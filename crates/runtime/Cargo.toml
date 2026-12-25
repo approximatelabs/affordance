@@ -1,0 +1,43 @@
+[package]
+name = "affordance-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Affordance's agent runtime: many TSX apps as agents, with model and machine bindings, journals that replay exactly and recovery images"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+include = ["/src/**", "/Cargo.toml", "/LICENSE"]
+
+[dependencies]
+affordance-library.workspace = true
+affordance-vm.workspace = true
+bytes = { workspace = true, optional = true }
+chrono.workspace = true
+hyper = { workspace = true, optional = true }
+itoa.workspace = true
+memmap2.workspace = true
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stacker.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+affordance-test-support.workspace = true
+# For its features only, as the crates that crates/test-support/Cargo.toml lists.
+http-body-util.workspace = true
+mimalloc.workspace = true
+
+[features]
+default = ["http"]
+# Calls over HTTP: model servers, `http` machines and `fetch`.
+http = ["dep:bytes", "dep:hyper", "dep:reqwest", "dep:rustls", "dep:tokio"]
+# Tests that need reference data (the `affordance` package's features say which).
+test-tokenizers = []
+reference-tests = ["test-tokenizers"]
+
+[lints]
+workspace = true

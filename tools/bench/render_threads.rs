@@ -41,7 +41,7 @@ fn main() {
     let threads: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
     let turns: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(100);
     let renders: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(20);
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let tokenizer = root.join("ref/tokenizers/zai-org__GLM-5.3.json").display().to_string();
     let view_path = root.join("views/demo/consumer/glm53.tsx");
     let state = session(turns);

@@ -33,6 +33,6 @@
     }
   },
   "callsites": {
-    "src/profile.rs": "13b1cd0f20df4d1d10cd1452e98e16898396a118f152042ea011992972c1d178"
+    "crates/vm/src/profile.rs": "13b1cd0f20df4d1d10cd1452e98e16898396a118f152042ea011992972c1d178"
   }
 }

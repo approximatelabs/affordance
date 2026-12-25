@@ -1,0 +1,41 @@
+[package]
+name = "affordance-vm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Affordance's TSX language and layout: apps compiled to bytecode, run against state and laid out as exact token ids"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+include = ["/src/**", "/Cargo.toml", "/LICENSE"]
+
+[dependencies]
+affordance-library.workspace = true
+ahash.workspace = true
+aho-corasick.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+libm.workspace = true
+png.workspace = true
+pprof = { workspace = true, optional = true }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stacker.workspace = true
+tokenizers.workspace = true
+zune-jpeg.workspace = true
+
+[dev-dependencies]
+affordance-test-support.workspace = true
+mimalloc.workspace = true
+
+[features]
+# `profile::start`: a sampling profile of a benchmark (the `affordance` package's feature).
+profile = ["dep:pprof"]
+# Tests that need reference data (the `affordance` package's features say which).
+test-tokenizers = []
+reference-tests = ["test-tokenizers"]
+
+[lints]
+workspace = true

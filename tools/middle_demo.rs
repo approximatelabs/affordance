@@ -17,7 +17,7 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let arg = |key: &str| args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str());
     let family = arg("--family").unwrap_or("qwen36");
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let index: J = serde_json::from_str(
         &std::fs::read_to_string(root.join("views/template_apps/index.json")).map_err(|e| e.to_string())?,
     )
