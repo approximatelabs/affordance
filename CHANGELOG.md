@@ -79,7 +79,7 @@
 - The source is a Cargo workspace of five published crates: `affordance-tok` (the tokenizer),
   `affordance-library` (the TSX library and the default tokenizer's file), `affordance-vm` (the
   engine), `affordance-runtime` (agents and their host) and `affordance`, which holds the command and
-  re-exports the same public API at the same paths. With
+  re-exports the public API at the same paths. With
   8 compiler jobs, `cargo build --release` after an edit to one function takes 4.2 to 10.5 s (52.5 to
   66.4 s as one crate), and building the tests with `--profile ci` takes 6.9 to 18.6 s (14.4 to 57.8 s).
 - Text is encoded and decoded by `affordance-tok` instead of the `tokenizers` crate, with the same
@@ -88,6 +88,11 @@
 - A build of `affordance` on Linux x86-64 compiles 71 crates from other projects instead of 195. The
   runtime has its own HTTP client on `hyper` and `rustls` in place of `reqwest`, and reads YAML itself
   in place of `serde-saphyr`. The `memmap2`, `sha2`, `include_dir` and `ahash` crates are replaced too.
+- Public Rust types that came from a replaced crate are the engine's own. `emit::Encoder.tok` and
+  `tok_safe` were a `tokenizers::TokenizerImpl`, and are now a smaller type with the methods for
+  encoding, decoding and looking up tokens. `emit::Encoder.special_ac` was an
+  `aho_corasick::AhoCorasick`, and the hasher of `value::Map` was `ahash::RandomState`. A Rust program
+  that names one of the old types, or calls one of their other methods, has to change.
 - Release binaries are built in a new profile, `dist`, which optimizes all crates together. The command
   is 26.9 MB instead of 32.9 MB, and a session of agent turns takes 5% less CPU time. A build with
   `--release` is incremental, for use during development. The same session takes 10% more CPU time in it
@@ -123,16 +128,33 @@
 
 ### Fixed
 
-- A journal shorter than its last commit is refused with the same size at every restore, and stays as
-  it is. The first refusal could cut an unfinished last line off, or add a missing line end, and the
-  next restore then reported a smaller size or went on.
+- A journal or a store is refused if it is shorter than its last commit, or if its last committed line
+  lost its end. Every restore refuses it in the same words, and the file stays as it is. Before, a
+  restore could cut that line off or add a line end, and the next restore then reported another size or
+  went on without the record.
+- In a run directory without `commit.jsonl`, a restore repairs the last line of a journal or a store
+  before it records the file's length. Before, a crash soon after could make the next restore refuse
+  the file.
 - `affordance config` and `affordance run` refuse numbers that no run can work with, and name the range
-  a field takes. `workers` is 1 to 1,024, a time limit is at most 1,000,000,000 seconds, and `count` is
-  at most 1,000,000. Before, a machine's `timeout_s` near 2^63 made its calls panic, and a `count` of 2^32
-  ran out of memory. A model binding has at most 65,536 `ranks`.
+  a field takes. `workers` is 1 to 1,024 and `input_batch` is 1 to 64. `count` is at most 1,000,000, and
+  a deployment has at most that many instances and that many machines with their copies. Before, a
+  `count` of 2^32 ran out of memory.
+- The time limits of a deployment (`call_timeout_s`, `serve.timeout_s` and a machine's `timeout_s`) are
+  whole seconds from 1 to 1,000,000,000. A 0 is refused. Before, a machine's `timeout_s` near 2^63 made
+  its calls panic. A model binding's `request_timeout_s` still takes any positive number, whole or not, up
+  to about 1.8e19. One that ends after the last moment the system clock can hold, such as 1e19, counts as
+  30 years.
+- A model binding has at most 65,536 `ranks`.
+- An error about a command-line argument or a deployment's field says which one it is and what it takes,
+  and leaves out what was given. Before, a typing error in `--set env.TOKEN=...` could print the token.
+  An error in the YAML of a file still shows the lines around it.
+- In a deployment's YAML, `1` and `"1"` are the same key. A key that `<<` brings in no longer replaces
+  one that the mapping has under either spelling, and a mapping that writes both is an error.
+- A cancelled HTTP request, or one past its deadline, gives its caller nothing more. Before, the caller
+  still received what had already arrived.
 - A KEY of `--set` has at most 64 names. With 32,768 names, `affordance config` ran out of stack.
-- A command-line argument that is not UTF-8 is an error that names it, with exit status 1. Every
-  command panicked on one.
+- A command-line argument that is not UTF-8 is an error that says which argument it is, with exit
+  status 1. Every command panicked on one.
 - A proxy's answer to `CONNECT` is judged by the status in its first line. A number in a later line
   could count as the status. An entry of `NO_PROXY` may have an IPv6 address in brackets
   (`[fd00::]/8`), which matched nothing before.
