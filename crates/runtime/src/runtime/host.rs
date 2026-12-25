@@ -17,6 +17,7 @@ use super::cancel::CancelToken;
 use super::exec::{CallContext, Client, Executor};
 use super::instance::{Command, Input, Instance, InstanceConfig, Metrics, Persistence};
 use super::model::{GenRequest, Model};
+use super::pool::Pool;
 use super::store::Store;
 use crate::View;
 use crate::effects::Outcome;
@@ -327,58 +328,6 @@ enum InputKind {
         props: J,
     },
     Tick,
-}
-
-/// A fixed pool of threads running boxed jobs.
-struct Pool {
-    tx: Mutex<Sender<Box<dyn FnOnce() + Send>>>,
-    /// Jobs running now.
-    running: Arc<AtomicUsize>,
-}
-
-impl Pool {
-    fn new(n: usize, name: &str) -> Pool {
-        let (tx, rx) = channel::<Box<dyn FnOnce() + Send>>();
-        let rx = Arc::new(Mutex::new(rx));
-        let running = Arc::new(AtomicUsize::new(0));
-        for i in 0..n.max(1) {
-            let (rx, running) = (rx.clone(), running.clone());
-            std::thread::Builder::new()
-                .name(format!("{name}-{i}"))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let r = lock(&rx);
-                            r.recv()
-                        };
-                        // A job that panics loses its own work only: the thread serves the next one.
-                        match job {
-                            Ok(job) => {
-                                running.fetch_add(1, Ordering::SeqCst);
-                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                                running.fetch_sub(1, Ordering::SeqCst);
-                            }
-                            Err(_) => return,
-                        }
-                    }
-                })
-                .expect("spawn pool thread");
-        }
-        Pool {
-            tx: Mutex::new(tx),
-            running,
-        }
-    }
-    /// Wait until no job is running, at most `limit`.
-    fn settle(&self, limit: Duration) {
-        let until = Instant::now() + limit;
-        while self.running.load(Ordering::SeqCst) > 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        let _ = lock(&self.tx).send(job);
-    }
 }
 
 #[derive(Default, Clone, Copy, Serialize)]
