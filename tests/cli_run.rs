@@ -722,3 +722,53 @@ fn a_run_raises_its_open_file_limit_to_the_hard_limit() {
     let hard: u64 = limits[1].parse().unwrap_or(u64::MAX);
     assert_eq!(limits[0], hard.min(65_536).to_string(), "{output}");
 }
+
+/// A Unix command line may hold any bytes. An argument that is not UTF-8 is an error that names it,
+/// for every command, wherever it stands.
+#[test]
+#[cfg(unix)]
+fn an_argument_that_is_not_utf_8_is_an_error_that_names_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = temp("not-utf-8");
+    let odd = std::ffi::OsStr::from_bytes(b"app-\xff.tsx");
+    for (before, place) in [
+        (&[][..], "argument 1"),
+        (&["run"], "argument 2"),
+        (&["lint"], "argument 2"),
+        (&["config", "--set"], "argument 3"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_affordance"))
+            .args(before)
+            .arg(odd)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{before:?}: {said}");
+        assert!(
+            said.starts_with(&format!("affordance: {place} is not valid UTF-8")) && said.contains("app-\u{fffd}.tsx"),
+            "{before:?}: {said}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--output results.json` writes the file in the current directory, and a path in a directory that
+/// does not exist yet makes that directory.
+#[test]
+fn an_output_file_may_be_a_bare_name_or_in_a_new_directory() {
+    let dir = temp("output");
+    std::fs::create_dir_all(dir.join("views")).unwrap();
+    std::fs::write(dir.join("views/index.json"), "{}").unwrap();
+    for output in ["results.json", "new/deep/results.json"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_affordance"))
+            .env("AFFORDANCE_ROOT", &dir)
+            .args(["bench", "--output", output])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        stdout(&out);
+        assert_eq!(std::fs::read_to_string(dir.join(output)).unwrap(), "{}", "{output}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

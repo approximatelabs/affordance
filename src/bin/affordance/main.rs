@@ -61,8 +61,25 @@ Development (in a source checkout): check, render-case, bench.
 Deployment format: docs/RUNTIME.md. A deployment's local paths are relative to its file.
 ";
 
+/// The command's arguments, the program's name first. Each is UTF-8, as every file name in a
+/// deployment is; the name is only repeated, so any will do.
+fn arguments() -> Result<Vec<String>, String> {
+    let text = |(n, arg): (usize, std::ffi::OsString)| match arg.into_string() {
+        Ok(arg) => Ok(arg),
+        Err(name) if n == 0 => Ok(name.to_string_lossy().into_owned()),
+        Err(arg) => Err(format!(
+            "argument {n} is not valid UTF-8: {:?} (rename the file, or give another path to it)",
+            arg.to_string_lossy()
+        )),
+    };
+    std::env::args_os().enumerate().map(text).collect()
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args = arguments().unwrap_or_else(|e| {
+        eprintln!("affordance: {e}");
+        std::process::exit(1)
+    });
     let mut command = args.get(1).map(String::as_str).unwrap_or("--help");
     if args.iter().skip(2).any(|a| a == "--help" || a == "-h") {
         command = "--help";
