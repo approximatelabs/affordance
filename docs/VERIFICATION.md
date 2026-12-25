@@ -164,6 +164,9 @@ below it or makes a file longer, and a file that lost committed bytes stays as i
 follows lengths. That the bytes themselves stay is tested on files in `tests/prop_runtime_recovery.rs`.
 A journal has no checksum, so a changed byte that leaves a valid record is not found.
 
+Each of these two harnesses was also checked with a deliberate bug: a place at a token's start that is
+not looked at again, and a repair that ignores the commit. Both fail.
+
 ## Not attempted: replay
 
 "Replaying a journal, or restoring a checkpoint and replaying the newer inputs, reaches the same
