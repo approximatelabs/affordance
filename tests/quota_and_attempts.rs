@@ -5,7 +5,7 @@ use crate::tokenizer;
 use affordance::{
     emit::Encoder,
     runtime::{
-        AttemptMeta, AttemptPhase, CallId, Chat, Credentials, Delta, GenReply, GenRequest, InstanceSpec,
+        AttemptMeta, AttemptPhase, CallId, Chat, Control, Credentials, Delta, GenReply, GenRequest, InstanceSpec,
         LocalQuotaCoordinator, Model, QuotaCoordinator, Runtime, RuntimeConfig, Window,
         cancel::CancelToken,
         model::{FailureKind, ModelError, RetryPolicy, from_config},
@@ -15,14 +15,42 @@ use serde_json::{Value as J, json};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
 };
+
+/// How long a test waits for something that is certain to come before it says what is missing.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// Wait until `ready` holds, looking every 5 ms, for at most `LIMIT`.
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + LIMIT;
+    while !ready() {
+        assert!(Instant::now() < until, "not in {LIMIT:?}: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn arrives<T>(what: &str, rx: &Receiver<T>) -> T {
+    rx.recv_timeout(LIMIT)
+        .unwrap_or_else(|_| panic!("not in {LIMIT:?}: {what}"))
+}
+
+/// Post the event `go`, on which an agent of these tests makes its call.
+fn go(control: &Control, agent: &str) {
+    control.post(agent, "go", json!({}), None).wait().unwrap();
+}
+
+/// The coordinator's state of a quota group now, or nothing if the group is open.
+fn group_state(quota: &LocalQuotaCoordinator, group: &str) -> Option<String> {
+    quota.status(Instant::now()).remove(group).map(|s| s.state)
+}
 
 fn messages_app(name: &str, body: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -108,6 +136,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<RawRequest> {
 
 struct RawServer {
     url: String,
+    address: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -115,35 +144,30 @@ struct RawServer {
 impl RawServer {
     fn start(handler: impl Fn(usize, RawRequest, TcpStream) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let handler = Arc::new(handler);
         let counter = Arc::new(AtomicUsize::new(0));
         let handle = std::thread::spawn(move || {
-            while !stop_flag.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let handler = handler.clone();
-                        let counter = counter.clone();
-                        std::thread::spawn(move || {
-                            if let Some(req) = read_http_request(&mut stream) {
-                                let seq = counter.fetch_add(1, Ordering::SeqCst);
-                                handler(seq, req, stream);
-                            }
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    return;
                 }
+                let handler = handler.clone();
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    if let Some(req) = read_http_request(&mut stream) {
+                        let seq = counter.fetch_add(1, Ordering::SeqCst);
+                        handler(seq, req, stream);
+                    }
+                });
             }
         });
         RawServer {
             url,
+            address,
             stop,
             handle: Some(handle),
         }
@@ -153,6 +177,8 @@ impl RawServer {
 impl Drop for RawServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // The thread waits for a connection: this is its last.
+        let _ = TcpStream::connect(self.address);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -187,9 +213,9 @@ fn chat_request(enc: &Encoder, prompt: &str) -> GenRequest {
 fn chat_client(url: &str, enc: Arc<Encoder>) -> Chat {
     let mut c = Chat::new(&format!("{url}/v1"), "test-model", None, enc);
     c.window = Window::Configured(4096);
-    c.timeout = Duration::from_secs(10);
+    c.timeout = Duration::from_secs(60);
     c.retry = RetryPolicy {
-        for_ms: Some(15_000),
+        for_ms: Some(60_000),
         wait_ms: (50, 200),
         ..RetryPolicy::default()
     };
@@ -200,26 +226,18 @@ fn chat_client(url: &str, enc: Arc<Encoder>) -> Chat {
 fn shared_cooldown_blocks_peer_agent_and_recovers_via_single_probe() {
     let enc = Arc::new(tokenizer::encoder());
     let arrivals: Arc<Mutex<Vec<(String, Instant)>>> = Default::default();
-    let other_arrivals: Arc<Mutex<Vec<Instant>>> = Default::default();
-    let first_429_at: Arc<Mutex<Option<Instant>>> = Default::default();
-    let probe_head_sent = Arc::new(AtomicBool::new(false));
-    let probe_release = Arc::new(AtomicBool::new(false));
-    let probe_saw_concurrent_before_head = Arc::new(AtomicBool::new(false));
-    let probe_in_head_wait = Arc::new(AtomicBool::new(false));
+    let (other_done, other_answered) = channel();
+    let (probe_tx, probe_arrived) = channel();
+    let (head_tx, head_rx) = channel::<()>();
+    let (peer_tx, peer_rx) = channel();
+    let (released_tx, released_while_streaming) = channel();
+    let (head_rx, peer_rx) = (Mutex::new(head_rx), Mutex::new(peer_rx));
 
     let arrivals_s = arrivals.clone();
-    let first_429_s = first_429_at.clone();
-    let probe_head_s = probe_head_sent.clone();
-    let probe_rel_s = probe_release.clone();
-    let probe_conc_s = probe_saw_concurrent_before_head.clone();
-    let probe_wait_s = probe_in_head_wait.clone();
-
     let shared_server = RawServer::start(move |seq, req, mut stream| {
         let tag = last_user_content(&req.body).to_string();
-        let now = Instant::now();
-        arrivals_s.lock().unwrap().push((tag.clone(), now));
+        arrivals_s.lock().unwrap().push((tag.clone(), Instant::now()));
         if seq == 0 {
-            *first_429_s.lock().unwrap() = Some(now);
             let body = r#"{"error":{"message":"rate limited"}}"#;
             let resp = format!(
                 "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -229,20 +247,14 @@ fn shared_cooldown_blocks_peer_agent_and_recovers_via_single_probe() {
             return;
         }
         if seq == 1 {
-            // Probe request: hold briefly BEFORE sending headers to confirm no peer slips in
-            // while the group is in `Probing`, then send 200 SSE headers and hold the stream open
-            // briefly to confirm peers are released at `ResponseHead` without waiting for EOF.
-            probe_wait_s.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(120));
-            probe_wait_s.store(false, Ordering::SeqCst);
+            // The probe: its headers are held until the test has seen the peers wait behind it, and
+            // its stream is held open until one of them has come.
+            let _ = probe_tx.send(());
+            let _ = head_rx.lock().unwrap().recv_timeout(LIMIT);
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: req-probe\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.flush();
-            probe_head_s.store(true, Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !probe_rel_s.load(Ordering::SeqCst) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            let _ = released_tx.send(peer_rx.lock().unwrap().recv_timeout(LIMIT).is_ok());
             let chunk = format!(
                 "data: {}\n\ndata: [DONE]\n\n",
                 json!({"id": "gen-probe", "model": "test-model", "choices": [{"index": 0, "delta": {"content": "ok-probe"}, "finish_reason": "stop"}]})
@@ -250,11 +262,7 @@ fn shared_cooldown_blocks_peer_agent_and_recovers_via_single_probe() {
             let _ = stream.write_all(chunk.as_bytes());
             return;
         }
-        if probe_wait_s.load(Ordering::SeqCst) {
-            probe_conc_s.store(true, Ordering::SeqCst);
-        }
-        // Peer arrived after probe's 200 ResponseHead: let probe finish streaming too!
-        probe_rel_s.store(true, Ordering::SeqCst);
+        let _ = peer_tx.send(());
         let chunk = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n",
             json!({"id": format!("gen-{seq}"), "model": "test-model", "choices": [{"index": 0, "delta": {"content": format!("ok-{tag}")}, "finish_reason": "stop"}]})
@@ -262,27 +270,25 @@ fn shared_cooldown_blocks_peer_agent_and_recovers_via_single_probe() {
         let _ = stream.write_all(chunk.as_bytes());
     });
 
-    let other_s = other_arrivals.clone();
     let other_server = RawServer::start(move |_, _, mut stream| {
-        other_s.lock().unwrap().push(Instant::now());
         let _ = stream.write_all(
             chat_ok_json("other", "ok-other", json!({"prompt_tokens": 1, "completion_tokens": 1})).as_bytes(),
         );
+        let _ = other_done.send(());
     });
 
     let app = messages_app(
         "shared-cooldown",
         r#"
-export default function Main({ tag, delayMs }: { tag: string; delayMs?: number }) {
+export default function Main({ tag, first }: { tag: string; first?: boolean }) {
   const [out, setOut] = useState(null, "out");
-  useEffect(() => {
-    (async () => {
-      if (delayMs) await harness.wait({ ms: delayMs });
-      const r = await model(<Ask tag={tag} />, { max_new: 16 });
-      setOut(r.text);
-      harness.stop(r.text);
-    })();
-  }, []);
+  const ask = async () => {
+    const r = await model(<Ask tag={tag} />, { max_new: 16 });
+    setOut(r.text);
+    harness.stop(r.text);
+  };
+  useEffect(() => { if (first) ask(); }, []);
+  useEvent("go", ask);
   return <Ask tag={out ?? "pending"} />;
 }
 "#,
@@ -298,73 +304,62 @@ export default function Main({ tag, delayMs }: { tag: string; delayMs?: number }
     let mut cfg = runtime_cfg(&app);
     cfg.workers = 2;
     cfg.model_threads = 8;
+    let quota = Arc::new(LocalQuotaCoordinator::new());
+    cfg.quota = Some(quota.clone());
     let mut rt = Runtime::new(cfg, enc.clone(), Arc::new(shared_chat));
     rt.bind_model("other", enc.clone(), Arc::new(other_chat));
 
-    // Agent A fires immediately and triggers 429; Agents B and C start 60 ms later (during cooldown);
-    // Agent Other runs on an unrelated quota group during the same cooldown.
-    rt.add_instance(InstanceSpec::new("agent-a", json!({"tag": "a", "delayMs": 0})))
+    // Agent A calls at once and gets the 429. Agents B and C call while the group cools, as does
+    // Agent Other, whose model is in another quota group.
+    rt.add_instance(InstanceSpec::new("agent-a", json!({"tag": "a", "first": true})))
         .unwrap();
-    rt.add_instance(InstanceSpec::new("agent-b", json!({"tag": "b", "delayMs": 60})))
+    rt.add_instance(InstanceSpec::new("agent-b", json!({"tag": "b"})))
         .unwrap();
-    rt.add_instance(InstanceSpec::new("agent-c", json!({"tag": "c", "delayMs": 60})))
+    rt.add_instance(InstanceSpec::new("agent-c", json!({"tag": "c"})))
         .unwrap();
-    let mut other_spec = InstanceSpec::new("agent-other", json!({"tag": "other", "delayMs": 80}));
+    let mut other_spec = InstanceSpec::new("agent-other", json!({"tag": "other"}));
     other_spec.model = Some("other".into());
     rt.add_instance(other_spec).unwrap();
 
     let control = rt.control();
-    let observed_cooling = Arc::new(AtomicBool::new(false));
-    let obs_flag = observed_cooling.clone();
-    let status_thread = std::thread::spawn(move || {
-        for _ in 0..80 {
-            let st = control.status();
-            if st["cooldowns"]["openrouter"]["state"] == "cooling" {
-                obs_flag.store(true, Ordering::SeqCst);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    let run = std::thread::spawn(move || rt.run().unwrap());
+    wait_until("the 429 closes the group", || {
+        group_state(&quota, "openrouter").is_some()
     });
-
-    let report = rt.run().unwrap();
-    let _ = status_thread.join();
+    for agent in ["agent-b", "agent-c", "agent-other"] {
+        go(&control, agent);
+    }
+    // The group stays closed until the probe's headers, which the test holds: a call in the other
+    // group is answered meanwhile.
+    arrives("a call of the unrelated group is answered", &other_answered);
+    arrives("the probe after the cooldown", &probe_arrived);
+    wait_until("both peers wait behind the probe, and the status says so", || {
+        let status = control.status();
+        status["cooldowns"]["openrouter"]["state"] == "probing" && status["model_queued"] == 2
+    });
+    assert_eq!(
+        arrivals.lock().unwrap().len(),
+        2,
+        "only a single probe may run before ResponseHead arrives"
+    );
+    head_tx.send(()).unwrap();
+    assert!(
+        arrives("the probe's stream ends", &released_while_streaming),
+        "queued peers should be released as soon as the probe's 200 ResponseHead arrives (while streaming)"
+    );
+    let report = run.join().unwrap();
     assert!(report.complete, "all agents should finish: {:?}", report.instances);
 
-    let t429 = first_429_at.lock().unwrap().expect("first 429 recorded");
     let log = arrivals.lock().unwrap().clone();
     assert_eq!(log.len(), 4, "1 initial 429 + 3 successful calls: {log:?}");
-
     // Every request after the initial 429 must wait for the 1s cooldown!
     for (tag, at) in &log[1..] {
-        let delta = at.saturating_duration_since(t429);
+        let delta = at.saturating_duration_since(log[0].1);
         assert!(
             delta >= Duration::from_millis(850),
             "peer {tag} fired too early during 1s cooldown: {delta:?}"
         );
     }
-
-    // No peer slipped through while the single probe was waiting for response headers.
-    assert!(
-        !probe_saw_concurrent_before_head.load(Ordering::SeqCst),
-        "only a single probe may run before ResponseHead arrives"
-    );
-    assert!(probe_head_sent.load(Ordering::SeqCst));
-    assert!(
-        probe_release.load(Ordering::SeqCst),
-        "queued peers should be released as soon as the probe's 200 ResponseHead arrives (while streaming)"
-    );
-
-    // Unrelated quota group completed well before the 1s cooldown ended.
-    let other_at = other_arrivals.lock().unwrap()[0];
-    assert!(
-        other_at.saturating_duration_since(t429) < Duration::from_millis(600),
-        "unrelated quota_group should not be blocked by openrouter cooldown"
-    );
-    assert!(
-        observed_cooling.load(Ordering::SeqCst),
-        "Control::status should surface active cooldowns"
-    );
 }
 
 #[test]
@@ -413,12 +408,18 @@ fn truncated_429_body_still_records_cooldown_at_response_head() {
     // Runtime check: a truncated 429 on agent-a still cools agent-b in the same quota_group.
     let arrivals2: Arc<Mutex<Vec<Instant>>> = Default::default();
     let arrivals2_s = arrivals2.clone();
+    let (peer_called, called) = channel::<()>();
+    let called = Mutex::new(called);
     let server2 = RawServer::start(move |seq, _, mut stream| {
         arrivals2_s.lock().unwrap().push(Instant::now());
         if seq == 0 {
             let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"cut";
             let _ = stream.write_all(resp.as_bytes());
             return;
+        }
+        if seq == 1 {
+            // The run goes on at least until `b` has made its call.
+            let _ = called.lock().unwrap().recv_timeout(LIMIT);
         }
         let _ = stream
             .write_all(chat_ok_json("ok2", "done", json!({"prompt_tokens": 1, "completion_tokens": 1})).as_bytes());
@@ -427,24 +428,33 @@ fn truncated_429_body_still_records_cooldown_at_response_head() {
     let app = messages_app(
         "trunc-429",
         r#"
-export default function Main({ delayMs }: { delayMs?: number }) {
-  useEffect(() => {
-    (async () => {
-      if (delayMs) await harness.wait({ ms: delayMs });
-      const r = await model(<Ask tag="hi" />, { max_new: 16 });
-      harness.stop(r.text);
-    })();
-  }, []);
+export default function Main({ first }: { first?: boolean }) {
+  const ask = async () => {
+    const r = await model(<Ask tag="hi" />, { max_new: 16 });
+    harness.stop(r.text);
+  };
+  useEffect(() => { if (first) ask(); }, []);
+  useEvent("go", ask);
   return <Ask tag="ok" />;
 }
 "#,
     );
     let mut c = chat_client(&server2.url, enc.clone());
     c.quota_group = Some("trunc-group".into());
-    let mut rt = Runtime::new(runtime_cfg(&app), enc.clone(), Arc::new(c));
-    rt.add_instance(InstanceSpec::new("a", json!({"delayMs": 0}))).unwrap();
-    rt.add_instance(InstanceSpec::new("b", json!({"delayMs": 60}))).unwrap();
-    let report = rt.run().unwrap();
+    let mut cfg = runtime_cfg(&app);
+    let quota = Arc::new(LocalQuotaCoordinator::new());
+    cfg.quota = Some(quota.clone());
+    let mut rt = Runtime::new(cfg, enc.clone(), Arc::new(c));
+    rt.add_instance(InstanceSpec::new("a", json!({"first": true}))).unwrap();
+    rt.add_instance(InstanceSpec::new("b", json!({}))).unwrap();
+    let control = rt.control();
+    let run = std::thread::spawn(move || rt.run().unwrap());
+    wait_until("the truncated 429 closes the group", || {
+        group_state(&quota, "trunc-group").is_some()
+    });
+    go(&control, "b");
+    peer_called.send(()).unwrap();
+    let report = run.join().unwrap();
     assert!(report.complete);
     let log = arrivals2.lock().unwrap().clone();
     assert_eq!(log.len(), 3);
@@ -524,13 +534,13 @@ export default function Main({ tag }: { tag: string }) {
 fn inconclusive_probe_hands_off_single_probe_without_reopening() {
     let enc = Arc::new(tokenizer::encoder());
     let attempts = Arc::new(AtomicUsize::new(0));
-    let concurrent_during_probe2 = Arc::new(AtomicBool::new(false));
-    let probe2_waiting = Arc::new(AtomicBool::new(false));
+    let (probe2_tx, probe2_entered) = channel();
+    let (release_tx, release_rx) = channel::<()>();
 
     struct FlakyProbeModel {
         attempts: Arc<AtomicUsize>,
-        probe2_waiting: Arc<AtomicBool>,
-        concurrent_during_probe2: Arc<AtomicBool>,
+        probe2: Sender<()>,
+        release: Mutex<Receiver<()>>,
         enc: Arc<Encoder>,
     }
     impl Model for FlakyProbeModel {
@@ -539,7 +549,7 @@ fn inconclusive_probe_hands_off_single_probe_without_reopening() {
         }
         fn retry(&self) -> RetryPolicy {
             RetryPolicy {
-                for_ms: Some(15_000),
+                for_ms: Some(60_000),
                 wait_ms: (30, 100),
                 ..RetryPolicy::default()
             }
@@ -551,12 +561,9 @@ fn inconclusive_probe_hands_off_single_probe_without_reopening() {
                 return Err(ModelError::of(FailureKind::Unreachable, "dns failed").with_attempt(AttemptMeta::unsent()));
             }
             if n == 1 {
-                // Probe 2 waits briefly before reporting ResponseHead: no third agent should enter yet!
-                self.probe2_waiting.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(120));
-                self.probe2_waiting.store(false, Ordering::SeqCst);
-            } else if self.probe2_waiting.load(Ordering::SeqCst) {
-                self.concurrent_during_probe2.store(true, Ordering::SeqCst);
+                // Probe 2 reports its ResponseHead when the test has seen the others wait behind it.
+                let _ = self.probe2.send(());
+                let _ = self.release.lock().unwrap().recv_timeout(LIMIT);
             }
             let head = AttemptMeta {
                 phase: AttemptPhase::ResponseHead,
@@ -605,23 +612,37 @@ export default function Main({ tag }: { tag: string }) {
 "#,
     );
     let mut cfg = runtime_cfg(&app);
-    cfg.quota = Some(coord);
+    cfg.quota = Some(coord.clone());
     cfg.model_threads = 6;
     let model = Arc::new(FlakyProbeModel {
         attempts: attempts.clone(),
-        probe2_waiting: probe2_waiting.clone(),
-        concurrent_during_probe2: concurrent_during_probe2.clone(),
+        probe2: probe2_tx,
+        release: Mutex::new(release_rx),
         enc: enc.clone(),
     });
     let mut rt = Runtime::new(cfg, enc.clone(), model);
     for tag in ["a", "b", "c"] {
         rt.add_instance(InstanceSpec::new(tag, json!({"tag": tag}))).unwrap();
     }
-    let report = rt.run().unwrap();
-    assert!(report.complete);
-    assert!(
-        !concurrent_during_probe2.load(Ordering::SeqCst),
+    let control = rt.control();
+    let run = std::thread::spawn(move || rt.run().unwrap());
+    arrives("a second probe after the unsent one", &probe2_entered);
+    wait_until("a call waits behind the second probe", || {
+        control.status()["model_queued"].as_u64() > Some(0)
+    });
+    assert_eq!(group_state(&coord, "flaky-group").as_deref(), Some("probing"));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
         "an Unsent probe failure must pass the single probe to the next caller without reopening the group"
+    );
+    release_tx.send(()).unwrap();
+    let report = run.join().unwrap();
+    assert!(report.complete);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        4,
+        "one failed probe and an answer for each agent"
     );
 }
 
@@ -663,14 +684,20 @@ export default function Main() {
     let mut rt = Runtime::new(cfg, enc.clone(), Arc::new(c));
     rt.add_instance(InstanceSpec::new("parked", json!({}))).unwrap();
 
+    let control = rt.control();
     let started = Instant::now();
     let report = rt.run().unwrap();
     let elapsed = started.elapsed();
+    assert_eq!(
+        control.status()["cooldowns"]["long-cool"]["state"],
+        "cooling",
+        "Control::status should surface active cooldowns"
+    );
 
     assert!(report.complete);
     assert_eq!(report.instances[0].stopped, Some(json!({"text": "", "aborted": true})));
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(20),
         "aborted call parked in 30s cooldown took {elapsed:?}"
     );
     assert_eq!(
@@ -703,6 +730,7 @@ export default function Main({ tag }: { tag: string }) {
     // on "persisted-group", and we close the run before the 2s retry fires so "pending" stays outstanding
     // and cooldowns.json is written.
     let run1_t429 = Arc::new(Mutex::new(None::<Instant>));
+    let (limited_tx, limited) = channel();
     let run1_t429_s = run1_t429.clone();
     let server1 = RawServer::start(move |_, req, mut stream| {
         let tag = last_user_content(&req.body);
@@ -724,13 +752,14 @@ export default function Main({ tag }: { tag: string }) {
             body.len()
         );
         let _ = stream.write_all(resp.as_bytes());
+        let _ = limited_tx.send(());
     });
 
     let mut c1 = chat_client(&server1.url, enc.clone());
     c1.quota_group = Some("persisted-group".into());
     // Retry delay shorter than the 2s provider cooldown so Run 2's restore tests cooldown persistence.
     c1.retry = RetryPolicy {
-        for_ms: Some(30_000),
+        for_ms: Some(60_000),
         wait_ms: (100, 100),
         ..RetryPolicy::default()
     };
@@ -747,23 +776,16 @@ export default function Main({ tag }: { tag: string }) {
         .unwrap();
 
     let ctrl1 = rt1.control();
-    let t429_watch = run1_t429.clone();
-    let closer = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let st = ctrl1.status();
-            let done_stopped = st["instances"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|i| i["id"] == "completed" && i["state"] == "stopped"));
-            if t429_watch.lock().unwrap().is_some() && done_stopped {
-                ctrl1.close(Duration::from_millis(200));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    let run1 = std::thread::spawn(move || rt1.run().unwrap());
+    arrives("the pending agent's 429", &limited);
+    wait_until("the other agent stops, and the 429 is recorded", || {
+        let status = ctrl1.status();
+        let mut agents = status["instances"].as_array().into_iter().flatten();
+        agents.any(|i| i["id"] == "completed" && i["state"] == "stopped")
+            && !status["cooldowns"]["persisted-group"].is_null()
     });
-    let report1 = rt1.run().unwrap();
-    let _ = closer.join();
+    ctrl1.close(Duration::ZERO);
+    let report1 = run1.join().unwrap();
     assert!(!report1.complete, "pending agent should still be outstanding");
     assert!(
         dir.join("cooldowns.json").exists(),
@@ -984,15 +1006,20 @@ fn attempt_meta_distinguishes_pre_stream_400_mid_stream_disconnect_rate_limit_an
     );
 
     // 5. Pre-head AbortSignal on streaming Chat never synthesizes fake status Some(200).
-    let s_stall = RawServer::start(|_, _, _stream| {
-        std::thread::sleep(Duration::from_secs(2));
+    let (arrived_tx, arrived) = channel();
+    let (answered, answered_rx) = channel::<()>();
+    let answered_rx = Mutex::new(answered_rx);
+    let s_stall = RawServer::start(move |_, _, _stream| {
+        let _ = arrived_tx.send(());
+        // The connection stays open, without an answer, until the client has given up.
+        let _ = answered_rx.lock().unwrap().recv_timeout(LIMIT);
     });
     let mut c_stall = chat_client(&s_stall.url, enc.clone());
     c_stall.stream = true;
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
+        arrives("the stalled request", &arrived);
         cancel_bg.cancel_by_signal("aborted before headers");
     });
     let mut req_stall = chat_request(&enc, "stall");
@@ -1000,6 +1027,7 @@ fn attempt_meta_distinguishes_pre_stream_400_mid_stream_disconnect_rate_limit_an
     let reply_aborted = c_stall
         .generate_stream(&req_stall, &mut |_| true)
         .expect("signal abort during TTFT resolves as empty aborted reply");
+    let _ = answered.send(());
     assert!(reply_aborted.aborted);
     let meta_aborted = reply_aborted.attempt.as_ref().unwrap();
     assert_eq!(
@@ -1145,15 +1173,14 @@ impl Model for BillingModel {
 #[test]
 fn call_id_stability_and_billing_wrapper_reconcile_without_cooling_peers() {
     let enc = Arc::new(tokenizer::encoder());
-    let peer_arrivals: Arc<Mutex<Vec<Instant>>> = Default::default();
-    let disconnect_at: Arc<Mutex<Option<Instant>>> = Default::default();
-    let peer_arrivals_s = peer_arrivals.clone();
-    let disconnect_s = disconnect_at.clone();
+    let billed_attempts = AtomicUsize::new(0);
+    let (peer_tx, peer_rx) = channel();
+    let peer_rx = Mutex::new(peer_rx);
 
-    let server = RawServer::start(move |seq, req, mut stream| {
+    let server = RawServer::start(move |_, req, mut stream| {
         let tag = last_user_content(&req.body);
         if tag == "peer" {
-            peer_arrivals_s.lock().unwrap().push(Instant::now());
+            let _ = peer_tx.send(());
             let body = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n",
                 json!({
@@ -1166,9 +1193,8 @@ fn call_id_stability_and_billing_wrapper_reconcile_without_cooling_peers() {
             let _ = stream.write_all(body.as_bytes());
             return;
         }
-        if seq == 0 {
+        if billed_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
             // First attempt for "billed": send 200 + generation_id chunk, then disconnect mid-stream.
-            *disconnect_s.lock().unwrap() = Some(Instant::now());
             let body = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: req-billed-0\r\nConnection: close\r\n\r\ndata: {}\n\n",
                 json!({"id": "gen-billed-partial", "model": "test-model", "choices": [{"index": 0, "delta": {"content": "partial"}}]})
@@ -1176,6 +1202,9 @@ fn call_id_stability_and_billing_wrapper_reconcile_without_cooling_peers() {
             let _ = stream.write_all(body.as_bytes());
             return;
         }
+        // The second attempt is answered once the peer's call has come. In a group that the wrapper's
+        // Busy had closed, this attempt would be the probe, and the peer would wait behind it.
+        let _ = peer_rx.lock().unwrap().recv_timeout(LIMIT);
         let body = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n",
             json!({
@@ -1191,14 +1220,13 @@ fn call_id_stability_and_billing_wrapper_reconcile_without_cooling_peers() {
     let app = messages_app(
         "billing-wrapper",
         r#"
-export default function Main({ tag, delayMs }: { tag: string; delayMs?: number }) {
-  useEffect(() => {
-    (async () => {
-      if (delayMs) await harness.wait({ ms: delayMs });
-      const r = await model(<Ask tag={tag} />, { max_new: 16 });
-      harness.stop(r.text);
-    })();
-  }, []);
+export default function Main({ tag }: { tag: string }) {
+  const ask = async () => {
+    const r = await model(<Ask tag={tag} />, { max_new: 16 });
+    harness.stop(r.text);
+  };
+  useEffect(() => { if (tag === "billed") ask(); }, []);
+  useEvent("go", ask);
   return <Ask tag={tag} />;
 }
 "#,
@@ -1215,14 +1243,27 @@ export default function Main({ tag, delayMs }: { tag: string; delayMs?: number }
 
     let mut cfg = runtime_cfg(&app);
     cfg.workers = 2;
+    let quota = Arc::new(LocalQuotaCoordinator::new());
+    cfg.quota = Some(quota.clone());
     let mut rt = Runtime::new(cfg, enc.clone(), wrapper);
     rt.set_quota_group("default", "billing-group");
-    rt.add_instance(InstanceSpec::new("billed", json!({"tag": "billed", "delayMs": 0})))
+    rt.add_instance(InstanceSpec::new("billed", json!({"tag": "billed"})))
         .unwrap();
-    rt.add_instance(InstanceSpec::new("peer", json!({"tag": "peer", "delayMs": 30})))
+    rt.add_instance(InstanceSpec::new("peer", json!({"tag": "peer"})))
         .unwrap();
 
-    let report = rt.run().unwrap();
+    let control = rt.control();
+    let run = std::thread::spawn(move || rt.run().unwrap());
+    let calls = || ledger.lock().unwrap().seen_calls.len();
+    wait_until("the billed call is made again after its disconnect", || calls() == 2);
+    assert_eq!(
+        group_state(&quota, "billing-group"),
+        None,
+        "local wrapper Busy must not trigger provider cooldown for peer"
+    );
+    go(&control, "peer");
+    wait_until("the peer calls while the billed call is unanswered", || calls() == 3);
+    let report = run.join().unwrap();
     assert!(report.complete, "both billed and peer agents should complete");
 
     let l = ledger.lock().unwrap();
@@ -1244,14 +1285,6 @@ export default function Main({ tag, delayMs }: { tag: string; delayMs?: number }
     );
     assert_eq!(billed_calls[0].logical_key(), billed_calls[1].logical_key());
     assert_ne!(billed_calls[0].task, billed_calls[1].task);
-
-    // Wrapper-synthesized FailureKind::Busy did NOT cool the shared quota_group for peer!
-    let t_disc = disconnect_at.lock().unwrap().unwrap();
-    let t_peer = peer_arrivals.lock().unwrap()[0];
-    assert!(
-        t_peer.saturating_duration_since(t_disc) < Duration::from_millis(500),
-        "local wrapper Busy must not trigger provider cooldown for peer"
-    );
 }
 
 #[test]
@@ -1276,16 +1309,15 @@ export default function Main() {
     struct RecordingModel {
         calls: Arc<Mutex<Vec<CallId>>>,
         enc: Arc<Encoder>,
-        block_until_cancelled: bool,
+        /// Told of a call, which is then held until the run cancels it.
+        entered: Option<Sender<()>>,
     }
     impl Model for RecordingModel {
         fn generate(&self, req: &GenRequest) -> Result<GenReply, ModelError> {
             self.calls.lock().unwrap().push(req.call.clone().expect("CallId set"));
-            if self.block_until_cancelled {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !req.cancel.is_cancelled() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+            if let Some(entered) = &self.entered {
+                let _ = entered.send(());
+                wait_until("the closing run cancels the call", || req.cancel.is_cancelled());
                 return Err(ModelError::cancelled("closed"));
             }
             let ids = self
@@ -1305,27 +1337,22 @@ export default function Main() {
     let seen1 = Arc::new(Mutex::new(Vec::<CallId>::new()));
     let mut cfg1 = runtime_cfg(&app);
     cfg1.dir = Some(dir.clone());
+    let (entered_tx, entered) = channel();
     let mut rt1 = Runtime::new(
         cfg1,
         enc.clone(),
         Arc::new(RecordingModel {
             calls: seen1.clone(),
             enc: enc.clone(),
-            block_until_cancelled: true,
+            entered: Some(entered_tx),
         }),
     );
     rt1.add_instance(InstanceSpec::new("agent", json!({}))).unwrap();
     let ctrl1 = rt1.control();
-    let seen1_watch = seen1.clone();
-    let closer = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while seen1_watch.lock().unwrap().is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        ctrl1.close(Duration::from_millis(20));
-    });
-    let report1 = rt1.run().unwrap();
-    let _ = closer.join();
+    let run1 = std::thread::spawn(move || rt1.run().unwrap());
+    arrives("the agent's call", &entered);
+    ctrl1.close(Duration::ZERO);
+    let report1 = run1.join().unwrap();
     assert!(!report1.complete);
 
     let seen2 = Arc::new(Mutex::new(Vec::<CallId>::new()));
@@ -1337,7 +1364,7 @@ export default function Main() {
         Arc::new(RecordingModel {
             calls: seen2.clone(),
             enc: enc.clone(),
-            block_until_cancelled: false,
+            entered: None,
         }),
     )
     .unwrap();

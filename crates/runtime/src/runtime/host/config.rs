@@ -61,9 +61,9 @@ pub struct RuntimeConfig {
     /// Rotate each instance's `trace.jsonl` to `trace.1.jsonl` when it reaches this many bytes.
     /// `None` disables trace rotation.
     pub max_trace_bytes: Option<u64>,
-    /// Threads that make model calls.
+    /// The most threads that make model calls. Each is started when a call finds none free.
     pub model_threads: usize,
-    /// Threads that run machine commands and other host calls.
+    /// The most threads that run machine commands and other host calls, started the same way.
     pub exec_threads: usize,
     /// Model calls in flight at once (the rest wait in arrival order); `None`: `model_threads`.
     /// `Control::set_model_limit` changes it while running, so a controller outside the runtime

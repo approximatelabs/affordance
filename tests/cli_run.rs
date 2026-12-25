@@ -71,7 +71,7 @@ fn config_layers_files_and_overrides_in_order() {
     );
     let text = stdout(&out);
     let body = text.split_once('\n').unwrap().1;
-    let config: serde_json::Value = serde_saphyr::from_str(body).unwrap();
+    let config: serde_json::Value = affordance_runtime::yaml::from_str(body).unwrap();
     assert_eq!(config["model"]["url"], "http://local/v1", "{text}");
     assert_eq!(config["model"]["context"], 200);
     assert_eq!(config["model"]["model"], "0.10", "a quoted value stays a string");

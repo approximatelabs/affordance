@@ -18,15 +18,57 @@ use serde_json::{Value as J, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Where a connection's lines go: written whole, one at a time.
 pub type Sink = Arc<dyn Fn(J) + Send + Sync>;
 
+/// How many requests are being answered. The run's end waits for them: whoever posts an event or
+/// closes the run is told what came of it before the run says that it has ended, or the process
+/// does by going away.
+#[derive(Clone, Default)]
+pub struct Answering(Arc<(Mutex<usize>, Condvar)>);
+
+/// A request that is being answered, until this is dropped.
+pub struct Request(Answering);
+
+impl Answering {
+    pub fn begin(&self) -> Request {
+        self.count(|n| *n += 1);
+        Request(self.clone())
+    }
+
+    /// Wait until every request begun has been answered.
+    pub fn wait(&self) {
+        let (count, changed) = &*self.0;
+        let count = count.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(changed.wait_while(count, |n| *n > 0));
+    }
+
+    fn count(&self, change: impl FnOnce(&mut usize)) {
+        let (count, changed) = &*self.0;
+        change(&mut count.lock().unwrap_or_else(PoisonError::into_inner));
+        changed.notify_all();
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.0.count(|n| *n -= 1);
+    }
+}
+
 /// Handle one control request: `Some` if it is one of this protocol's (its answer, sent on `out`
 /// now or, for a post, once it is committed); `None` for a type it does not know.
-pub fn handle(control: &Control, command: &J, default_target: &str, out: &Sink, done: &Arc<AtomicBool>) -> Option<()> {
+pub fn handle(
+    control: &Control,
+    command: &J,
+    default_target: &str,
+    out: &Sink,
+    done: &Arc<AtomicBool>,
+    request: Request,
+) -> Option<()> {
     let id = command.get("id").cloned();
     let answer = {
         let out = out.clone();
@@ -74,7 +116,10 @@ pub fn handle(control: &Control, command: &J, default_target: &str, out: &Sink, 
                 },
             );
             // Answered once committed, without holding up the next request.
-            std::thread::spawn(move || answer(delivery.wait().map(|()| J::Null)));
+            std::thread::spawn(move || {
+                answer(delivery.wait().map(|()| J::Null));
+                drop(request);
+            });
         }
         "close" => {
             let timeout = command["timeout_ms"]
@@ -134,12 +179,14 @@ pub struct Socket {
     path: PathBuf,
     clients: Arc<Mutex<Vec<Sink>>>,
     done: Arc<AtomicBool>,
+    answering: Answering,
     pub ended: Arc<Mutex<J>>,
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
         self.done.store(true, Ordering::SeqCst);
+        self.answering.wait();
         let ended = self.ended.lock().unwrap().clone();
         for client in self.clients.lock().unwrap().iter() {
             client(json!({"type": "exit", "ended": ended}));
@@ -169,8 +216,9 @@ pub fn listen(path: &Path, control: Control, default_target: String) -> Result<S
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let clients: Arc<Mutex<Vec<Sink>>> = Default::default();
     let done = Arc::new(AtomicBool::new(false));
+    let answering = Answering::default();
     {
-        let (clients, done) = (clients.clone(), done.clone());
+        let (clients, done, answering) = (clients.clone(), done.clone(), answering.clone());
         std::thread::Builder::new()
             .name("control".into())
             .spawn(move || {
@@ -188,9 +236,9 @@ pub fn listen(path: &Path, control: Control, default_target: String) -> Result<S
                     });
                     clients.lock().unwrap().push(sink.clone());
                     let (control, target, done) = (control.clone(), default_target.clone(), done.clone());
-                    let clients = clients.clone();
+                    let (clients, answering) = (clients.clone(), answering.clone());
                     std::thread::spawn(move || {
-                        serve_client(stream, &control, &target, &sink, &done);
+                        serve_client(stream, &control, &target, &sink, &done, &answering);
                         // Gone: it is told nothing more.
                         clients.lock().unwrap().retain(|c| !Arc::ptr_eq(c, &sink));
                     });
@@ -203,6 +251,7 @@ pub fn listen(path: &Path, control: Control, default_target: String) -> Result<S
         path: path.to_path_buf(),
         clients,
         done,
+        answering,
         ended: Arc::new(Mutex::new(J::Null)),
     })
 }
@@ -213,11 +262,13 @@ fn serve_client(
     target: &str,
     out: &Sink,
     done: &Arc<AtomicBool>,
+    answering: &Answering,
 ) {
     // This client's subscriptions end with it.
     let gone = Arc::new(AtomicBool::new(false));
     for line in std::io::BufReader::new(stream).split(b'\n') {
         let Ok(line) = line else { break };
+        let request = answering.begin();
         if done.load(Ordering::SeqCst) {
             break;
         }
@@ -227,7 +278,7 @@ fn serve_client(
         }
         match serde_json::from_str::<J>(&line) {
             Ok(command) => {
-                if handle(control, &command, target, out, &gone).is_none() {
+                if handle(control, &command, target, out, &gone, request).is_none() {
                     let message = format!("unknown command type {:?} ({TYPES})", command["type"]);
                     out(match command.get("id") {
                         Some(id) => json!({"type": "error", "id": id, "message": message}),
@@ -284,4 +335,27 @@ pub fn close_on_signals(control: Control) {
             seen = now;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_end_waits_for_the_requests_that_have_no_answer_yet() {
+        let answering = Answering::default();
+        let requests = [answering.begin(), answering.begin()];
+        let (ended, end) = std::sync::mpsc::channel();
+        let waiting = answering.clone();
+        std::thread::spawn(move || {
+            waiting.wait();
+            ended.send(()).unwrap();
+        });
+        for request in requests {
+            assert!(end.recv_timeout(Duration::from_millis(20)).is_err());
+            drop(request);
+        }
+        end.recv_timeout(Duration::from_secs(60))
+            .expect("both are answered, so the run may end");
+    }
 }

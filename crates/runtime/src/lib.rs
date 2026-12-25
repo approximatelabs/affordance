@@ -7,6 +7,15 @@ pub mod connectors;
 pub mod runtime;
 pub mod scenario;
 
+// For the `affordance` command, which is another package; no part of the API.
+#[cfg(feature = "http")]
+#[doc(hidden)]
+pub mod hyper_io;
+#[cfg(feature = "http")]
+mod url;
+#[doc(hidden)]
+pub mod yaml;
+
 // The engine's modules under the names the runtime's own files use (`crate::value`, ..).
 use affordance_vm::internal::{heap, interp, jsvalue, microtasks, observe};
 use affordance_vm::{
