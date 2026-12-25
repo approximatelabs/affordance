@@ -559,7 +559,7 @@ fn integer_keys_insert_in_linear_time() {
 /// register stack before throwing, so later calls do not see stale values in uninitialized locals.
 #[test]
 fn failed_spread_call_on_non_callable_global_leaves_registers_clean() {
-    let enc = enc();
+    let enc = crate::tokenizer::encoder();
     let src = r#"
 const notFn = 42;
 function checkLocals() {
