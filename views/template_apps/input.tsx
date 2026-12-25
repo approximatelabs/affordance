@@ -45,7 +45,7 @@ const partsOf = r => typeof r === "string" ? [r]
 // its thinking, change its last token): that is the publisher's decision about what the model
 // reads, and the default. A reply it writes exactly as generated keeps its own tokens, so the
 // prompt extends the last one and a server reuses its work. One render of the conversation checks
-// every reply (`publisherCheck`, src/publisher.rs): the publisher's prompt now must start, at a
+// every reply (`publisherCheck`, crates/vm/src/publisher.rs): the publisher's prompt now must start, at a
 // reply, with the prompt that reply answered (the digest it recorded), and continue with the
 // reply's text, its control tokens where the publisher writes them (the format's own tokens, when
 // it gives them) and its stop token. The replies after the last one that fails are kept: a fold

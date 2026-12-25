@@ -44,7 +44,8 @@ jobs:
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked
+        # The four crates, each after those it depends on.
+        run: cargo publish --workspace --locked
   # The release's archives, checked, as registry packages: shared by the two jobs below.
   packages:
     runs-on: ubuntu-24.04

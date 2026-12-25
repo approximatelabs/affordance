@@ -21,7 +21,7 @@ fn main() {
         affordance::runtime::host::pad_heaps();
     }
     if threads > 1 {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let model = match template.as_str() {
             "glm53" => "zai-org__GLM-5.3",
             _ => "deepseek-ai__DeepSeek-V4.1-Flash",
@@ -77,7 +77,7 @@ fn main() {
         );
         return;
     }
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let model = match template.as_str() {
         "glm53" => "zai-org__GLM-5.3",
         _ => "deepseek-ai__DeepSeek-V4.1-Flash",

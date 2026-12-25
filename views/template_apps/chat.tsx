@@ -984,7 +984,7 @@ const idOf = s => { try { return tok[s]?.id; } catch (e) { return undefined; } }
 // hold one, which would reach the model with no file.
 const mediaIds = media => Object.values(media ?? {}).map(idOf).filter(id => id !== undefined);
 
-// How the format writes a tool call, for the reply reader (src/reply_pattern.rs). The format is
+// How the format writes a tool call, for the reply reader (crates/vm/src/reply_pattern.rs). The format is
 // asked to write calls whose every piece is a string that occurs nowhere else, so where each
 // lands is known and what lies between is the format's own writing: one call with one argument,
 // with two, with a number, with none, and two calls; and a turn with thinking.

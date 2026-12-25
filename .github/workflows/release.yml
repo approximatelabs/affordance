@@ -50,14 +50,14 @@ jobs:
           rustup toolchain install 1.90.0 --profile minimal --target ${{ matrix.target }}
           rustup default 1.90.0
       - name: Build
-        run: cargo build --release --locked --bin affordance --target ${{ matrix.target }}
+        run: cargo build --profile dist --locked --bin affordance --target ${{ matrix.target }}
       - name: It runs
-        run: target/${{ matrix.target }}/release/affordance --help
+        run: target/${{ matrix.target }}/dist/affordance --help
       - name: Archive
         run: |
           name="affordance-${{ steps.version.outputs.version }}-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/affordance" LICENSE THIRD_PARTY_NOTICES.md README.md "$name/"
+          cp "target/${{ matrix.target }}/dist/affordance" LICENSE THIRD_PARTY_NOTICES.md README.md "$name/"
           tar -czf "$name.tar.gz" "$name"
           if command -v shasum > /dev/null; then shasum -a 256 "$name.tar.gz"; else sha256sum "$name.tar.gz"; fi > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

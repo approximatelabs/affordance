@@ -12,6 +12,10 @@
     "RUSTSEC-2024-0436": {
       "package": "paste",
       "version": "1.0.15"
+    },
+    "RUSTSEC-2026-0543": {
+      "package": "chrono",
+      "version": "0.4.45"
     }
   },
   "packages": {
@@ -30,9 +34,13 @@
     "paste": {
       "version": "1.0.15",
       "checksum": "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+    },
+    "chrono": {
+      "version": "0.4.45",
+      "checksum": "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
     }
   },
   "callsites": {
-    "src/profile.rs": "13b1cd0f20df4d1d10cd1452e98e16898396a118f152042ea011992972c1d178"
+    "crates/vm/src/profile.rs": "b1488450c23961f2d5aca8a10f36041ea77831c530c5cd7269715ba7ce81a440"
   }
 }

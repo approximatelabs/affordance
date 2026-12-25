@@ -1,0 +1,19 @@
+[package]
+name = "affordance-library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Affordance's TSX library (chat-template apps, hooks, strategies) and default tokenizer, embedded for programs that run without a source checkout"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+# `views` and `assets` here are links to the repository's own directories: a package holds only
+# files under its own directory.
+# The bundled library (`views/`) and default tokenizer, packed at build time.
+include = ["/build.rs", "/src/**", "/views/**", "/assets/gpt2-tokenizer.json", "/Cargo.toml", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

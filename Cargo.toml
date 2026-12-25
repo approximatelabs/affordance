@@ -1,65 +1,107 @@
-[package]
-name = "affordance"
+# The workspace. An edit rebuilds the crate it is in and the crates above it, so each layer is a
+# crate of its own (docs/ARCHITECTURE.md): the bundled TSX library, the language and layout, the
+# agent runtime, and on top this package, `affordance`: the API embedders use and the command.
+[workspace]
+members = ["crates/*", "tools"]
+# What `cargo build` and `cargo test` work on. The development programs (tools/) are built
+# when asked for (`-p affordance-tools`) and by the checks, which take the whole workspace.
+default-members = [".", "crates/library", "crates/runtime", "crates/vm"]
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
-# The integration tests are one program (tests/suite.rs); each file under tests/ is a module of it.
-autotests = false
 rust-version = "1.89"
-description = "Renders app state into exact token ids for a model: a TSX view language and an agent runtime with deterministic replay"
 # Affordance's own code. The chat templates under views/third_party are their publishers',
 # included for interoperability, each under the terms in its folder's NOTICE.md (README,
 # "License").
 license = "Apache-2.0"
-readme = "README.md"
 homepage = "https://affordance.rs"
 repository = "https://github.com/approximatelabs/affordance"
+
+[workspace.dependencies]
+affordance-library = { version = "=0.2.0", path = "crates/library" }
+affordance-runtime = { version = "=0.2.0", path = "crates/runtime", default-features = false }
+affordance-vm = { version = "=0.2.0", path = "crates/vm" }
+# No version: a published crate does not name it.
+affordance-test-support = { path = "crates/test-support" }
+ahash = "0.8.12"
+aho-corasick = "1.1.5"
+bytes = "1"
+chrono = "0.4.45"
+http-body-util = { version = "0.1.5", features = ["channel"] }
+hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+indexmap = "2.14.2"
+itoa = "1"
+libm = "0.2"
+memmap2 = "0.9"
+# Reading and writing a picture, to send it at the size layout gave it (crates/vm/src/media.rs).
+png = "0.18"
+zune-jpeg = "0.5"
+pprof = { version = "0.15", features = ["flamegraph"] }
+regex = "1"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde-saphyr = "2.1.1"
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+stacker = "0.1.25"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
+# For the tests only: nothing a user builds includes it. Loading a tokenizer is hundreds of
+# thousands of small allocations, and the test programs load many on many threads: with the
+# system allocator 64 loads at once took 1,673 ms each, with mimalloc 453 ms.
+mimalloc = { version = "0.1", default-features = false }
+
+[workspace.lints.rust]
+# Kani proof harnesses (crates/vm/src/emit_proofs.rs) build only under `cargo kani`; the Verus
+# specifications in crates/vm/src/fit.rs exist only when Verus reads the file (docs/VERIFICATION.md).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_keep_ghost)"] }
+
+[package]
+name = "affordance"
+version.workspace = true
+edition.workspace = true
+# The integration tests are one program (tests/suite.rs); each file under tests/ is a module of it.
+autotests = false
+rust-version.workspace = true
+description = "Renders app state into exact token ids for a model: a TSX view language and an agent runtime with deterministic replay"
+license.workspace = true
+readme = "README.md"
+homepage.workspace = true
+repository.workspace = true
 documentation = "https://docs.rs/affordance"
 keywords = ["llm", "agents", "tokenizer", "tsx", "prompt"]
 categories = ["development-tools", "text-processing"]
 autobins = false
-include = ["/build.rs", "/src/**", "/assets/**", "/views/**", "/spec/*.md", "/docs/*.md", "/tools/bench/*.rs", "/tools/middle_demo.rs", "/examples/**", "/README.md", "/CONTRIBUTING.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md", "/Cargo.toml", "/Cargo.lock"]
+include = ["/src/**", "/assets/affordance.d.ts", "/assets/tsconfig.json", "/views/demo/hello.tsx", "/spec/*.md", "/docs/*.md", "/examples/**", "/README.md", "/CONTRIBUTING.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md", "/Cargo.toml", "/Cargo.lock"]
 
 [dependencies]
-ahash = "0.8.12"
-itoa = "1"
-libm = "0.2"
-memmap2 = "0.9"
-sha2 = "0.10"
-stacker = "0.1.25"
-aho-corasick = "1.1.5"
-chrono = "0.4.45"
-indexmap = "2.14.2"
-regex = "1"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = { version = "1.0.151", features = ["preserve_order", "float_roundtrip", "raw_value"] }
-reqwest = { version = "0.12.28", optional = true, default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
-rustls = { version = "0.23.46", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
-bytes = { version = "1", optional = true }
-hyper = { version = "1", optional = true, default-features = false, features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1.21", optional = true, default-features = false, features = ["tokio"] }
-http-body-util = { version = "0.1.5", optional = true, features = ["channel"] }
-tokio = { version = "1", optional = true, features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
-pprof = { version = "0.15", features = ["flamegraph"], optional = true }
-serde-saphyr = "2.1.1"
-include_dir = "0.7.4"
-# Reading and writing a picture, to send it at the size layout gave it (src/media.rs).
-png = "0.18"
-zune-jpeg = "0.5"
+affordance-library.workspace = true
+affordance-runtime.workspace = true
+affordance-vm.workspace = true
+bytes = { workspace = true, optional = true }
+chrono.workspace = true
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, optional = true }
 
-# For the tests only: nothing a user builds includes it. Loading a tokenizer is hundreds of
-# thousands of small allocations, and the test programs load many on many threads: with the
-# system allocator 64 loads at once took 1,673 ms each, with mimalloc 453 ms.
-[dev-dependencies.mimalloc]
-version = "0.1"
-default-features = false
+[dev-dependencies]
+affordance-test-support.workspace = true
+mimalloc.workspace = true
+regex.workspace = true
+tokenizers.workspace = true
 
 [features]
 # Generic HTTP host adapter. Renderer-only embedders can use --no-default-features.
 default = ["http"]
-http = ["dep:reqwest", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio", "dep:rustls", "dep:bytes"]
+http = ["affordance-runtime/default", "dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
 # A sampling profile (SIGPROF, no perf events) of the benchmarks: AFFORDANCE_FLAMEGRAPH=out.svg turn_bench ..
-profile = ["dep:pprof"]
+profile = ["affordance-vm/profile"]
 # Tests that load a few publishers' tokenizers, from the archive tools/fetch-test-tokenizers.sh
 # fetches (CI on Linux runs them). Without it they are ignored.
 test-tokenizers = []
@@ -67,10 +109,8 @@ test-tokenizers = []
 # outputs, conformance corpora; docs/DEVELOPING.md says how to fetch it), and the tests above.
 reference-tests = ["test-tokenizers"]
 
-[lints.rust]
-# Kani proof harnesses (src/emit_proofs.rs) build only under `cargo kani`; the Verus
-# specifications in src/fit.rs exist only when Verus reads the file (docs/VERIFICATION.md).
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_keep_ghost)"] }
+[lints]
+workspace = true
 
 [[bin]]
 name = "affordance"
@@ -79,39 +119,6 @@ path = "src/bin/affordance/main.rs"
 [[example]]
 name = "hello"
 path = "examples/embedding/hello.rs"
-
-[[example]]
-name = "middle_demo"
-path = "tools/middle_demo.rs"
-
-[[example]]
-name = "boot_bench"
-path = "tools/bench/boot_bench.rs"
-
-[[example]]
-name = "fleet_bench"
-path = "tools/bench/fleet_bench.rs"
-
-[[example]]
-name = "render_threads"
-path = "tools/bench/render_threads.rs"
-
-[[example]]
-name = "runtime_bench"
-path = "tools/bench/runtime_bench.rs"
-
-[[example]]
-name = "turn_bench"
-path = "tools/bench/turn_bench.rs"
-
-[[example]]
-name = "protocol_survey"
-path = "tools/protocol_survey.rs"
-required-features = ["reference-tests"]
-
-[[example]]
-name = "load_bench"
-path = "tools/bench/load_bench.rs"
 
 [[test]]
 name = "suite"
@@ -122,14 +129,41 @@ path = "tests/suite.rs"
 name = "closures_freed"
 path = "tests/closures_freed.rs"
 
-# The test build in CI: Affordance's own code optimized lightly and built incrementally, so the
-# compiler's saved work (kept in CI's cache from main) is redone only where a change reaches; its
-# dependencies optimized fully (built once and cached). Release builds are unchanged.
+# What an edit costs in each profile, and why: docs/DEVELOPING.md, "Rebuild times".
+
+# Fast incremental optimized rebuilds for local iteration: after an edit the compiler optimizes
+# again only the units the edit reaches. `[profile.release]` stays at standard Cargo defaults so
+# `cargo build --release` and `cargo install` keep full optimization speed.
+#
+# `lto = "off"` belongs with `incremental = true`, here and in `ci`. By default the compiler optimizes
+# the units of a crate a second time, with small functions copied between them. A build stopped in that
+# step (Ctrl-C) makes the next one keep old copies: it reports success, and the program still holds
+# the code from before the edit. Rust 1.89 to 1.99 do this.
+[profile.fast-release]
+inherits = "release"
+incremental = true
+lto = "off"
+
+# What ships (.github/workflows/release.yml), and what to measure a speed with: the crates and their
+# dependencies optimized as one. It takes minutes to build.
+[profile.dist]
+inherits = "release"
+incremental = false
+codegen-units = 1
+lto = "fat"
+
+# The tests, here and in CI: Affordance's own code built incrementally, so the compiler's saved work
+# (kept in CI's cache from main) is redone only where a change reaches; its dependencies optimized
+# fully (built once and cached). At level 1 the compiler lets a crate use generic code compiled for
+# another one. An edit that needs some for a new type, such as a sort in the engine, would then have
+# much of the crates above it compiled again.
 [profile.ci]
 inherits = "dev"
-opt-level = 1
+opt-level = 2
 debug = false
 incremental = true
+lto = "off"
 
 [profile.ci.package."*"]
 opt-level = 3
+codegen-units = 1

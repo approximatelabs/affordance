@@ -8,10 +8,10 @@ functions and closures retain their defining scope during calls and replay. Runt
 loading (`loadModule` from `affordance:compiler`) uses those same owned lexical environments
 and the same executor; apps supply dependency namespaces and own revision selection.
 
-The renderer loads an app and its imports, compiles them to register bytecode (`src/regvm/`),
-evaluates the app against state, lays out its token fragments, and returns exact token IDs plus the
-actions still visible in the final layout. Adapters project those actions into each model's
-protocol. Cropping never leaves an invisible action callable by the model.
+The renderer loads an app and its imports, compiles them to register bytecode
+(`crates/vm/src/regvm/`), evaluates the app against state, lays out its token fragments, and returns
+exact token IDs plus the actions still visible in the final layout. Adapters project those actions
+into each model's protocol. Cropping never leaves an invisible action callable by the model.
 
 An instance's state machine takes one input and returns commands. The host runs model requests,
 machine calls, timers, and message delivery, then feeds their results back as journaled inputs.
@@ -25,18 +25,39 @@ Conversation logs, folding, agent loops, and task-specific tools are TSX library
 The core provides the operations these policies need; it does not choose a task or training
 algorithm. Model servers and command executors are external bindings.
 
-`src/connectors/` supplies host integrations through the existing executor interface. The HTTP
-connector understands HTTP requests and responses; the MCP implementation is a TSX library
-over global Fetch (`views/lib/mcp.tsx`). The embedded standard library (`src/web.tsx`) provides
-Fetch, Headers and buffered Response behavior over the same executor boundary, without MCP
+`crates/runtime/src/connectors/` supplies host integrations through the existing executor interface.
+The HTTP connector understands HTTP requests and responses; the MCP implementation is a TSX library
+over global Fetch (`views/lib/mcp.tsx`). The embedded standard library (`crates/vm/src/web.tsx`)
+provides Fetch, Headers and buffered Response behavior over the same executor boundary, without MCP
 in the engine. Apps choose which discovered tools become affordances. See
 `docs/HTTP_AND_MCP.md` for deployment and replay behavior.
 
+## The crates
+
+The repository is one Cargo workspace. Each crate uses the ones above it in this table, so an edit
+compiles its own crate and those below it.
+
+| Crate | Directory | What it holds |
+|---|---|---|
+| `affordance-library` | `crates/library/` | The TSX library (`views/`) and the default tokenizer, as data |
+| `affordance-vm` | `crates/vm/` | The engine: language, layout, tokenizing and reply parsing. It does no I/O beyond loading an app's files. |
+| `affordance-runtime` | `crates/runtime/` | Instances, the host that runs them, model and machine bindings, journals and recovery, connectors, and scenario tests |
+| `affordance` | the root | The public API, re-exported from the three crates above, and the `affordance` command |
+
+Programs that embed Affordance depend on `affordance`, whose paths (`affordance::View`,
+`affordance::runtime::Runtime`) are the supported ones. The other three crates are published because
+a registry package can only name other registry packages, and their own paths may change in any
+release. What the runtime needs of the engine beyond the public API is in `affordance_vm::internal`,
+which is hidden from the documentation.
+
+Two more crates are never published. `crates/test-support/` holds what the tests share, and `tools/`
+holds the benchmarks and the programs that measure models.
+
 ## Repository boundary
 
-The public framework consists of `src/`, reusable `views/`, the language/runtime specifications,
-API guides, regression tests, and small examples. The one installed binary is `affordance`.
-Rust benchmarks are development examples under `tools/bench/`.
+The public framework consists of the crates above, reusable `views/`, the language/runtime
+specifications, API guides, regression tests, and small examples. The one installed binary is
+`affordance`.
 
 Python in `ref/`, `bench/`, and test support is development tooling. It supplies independent
 reference outputs and tests interoperability; no Python process is required to use the Rust
@@ -53,6 +74,6 @@ model weights, datasets, and game-specific executables belong to the research pr
 
 ## Release boundary
 
-`Cargo.toml` lists the files included in the framework source package. Development caches and
+Each published crate's `Cargo.toml` lists the files in its source package. Development caches and
 run output are ignored. A release must pass the validation in `docs/DEVELOPING.md`; publication
 also requires project license and release metadata to be chosen by the project owner.

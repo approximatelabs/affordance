@@ -16,8 +16,9 @@ A model whose template is the same text as a registered model's uses that model'
 fine-tune keeps its base model's template); otherwise its template is converted
 (tools/jinja2tsx.py). Either way the view is checked against this model's own tokenizer.
 
-Needs: network access to Hugging Face, the Python environment (`uv sync`), and a release build
-(`cargo build --release --features reference-tests --examples`). A model whose tokenizer is a
+Needs: network access to Hugging Face, the Python environment (`uv sync`), and release builds of
+the command and of the survey (`cargo build --release --bin affordance`, `cargo build --release
+-p affordance-tools --bin protocol_survey`). A model whose tokenizer is a
 Python class in its repository also needs Docker: that code is run only in a container with no
 network (ref/sandbox), and a standard tokenizer built from the model's data file must agree with
 it on every text.
@@ -243,10 +244,10 @@ def main(repos, refresh=False):
         rows = {}
         for name in kept if len(kept) <= 4 else [None]:
             env = dict(os.environ) if name is None else {**os.environ, "SURVEY_ONLY": name}
-            rows.update(json.loads(subprocess.run(["./target/release/examples/protocol_survey"], capture_output=True, text=True, env=env).stdout))
+            rows.update(json.loads(subprocess.run(["./target/release/protocol_survey"], capture_output=True, text=True, env=env).stdout))
         json.dump({n: rows[n] for n in kept if n in rows}, open("target/protocol_survey_added.json", "w"))
         subprocess.run([sys.executable, "tools/measure_agents.py", "target/protocol_survey_added.json"], check=True, capture_output=True)
-        # How each one's processor turns a picture into tokens, for layout (src/media.rs).
+        # How each one's processor turns a picture into tokens, for layout (crates/vm/src/media.rs).
         subprocess.run([sys.executable, "tools/measure_media.py", *[n.replace("__", "/", 1) for n in kept]], check=True, capture_output=True)
         for name in kept:
             row = rows.get(name, {"error": "not surveyed"})

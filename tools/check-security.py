@@ -38,7 +38,10 @@ def check():
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     errors, accepted = [], []
     for record in records:
-        advisory, package = record["advisory"], record["package"]
+        advisory, package = record.get("advisory"), record["package"]
+        if not advisory:
+            errors.append(f'{record.get("kind", "warning")}: {package["name"]} {package["version"]}')
+            continue
         rule = policy["advisories"].get(advisory["id"])
         label = f'{advisory["id"]}: {package["name"]} {package["version"]}'
         if not rule or rule["package"] != package["name"] or rule["version"] != package["version"]:
@@ -58,7 +61,7 @@ def check():
             errors.append(f"reviewed callsite changed: {path}")
     # Fail on newly introduced access to the affected APIs, even if dependency versions stay put.
     forbidden = re.compile(r"\b(?:zip|quick_xml|inferno)::|\b(?:read_npz|read_pth|from_pth|from_npz)\b|candle_core::(?:pickle|npy)")
-    for directory in (ROOT / "src", ROOT / "tools/bench", ROOT / "examples"):
+    for directory in (ROOT / "src", ROOT / "crates", ROOT / "tools/bench", ROOT / "examples"):
         for path in directory.rglob("*.rs"):
             source = path.read_text()
             if forbidden.search(source) or ("pprof::" in source and str(path.relative_to(ROOT)) not in policy["callsites"]):

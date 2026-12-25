@@ -13,8 +13,8 @@ reply back. The worked example is `views/demo/consumer/` (one app, three templat
 
 ## 1. Load once, render from many threads
 
-`Encoder` is `Send + Sync` (a compile-time assertion in `src/emit.rs` keeps it that way). Load
-the tokenizer once per process and share it. `View` holds `Rc` values and is `!Send`, so each
+`Encoder` is `Send + Sync` (a compile-time assertion in `crates/vm/src/emit.rs` keeps it that way).
+Load the tokenizer once per process and share it. `View` holds `Rc` values and is `!Send`, so each
 render thread loads its own `View`, bound to the shared encoder:
 
 ```rust

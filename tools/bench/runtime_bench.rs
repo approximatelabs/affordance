@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let (agents, turns, workers, output_kib) = (arg(1, 64), arg(2, 50), arg(3, 8), arg(4, 2));
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let enc =
         Arc::new(Encoder::from_file(root.join("ref/tokenizers/zai-org__GLM-5.3.json").to_str().unwrap()).unwrap());
     let dir = std::env::temp_dir().join(format!("aff-runtime-bench-{}", std::process::id()));

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the proofs in src/fit.rs with Verus (docs/VERIFICATION.md). Not part of the PR gate:
+# Check the proofs in crates/vm/src/fit.rs with Verus (docs/VERIFICATION.md). Not part of the PR gate:
 # it needs the Verus release named below, which an ordinary build does not.
 #
 #   VERUS=/path/to/verus ./tools/verify.sh     (default: `verus` on PATH, then ~/.local/share/verus)
@@ -21,4 +21,4 @@ if [ -z "$verus" ] || [ ! -x "$verus" ]; then
 fi
 "$verus" --version
 # The file is a crate of its own for Verus; the same file is `mod fit` in the ordinary build.
-"$verus" --crate-type lib src/fit.rs
+"$verus" --crate-type lib crates/vm/src/fit.rs

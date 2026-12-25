@@ -6,8 +6,9 @@ Contract authority: [public contracts](../spec/CONTRACTS.md),
 Rendering turns state into a model's tokens; reply parsing turns the model's tokens back into
 thinking, content and tool calls. Every chat view in `views/index.json` has a row in
 `views/reply_protocols.json` that names its reply syntax, the tokens that end a reply, and whether
-the generation prompt ends inside an open thinking block. The parsers live in `src/reply.rs`
-(`Syntax`, `parse_reply_typed`, `Problem`) and `src/reply_formats.rs`.
+the generation prompt ends inside an open thinking block. The parsers live in
+`crates/vm/src/reply.rs` (`Syntax`, `parse_reply_typed`, `Problem`) and
+`crates/vm/src/reply_formats.rs`.
 
 | Syntax | Families (entry views) | Tool calls | Thinking |
 |---|---|---|---|
@@ -47,7 +48,7 @@ markers as special tokens (Mistral `[TOOL_CALLS]`, gpt-oss channels, Glimmer hea
 
 A model bound by its registered name (`docs/MODEL_BINDINGS.md`) may write tool calls in a shape
 none of the parsers above reads. For those, the reader learns the shape from the format itself
-(`syntax: "pattern"`, `src/reply_pattern.rs`).
+(`syntax: "pattern"`, `crates/vm/src/reply_pattern.rs`).
 
 The model's chat template writes an assistant turn's calls into a prompt, and the model was
 trained to write its own calls the same way. So the template app (`views/template_apps/chat.tsx`)
@@ -72,8 +73,8 @@ arguments. `tests/any_model.rs` checks each of those models through the app.
    list (Lumine 2) also sets `"keep_replies": true`, so a past reply stays the tokens it
    generated, and `"tools": false`, so the template writes no tool list. A converted view's row
    overrides what `tools/measure_agents.py` measured from its template.
-3. If the format is new, add a `Syntax` variant (`src/reply.rs`, name in `Syntax::NAMES` /
-   `Syntax::parse`) and its parser in `src/reply_formats.rs` returning `Parts`.
+3. If the format is new, add a `Syntax` variant (`crates/vm/src/reply.rs`, name in `Syntax::NAMES` /
+   `Syntax::parse`) and its parser in `crates/vm/src/reply_formats.rs` returning `Parts`.
 4. Run `cargo test --release --test suite reply_coverage::`. It fails for a view without a row, and it
    round-trips the parser through the view: it renders a conversation without and with an
    assistant turn holding tool calls (one call, two calls, string arguments, with reasoning) and

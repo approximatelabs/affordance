@@ -32,7 +32,7 @@ fn main() {
         .get(2)
         .map(|s| s.split(',').map(|x| x.parse::<usize>().unwrap() * 1000).collect())
         .unwrap_or(vec![24_000, 100_000, 200_000]);
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     // A registered model (`org/name`) runs on the chat app with the model's own format.
     let registered = template.replacen('/', "__", 1);
     let model = match template.as_str() {
@@ -393,7 +393,7 @@ fn main() {
             }) {
                 let caller = names
                     .iter()
-                    .find(|n| n.starts_with("affordance::"))
+                    .find(|n| n.starts_with("affordance"))
                     .cloned()
                     .unwrap_or_default();
                 *alloc.entry(caller).or_default() += n;

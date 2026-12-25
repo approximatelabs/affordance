@@ -174,9 +174,9 @@ trace `request_id`, `generation_id`, `rate_limited`, and raw pre-normalization `
 can return `FailureKind::Busy` with `retry_after` to defer reconciliation on Affordance's retry
 scheduler without cooling other agents in the same `quota_group`.
 
-Every binding uses Affordance's one HTTP client (`src/runtime/http.rs`), the one `fetch` uses
-too, including server-sent events and cancellation. URLs take `http://` or `https://`. Over
-`https://` the server's certificate must chain to a root the operating system trusts or to the
+Every binding uses Affordance's one HTTP client (`crates/runtime/src/runtime/http.rs`), the one
+`fetch` uses too, including server-sent events and cancellation. URLs take `http://` or `https://`.
+Over `https://` the server's certificate must chain to a root the operating system trusts or to the
 Mozilla roots; one that fails is a protocol error, not retried. Proxies come from the environment
 as curl reads them (`HTTPS_PROXY`, `http_proxy`, `ALL_PROXY`, `NO_PROXY`), and loopback addresses
 never use one. Chat takes a single choice; IPv6 literal hosts are supported there.
@@ -314,7 +314,7 @@ Models with budgeted thinking (for example Haiku 4.5) take
 and full replay. The small live check uses Haiku 5.5 with adaptive thinking:
 
 ```bash
-AFFORDANCE_ANTHROPIC_SMOKE=1 cargo test --release --test hosted_client live_native_sessions -- --nocapture
+AFFORDANCE_ANTHROPIC_SMOKE=1 cargo test --release --test suite hosted_client::live_native_sessions -- --nocapture
 ```
 
 `AFFORDANCE_ANTHROPIC_KEY_FILE` names a file with an `ANTHROPIC_API_KEY=` line. It requires cache reads from turn two and exercises native reasoning.
@@ -380,7 +380,7 @@ policy. Binding identity pins the model, its request options and its headers dur
 how the server is reached (address, credentials, timeouts) is not part of it.
 
 ```bash
-AFFORDANCE_RESPONSES_SMOKE=1 cargo test --release --test hosted_client live_native_sessions -- --nocapture
+AFFORDANCE_RESPONSES_SMOKE=1 cargo test --release --test suite hosted_client::live_native_sessions -- --nocapture
 ```
 
 This runs three GPT-6.1-sol app turns with reasoning/tools, checks cache reads from turn two,

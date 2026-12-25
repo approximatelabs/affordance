@@ -7,9 +7,12 @@ says how the tree is laid out, how to check a change, and what a change must not
 
 | Path | What it holds |
 |---|---|
-| `src/` | The Rust library: parser, register bytecode VM (`regvm/`), and interpreter for the TSX subset (`parser.rs`, `interp.rs`, `js*.rs`), layout and token emission (`emit.rs`, `style.rs`, `turns.rs`), reply parsing (`reply.rs`) |
-| `src/runtime/` | The runtime: one instance's event loop (`instance.rs`), the host that runs many (`host.rs`), model bindings (`model.rs`), machines (`exec.rs`), journals and recovery images |
+| `src/lib.rs` | The `affordance` crate as its users see it: its public API, re-exported from the crates below |
 | `src/bin/affordance/` | The `affordance` command: `run` a deployment (`affordance.yaml`), `serve` it over HTTP, `host` it for a frontend over stdio, `config`, `init`, and `render`, `test`, `lint`, `check` |
+| `crates/vm/` | The engine: parser, register bytecode VM (`regvm/`), and interpreter for the TSX subset (`parser.rs`, `interp.rs`, `js*.rs`), layout and token emission (`emit.rs`, `style.rs`, `turns.rs`), reply parsing (`reply.rs`) |
+| `crates/runtime/` | The runtime, in `src/runtime/`: one instance's event loop (`instance.rs`), the host that runs many (`host.rs`, `host/`), model bindings (`model.rs`), machines (`exec.rs`), journals and recovery images |
+| `crates/library/` | `views/` and the default tokenizer, compiled in |
+| `crates/test-support/` | What the tests of every crate share |
 | `views/` | TSX: chat-template apps per model family, libraries (`views/lib/`), context strategies, demos |
 | `spec/` | The normative contracts: `LANGUAGE.md` (the TSX subset and layout), `HARNESS.md` (instances, effects, replay), `CONTRACTS.md` (the map) |
 | `docs/` | Guides: getting started, runtime, model bindings, embedding, development |
@@ -20,9 +23,10 @@ says how the tree is laid out, how to check a change, and what a change must not
 ## Check a change
 
 ```sh
-cargo test --release                       # every test; reference-data tests are ignored without ref/
-./tools/check-engine.sh                    # the PR gate: tests, fmt, clippy -D warnings, docs, lint, package
-cargo run --release --bin affordance -- lint      # TSX in views/, tests/fixtures/, spec/ and docs/
+cargo test --profile ci                          # every test; reference-data tests are ignored without ref/
+cargo test --profile ci --lib -p affordance-vm   # one crate's unit tests, the quickest loop (or -p affordance-runtime)
+./tools/check-engine.sh                          # the PR gate: tests, fmt, clippy -D warnings, docs, lint, packages
+cargo run --profile ci --bin affordance -- lint      # TSX in views/, tests/fixtures/, spec/ and docs/
 ```
 
 Tests that compare against official tokenizer and template output need reference data under
@@ -42,8 +46,8 @@ set exact (`affordance check`).
 - **Ownership.** Application policy (tools, conversation, context folding) is TSX in `views/`.
   The engine adds a primitive only when no composition of existing ones does the job
   ([docs/DESIGN.md](docs/DESIGN.md) shows the reasoning on real decisions). See
-  "Changing the platform" in [CONTRIBUTING.md](CONTRIBUTING.md) before changing `src/runtime/`,
-  `harness.*` or journal semantics.
+  "Changing the platform" in [CONTRIBUTING.md](CONTRIBUTING.md) before changing
+  `crates/runtime/src/runtime/`, `harness.*` or journal semantics.
 - **No compatibility layers.** Change the callers in the same commit.
 
 ## Style

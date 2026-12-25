@@ -89,8 +89,8 @@ not implemented here. Accessing a non-null `response.body` stream fails explicit
 `json()`, `base64()`, or `dataUrl()`. Responses are buffered until complete, so headers and progress
 are not delivered before the body. Keep Response objects local to handlers; persist parsed data.
 
-The standard-library implementation is readable JavaScript in `src/web.tsx`, embedded in the
-engine. Applications can shadow the public globals; its internal classes retain their own
+The standard-library implementation is readable JavaScript in `crates/vm/src/web.tsx`, embedded in
+the engine. Applications can shadow the public globals; its internal classes retain their own
 identities. Node differential tests exercise the supported semantics.
 
 ## Named capabilities and injected Fetch
@@ -200,7 +200,7 @@ Install the optional development oracle outside the shipped runtime:
 ```sh
 npm install --prefix target/mcp-sdk-oracle --ignore-scripts --no-audit --no-fund \
   --save-exact @modelcontextprotocol/server@2.3.1 zod@4.6.7
-cargo test --release --test mcp official_javascript_sdk_server
+cargo test --release --test suite mcp::official_javascript_sdk_server
 ```
 
 Without those packages the SDK-specific test reports that its optional oracle is unavailable.
@@ -226,5 +226,5 @@ header names and arrays of values. A raw call's timeout may shorten the deployme
 increase it.
 
 ```sh
-cargo test --release --test fetch --test http_connector --test mcp
+cargo test --release --test suite -- fetch:: http_connector:: mcp::
 ```

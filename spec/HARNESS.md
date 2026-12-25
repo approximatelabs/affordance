@@ -5,8 +5,8 @@ for a model, plus the actions it offers. **The harness** (this document) runs ap
 browser runs pages: it decides what is mounted where, which model and machines each app may
 use, how its events and effects run, how effects reach the world, and how all of it survives a
 crash. The runtime never calls a model on its own: an app calls it (§3).
-This document is normative for `src/runtime/`. "Is" and "must" describe what the code does.
-Sections marked *not built* describe what it does not do yet.
+This document is normative for `crates/runtime/src/runtime/`. "Is" and "must" describe what the code
+does. Sections marked *not built* describe what it does not do yet.
 
 For ownership, document/computation boundaries and failure guarantees, see
 [CONTRACTS.md](CONTRACTS.md).

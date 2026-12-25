@@ -1,7 +1,7 @@
 """Write into views/index.json what an agent needs to read each model's replies, as measured
 from the model's own format by tools/protocol_survey.rs:
 
-    cargo run --release --features reference-tests --example protocol_survey > target/protocol_survey.json
+    cargo run --release -p affordance-tools --bin protocol_survey > target/protocol_survey.json
     .venv/bin/python tools/measure_agents.py
 
 Each model's entry gets an `agent` row: `stop` (the tokens that end a reply), `in_think`

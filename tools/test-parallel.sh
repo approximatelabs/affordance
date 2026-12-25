@@ -15,7 +15,7 @@ args=(--release --features reference-tests ${CARGO_TEST_ARGS:-})
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 # Every recovery image a test writes is read back and compared with the agent it was taken from
-# (src/runtime/checkpoint.rs).
+# (crates/runtime/src/runtime/checkpoint.rs).
 export AFFORDANCE_VERIFY_IMAGES=1
 if ! cargo test "${args[@]}" --no-run --message-format=json > "$logs/build.json" 2> "$logs/build.err"; then
   cat "$logs/build.err" >&2

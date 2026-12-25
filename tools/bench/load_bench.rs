@@ -1,7 +1,7 @@
 //! How long loading a tokenizer takes, and each stage of it: the cost every program that renders
 //! pays once per model.
 //!
-//!     cargo run --release --example load_bench -- ref/tokenizers/Qwen__Qwen3-8B.json ...
+//!     cargo run --release -p affordance-tools --bin load_bench -- ref/tokenizers/Qwen__Qwen3-8B.json ...
 use std::time::Instant;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
