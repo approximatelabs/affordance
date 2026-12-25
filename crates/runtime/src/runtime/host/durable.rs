@@ -1207,6 +1207,9 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             );
             let file_name = kind.file(generation);
             let file = path.join(&file_name);
+            if committed.is_none() {
+                end_last_line(&id, &file, kind);
+            }
             let len = std::fs::metadata(&file).map(|m| m.len()).ok();
             let keep = match (&committed, named) {
                 (None, _) => len.unwrap_or(0),
@@ -1216,20 +1219,24 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             // Committed bytes that are gone, or a committed file (even empty at a compacted
             // generation) that was removed: what it recorded is lost or its active generation
             // cannot be verified, so refuse to restore or fall back to an earlier generation.
-            if len.is_none() && named.is_some() {
-                let why = format!(
+            // A commit covers whole lines, so one that does not end a line was changed since.
+            let why = if len.is_none() && named.is_some() {
+                Some(format!(
                     "{file_name} is missing, though its last commit recorded generation {generation} ({keep} bytes): refusing to fall back to an earlier generation (restore its files from a copy)"
-                );
-                eprintln!("{id}: {why}");
-                cut.damaged.insert(id.clone(), why);
-                cut.of_mut(kind).insert(id.clone(), (incarnation, generation, keep));
-                continue;
-            }
-            if len.unwrap_or(0) < keep {
-                let why = format!(
+                ))
+            } else if len.unwrap_or(0) < keep {
+                Some(format!(
                     "{file_name} is {} bytes, shorter than its last commit ({keep} bytes): committed inputs are missing, so it is not restored (restore its files from a copy)",
                     len.unwrap_or(0)
-                );
+                ))
+            } else if !ends_a_line(&file, keep) {
+                Some(format!(
+                    "{file_name} has no line end at its last commit ({keep} bytes): committed inputs are damaged, so it is not restored (restore its files from a copy)"
+                ))
+            } else {
+                None
+            };
+            if let Some(why) = why {
                 eprintln!("{id}: {why}");
                 cut.damaged.insert(id.clone(), why);
                 cut.of_mut(kind).insert(id.clone(), (incarnation, generation, keep));
@@ -1238,14 +1245,7 @@ pub(super) fn recover(dir: &Path) -> Result<Cut, String> {
             let Some(len) = len else { continue };
             // Closed cleanly: the files stand as they are (lines added since are taken); the
             // baseline stays what was committed.
-            if closed {
-                if registered {
-                    cut.of_mut(kind)
-                        .insert(id.clone(), (incarnation, generation, keep.min(len)));
-                }
-                continue;
-            }
-            if keep < len {
+            if keep < len && !closed {
                 let saved = set_aside(&file, keep).map_err(|e| format!("{}: {e}", file.display()))?;
                 eprintln!("{id}: {file_name} cut to its last commit, {len} -> {keep} bytes (the rest is in {saved})");
             }
@@ -1313,6 +1313,34 @@ fn cleanup_stale_generations(dir: &Path, active_journal_gen: u64, active_store_g
         if stale {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Whether a line of the file ends at byte `at`, or none comes before it. True of a file that
+/// cannot be read: the instance's restore says why.
+fn ends_a_line(file: &Path, at: u64) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut last = [0];
+    let read = |file: File| file.read_exact_at(&mut last, at - 1);
+    at == 0 || File::open(file).and_then(read).is_err() || last == [b'\n']
+}
+
+/// Without a commit log a file's own records are what was committed. A last line without its end is
+/// completed, or moved aside if a crash cut it, before the first commit records the file's length.
+/// A file with anything else wrong stays as it is, and the instance's restore refuses it.
+fn end_last_line(id: &str, file: &Path, kind: Kind) {
+    let len = std::fs::metadata(file).map_or(0, |m| m.len());
+    if ends_a_line(file, len) {
+        return;
+    }
+    let kind = match kind {
+        Kind::Journal => "journal",
+        Kind::Store => "store",
+    };
+    let rows = crate::runtime::jsonl::JsonLines::<J>::open(file, kind, 0);
+    let errors = rows.map(|rows| rows.into_iter().flatten().find_map(Result::err));
+    if let Err(e) | Ok(Some(e)) = errors {
+        eprintln!("{id}: {e}");
     }
 }
 
@@ -1433,6 +1461,23 @@ mod tests {
         std::fs::write(at(&d, "a").join("journal.jsonl"), "1\n2\n3\n").unwrap();
         assert_eq!(recover(&d).unwrap().journals["a"], (7, 0, 6));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Without a log, a last line without its end is repaired before the first commit records the
+    /// file's length: a crash right after that commit leaves the file as the commit says.
+    #[test]
+    fn a_last_line_is_repaired_before_the_first_commit_records_a_length() {
+        for (tail, journal) in [("{\"cut", "1\n2\n"), ("3", "1\n2\n3\n")] {
+            let d = dir("unlogged");
+            instance(&d, "a", 7, &format!("1\n2\n{tail}"));
+            let first = recover(&d).unwrap();
+            assert_eq!(first.journals["a"], (7, 0, journal.len() as u64));
+            let file = at(&d, "a").join("journal.jsonl");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), journal);
+            std::fs::write(d.join(LOG), record(0, &first)).unwrap();
+            assert_eq!(recover(&d).unwrap(), first);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     /// Only the last line of the log may be torn. A bad line with lines after it is damage, not

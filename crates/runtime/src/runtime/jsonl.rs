@@ -18,15 +18,17 @@ pub(crate) struct JsonLines<T> {
     path: PathBuf,
     kind: &'static str,
     offset: u64,
+    /// How many of the file's bytes a commit made durable. They are never moved or added to.
+    committed: u64,
     done: bool,
     finish_line: bool,
     marker: PhantomData<T>,
 }
 impl<T: DeserializeOwned> JsonLines<T> {
-    pub fn open(path: &Path, kind: &'static str) -> Result<Option<Self>, String> {
-        Self::open_at(path, kind, 0)
+    pub fn open(path: &Path, kind: &'static str, committed: u64) -> Result<Option<Self>, String> {
+        Self::open_at(path, kind, 0, committed)
     }
-    pub fn open_at(path: &Path, kind: &'static str, offset: u64) -> Result<Option<Self>, String> {
+    pub fn open_at(path: &Path, kind: &'static str, offset: u64, committed: u64) -> Result<Option<Self>, String> {
         use std::io::{Seek, SeekFrom};
         let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
@@ -39,6 +41,7 @@ impl<T: DeserializeOwned> JsonLines<T> {
             path: path.into(),
             kind,
             offset,
+            committed,
             done: false,
             finish_line: false,
             marker: PhantomData,
@@ -101,6 +104,14 @@ impl<T: DeserializeOwned> JsonLines<T> {
                 return Ok(None);
             }
             let newline = bytes.ends_with(b"\n");
+            // A commit covers whole lines. One there without its end was changed after it was
+            // committed, so it is not an append that a crash cut.
+            if !newline && self.offset < self.committed {
+                return Err(format!(
+                    "a committed {} record has lost its line end ({} bytes are committed); restore the file from a copy",
+                    self.kind, self.committed
+                ));
+            }
             let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
             let body = body.strip_suffix(b"\r").unwrap_or(body);
             if body.is_empty() {
@@ -177,7 +188,10 @@ mod tests {
             Self(path)
         }
         fn read(&self) -> Result<Vec<Record>, String> {
-            JsonLines::<Record>::open(&self.0.join("records.jsonl"), "test")?
+            self.read_committed(0)
+        }
+        fn read_committed(&self, committed: u64) -> Result<Vec<Record>, String> {
+            JsonLines::<Record>::open(&self.0.join("records.jsonl"), "test", committed)?
                 .unwrap()
                 .map(|row| row.map(|r| r.value))
                 .collect()
@@ -221,6 +235,31 @@ mod tests {
             assert!(complete.ends_with(b"\n"));
             assert_eq!(files.read().unwrap().len(), 2);
             assert_eq!(std::fs::read(&path).unwrap(), complete);
+        }
+    }
+
+    /// The same last line is a cut append where the commit ends before it, and damage where the
+    /// commit covers any of it.
+    #[test]
+    fn a_line_without_its_end_is_repaired_past_the_commit_and_refused_within_it() {
+        let saved = b"{\"text\":\"saved\"}\n".as_slice();
+        for tail in [
+            b"{\"text\":\"cut".as_slice(),
+            b"{\"text\":\"whole\"}",
+            b"{\"text\":\"a\"  ",
+        ] {
+            let files = Files::new();
+            let path = files.0.join("records.jsonl");
+            let bytes = [saved, tail].concat();
+            std::fs::write(&path, &bytes).unwrap();
+            for committed in [saved.len() + 1, bytes.len()] {
+                let error = files.read_committed(committed as u64).unwrap_err();
+                assert!(error.contains("has lost its line end"), "{error}");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert_eq!(std::fs::read_dir(&files.0).unwrap().count(), 1);
+            }
+            files.read_committed(saved.len() as u64).unwrap();
+            assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
         }
     }
 
