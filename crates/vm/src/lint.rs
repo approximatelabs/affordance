@@ -58,10 +58,7 @@ impl std::fmt::Display for Finding {
 
 /// Lint files and directories: `.tsx` files, and the ```tsx blocks of `.md` files.
 pub fn lint_paths(paths: &[PathBuf]) -> Vec<Finding> {
-    let mut files = vec![];
-    for p in paths {
-        collect(p, &mut files);
-    }
+    let mut files = collect(paths);
     files.sort();
     files.dedup();
     let mut out = vec![];
@@ -75,8 +72,28 @@ pub fn lint_paths(paths: &[PathBuf]) -> Vec<Finding> {
     out
 }
 
-fn collect(p: &Path, out: &mut Vec<PathBuf>) {
+/// The files to lint under some paths. A directory is read once, whatever links lead to it: links
+/// can form a loop, or a tree of far more paths than there are directories. Links are followed
+/// after every directory that is reached without one, so a file is named by its own path.
+fn collect(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let (mut files, mut seen, mut links) = (vec![], HashSet::new(), vec![]);
+    for path in paths {
+        walk(path, &mut files, &mut seen, &mut links);
+    }
+    while !links.is_empty() {
+        links.sort();
+        for link in std::mem::take(&mut links) {
+            walk(&link, &mut files, &mut seen, &mut links);
+        }
+    }
+    files
+}
+
+fn walk(p: &Path, files: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, links: &mut Vec<PathBuf>) {
     if p.is_dir() {
+        if !seen.insert(p.canonicalize().unwrap_or_else(|_| p.to_path_buf())) {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(p) else { return };
         for e in rd.flatten() {
             let q = e.path();
@@ -84,10 +101,14 @@ fn collect(p: &Path, out: &mut Vec<PathBuf>) {
             if q.is_dir() && (name.starts_with('.') || name == "target" || name == "node_modules") {
                 continue;
             }
-            collect(&q, out);
+            if q.is_dir() && q.is_symlink() {
+                links.push(q);
+            } else {
+                walk(&q, files, seen, links);
+            }
         }
     } else if p.extension().is_some_and(|e| e == "tsx" || e == "md") {
-        out.push(p.to_path_buf());
+        files.push(p.to_path_buf());
     }
 }
 
