@@ -6,6 +6,7 @@ whose compiler was written for quick rebuilds.
 
     clean        check, development build and release build, each from nothing
     edit         the same three after an edit to one function, in layout and in the runtime
+    unit         building and running the unit tests of the edited crate, after the same edits (the Rust trees)
     tests        building every test program after one edit, and running them
     size         the program's size in bytes
     speed        an agent's turn at 24k, 100k and 200k tokens, starting an agent, one render, a small fleet
@@ -32,7 +33,7 @@ import argparse, atexit, functools, hashlib, json, os, re, resource, shutil, sig
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-STEPS = ["clean", "edit", "tests", "size", "speed", "conformance"]
+STEPS = ["clean", "edit", "unit", "tests", "size", "speed", "conformance"]
 KINDS = ["a changed constant", "a text formatted", "a list built and sorted", "that list removed"]
 MODELS = "Qwen__Qwen3-8B,zai-org__GLM-5.3,deepseek-ai__DeepSeek-V4.1-Flash,openai__gpt-oss-20b,google__gemma-3-4b-it"
 
@@ -209,13 +210,19 @@ class Cargo(Tree):
     def clean(self, target):
         shutil.rmtree(self.targets / target, ignore_errors=True)
 
-    def test(self, what):
+    def test(self, command):
         # Test programs start hundreds of threads that reserve address space, so they get the compiler's limit.
-        took, text = self.cargo([*self.command(what)[:-1], "--", f"--test-threads={args.jobs}"], "edits", check=False)
+        took, text = self.cargo([*command, "--", f"--test-threads={args.jobs}"], "edits", check=False)
         counts = [tuple(map(int, m)) for m in re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", text, re.M)]
         if not counts:
             sys.exit(f"`cargo test` ran no tests:\n{text[-3000:]}")
         return took | {"passed": sum(c[0] for c in counts), "failed": sum(c[1] for c in counts)}
+
+    def unit_tests(self, where):
+        """Those of the crate that is edited: on a tree that is one crate, all of them."""
+        file = self.original(where)[0].relative_to(self.root)
+        crate = ["-p", f"affordance-{file.parts[1]}"] if file.parts[0] == "crates" else []
+        return self.test(["cargo", "test", "--offline", "--profile", "ci", "--lib", *crate])
 
     def programs(self):
         """The command and the benchmark programs of each optimized profile: {label: {program: path}}."""
@@ -280,7 +287,7 @@ def clean(trees):
             tree.clean("clean")
 
 
-def edited(trees, what, step, after=lambda tree: None):
+def edited(trees, what, step, build=lambda tree, what, where: tree.build(what), after=lambda tree: None):
     """Every kind of edit in both places, `args.rounds` times, each tree's builds starting from its last one; `after`
     once the first is built."""
     n = 910_000
@@ -288,13 +295,13 @@ def edited(trees, what, step, after=lambda tree: None):
         try:
             for tree in trees:
                 tree.edit(where, 0, n)
-                tree.build(what)
+                build(tree, what, where)
             for r in range(args.rounds):
                 for k, kind in enumerate(KINDS):
                     for tree in trees:
                         n += 1
                         tree.edit(where, k, n)
-                        record(step, f"{what}, {where}, {kind}", tree, tree.build(what))
+                        record(step, f"{what}, {where}, {kind}", tree, build(tree, what, where))
                         if where == "layout" and k == r == 0:
                             after(tree)
         finally:
@@ -307,10 +314,14 @@ def edit(trees):
         edited(trees, what, "edit")
 
 
+def unit(trees):
+    edited([t for t in trees if isinstance(t, Cargo)], "the crate's unit tests", "unit", build=lambda tree, _, where: tree.unit_tests(where))
+
+
 def tests(trees):
     for what in ["test build (release)", "test build (ci)"]:
         edited([t for t in trees if isinstance(t, Cargo)], what, "tests",
-               lambda tree: record("tests", f"running the tests {what.split()[-1]}", tree, tree.test(what)))
+               after=lambda tree: record("tests", f"running the tests {what.split()[-1]}", tree, tree.test(tree.command(what)[:-1])))
     for tree in trees:
         if isinstance(tree, Blood):
             for where in EDITS:
@@ -466,5 +477,5 @@ if __name__ == "__main__":
             for where in EDITS:
                 tree.restore(where)
         for step in chosen:
-            {"clean": clean, "edit": edit, "tests": tests, "size": size, "speed": speed, "conformance": conformance}[step](trees)
+            {"clean": clean, "edit": edit, "unit": unit, "tests": tests, "size": size, "speed": speed, "conformance": conformance}[step](trees)
     report()
