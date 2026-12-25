@@ -2,6 +2,8 @@
 //! signals, as a fleet manager and a terminal drive one: the real command, a real socket.
 use crate::controller::Controller;
 use serde_json::{Value as J, json};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -110,6 +112,51 @@ fn a_controller_posts_reads_the_status_and_closes_a_run_over_its_socket() {
     assert_eq!(
         snapshot["state"]["__ui"]["@n"], 7,
         "2, then 5; the repeated key changed nothing: {snapshot}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A run ends if one of its machines cannot be started. An event that was posted by then is answered
+/// all the same, and the run waits for nothing else.
+#[test]
+fn a_run_that_cannot_start_answers_a_posted_event_and_ends() {
+    let dir = deployment("no-start", COUNTER, None);
+    let path = dir.join("deployment.json");
+    let mut d: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // The run opens its socket and then starts the machines in this order, which leaves time to post.
+    for i in 0..40 {
+        d["machines"][format!("m{i}")] = json!({"kind": "command", "argv": ["sleep", "60"], "persistent": true});
+    }
+    d["machines"]["missing"] = json!({"kind": "command", "argv": ["/no/such/program"], "persistent": true});
+    std::fs::write(&path, d.to_string()).unwrap();
+    let event = json!({"type": "event", "id": 1, "name": "add", "payload": {"by": 1}});
+    let attempt = |_| {
+        let _ = std::fs::remove_dir_all(dir.join("run"));
+        let mut child = start(&dir, false);
+        let (mut told, until) = (None, Instant::now() + Duration::from_secs(30));
+        while child.try_wait().unwrap().is_none() {
+            if told.is_none()
+                && let Ok(mut stream) = UnixStream::connect(dir.join("control.sock"))
+            {
+                let _ = writeln!(stream, "{event}");
+                told = Some(BufReader::new(stream).lines());
+            }
+            if Instant::now() > until {
+                child.kill().unwrap();
+                panic!("the run does not end");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        told?
+            .map_while(Result::ok)
+            .map(|line| serde_json::from_str::<J>(&line).unwrap())
+            .find(|line| line["id"] == 1)
+    };
+    // The run may be over before the event reaches it: then once more.
+    let answer = (0..50).find_map(attempt).expect("no run was sent an event in time");
+    assert_eq!(
+        answer["message"], "the run ended before the post was delivered",
+        "{answer}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }

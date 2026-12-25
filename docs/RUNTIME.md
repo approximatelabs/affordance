@@ -541,7 +541,7 @@ The same operations are available four ways:
 
 - **In Rust:** `Runtime::control()` returns a `Control` before the run starts. It has `post` (whose `Delivery` you can `wait` on), `close`, `set_model_limit` and `status`. `Runtime::run` returns a `Report` whose `ended` says how the run ended: `stopped`, `idle`, `closed`, `max_wall` or `worker_lost`.
 - **Over stdio:** through `affordance host` (above).
-- **Over a Unix socket:** for a run started on its own, with `affordance run|serve|host --control PATH`. The protocol is the same JSON lines. A request with an `id` is answered `{type: "result", id, value}` or `{type: "error", id, message}`. Several controllers may connect, and one that disconnects leaves the run as it is. The socket is the user's alone, and it is removed when the run ends, after telling each client `{type: "exit", ended}`.
+- **Over a Unix socket:** for a run started on its own, with `affordance run|serve|host --control PATH`. The protocol is the same JSON lines. A request with an `id` is answered `{type: "result", id, value}` or `{type: "error", id, message}`. Several controllers may connect, and one that disconnects leaves the run as it is. The socket is the user's alone, and it is removed when the run ends, after every request has its answer and each client is told `{type: "exit", ended}`.
 - **With signals:** SIGINT (Ctrl-C) and SIGTERM close the run with 30 seconds for running calls. A second signal closes it at once.
 
 `affordance run --keep-running` (or `keep_running: true`; `RuntimeConfig.serve` in Rust) keeps the
