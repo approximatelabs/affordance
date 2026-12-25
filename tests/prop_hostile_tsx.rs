@@ -5,6 +5,8 @@ use affordance::View;
 use affordance::emit::{Encoder, RunCache};
 use affordance_test_support::tape::{Tape, check};
 use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
 
 const NAMES: [&str; 8] = ["a", "b", "c", "f", "o", "s", "x", "y"];
 const LITERALS: [&str; 25] = [
@@ -617,6 +619,108 @@ fn a_source_that_is_cut_or_mixed_up_is_refused_with_an_error() {
                 !error.trim().is_empty() && !error.contains("internal error"),
                 "{error}: {source}"
             );
+        }
+    });
+}
+
+/// What a value can be put into that holds it twice or more, without a copy of it.
+const SHARES: [&str; 8] = [
+    "a = [a, a];",
+    "a = {l: a, r: a};",
+    "a = [a, 1, a, 'x'];",
+    "a = {k: [a, {k: a}]};",
+    "a = [[a], {length: a}];",
+    "a = i % 2 ? [a, a] : {l: a, r: a};",
+    "a = new Map([['l', a], ['r', a]]);",
+    "a = <>{a}{a}</>;",
+];
+/// What such a value starts as.
+const LEAVES: [&str; 8] = [
+    "[]",
+    "{}",
+    "1",
+    "'x'",
+    "null",
+    "[1, 'é', null]",
+    "{text: 'x'}",
+    "<><tok.user/></>",
+];
+/// Where a value leaves the program or is gone through whole.
+const BOUNDARIES: [&str; 26] = [
+    "return <>{a}</>;",
+    "return a;",
+    "return <box max_tokens={5}>{a}</box>;",
+    "return <span label=\"x\" data={a}>.</span>;",
+    "return <aff label=\"x\" data={a}>.</aff>;",
+    "return <C x={a}>{a}</C>;",
+    "const [kept] = useState(a); return typeof kept;",
+    "const [kept] = useState(a, 'kept'); return typeof kept;",
+    "return publisherCheck(a, null, [], true).digest;",
+    "return publisherCheck([a], [], [], false).digest;",
+    "return publisherCheck([{held: a}, {laid: a}], a, a, false).digest;",
+    "return JSON.stringify(a);",
+    "return JSON.stringify(a, null, 2);",
+    "return JSON.stringify(a, (key, value) => value);",
+    "return String(a);",
+    "return `${a}`;",
+    "return String(countTokens(a));",
+    "return formatJSON(a);",
+    "return formatPythonRepr(a);",
+    "return formatPythonValue(a);",
+    "return textContent(a);",
+    "return laidText(a).text;",
+    "return laidText(<>{a}</>).text;",
+    "return String(pieceControls([[a, false], a]).length);",
+    "return String(structuredClone(a) === a);",
+    "return String([a, a].flat(Infinity).length);",
+];
+
+/// A few lines make a value that holds itself in part many times over, and takes no memory: gone through wherever it
+/// stands it has more parts than there is time for. Wherever it goes, the program ends soon, with a prompt or an error.
+#[test]
+fn a_value_that_shares_its_parts_is_written_or_refused_soon_wherever_it_goes() {
+    // (Far more than a render takes that is out of steps, on a machine that runs other tests.)
+    const SOON: Duration = Duration::from_secs(20);
+    let enc: Arc<Encoder> = crate::shared::tokenizer(tokenizer::path());
+    check(|t| {
+        let (leaf, share) = (*t.choose(&LEAVES), *t.choose(&SHARES));
+        let boundary = *t.choose(&BOUNDARIES);
+        // Small enough to be written out, or of more parts than can be counted. (A fragment has its parts and not what
+        // they share, and two functions take a step for each: those fill the memory or take the steps that a program
+        // may, which `hostile_limits.rs` has a case of.)
+        let copied = share.contains("<>") || boundary.contains(".flat(") || boundary.contains("(key, value)");
+        let times = if t.bool() && !copied {
+            24 + t.pick(1000)
+        } else {
+            t.pick(8)
+        };
+        let caught = if t.one_in(4) {
+            format!("try {{ {boundary} }} catch (e) {{ return e.name; }}")
+        } else {
+            boundary.to_string()
+        };
+        let safe = if t.one_in(4) { "\"use safe_text\";\n" } else { "" };
+        let source = format!(
+            "{safe}function C({{x, children}}) {{ return <>{{typeof x}}{{children}}</>; }}
+export default function Main() {{
+  let a: any = {leaf};
+  for (let i = 0; i < {times}; i++) {share}
+  {caught}
+}}"
+        );
+        // (On a thread of its own, one that has no end fails the test and does not hold it up.)
+        let (done, answer) = std::sync::mpsc::channel();
+        let (program, enc) = (source.clone(), enc.clone());
+        std::thread::spawn(move || {
+            let _ = done.send(outcome(&program, &enc));
+        });
+        match answer.recv_timeout(SOON) {
+            Ok(Ok(ids)) => assert!(ids.len() < 1 << 20, "{} ids: {source}", ids.len()),
+            Ok(Err(error)) => assert!(
+                !error.trim().is_empty() && !error.contains("internal error"),
+                "{error}: {source}"
+            ),
+            Err(ended) => panic!("{ended}: {source}"),
         }
     });
 }
