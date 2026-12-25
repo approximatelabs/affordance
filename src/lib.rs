@@ -30,9 +30,11 @@
 //! surface is small: [`View`] and [`emit::Encoder`] to render, and [`runtime`] ([`runtime::Runtime`],
 //! [`runtime::RuntimeConfig`], [`runtime::Model`], [`runtime::Executor`]) to run agents with your
 //! own model servers and machines. Benchmarks also use [`profile`]; [`scenario`] and [`lint`] are
-//! the engines of `affordance test` and `affordance lint`. Everything else is private to the
-//! crate. Before 1.0 the Rust API is not stable. What is: the language and runtime specs, and the
-//! journal contract a run pins.
+//! the engines of `affordance test` and `affordance lint`. Before 1.0 the Rust API is not stable.
+//! What is: the language and runtime specs, and the journal contract a run pins.
+//!
+//! Depend on this crate alone. It re-exports its API from `affordance-vm`, `affordance-runtime` and
+//! `affordance-library`, whose own paths may change in any release.
 
 #[doc(inline)]
 pub use affordance_runtime::{connectors, runtime, scenario};
