@@ -32,13 +32,25 @@ impl Bytes {
         Some(Bytes { bytes, start })
     }
 
+    /// Where the bytes of an id are.
+    #[inline(always)]
+    fn span(&self, id: u32) -> Option<(usize, usize)> {
+        let &[from, to] = self.start.get(id as usize..)?.first_chunk()?;
+        Some((from as usize, to as usize))
+    }
+
+    /// The bytes of an id that has any.
+    pub fn of_id(&self, id: u32) -> Option<&[u8]> {
+        self.span(id)
+            .map(|(from, to)| &self.bytes[from..to])
+            .filter(|b| !b.is_empty())
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::with_capacity(5 * ids.len() + ROOM);
         for &id in ids {
-            let Some(&[from, to]) = self.start.get(id as usize..).and_then(<[u32]>::first_chunk) else {
-                continue;
-            };
-            let (bytes, len) = (&self.bytes[from as usize..], (to - from) as usize);
+            let Some((from, to)) = self.span(id) else { continue };
+            let (bytes, len) = (&self.bytes[from..], to - from);
             // Most tokens are short, and a copy of a fixed length is quicker than one of the right length.
             match bytes.first_chunk::<ROOM>() {
                 Some(room) if len <= ROOM => {

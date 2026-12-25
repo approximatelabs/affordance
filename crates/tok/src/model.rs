@@ -462,6 +462,15 @@ impl Model {
             _ => false,
         }
     }
+
+    /// Whether `restrict` changed anything.
+    pub fn is_restricted(&self) -> bool {
+        match &self.kind {
+            Kind::Bpe(bpe) => bpe.less.any,
+            Kind::Unigram(unigram) => unigram.safe_scores.is_some(),
+            _ => false,
+        }
+    }
 }
 
 impl Unigram {

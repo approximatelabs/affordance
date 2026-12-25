@@ -204,7 +204,7 @@ impl Tokenizer {
         match &self.decoder {
             None => Ok(texts.collect::<Vec<_>>().join(" ")),
             Some(Decoder::ByteLevel) => {
-                let bytes = match self.bytes.get_or_init(|| decode::Bytes::of(self)) {
+                let bytes = match self.bytes_table() {
                     Some(table) => table.decode(ids),
                     None => texts.fold(Vec::new(), |mut bytes, text| {
                         decode::push_bytes(text, &mut bytes);
@@ -214,6 +214,19 @@ impl Tokenizer {
                 Ok(decode::text_of(bytes))
             }
             Some(decoder) => Ok(decoder.run(texts.map(str::to_string).collect())?.concat()),
+        }
+    }
+
+    /// The bytes that an id stands for wherever it is, when every id has such bytes ([`Tokenizer::decode`]). An
+    /// id that the tokenizer does not know has none.
+    pub fn token_bytes(&self, id: u32) -> Option<&[u8]> {
+        self.bytes_table()?.of_id(id)
+    }
+
+    fn bytes_table(&self) -> Option<&decode::Bytes> {
+        match self.decoder {
+            Some(Decoder::ByteLevel) => self.bytes.get_or_init(|| decode::Bytes::of(self)).as_ref(),
+            _ => None,
         }
     }
 
@@ -297,6 +310,12 @@ impl Tokenizer {
     pub fn restrict(&mut self, no_lookup: &[u32], no_build: &[u32]) -> bool {
         self.plan.renew();
         self.model.restrict(no_lookup, no_build)
+    }
+
+    /// Whether [`Tokenizer::restrict`] changed anything: safe text may then get other ids than the same text
+    /// gets otherwise.
+    pub fn is_restricted(&self) -> bool {
+        self.model.is_restricted()
     }
 }
 
