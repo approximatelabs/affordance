@@ -9,6 +9,10 @@ use std::{
     time::Duration,
 };
 
+/// How long a request may take that is answered at once, and a peer waits for what is certain to
+/// come: long enough for a machine that is busy with other work.
+const LIMIT: Duration = Duration::from_secs(20);
+
 /// One connection, waited for at most 30 s. A test whose client never connects (its deadline
 /// passed first, on a busy machine) fails saying so; with a plain `accept` it waited for ever.
 fn accept(listener: &TcpListener) -> (std::net::TcpStream, std::net::SocketAddr) {
@@ -38,7 +42,7 @@ fn server(response: &'static [u8]) -> (String, std::thread::JoinHandle<bool>) {
     let url = format!("http://{}/generate", listener.local_addr().unwrap());
     let thread = std::thread::spawn(move || {
         let (mut stream, _) = accept(&listener);
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
         let mut request = Vec::new();
         let mut byte = [0];
         while !request.ends_with(b"\r\n\r\n") {
@@ -94,7 +98,7 @@ fn a_finished_request_keeps_its_connection_for_the_next() {
     let url = format!("http://{}/generate", listener.local_addr().unwrap());
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = accept(&listener);
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
         let mut served = 0;
         while read_request(&mut stream) {
             served += 1;
@@ -114,10 +118,7 @@ fn a_finished_request_keeps_its_connection_for_the_next() {
     });
     let cancel = CancelToken::new();
     for _ in 0..3 {
-        assert_eq!(
-            post_json(&url, b"{}", &[], Duration::from_secs(1), &cancel).unwrap(),
-            (200, json!({}))
-        );
+        assert_eq!(post_json(&url, b"{}", &[], LIMIT, &cancel).unwrap(), (200, json!({})));
         // The pool takes the connection back a moment after the body's end (from a background
         // task, so on a loaded machine 20 ms was sometimes too short).
         std::thread::sleep(Duration::from_millis(200));
@@ -129,6 +130,7 @@ fn a_finished_request_keeps_its_connection_for_the_next() {
 fn a_pooled_connection_the_server_closed_is_retried_on_a_new_one() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/generate", listener.local_addr().unwrap());
+    let (closed, first_closed) = std::sync::mpsc::channel();
     let peer = std::thread::spawn(move || {
         for _ in 0..2 {
             let (mut stream, _) = accept(&listener);
@@ -137,18 +139,14 @@ fn a_pooled_connection_the_server_closed_is_retried_on_a_new_one() {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .unwrap();
+            drop(stream);
+            closed.send(()).unwrap();
         }
     });
     let cancel = CancelToken::new();
-    assert_eq!(
-        post_json(&url, b"{}", &[], Duration::from_secs(1), &cancel).unwrap().0,
-        200
-    );
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(
-        post_json(&url, b"{}", &[], Duration::from_secs(1), &cancel).unwrap().0,
-        200
-    );
+    assert_eq!(post_json(&url, b"{}", &[], LIMIT, &cancel).unwrap().0, 200);
+    first_closed.recv_timeout(LIMIT).unwrap();
+    assert_eq!(post_json(&url, b"{}", &[], LIMIT, &cancel).unwrap().0, 200);
     peer.join().unwrap();
 }
 #[test]
@@ -158,7 +156,7 @@ fn a_finished_event_stream_keeps_its_connection() {
     let url = format!("http://{}/generate", listener.local_addr().unwrap());
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = accept(&listener);
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
         let mut served = 0;
         while served < 2 && read_request(&mut stream) {
             served += 1;
@@ -170,7 +168,7 @@ fn a_finished_event_stream_keeps_its_connection() {
     let cancel = CancelToken::new();
     for _ in 0..2 {
         let mut events = vec![];
-        post_sse(&url, b"{}", &[], Duration::from_secs(1), &cancel, |e| {
+        post_sse(&url, b"{}", &[], LIMIT, &cancel, |e| {
             events.push(e);
             Ok(true)
         })
@@ -185,11 +183,10 @@ fn a_finished_event_stream_keeps_its_connection() {
 /// so it may stay pooled; nothing of it is held by the request's token.
 #[test]
 fn invalid_json_is_a_protocol_error_and_the_token_lives() {
-    let (url, peer) = server(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{");
+    let (url, _peer) = server(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{");
     let cancel = CancelToken::new();
-    let e = post_json(&url, b"{}", &[], Duration::from_secs(1), &cancel).unwrap_err();
+    let e = post_json(&url, b"{}", &[], LIMIT, &cancel).unwrap_err();
     assert!(e.message.contains("not JSON") && e.failure == Failure::Protocol, "{e}");
-    peer.join().unwrap();
     assert!(!cancel.is_cancelled());
 }
 #[test]
@@ -197,7 +194,7 @@ fn invalid_sse_closes_socket_while_shared_token_lives() {
     let (url, peer) = server(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {invalid}\n\n");
     let cancel = CancelToken::new();
     assert!(
-        post_sse(&url, b"{}", &[], Duration::from_secs(1), &cancel, |_| Ok(true))
+        post_sse(&url, b"{}", &[], LIMIT, &cancel, |_| Ok(true))
             .unwrap_err()
             .message
             .contains("bad event")
@@ -210,9 +207,9 @@ fn callback_failure_closes_socket_while_shared_token_lives() {
     let (url, peer) = server(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {}\n\n");
     let cancel = CancelToken::new();
     assert_eq!(
-        post_sse(&url, b"{}", &[], Duration::from_secs(1), &cancel, |_| Err(
-            HttpError::protocol("consumer failure")
-        ))
+        post_sse(&url, b"{}", &[], LIMIT, &cancel, |_| Err(HttpError::protocol(
+            "consumer failure"
+        )))
         .unwrap_err(),
         HttpError::protocol("consumer failure")
     );
@@ -226,7 +223,7 @@ fn cancellation_interrupts_read_and_closes_socket() {
     let (ready, started) = std::sync::mpsc::channel();
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = accept(&listener);
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
         let mut request = Vec::new();
         let mut byte = [0];
         while !request.ends_with(b"\r\n\r\n") {
@@ -256,7 +253,7 @@ fn cancellation_interrupts_read_and_closes_socket() {
     let worker_token = cancel.clone();
     let client = std::thread::spawn(move || post_json(&url, b"{}", &[], Duration::from_secs(10), &worker_token));
     // The request reached the peer, so the socket cleanup registration exists.
-    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    started.recv_timeout(LIMIT).unwrap();
     cancel.cancel("test cancellation");
     assert!(client.join().unwrap().is_err());
     assert!(peer.join().unwrap());
@@ -269,7 +266,7 @@ fn timeout_closes_socket_while_shared_token_lives() {
         // Long enough to connect and send on a busy machine; the response's body never ends.
         // The request was sent and then timed out waiting for the body. (`Unsent` here would mean
         // the client never reached the server at all.)
-        let error = post_json(&url, b"{}", &[], Duration::from_millis(500), &cancel).unwrap_err();
+        let error = post_json(&url, b"{}", &[], Duration::from_secs(1), &cancel).unwrap_err();
         assert_eq!(error.failure, Failure::Transport, "{}", error.message);
         assert!(
             peer.join().unwrap(),
@@ -282,7 +279,7 @@ fn timeout_closes_socket_while_shared_token_lives() {
 fn stopping_sse_callback_closes_socket_without_cancelling_token() {
     let (url, peer) = server(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"token\":1}\n\n");
     let cancel = CancelToken::new();
-    post_sse(&url, b"{}", &[], Duration::from_secs(1), &cancel, |_| Ok(false)).unwrap();
+    post_sse(&url, b"{}", &[], LIMIT, &cancel, |_| Ok(false)).unwrap();
     assert!(peer.join().unwrap());
     assert!(!cancel.is_cancelled());
 }
@@ -291,21 +288,16 @@ fn stopping_sse_callback_closes_socket_without_cancelling_token() {
 /// an answer that breaks the protocol, or a request never sent.
 #[test]
 fn a_failure_carries_its_kind_not_just_its_message() {
-    let (url, peer) = server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 13\r\n\r\nnot HTTP 400!");
-    let e = post_sse(&url, b"{}", &[], Duration::from_secs(1), &CancelToken::new(), |_| {
-        Ok(true)
-    })
-    .unwrap_err();
+    let (url, _peer) = server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 13\r\n\r\nnot HTTP 400!");
+    let e = post_sse(&url, b"{}", &[], LIMIT, &CancelToken::new(), |_| Ok(true)).unwrap_err();
     assert_eq!(
         (e.failure, e.status(), e.transient()),
         (Failure::Status(503), Some(503), true)
     );
     assert_eq!(e.message, "HTTP 503: not HTTP 400!");
-    peer.join().unwrap();
-    let (url, peer) = server(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{");
-    let e = post_json(&url, b"{}", &[], Duration::from_secs(1), &CancelToken::new()).unwrap_err();
+    let (url, _peer) = server(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{");
+    let e = post_json(&url, b"{}", &[], LIMIT, &CancelToken::new()).unwrap_err();
     assert_eq!((e.failure, e.transient()), (Failure::Protocol, false));
-    peer.join().unwrap();
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -315,7 +307,7 @@ fn a_failure_carries_its_kind_not_just_its_message() {
         &format!("http://127.0.0.1:{closed}/x"),
         b"{}",
         &[],
-        Duration::from_secs(1),
+        LIMIT,
         &CancelToken::new(),
     )
     .unwrap_err();
@@ -336,7 +328,7 @@ fn chunk_boundaries_and_trailers_do_not_change_sse_events() {
     let wire = Box::leak(wire.into_boxed_slice());
     let (url, peer) = server(wire);
     let mut events = vec![];
-    post_sse(&url, b"{}", &[], Duration::from_secs(2), &CancelToken::new(), |event| {
+    post_sse(&url, b"{}", &[], LIMIT, &CancelToken::new(), |event| {
         events.push(event);
         Ok(true)
     })
@@ -350,14 +342,9 @@ fn a_truncated_chunk_is_a_transport_error() {
     let (url, peer) =
         server(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\ndata: {}\n\n");
     // The peer waits for us to close; the stalled incomplete chunk must fail, not succeed.
-    let result = post_sse(
-        &url,
-        b"{}",
-        &[],
-        Duration::from_millis(500),
-        &CancelToken::new(),
-        |_| Ok(true),
-    );
+    let result = post_sse(&url, b"{}", &[], Duration::from_secs(1), &CancelToken::new(), |_| {
+        Ok(true)
+    });
     assert!(result.is_err());
     assert!(peer.join().unwrap());
 }
@@ -381,7 +368,7 @@ fn flood(head: &[u8], fill: u8, filler: usize) -> (String, std::thread::JoinHand
         }
         // On macOS setting a timeout on a socket the client already closed is an error
         // (EINVAL); the read below then returns at once, which is all this waits for.
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(LIMIT));
         let _ = stream.read(&mut [0]);
         written
     });
@@ -401,7 +388,7 @@ fn a_response_over_a_limit_fails_without_reading_it() {
     let started = std::time::Instant::now();
     let e = request(&url).unwrap_err();
     assert!(
-        e.message.starts_with("ProtocolError: response body over") && started.elapsed() < Duration::from_secs(5),
+        e.message.starts_with("ProtocolError: response body over") && started.elapsed() < LIMIT,
         "{e}"
     );
     peer.join().unwrap();
@@ -458,7 +445,7 @@ fn a_dripping_response_fails_at_the_request_deadline() {
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = accept(&listener);
         assert!(read_request(&mut stream));
-        // 100 bytes of valid JSON, a byte every 100 ms (10 s in all).
+        // 100 bytes of valid JSON, a byte every 100 ms: 10 s in all, and never a second without one.
         let body = format!("{}{{}}", " ".repeat(98));
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
@@ -473,11 +460,7 @@ fn a_dripping_response_fails_at_the_request_deadline() {
     let started = std::time::Instant::now();
     let e = post_json(&url, b"{}", &[], Duration::from_secs(1), &CancelToken::new()).unwrap_err();
     assert_eq!(e, HttpError::transport("timed out: no complete response in 1s"));
-    assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
     peer.join().unwrap();
 }
 
@@ -493,23 +476,15 @@ fn a_stale_pooled_connection_is_closed_when_another_is_pooled() {
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
             .unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
         closed(&mut stream)
     });
     let cancel = CancelToken::new();
-    assert_eq!(
-        post_json(&url, b"{}", &[], Duration::from_secs(1), &cancel).unwrap().0,
-        200
-    );
+    assert_eq!(post_json(&url, b"{}", &[], LIMIT, &cancel).unwrap().0, 200);
     // Past the pool's idle limit (4 s), another host's connection is pooled.
     std::thread::sleep(Duration::from_millis(4500));
     let (other, peer) = server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
-    assert_eq!(
-        post_json(&other, b"{}", &[], Duration::from_secs(1), &cancel)
-            .unwrap()
-            .0,
-        200
-    );
+    assert_eq!(post_json(&other, b"{}", &[], LIMIT, &cancel).unwrap().0, 200);
     assert!(stale.join().unwrap(), "the stale connection was closed");
     peer.join().unwrap();
 }

@@ -23,15 +23,52 @@ const APP: &str = r#"export default function Main({role, hub, n}) {
 const ASKERS: usize = 3;
 const N: usize = 1500;
 
-fn commit_cut(dir: &Path) -> serde_json::Map<String, J> {
+/// Where the last commit left each file of a kind (`journals`, `stores`).
+fn cut_of(dir: &Path, kind: &str) -> serde_json::Map<String, J> {
     let mut cut = serde_json::Map::new();
     for line in std::fs::read_to_string(dir.join("commit.jsonl")).unwrap().lines() {
         let Ok(v) = serde_json::from_str::<J>(line) else { break };
-        for (id, at) in v["journals"].as_object().unwrap() {
+        for (id, at) in v[kind].as_object().into_iter().flatten() {
             cut.insert(id.clone(), at.clone());
         }
     }
     cut
+}
+/// How much of an instance's file the last commit covers.
+fn covered(cut: &serde_json::Map<String, J>, id: &str) -> u64 {
+    cut.get(id).map_or(0, |at| at[2].as_u64().unwrap())
+}
+/// Remove the last line of the commit log: a crash before that commit was synced leaves the log
+/// without it, and what it covered uncommitted.
+fn drop_last_commit(dir: &Path) {
+    let path = dir.join("commit.jsonl");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let kept = log.trim_end().rfind('\n').expect("a commit is left") + 1;
+    std::fs::write(&path, &log[..kept]).unwrap();
+}
+/// Start the run of `cfg_path`, and kill it when `ready`.
+fn kill_when(cfg_path: &Path, mut ready: impl FnMut() -> bool) {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"))
+        .arg("run")
+        .arg(cfg_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(Instant::now() < deadline, "the run made no progress");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the run ended before it could be killed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+fn commits(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("commit.jsonl")).map_or(0, |t| t.lines().count())
 }
 fn len(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
@@ -44,7 +81,7 @@ fn state(dir: &Path, id: &str) -> J {
     snap["state"]["__ui"].clone()
 }
 
-/// The process is killed between two commits. The askers then lose everything after the last
+/// The process is killed, and the last commits did not reach the disk. The askers then lose everything after the last
 /// commit (as a power loss would) while the hub keeps all it wrote: the hub's journal holds
 /// messages whose sends the askers no longer have. Recovery cuts every journal back to the last
 /// commit, so on restore each message is taken exactly once, with the clock of the send the
@@ -67,68 +104,27 @@ fn a_crash_between_commits_resumes_from_a_consistent_cut() {
     let cfg_path = root.join("run.json");
     std::fs::write(&cfg_path, cfg.to_string()).unwrap();
 
-    // The hub's journal, once the run has made its instance (empty until then).
-    let hub_journal = || {
-        crate::shared::find_instance(&dir, "hub")
-            .map(|d| d.join("journal.jsonl"))
-            .unwrap_or_default()
-    };
-    // A commit can land between seeing uncommitted lines and the kill arriving, and then there
-    // is nothing for the power loss to take: the run is started again.
-    let hub_uncommitted = 'run: {
-        for _attempt in 0..20 {
-            let _ = std::fs::remove_dir_all(&dir);
-            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"))
-                .arg("run")
-                .arg(&cfg_path)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            // Kill once a few commits are behind it and the hub has written past the last one.
-            loop {
-                assert!(Instant::now() < deadline, "the run made no progress");
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "the run finished before it could be killed"
-                );
-                let commits = std::fs::read_to_string(dir.join("commit.jsonl"))
-                    .map(|t| t.lines().count())
-                    .unwrap_or(0);
-                // And the hub's journal is longer than its last commit covers: that is what the kill
-                // must leave uncommitted.
-                if commits >= 4 && len(&hub_journal()) > 20_000 {
-                    let committed = commit_cut(&dir).get("hub").map_or(0, |at| at[2].as_u64().unwrap());
-                    if len(&hub_journal()) > committed {
-                        break;
-                    }
-                }
-                std::thread::yield_now();
-            }
-            child.kill().unwrap();
-            child.wait().unwrap();
-
-            let cut = commit_cut(&dir);
-            let mut lost = 0;
-            for i in 0..ASKERS {
-                let journal = crate::shared::inst(&dir, &format!("asker-{i}/journal.jsonl"));
-                let keep = cut.get(&format!("asker-{i}")).map_or(0, |at| at[2].as_u64().unwrap());
-                lost += len(&journal) - keep;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&journal)
-                    .unwrap()
-                    .set_len(keep)
-                    .unwrap();
-            }
-            let hub_uncommitted = len(&hub_journal()) - cut["hub"][2].as_u64().unwrap();
-            if lost + hub_uncommitted > 0 {
-                break 'run hub_uncommitted;
-            }
+    // Killed while messages go back and forth, a few commits in.
+    kill_when(&cfg_path, || {
+        let hub = crate::shared::find_instance(&dir, "hub").map(|d| d.join("journal.jsonl"));
+        commits(&dir) >= 4 && hub.is_some_and(|hub| len(&hub) > 20_000)
+    });
+    // The power loss: the latest commits are gone, back to one after which both the hub and the
+    // askers wrote more, and the askers lose what it does not cover.
+    let journal = |id: &str| crate::shared::instance_dir(&dir, id).join("journal.jsonl");
+    let askers: Vec<String> = (0..ASKERS).map(|i| format!("asker-{i}")).collect();
+    let cut = loop {
+        let cut = cut_of(&dir, "journals");
+        let uncommitted = |id: &str| len(&journal(id)) > covered(&cut, id);
+        if uncommitted("hub") && askers.iter().any(|id| uncommitted(id)) {
+            break cut;
         }
-        panic!("the kill fell on a commit 20 times; nothing was uncommitted");
+        drop_last_commit(&dir);
     };
+    for id in &askers {
+        let file = std::fs::OpenOptions::new().write(true).open(journal(id)).unwrap();
+        file.set_len(covered(&cut, id)).unwrap();
+    }
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"))
         .arg("run")
@@ -137,15 +133,13 @@ fn a_crash_between_commits_resumes_from_a_consistent_cut() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    if hub_uncommitted > 0 {
-        assert!(
-            std::fs::read_dir(crate::shared::instance_dir(&dir, "hub"))
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("uncommitted-journal-")),
-            "the hub's uncommitted lines are set aside"
-        );
-    }
+    assert!(
+        std::fs::read_dir(crate::shared::instance_dir(&dir, "hub"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("uncommitted-journal-")),
+        "the hub's uncommitted lines are set aside"
+    );
     let hub = state(&dir, "hub");
     let got = hub["@got"].as_array().unwrap();
     assert_eq!(got.len(), ASKERS * N, "every message is taken exactly once");
@@ -205,17 +199,6 @@ fn prefix(path: &Path, len: u64) -> String {
     let bytes = std::fs::read(path).unwrap_or_default();
     String::from_utf8_lossy(&bytes[..(len as usize).min(bytes.len())]).into_owned()
 }
-fn cut_of(dir: &Path, kind: &str) -> serde_json::Map<String, J> {
-    let mut cut = serde_json::Map::new();
-    for line in std::fs::read_to_string(dir.join("commit.jsonl")).unwrap().lines() {
-        let Ok(v) = serde_json::from_str::<J>(line) else { break };
-        for (id, at) in v[kind].as_object().into_iter().flatten() {
-            cut.insert(id.clone(), at.clone());
-        }
-    }
-    cut
-}
-
 /// Killed between commits, then a power loss simulated: every journal and store loses what
 /// the last commit did not cover, and every blob file no committed line (or synced recovery
 /// image) refers to is left empty, as a file renamed into place before its data reached the
@@ -240,87 +223,42 @@ fn a_crash_between_commits_keeps_every_blob_and_store_entry_a_committed_line_ref
     std::fs::write(&cfg_path, cfg.to_string()).unwrap();
     let mut ids = vec!["hub".to_string()];
     ids.extend((0..ASKERS).map(|i| format!("asker-{i}")));
-    // A kill that falls right on a commit leaves nothing uncommitted to lose: run again.
-    for attempt in 1.. {
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"))
-            .arg("run")
-            .arg(&cfg_path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        // Kill it when a blob has appeared since the last commit: that blob is what the power
-        // loss takes.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut at_commit = (0, 0);
-        let mut finished = false;
-        loop {
-            assert!(Instant::now() < deadline, "the run made no progress");
-            // A run that commits each blob before the next is seen can finish first (a macOS
-            // runner did): like a kill that falls on a commit, it leaves nothing to lose.
-            if child.try_wait().unwrap().is_some() {
-                finished = true;
-                break;
-            }
-            let commits = len(&dir.join("commit.jsonl"));
-            let blobs = std::fs::read_dir(dir.join("blobs")).map(|d| d.count()).unwrap_or(0);
-            if commits != at_commit.0 {
-                at_commit = (commits, blobs);
-            } else if blobs > at_commit.1 && blobs >= 40 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        if finished {
-            assert!(
-                attempt < 20,
-                "the run finished before a blob was seen between commits {attempt} times"
-            );
-            continue;
-        }
-        child.kill().unwrap();
-        child.wait().unwrap();
-
-        // The power loss.
+    // Killed while blobs are written, a few commits in.
+    kill_when(&cfg_path, || {
+        commits(&dir) >= 4 && std::fs::read_dir(dir.join("blobs")).map_or(0, |d| d.count()) >= 20
+    });
+    // The power loss: the latest commits are gone, back to one that does not cover every blob.
+    let instance = |id: &str| crate::shared::instance_dir(&dir, id);
+    let (journals, stores, uncovered) = loop {
         let (journals, stores) = (cut_of(&dir, "journals"), cut_of(&dir, "stores"));
         let mut keep = std::collections::BTreeSet::new();
         for id in &ids {
-            for (file, cut) in [("journal.jsonl", &journals), ("store.jsonl", &stores)] {
-                let path = crate::shared::instance_dir(&dir, id).join(file);
-                let at = cut.get(id).map_or(0, |at| at[2].as_u64().unwrap());
-                keep.extend(blob_refs(&prefix(&path, at)).into_iter().map(|(h, _)| h));
-                if path.exists() {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .unwrap()
-                        .set_len(at)
-                        .unwrap();
-                }
-            }
-            if let Ok(image) = std::fs::read_to_string(crate::shared::instance_dir(&dir, id).join("checkpoint.json")) {
-                keep.extend(blob_refs(&image).into_iter().map(|(h, _)| h));
+            let image = std::fs::read_to_string(instance(id).join("checkpoint.json")).unwrap_or_default();
+            for text in [
+                prefix(&instance(id).join("journal.jsonl"), covered(&journals, id)),
+                prefix(&instance(id).join("store.jsonl"), covered(&stores, id)),
+                image,
+            ] {
+                keep.extend(blob_refs(&text).into_iter().map(|(hash, _)| hash));
             }
         }
-        let mut emptied = 0;
-        for entry in std::fs::read_dir(dir.join("blobs")).unwrap().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.len() == 64 && !keep.contains(&name) {
-                std::fs::File::create(entry.path()).unwrap();
-                emptied += 1;
+        let blobs = std::fs::read_dir(dir.join("blobs")).unwrap().flatten();
+        let named = blobs.map(|e| e.file_name().to_string_lossy().into_owned());
+        let uncovered: Vec<String> = named.filter(|n| n.len() == 64 && !keep.contains(n)).collect();
+        if !uncovered.is_empty() {
+            break (journals, stores, uncovered);
+        }
+        drop_last_commit(&dir);
+    };
+    for id in &ids {
+        for (file, cut) in [("journal.jsonl", &journals), ("store.jsonl", &stores)] {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(instance(id).join(file)) {
+                file.set_len(covered(cut, id)).unwrap();
             }
         }
-        if emptied > 0 {
-            if attempt > 1 {
-                eprintln!("the kill fell on a commit {} times before this one", attempt - 1);
-            }
-            break;
-        }
-        assert!(
-            attempt < 20,
-            "the kill fell on a commit {attempt} times; every blob was committed"
-        );
+    }
+    for hash in uncovered {
+        std::fs::File::create(dir.join("blobs").join(hash)).unwrap();
     }
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"))
@@ -424,11 +362,6 @@ fn a_parent_and_its_child_restored_after_crashes_lose_no_message() {
                       {"id": "q", "model": null, "props": {"n": N}, "dedicated_worker": true}], "dir": dir, "workers": 2});
     let cfg_path = root.join("run.json");
     std::fs::write(&cfg_path, cfg.to_string()).unwrap();
-    let commits = || {
-        std::fs::read_to_string(dir.join("commit.jsonl"))
-            .map(|t| t.lines().count())
-            .unwrap_or(0)
-    };
     let mut kills = 0;
     for round in 0..3 {
         let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_affordance"));
@@ -442,8 +375,8 @@ fn a_parent_and_its_child_restored_after_crashes_lose_no_message() {
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let (start, deadline) = (commits(), Instant::now() + Duration::from_secs(60));
-        while commits() < start + 5 && child.try_wait().unwrap().is_none() {
+        let (start, deadline) = (commits(&dir), Instant::now() + Duration::from_secs(60));
+        while commits(&dir) < start + 5 && child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "the run made no progress");
             std::thread::sleep(Duration::from_millis(2));
         }

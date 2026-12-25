@@ -2,12 +2,14 @@
 //! replay honesty for compacted instances, monotonic `<Mount persistence>`, and trace rotation.
 use affordance::emit::Encoder;
 use affordance::runtime::{
-    CallContext, CompactConfig, FnModel, GenReply, GenRequest, InstanceSpec, Model, Persistence, Runtime, RuntimeConfig,
+    CallContext, CompactConfig, Control, FnModel, GenReply, GenRequest, InstanceSpec, Model, Persistence, Runtime,
+    RuntimeConfig,
 };
 use serde_json::{Value as J, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 struct Scratch(PathBuf);
@@ -54,6 +56,49 @@ fn base_cfg(app: &Path, run_dir: &Path) -> RuntimeConfig {
     cfg
 }
 
+/// Wait until `ready` holds, looking every 5 ms, for at most 20 s.
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < until, "not in 20 s: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_running(control: &Control) {
+    wait_until("the run starts", || control.status()["state"] == "running");
+}
+
+/// An instance's part of the status, or null if the status has no such instance.
+fn status_of(control: &Control, id: &str) -> J {
+    let status = control.status();
+    let mut instances = status["instances"].as_array().into_iter().flatten();
+    instances.find(|i| i["id"] == id).cloned().unwrap_or_default()
+}
+
+fn wait_for_instance(control: &Control, id: &str) {
+    wait_until(&format!("{id} is mounted"), || !status_of(control, id).is_null());
+}
+
+/// Bind the machine `notify`. A post is answered when its input is journaled, before the handler's
+/// own calls are done; a handler calls `notify` at its end, and the test receives the argument.
+fn bind_notify(rt: &mut Runtime) -> Receiver<J> {
+    let (tx, rx) = channel();
+    rt.bind_machine(
+        "notify",
+        Arc::new(move |_: &CallContext, args: &J| {
+            let _ = tx.send(args.clone());
+            Ok(J::Null)
+        }),
+    );
+    rx
+}
+
+fn notified(rx: &Receiver<J>) -> J {
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("a handler reaches its end in 20 s")
+}
+
 fn blob_count(run_dir: &Path) -> usize {
     std::fs::read_dir(run_dir.join("blobs"))
         .into_iter()
@@ -68,7 +113,7 @@ fn blob_count(run_dir: &Path) -> usize {
 }
 
 fn active_generation(run_dir: &Path, id: &str) -> u64 {
-    let text = std::fs::read_to_string(run_dir.join("commit.jsonl")).unwrap();
+    let text = std::fs::read_to_string(run_dir.join("commit.jsonl")).unwrap_or_default();
     let mut generation = 0;
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<J>(line) else {
@@ -109,6 +154,7 @@ export function Stream({onKeyframe}) {
 
 export default function Main() {
   const [keys, setKeys] = useState([], "keys");
+  useEffect(() => { harness.machine.get("notify").call({keys: keys.length}); }, [keys.length]);
   return (
     <box>
       {"keys=" + keys.length}
@@ -133,22 +179,12 @@ export default function Main() {
     let mut spec = InstanceSpec::new("parent", json!({}));
     spec.model = None;
     rt.add_instance(spec).unwrap();
+    let keyframes = bind_notify(&mut rt);
     let control = rt.control();
     let handle = std::thread::spawn(move || rt.run());
 
     // Wait for ephemeral child to be mounted.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "parent/stream never mounted");
-        let st = control.status();
-        if st["instances"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["id"] == "parent/stream"))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_instance(&control, "parent/stream");
 
     // Stream 100 large frames (> spill_bytes) into the ephemeral child.
     for i in 1..=100 {
@@ -164,21 +200,11 @@ export default function Main() {
             .unwrap();
     }
 
-    // Wait until parent has received all 5 keyframes.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "keyframes did not arrive");
-        let st = control.status();
-        let parent = st["instances"]
-            .as_array()
-            .and_then(|a| a.iter().find(|i| i["id"] == "parent"));
-        if parent.is_some_and(|p| p["compacted_before_input"].as_u64().unwrap_or(0) > 0) {
-            // Give the last keyframe a moment to settle.
-            std::thread::sleep(Duration::from_millis(50));
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    // Wait until the parent has all 5 keyframes in its state, and has compacted.
+    while notified(&keyframes)["keys"] != 5 {}
+    wait_until("the parent compacts", || {
+        status_of(&control, "parent")["compacted_before_input"].as_u64() > Some(0)
+    });
 
     control.close(Duration::from_secs(5));
     let report = handle.join().unwrap().unwrap();
@@ -203,20 +229,10 @@ export default function Main() {
 
     // Restore: parent restores via checkpoint_tail with its 5 keyframes; child remounts fresh at frames=0.
     let mut rt2 = Runtime::restore(cfg, encoder(), silent_model()).unwrap();
+    let _keyframes = bind_notify(&mut rt2);
     let control2 = rt2.control();
     let handle2 = std::thread::spawn(move || rt2.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "restored child never mounted");
-        let st = control2.status();
-        if st["instances"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["id"] == "parent/stream"))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_instance(&control2, "parent/stream");
     control2.close(Duration::from_secs(5));
     let report2 = handle2.join().unwrap().unwrap();
     let parent2 = report2.instances.iter().find(|i| i.id == "parent").unwrap();
@@ -253,6 +269,7 @@ export default function Main() {
     const k9 = await harness.store.get({key: "k9"});
     const k0 = await harness.store.get({key: "k0"});
     setInfo({keys: list.keys, k8: k8.text, k9: k9.text, k0_missing: !!k0.missing});
+    await harness.machine.get("notify").call({});
   });
   return JSON.stringify(info);
 }
@@ -271,15 +288,12 @@ export default function Main() {
     let mut spec = InstanceSpec::new("a", json!({}));
     spec.model = None;
     rt.add_instance(spec).unwrap();
+    let checked = bind_notify(&mut rt);
     let control = rt.control();
     let handle = std::thread::spawn(move || rt.run());
 
     // Wait for boot.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&control);
 
     // Put 10 distinct large values (each spills to its own blob).
     for i in 0..10 {
@@ -304,14 +318,17 @@ export default function Main() {
     for _ in 0..4 {
         control.post("a", "check", json!({}), None).wait().unwrap();
     }
-    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..4 {
+        notified(&checked);
+    }
 
-    let stats = control.gc_blobs().unwrap();
+    // The compaction that follows the last input drops the deleted keys, and with them the last
+    // references to their blobs.
+    wait_until("the blobs of the deleted keys are reclaimed", || {
+        control.gc_blobs().unwrap();
+        blob_count(&run) <= 4
+    });
     let remaining = blob_count(&run);
-    assert!(
-        remaining <= 4,
-        "deleted store blobs should be reclaimed (remaining={remaining}, stats={stats:?})"
-    );
     assert!(remaining >= 2, "live keys k8 and k9 must keep their blobs");
 
     control.close(Duration::from_secs(5));
@@ -326,15 +343,12 @@ export default function Main() {
 
     // Restore from compacted generation and verify k8/k9 still read back cleanly while k0 is gone.
     let mut rt2 = Runtime::restore(cfg, encoder(), silent_model()).unwrap();
+    let checked = bind_notify(&mut rt2);
     let control2 = rt2.control();
     let handle2 = std::thread::spawn(move || rt2.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control2.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&control2);
     control2.post("a", "check", json!({}), None).wait().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+    notified(&checked);
     control2.close(Duration::from_secs(5));
     let report2 = handle2.join().unwrap().unwrap();
     let a2 = &report2.instances[0];
@@ -362,6 +376,7 @@ export default function Main() {
     const next = n + 1;
     await harness.store.put({key: "val", text: "v" + next});
     setN(next);
+    await harness.machine.get("notify").call({});
   });
   return "n=" + n;
 }
@@ -381,17 +396,16 @@ export default function Main() {
     let mut spec = InstanceSpec::new("a", json!({}));
     spec.model = None;
     rt.add_instance(spec).unwrap();
+    let counted = bind_notify(&mut rt);
     let control = rt.control();
     let handle = std::thread::spawn(move || rt.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&control);
+    // One at a time: a handler counts from the state it started with.
     for _ in 0..8 {
         control.post("a", "inc", json!({}), None).wait().unwrap();
+        notified(&counted);
     }
-    std::thread::sleep(Duration::from_millis(80));
+    wait_until("the instance compacts", || active_generation(&run, "a") >= 1);
     control.close(Duration::from_secs(5));
     let report = handle.join().unwrap().unwrap();
     assert_eq!(report.instances[0].error, None);
@@ -451,15 +465,12 @@ export default function Main() {
     );
     assert!(!prev_s.exists(), "stale prev-gen store must be removed on recovery");
 
+    let counted = bind_notify(&mut rt2);
     let control2 = rt2.control();
     let handle2 = std::thread::spawn(move || rt2.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control2.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&control2);
     control2.post("a", "inc", json!({}), None).wait().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+    notified(&counted);
     control2.close(Duration::from_secs(5));
     let report2 = handle2.join().unwrap().unwrap();
     assert_eq!(report2.instances[0].error, None);
@@ -478,11 +489,12 @@ export default function Main() {
   const [cur, setCur] = useState("", "cur");
   const [ok, setOk] = useState(0, "ok");
   useEvent("fetch", async (ev) => {
-    const out = await harness.machine.call({tag: ev.tag});
+    const out = await harness.machine.get("src").call({tag: ev.tag});
     setCur(out.data);
     if (out.data.startsWith("tag:" + ev.tag + ":")) {
       setOk((x) => x + 1);
     }
+    await harness.machine.get("notify").call({});
   });
   return cur.slice(0, 24) + ":" + ok;
 }
@@ -498,53 +510,63 @@ export default function Main() {
     };
 
     let mut rt = Runtime::new(cfg.clone(), encoder(), silent_model());
+    let data = |tag: &str| format!("tag:{tag}:{}", "Z".repeat(400));
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
     rt.bind_machine(
         "src",
-        Arc::new(|_: &CallContext, args: &J| {
-            let tag = args["tag"].as_str().unwrap_or("");
-            std::thread::sleep(Duration::from_millis(15));
-            Ok(json!({"data": format!("tag:{tag}:{}", "Z".repeat(400))}))
+        Arc::new(move |_: &CallContext, args: &J| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            Ok(json!({"data": data(args["tag"].as_str().unwrap_or(""))}))
         }),
     );
+    let fetched = bind_notify(&mut rt);
     let mut spec = InstanceSpec::new("a", json!({}));
     spec.model = None;
     rt.add_instance(spec).unwrap();
     let control = rt.control();
     let handle = std::thread::spawn(move || rt.run());
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&control);
 
-    // Spawn a thread hammering online GC while machine calls spill blobs concurrently.
+    // A thread collects blobs without a pause, so that some collections fall between a result's
+    // blob reaching the disk and the commit of the line that refers to it.
     let gc_ctl = control.clone();
     let stop_gc = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_gc2 = stop_gc.clone();
     let gc_thread = std::thread::spawn(move || {
         while !stop_gc2.load(Ordering::Relaxed) {
             let _ = gc_ctl.gc_blobs();
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::yield_now();
         }
     });
+    // A fetch, with one more collection while its machine call is under way.
+    let fetch = |tag: &str| {
+        control.post("a", "fetch", json!({"tag": tag}), None).wait().unwrap();
+        entered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the machine is called");
+        control.gc_blobs().unwrap();
+        release.send(()).unwrap();
+        notified(&fetched);
+    };
 
-    // Fetch tags 0..8 (each overwrites `cur` with a new blob), then re-fetch tag 0 (whose blob was
-    // swept!) to prove `Blobs::known` was evicted when `sweep` unlinked it.
+    // Fetch tags 0..8 (each overwrites `cur` with a new blob), then fetch tag 0 again after its
+    // blob was swept, to prove that `Blobs::known` was evicted when `sweep` unlinked it.
     for i in 0..8 {
-        control
-            .post("a", "fetch", json!({"tag": i.to_string()}), None)
-            .wait()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(30));
+        fetch(&i.to_string());
     }
     stop_gc.store(true, Ordering::Relaxed);
     gc_thread.join().unwrap();
-
-    // Force one GC pass to sweep old tag 0's blob, then re-insert the exact same tag 0 text!
-    let _ = control.gc_blobs().unwrap();
-    control.post("a", "fetch", json!({"tag": "0"}), None).wait().unwrap();
-    std::thread::sleep(Duration::from_millis(60));
+    let first = run.join("blobs").join(affordance::sha256_hex(data("0").as_bytes()));
+    wait_until("the blob of tag 0 is swept", || {
+        control.gc_blobs().unwrap();
+        !first.exists()
+    });
+    fetch("0");
+    assert!(first.exists(), "the text is written again");
 
     control.close(Duration::from_secs(5));
     let report = handle.join().unwrap().unwrap();
@@ -556,13 +578,10 @@ export default function Main() {
     // Restore to verify the re-inserted blob exists on disk and passes full validation.
     let mut rt2 = Runtime::restore(cfg, encoder(), silent_model()).unwrap();
     rt2.bind_machine("src", Arc::new(|_: &CallContext, _: &J| Ok(json!({}))));
+    let _fetched = bind_notify(&mut rt2);
     let control2 = rt2.control();
     let handle2 = std::thread::spawn(move || rt2.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control2.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&control2);
     control2.close(Duration::from_secs(5));
     let report2 = handle2.join().unwrap().unwrap();
     assert_eq!(report2.instances[0].error, None);
@@ -608,17 +627,16 @@ export default function Main() {
     rt.add_instance(spec).unwrap();
     let control = rt.control();
     let handle = std::thread::spawn(move || rt.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(40));
+    wait_for_running(&control);
+    // The run's clock moves on, so that one that started again would read less than before.
+    let clock = || control.status()["clock_ms"].as_i64().unwrap();
+    let started = clock();
+    wait_until("the clock moves on", || clock() >= started + 200);
+    let clock_before = clock();
     for _ in 0..4 {
         control.post("a", "bump", json!({}), None).wait().unwrap();
     }
-    std::thread::sleep(Duration::from_millis(50));
-    let clock_before = control.status()["clock_ms"].as_i64().unwrap();
+    wait_until("the instance compacts", || active_generation(&run, "a") >= 1);
     control.close(Duration::from_secs(5));
     let report = handle.join().unwrap().unwrap();
     assert_eq!(report.instances[0].error, None);
@@ -640,14 +658,10 @@ export default function Main() {
     let mut rt_ok = Runtime::restore(cfg.clone(), encoder(), silent_model()).unwrap();
     let ctl_ok = rt_ok.control();
     let h_ok = std::thread::spawn(move || rt_ok.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ctl_ok.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&ctl_ok);
     let clock_after = ctl_ok.status()["clock_ms"].as_i64().unwrap();
     assert!(
-        clock_after >= clock_before - 100,
+        clock_after >= clock_before,
         "logical clock regressed across compacted restore: {clock_before} -> {clock_after}"
     );
     ctl_ok.close(Duration::from_secs(5));
@@ -748,23 +762,15 @@ export default function Main() {
     rt2.add_instance(spec2).unwrap();
     let control = rt2.control();
     let handle = std::thread::spawn(move || rt2.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline);
-        if control.status()["instances"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["id"] == "root/kid"))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_instance(&control, "root/kid");
     control.post("root/kid", "inc", json!({}), None).wait().unwrap();
     control
         .post("root", "switch", json!({"mode": "ephemeral"}), None)
         .wait()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(80));
+    wait_until("the child is mounted again", || {
+        status_of(&control, "root/kid")["persistence"] == "ephemeral"
+    });
     control.close(Duration::from_secs(5));
     let rep2 = handle.join().unwrap().unwrap();
     let kid = rep2.instances.iter().find(|i| i.id == "root/kid").unwrap();
@@ -808,11 +814,7 @@ export default function Main() {
     rt.add_instance(spec).unwrap();
     let control = rt.control();
     let handle = std::thread::spawn(move || rt.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while control.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&control);
     for i in 0..60 {
         control
             .post("a", "tick", json!({"i": i}), Some(&format!("k{i}")))
@@ -866,11 +868,7 @@ export default function Main() {
     rt.add_instance(spec).unwrap();
     let ctl = rt.control();
     let h = std::thread::spawn(move || rt.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ctl.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&ctl);
     for _ in 0..4 {
         ctl.post("a", "bump", json!({}), None).wait().unwrap();
     }
@@ -1018,7 +1016,10 @@ export default function Main() {
   useEvent("fire", async () => {
     await harness.send("root/kid", { body: "M".repeat(300) }, { event: "big" });
   });
-  useEvent("ack", (ev) => setAcks((xs) => [...xs, ev.len]));
+  useEvent("ack", async (ev) => {
+    setAcks((xs) => [...xs, ev.len]);
+    await harness.machine.get("notify").call({});
+  });
   return (
     <Mount key="kid" persistence="ephemeral">
       <Kid initial={bigProp} />
@@ -1041,30 +1042,13 @@ export default function Main() {
     let mut spec = InstanceSpec::new("root", json!({}));
     spec.model = None;
     rt.add_instance(spec).unwrap();
+    let acked = bind_notify(&mut rt);
     let ctl = rt.control();
     let h = std::thread::spawn(move || rt.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline);
-        if ctl.status()["instances"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["id"] == "root/kid"))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_instance(&ctl, "root/kid");
 
     ctl.post("root", "fire", json!({}), None).wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ctl.status()["instances"]
-        .as_array()
-        .is_none_or(|a| !a.iter().any(|i| i["id"] == "root/kid" && i["outstanding"] == 0))
-    {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(60));
+    notified(&acked);
     ctl.close(Duration::from_secs(5));
     let rep = h.join().unwrap().unwrap();
     let root = rep.instances.iter().find(|i| i.id == "root").unwrap();
@@ -1082,16 +1066,13 @@ export default function Main() {
     // Now test boot routing barrier: restore a parent with an ephemeral child that immediately
     // receives a parked send on boot (or verify child mounts during boot before parked sends).
     let mut rt2 = Runtime::restore(cfg, encoder(), silent_model()).unwrap();
+    let acked = bind_notify(&mut rt2);
     let ctl2 = rt2.control();
     let h2 = std::thread::spawn(move || rt2.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ctl2.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&ctl2);
     // Immediately after state == "running", `root/kid` must already be mounted and reachable!
     ctl2.post("root", "fire", json!({}), None).wait().unwrap();
-    std::thread::sleep(Duration::from_millis(80));
+    notified(&acked);
     ctl2.close(Duration::from_secs(5));
     let rep2 = h2.join().unwrap().unwrap();
     let root2 = rep2.instances.iter().find(|i| i.id == "root").unwrap();
@@ -1147,17 +1128,7 @@ export default function Main() {
     rt.add_instance(spec).unwrap();
     let ctl = rt.control();
     let h = std::thread::spawn(move || rt.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline);
-        if ctl.status()["instances"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["id"] == "root/kid"))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_instance(&ctl, "root/kid");
     ctl.post("root/kid", "inc", json!({}), None).wait().unwrap();
     ctl.post("root", "bump", json!({}), None).wait().unwrap();
     ctl.close(Duration::from_secs(5));
@@ -1188,11 +1159,7 @@ export default function Main() {
     let mut rt_up = Runtime::restore(cfg.clone(), encoder(), silent_model()).unwrap();
     let ctl_up = rt_up.control();
     let h_up = std::thread::spawn(move || rt_up.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ctl_up.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&ctl_up);
     for _ in 0..3 {
         ctl_up.post("root", "bump", json!({}), None).wait().unwrap();
     }
@@ -1251,9 +1218,10 @@ export default function Main({ initial }: any) {
   const [done, setDone] = useState(0, "done");
   const [echoLen, setEchoLen] = useState(0, "echoLen");
   useEvent("call", async (ev) => {
-    const res = await harness.machine.call({ payload: ev.payload });
+    const res = await harness.machine.get("slow").call({ payload: ev.payload });
     setEchoLen(res.len);
     setDone((n) => n + 1);
+    await harness.machine.get("notify").call({});
   });
   return `init:${initial.length}:done:${done}`;
 }
@@ -1281,36 +1249,29 @@ export default function Main({ initial }: any) {
             if let Some(tx) = entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
-            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20));
             let len = args["payload"].as_str().map_or(0, str::len);
             Ok(json!({"len": len}))
         }),
     );
+    let called = bind_notify(&mut rt);
     let mut spec = InstanceSpec::new("a", json!({"initial": "I".repeat(256)}));
     spec.model = None;
     rt.add_instance(spec).unwrap();
     let ctl = rt.control();
     let h = std::thread::spawn(move || rt.run());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ctl.status()["state"] != "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_running(&ctl);
 
     // Trigger a slow machine call carrying a large lowered payload, wait until it is in flight,
     // and run online GC while it is paused.
     ctl.post("a", "call", json!({"payload": "X".repeat(300)}), None)
         .wait()
         .unwrap();
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(20)).unwrap();
     let _stats = ctl.gc_blobs().unwrap();
     let _ = release_tx.send(());
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while ctl.status()["instances"][0]["outstanding"] != 0 {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    notified(&called);
     // Run GC again after idle compaction: `instance.json` initial props blob must stay alive!
     let _ = ctl.gc_blobs().unwrap();
     ctl.close(Duration::from_secs(5));
@@ -1324,6 +1285,7 @@ export default function Main({ initial }: any) {
     cfg_batch.serve = false;
     let mut rt2 = Runtime::restore(cfg_batch, encoder(), silent_model()).unwrap();
     rt2.bind_machine("slow", Arc::new(|_: &CallContext, _: &J| Ok(json!({"len": 0}))));
+    let _called = bind_notify(&mut rt2);
     let rep2 = rt2.run().unwrap();
     assert_eq!(rep2.instances[0].error, None);
     assert_eq!(rep2.instances[0].state["__ui"]["@done"], json!(1));
