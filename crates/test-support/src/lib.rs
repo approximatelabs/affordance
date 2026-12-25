@@ -1,10 +1,12 @@
 //! What the unit and integration tests of every crate share: a small deterministic byte tokenizer
-//! that needs no download, and where the repository is.
+//! that needs no download, where the repository is, and property tests ([`tape`]).
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
 };
+
+pub mod tape;
 
 /// The repository's root: `views/`, `spec/`, `ref/` and `tests/fixtures/` are under it.
 pub fn repository() -> &'static Path {
