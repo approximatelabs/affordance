@@ -68,14 +68,26 @@
 - `tools/check_templates.py` also watches the encoder and tokenizer files of models that render
   in Python, so a publisher's change to Qwen4's, Kimi K3's, ERNIE 5.5's or DeepSeek V4's encoder
   fails the weekly check like a template change does.
+- Property tests check six parts of the engine and the runtime on generated input
+  (`tests/prop_*.rs`): box fitting, laid-out text, the publisher check, reply formats, hostile apps
+  and recovery from cut or damaged files. A failing test looks for a small case and prints the
+  command that runs it again. The generator, `Tape` in `crates/test-support`, uses the standard
+  library alone.
 
 ### Changed
 
-- The source is a Cargo workspace of four published crates: `affordance-library` (the TSX library and
-  the default tokenizer), `affordance-vm` (the engine), `affordance-runtime` (agents and their host)
-  and `affordance`, which holds the command and re-exports the same public API at the same paths. With
+- The source is a Cargo workspace of five published crates: `affordance-tok` (the tokenizer),
+  `affordance-library` (the TSX library and the default tokenizer's file), `affordance-vm` (the
+  engine), `affordance-runtime` (agents and their host) and `affordance`, which holds the command and
+  re-exports the same public API at the same paths. With
   8 compiler jobs, `cargo build --release` after an edit to one function takes 4.2 to 10.5 s (52.5 to
   66.4 s as one crate), and building the tests with `--profile ci` takes 6.9 to 18.6 s (14.4 to 57.8 s).
+- Text is encoded and decoded by `affordance-tok` instead of the `tokenizers` crate, with the same
+  token ids. It has its own matcher for Oniguruma's regular expressions, so the C library is gone. Its
+  only dependency is `memchr`.
+- A build of `affordance` on Linux x86-64 compiles 71 crates from other projects instead of 195. The
+  runtime has its own HTTP client on `hyper` and `rustls` in place of `reqwest`, and reads YAML itself
+  in place of `serde-saphyr`. The `memmap2`, `sha2`, `include_dir` and `ahash` crates are replaced too.
 - Release binaries are built in a new profile, `dist`, which optimizes all crates together. The command
   is 26.9 MB instead of 32.9 MB, and a session of agent turns takes 5% less CPU time. A build with
   `--release` is incremental, for use during development. The same session takes 10% more CPU time in it
@@ -111,6 +123,23 @@
 
 ### Fixed
 
+- A journal shorter than its last commit is refused with the same size at every restore, and stays as
+  it is. The first refusal could cut an unfinished last line off, or add a missing line end, and the
+  next restore then reported a smaller size or went on.
+- `affordance config` and `affordance run` refuse numbers that no run can work with, and name the range
+  a field takes. `workers` is 1 to 1,024, a time limit is at most 1,000,000,000 seconds, and `count` is
+  at most 1,000,000. Before, a machine's `timeout_s` near 2^63 made its calls panic, and a `count` of 2^32
+  ran out of memory. A model binding has at most 65,536 `ranks`.
+- A KEY of `--set` has at most 64 names. With 32,768 names, `affordance config` ran out of stack.
+- A command-line argument that is not UTF-8 is an error that names it, with exit status 1. Every
+  command panicked on one.
+- A proxy's answer to `CONNECT` is judged by the status in its first line. A number in a later line
+  could count as the status. An entry of `NO_PROXY` may have an IPv6 address in brackets
+  (`[fd00::]/8`), which matched nothing before.
+- A media rule that would divide by zero is an error, and one file takes at most 268,435,456 tokens.
+- `continue_final_message` is an error when the chat view never reads it. It was ignored.
+- `affordance lint` reads each directory once, so symbolic links that form a loop no longer keep it
+  running. `render-case`, `check` and `bench` print an error and exit with 1 where they panicked.
 - A build of the tests that was stopped (`--profile ci`, which `tools/check-engine.sh` uses) could leave
   functions as they were before an edit in the next build, which reported success. The fault is in the
   link-time optimization of incremental builds, in every Rust version tried (1.89 to 1.99). The profile
