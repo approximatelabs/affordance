@@ -196,6 +196,65 @@ fn a_program_that_grows_or_nests_without_end_is_an_error() {
     assert_eq!(said.unwrap(), "false false");
 }
 
+/// What a program's source is read as is sometimes told only by its end. However deep such text nests,
+/// it is read about once for each level, not twice as often for each.
+#[test]
+fn a_source_that_nests_what_only_its_end_explains_loads_at_once() {
+    let shapes = [
+        // Parameters or a parenthesis before a `:`; a return type or the other choice after it.
+        ("(a ? (b = ", ") : 1)"),
+        ("(a ? (b) : (c = ", "))"),
+        ("(a ? (b = ", ", 1) : 2)"),
+        // A component's props, or a parameter that is taken apart.
+        ("(({a = ", "}, b) => a)"),
+        ("(({a = ", "}: {a: string}, b) => a)"),
+        // Type arguments or a comparison.
+        ("a<(b = ", ")"),
+        // Targets of an assignment or an array, and what a loop declares.
+        ("(() => { [a[", "], b].length; })"),
+        ("(() => { [() => { ", " }].length; })"),
+        ("(() => { for (let {a = ", "} = {}, i = 0; i < 1; i++) {} })"),
+        ("(() => { switch (a) { case (b = ", "): break; } })"),
+        // Several at once.
+        ("(a ? (b = ({c = a<(d = ", ")}, e) => (() => { [c].length; })) : 1)"),
+    ];
+    // No program: `async` before what is no arrow function is a call, which has no named arguments.
+    let refused = [("(a ? async (b = ", ") : 1)")];
+    let enc = crate::shared::tokenizer(tokenizer::path());
+    let dir = Scratch::new("ambiguous");
+    for (open, close) in shapes.into_iter().chain(refused) {
+        for depth in [8, 30, 60, 2000] {
+            let nested = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+            for (end, whole) in [("", true), ("}", false)] {
+                let source = format!(
+                    "export default function Main() {{ let a = 0, b = 0, c = 0; const v = () => {nested}{end}; return 'ok'; }}"
+                );
+                let app = dir.write("app.tsx", &source);
+                // The best of a few: other work on the machine is not the parser's.
+                let mut best = std::time::Duration::MAX;
+                let mut loaded = Ok(());
+                for _ in 0..3 {
+                    let start = std::time::Instant::now();
+                    loaded = View::load(&app, "Main", &enc).map(drop);
+                    best = best.min(start.elapsed());
+                }
+                assert!(best.as_millis() < 100, "{open}1{close} {depth} deep took {best:?}");
+                match loaded {
+                    Ok(()) => assert!(
+                        whole && depth < 2000 && !refused.contains(&(open, close)),
+                        "{open}1{close} {depth} deep is no program"
+                    ),
+                    // (A program may nest deeper than one can.)
+                    Err(error) => assert!(
+                        !whole || depth > 8 || refused.contains(&(open, close)),
+                        "{open}1{close} {depth} deep: {error}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn linting_reads_a_directory_once_whatever_links_lead_to_it() {

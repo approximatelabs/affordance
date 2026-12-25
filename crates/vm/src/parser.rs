@@ -49,6 +49,11 @@ pub struct Parser<'a> {
     pub(crate) src: &'a [u8],
     pub(crate) private_scopes: Vec<(Vec<Sym>, Vec<Sym>)>,
     nesting: usize,
+    /// Guesses that failed (see `guess`): what was guessed, where, and whether in an async function;
+    /// and the nesting it failed at, when it nested too deep there (0: it fails at any).
+    failed: HashMap<(Guess, usize, bool), usize>,
+    /// Something nested too deep since the enclosing guess began.
+    too_deep: bool,
     pub(crate) pos: usize,
     pub(crate) file: String,
     /// Per enclosing function: its `var` names (declared at the top of its body).
@@ -95,6 +100,20 @@ pub(crate) fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
 }
 
+/// What the text at a place is read as first, where only its end tells whether it is that: see
+/// `Parser::guess`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Guess {
+    /// An arrow function's parameters: `(a = 1) => a`, or an expression, `(a = 1)`.
+    Arrow,
+    /// A function type's: `(a: T) => U`, or a type in parentheses, `(T)`.
+    FunctionType,
+    /// A call's type arguments: `f<T>(x)`, or a comparison, `f < T`.
+    TypeArguments,
+    /// What a statement assigns to: `[a, b] = xs`, or an array, `[a, b].join()`.
+    Targets,
+}
+
 /// How a binary operator joins its operands: a node of its own (`||`, `&&`), or a `Bin` with
 /// its operator. `Exact` is a `Bin` whose token is matched as written (`===`), where the others
 /// are matched as whole operators (`==` not followed by `=`).
@@ -115,6 +134,8 @@ impl<'a> Parser<'a> {
             src: src.as_bytes(),
             private_scopes: vec![],
             nesting: 0,
+            failed: HashMap::new(),
+            too_deep: false,
             pos: 0,
             file: file.to_string(),
             specials: &[],
@@ -259,8 +280,32 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// `f` reads the text here as `guess`, or gives `None`: then the parser is back where it was, to
+    /// read the text as something else. A guess that failed at a place is not made there again. The
+    /// text inside it is read twice, and every guess in there would be too if made each time: twice
+    /// for each level that `(a ? (b = (a ? (b = ..) : 1)) : 1)` nests.
+    pub(crate) fn guess<T>(&mut self, guess: Guess, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let (at, deepest) = (self.pos, self.deepest);
+        let key = (guess, at, self.in_async);
+        let nesting = self.nesting + 1;
+        if let Some(&failed_at) = self.failed.get(&key).filter(|failed_at| nesting >= **failed_at) {
+            self.too_deep |= failed_at > 0;
+            return None;
+        }
+        let too_deep = std::mem::replace(&mut self.too_deep, false);
+        let read = f(self);
+        if read.is_none() {
+            // (Read another way, the text around it may nest less, and leave it room.)
+            self.failed.insert(key, if self.too_deep { nesting } else { 0 });
+            (self.pos, self.deepest) = (at, deepest);
+        }
+        self.too_deep |= too_deep;
+        read
+    }
+
     pub(crate) fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
         if self.nesting >= 256 {
+            self.too_deep = true;
             return self.err("source nesting exceeds 256 levels");
         }
         self.nesting += 1;
