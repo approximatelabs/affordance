@@ -5,7 +5,7 @@
 members = ["crates/*", "tools"]
 # What `cargo build` and `cargo test` work on. The development programs (tools/) are built
 # when asked for (`-p affordance-tools`) and by the checks, which take the whole workspace.
-default-members = [".", "crates/library", "crates/runtime", "crates/vm"]
+default-members = [".", "crates/library", "crates/runtime", "crates/tok", "crates/vm"]
 
 [workspace.package]
 version = "0.2.0"
@@ -21,6 +21,7 @@ repository = "https://github.com/approximatelabs/affordance"
 [workspace.dependencies]
 affordance-library = { version = "=0.2.0", path = "crates/library" }
 affordance-runtime = { version = "=0.2.0", path = "crates/runtime", default-features = false }
+affordance-tok = { version = "=0.2.0", path = "crates/tok" }
 affordance-vm = { version = "=0.2.0", path = "crates/vm" }
 # No version: a published crate does not name it.
 affordance-test-support = { path = "crates/test-support" }
@@ -34,6 +35,7 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 indexmap = "2.14.2"
 itoa = "1"
 libm = "0.2"
+memchr = "2"
 memmap2 = "0.9"
 # Reading and writing a picture, to send it at the size layout gave it (crates/vm/src/media.rs).
 png = "0.18"
