@@ -1,7 +1,7 @@
 //! Random documents for tests: conversations of nested spans and boxes that change as an agent's
 //! do, mostly at their end.
 
-use super::{Clip, Drop, Encoder, Graded, Item, Scroll, Size, Span, SpanKind, SpanSpec, Step, TokFlags};
+use super::{Clip, Drop, Encoder, Graded, Item, Scroll, Size, Span, SpanKind, SpanSpec, Step};
 use serde_json::json;
 use std::rc::Rc;
 
@@ -29,11 +29,14 @@ pub(crate) fn merging_encoder() -> Encoder {
         vocab.insert(merge.replace(' ', ""), json!(300 + i));
     }
     tokenizer["model"]["merges"] = json!(merges);
-    let mut encoder = encoder_of(&tokenizer);
-    for (id, lstrip, rstrip) in [(273, false, true), (274, true, false)] {
-        encoder.flags.insert(id, TokFlags { lstrip, rstrip });
+    for token in tokenizer["added_tokens"].as_array_mut().unwrap() {
+        match token["id"].as_u64() {
+            Some(273) => token["rstrip"] = json!(true),
+            Some(274) => token["lstrip"] = json!(true),
+            _ => {}
+        }
     }
-    encoder
+    encoder_of(&tokenizer)
 }
 
 /// A deterministic generator (xorshift), so a failure names its seed.

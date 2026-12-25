@@ -207,6 +207,49 @@ impl Normalizer {
         }
     }
 
+    /// Whether it leaves this text as it is. Says no when finding out takes normalizing it. `starts`: as for
+    /// [`Normalizer::run_on`].
+    pub fn keeps(&self, text: &str, starts: bool) -> bool {
+        match self {
+            Normalizer::Sequence { normalizers } => normalizers.iter().all(|n| n.keeps(text, starts)),
+            Normalizer::Nfc => unicode::is_composed(text, false),
+            Normalizer::Nfkc => unicode::is_composed(text, true),
+            Normalizer::Nfd | Normalizer::Nfkd | Normalizer::StripAccents => text.is_ascii(),
+            Normalizer::Lowercase => text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()),
+            Normalizer::Prepend { .. } => !starts,
+            Normalizer::Replace { pattern, .. } => pattern.is_in(text) == Some(false),
+            _ => false,
+        }
+    }
+
+    /// Whether two ASCII characters next to each other are normalized as they are apart: what is done to a text is
+    /// done to each character, with the marks after it. The first character of a text may get something before it.
+    pub fn is_local(&self) -> bool {
+        match self {
+            Normalizer::Sequence { normalizers } => normalizers.iter().all(Normalizer::is_local),
+            Normalizer::Replace { pattern, content } => {
+                pattern.is_character() && (content == "\u{2581}" || !content.is_empty() && content.is_ascii())
+            }
+            Normalizer::Nfc
+            | Normalizer::Nfkc
+            | Normalizer::Nfd
+            | Normalizer::Nfkd
+            | Normalizer::Lowercase
+            | Normalizer::Prepend { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Normalize `t`, or the rest of a text that it does not start (`starts`), where that can be done
+    /// ([`Normalizer::is_local`]).
+    pub fn run_on(&self, t: &mut Text, starts: bool) -> Result<(), EncodeError> {
+        match self {
+            Normalizer::Sequence { normalizers } => normalizers.iter().try_for_each(|n| n.run_on(t, starts)),
+            Normalizer::Prepend { .. } if !starts => Ok(()),
+            _ => self.run(t),
+        }
+    }
+
     /// Normalize `t`.
     pub fn run(&self, t: &mut Text) -> Result<(), EncodeError> {
         match self {

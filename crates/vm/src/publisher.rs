@@ -15,7 +15,7 @@
 use crate::emit::{Encoder, Item, SpanKind};
 use crate::value::{Map, Value, char_start, count_chars};
 use affordance_library::sha256::Sha256;
-use affordance_tok::{Added, Pattern, Strings, Tokenizer};
+use affordance_tok::{Added, AddedMatch, AddedSearch, Pattern, Reading, Resume, Tokenizer, Upon};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -404,49 +404,10 @@ pub(crate) struct Controls {
     is_control: Vec<u64>,
     /// Their ids, by text.
     by_text: crate::hash::HashMap<Arc<str>, u32>,
-    /// The tokenizer's added tokens as it finds them in text: those read before normalizing, then
-    /// in what is left those read after (each leftmost-longest). An added token that is not a
-    /// control can take a control's text (Surya's `.<` takes the `<` of `<|im_end|>` after a full
-    /// stop).
-    passes: Vec<Pass>,
-}
-
-/// One of the tokenizer's passes over text for its added tokens: all of them, and those that are
-/// not control tokens (what safe text still reads in data), each with its tokens' ids and whether
-/// each is `single_word` (found only between non-word characters).
-struct Pass {
-    all: Patterns,
-    words: Option<Patterns>,
-}
-
-struct Patterns {
-    strings: Strings,
-    tokens: Vec<(u32, bool)>,
-    /// The bytes of the longest.
-    longest: usize,
-}
-
-impl Patterns {
-    fn new<'a>(tokens: impl Iterator<Item = &'a Added> + Clone) -> Option<Patterns> {
-        let strings = Strings::new(tokens.clone().map(|t| t.content.as_str()));
-        let longest = tokens.clone().map(|t| t.content.len()).max().unwrap_or(0);
-        let tokens = tokens.map(|t| (t.id, t.single_word)).collect();
-        (!strings.is_empty()).then_some(Patterns {
-            strings,
-            tokens,
-            longest,
-        })
-    }
-    /// The first token in a span of the text, the longest there, or with `anchored` the longest at its start.
-    fn find(&self, text: &str, span: std::ops::Range<usize>, anchored: bool) -> Option<(usize, usize, u32, bool)> {
-        let found = if anchored {
-            self.strings.find_here(text, span)
-        } else {
-            self.strings.find(text, span)
-        }?;
-        let (id, single) = self.tokens[found.number];
-        Some((found.start, found.end, id, single))
-    }
+    /// The search the tokenizer finds its added tokens with, for every one of them: an added token
+    /// that is not a control can take a control's text (Surya's `.<` takes the `<` of `<|im_end|>`
+    /// after a full stop). None for a tokenizer that has none.
+    search: Option<AddedSearch>,
 }
 
 /// The ids that `Controls` has a bit for. A tokenizer numbers its tokens from 0, but nothing keeps
@@ -454,7 +415,7 @@ impl Patterns {
 const BITS: u32 = 1 << 22;
 
 impl Controls {
-    fn new(names: impl IntoIterator<Item = (u32, String)>, passes: Vec<Pass>) -> Self {
+    fn new(names: impl IntoIterator<Item = (u32, String)>, search: Option<AddedSearch>) -> Self {
         let names: crate::hash::HashMap<u32, Arc<str>> =
             names.into_iter().map(|(id, name)| (id, name.into())).collect();
         let last = names.keys().copied().filter(|id| *id < BITS).max();
@@ -466,7 +427,7 @@ impl Controls {
             by_text: names.iter().map(|(id, t)| (t.clone(), *id)).collect(),
             is_control,
             names,
-            passes,
+            search,
         }
     }
     /// The text of control token `id`, if it is one.
@@ -509,156 +470,133 @@ impl Controls {
     /// added token at its place instead (a shorter control token that ends in the format's text, or
     /// a token that is not one).
     fn matches(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<(usize, usize, u32)> {
-        let mut found = self.added(text, own, Scanned::default()).tokens;
-        found.retain(|(_, _, id)| self.names.contains_key(id));
-        found
+        self.read(&self.added(text, own, Scanned::default()))
     }
 
-    /// Every added token the tokenizer reads in `text`, as `matches` has them, from `start` on: the
+    /// What the tokenizer comes upon in `text` as it looks for its added tokens, from `start` on: the
     /// start of the text, or a place a scan goes on from (`settled`).
-    fn added(&self, text: &str, own: Option<&[std::ops::Range<usize>]>, start: Scanned) -> Found {
-        // A `single_word` token touches no word character. The tokenizer reads each stretch between
-        // two tokens of an earlier pass as a text of its own, so what is past its ends is none.
-        let stands_alone = |m: &(usize, usize, u32, bool), stretch: &std::ops::Range<usize>| {
-            let word = |c: Option<char>| c.is_some_and(affordance_tok::is_word);
-            let before = m.0 > stretch.start && word(text[..m.0].chars().next_back());
-            let after = m.1 < stretch.end && word(text[m.1..].chars().next());
-            let single_word = m.3;
-            !(single_word && (before || after))
-        };
-        let in_data = |m: &(usize, usize, u32, bool)| {
-            self.names.contains_key(&m.2)
-                && own.is_some_and(|own| {
-                    let k = own.partition_point(|r| r.start <= m.0);
-                    k == 0 || own[k - 1].end < m.1
-                })
-        };
-        // When every pass contains only control tokens and `own` is given, no match outside an
-        // `own` range can ever be accepted or affect a later pass, so scan only `own` ranges.
-        let own_only = own.filter(|_| self.passes.iter().all(|p| p.words.is_none()));
-        // Each pass finds tokens in the stretches the passes before it left.
-        let mut found: Vec<(usize, usize, u32)> = vec![];
-        let mut tried = vec![];
-        for (i, pass) in self.passes.iter().enumerate() {
-            let (mut more, mut stood, mut from) = (vec![], vec![], start.byte);
-            // (The stretch that a scan goes on in began before it, unless a token ended there.)
-            let mut left = if i > 0 && start.after_raw { start.byte } else { 0 };
-            for &(at, len, _) in found.iter().chain([&(text.len(), 0, 0)]) {
-                let stretch = left..at;
-                // Read a match, or step past the whole of one that is part of a word.
-                let mut read = |m: (usize, usize, u32, bool)| {
-                    let alone = stands_alone(&m, &stretch);
-                    stood.push((m.0, m.1, alone));
-                    if alone {
-                        more.push((m.0, m.1 - m.0, m.2));
-                    }
-                    m.1
-                };
-                if let Some(own) = own_only {
-                    let mut ri = own.partition_point(|r| r.end <= from);
-                    while ri < own.len() && own[ri].start < at {
-                        let seg_end = own[ri].end.min(at);
-                        let mut pos = from.max(own[ri].start);
-                        while pos < seg_end
-                            && let Some(m) = pass.all.find(text, pos..seg_end, false)
-                        {
-                            pos = read(m);
-                        }
-                        ri += 1;
-                    }
-                } else {
-                    let mut pos = from;
-                    while let Some(m) = pass.all.find(text, pos..at, false) {
-                        if !in_data(&m) {
-                            pos = read(m);
-                            continue;
-                        }
-                        // (One that is not read in data falls back to the longest at its place that is.)
-                        let own_end = own.and_then(|own| {
-                            let k = own.partition_point(|r| r.start <= m.0);
-                            (k > 0 && m.0 < own[k - 1].end).then(|| own[k - 1].end.min(at))
-                        });
-                        let shorter = own_end.and_then(|end| pass.all.find(text, m.0..end, true));
-                        let instead = [shorter, pass.words.as_ref().and_then(|w| w.find(text, m.0..at, true))]
-                            .into_iter()
-                            .flatten()
-                            .filter(|m| !in_data(m) && stands_alone(m, &stretch))
-                            .max_by_key(|m| m.1);
-                        pos = match instead {
-                            Some(m) => read(m),
-                            None => m.0 + text[m.0..].chars().next().map_or(1, char::len_utf8),
-                        };
-                    }
-                }
-                (from, left) = (at + len, at + len);
-            }
-            tried.push(stood);
-            found.extend(more);
-            found.sort_unstable();
-        }
-        Found { tokens: found, tried }
+    fn added(&self, text: &str, own: Option<&[std::ops::Range<usize>]>, start: Scanned) -> Upon {
+        let reading = own.map_or(Reading::All, Reading::Own);
+        let search = self.search.as_ref();
+        search.map_or_else(Upon::default, |search| search.read(text, start.place, reading))
+    }
+
+    /// The control tokens among those it read, in order (`matches`).
+    fn read(&self, upon: &Upon) -> Vec<(usize, usize, u32)> {
+        let read = upon
+            .iter()
+            .flatten()
+            .filter(|m| m.read && self.names.contains_key(&m.id));
+        let mut read: Vec<_> = read.map(|m| (m.start, m.end - m.start, m.id)).collect();
+        read.sort_unstable();
+        read
+    }
+
+    /// How many bytes token `id` has at the start of `text`, where the tokenizer reads it in another
+    /// spelling than its own, as one that ignores case does; None when it is not there.
+    fn written_at(&self, text: &str, id: u32) -> Option<usize> {
+        let ahead = self.search.as_ref()?.ahead();
+        let near = char_start(text, text.len().min(ahead));
+        let upon = self.added(&text[..near], None, Scanned::default());
+        let here = upon.iter().flatten().find(|m| m.read && m.start == 0 && m.id == id);
+        here.map(|m| m.end)
     }
 
     /// Where the scan of a longer text that begins with `text` goes on from, given what `added`
-    /// found in `text` from `start` on. What is read before that place is the same in both, and
+    /// came upon in `text` from `start` on. What is read before that place is the same in both, and
     /// nothing that was read or stepped past goes over it.
-    fn settled(&self, text: &str, found: &Found, start: Scanned) -> Scanned {
-        // A token is read by its own text and the character after it, and by what the passes before
-        // read where it stands: each looks no further ahead than its longest token.
-        let ahead: usize = self.passes.iter().map(|pass| pass.all.longest).sum();
-        let mut at = text.len().saturating_sub(ahead).max(start.byte);
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        let last_before = |tried: &[(usize, usize, bool)], at: usize| {
-            let before = tried.partition_point(|(start, _, _)| *start < at);
-            before.checked_sub(1).map(|last| tried[last])
+    fn settled(&self, text: &str, upon: &Upon, start: Scanned) -> Scanned {
+        let (Some(search), from) = (&self.search, start.place.at) else {
+            return start;
         };
-        // (Two passes can each find a text that goes over the other's start.)
-        while let Some(over) = found
-            .tried
-            .iter()
-            .find_map(|tried| last_before(tried, at).filter(|(_, end, _)| *end > at))
-        {
-            at = over.0;
+        // (Two passes can each find a text that goes over the other's start. A token takes the white space it
+        // strips, too, and the longer text may have more of that.)
+        let over = |at: usize| {
+            let mut passes = upon.iter();
+            passes.find_map(|tokens| token_over(tokens, |m: &AddedMatch| (m.start, m.end.max(m.to)), at))
+        };
+        let mut at = settled_place(text.as_bytes(), search.ahead(), from, over);
+        loop {
+            let place = search.place_before(text, from, at, &upon[0]);
+            if place == at {
+                break;
+            }
+            at = settled_place(&text.as_bytes()[..place], 0, from, over);
         }
-        let ends_here = |(_, end, read): (usize, usize, bool)| read && end == at;
+        let taken = |pass: usize| {
+            let before = &upon[pass][..upon[pass].partition_point(|m| m.start < at)];
+            before
+                .iter()
+                .rfind(|m| m.read)
+                .map_or(start.place.taken[pass], |m| m.to)
+        };
         Scanned {
-            byte: at,
-            unit: start.unit + count_chars(&text[start.byte..at]),
-            after_raw: if at == start.byte {
-                start.after_raw
-            } else {
-                found
-                    .tried
-                    .first()
-                    .and_then(|raw| last_before(raw, at))
-                    .is_some_and(ends_here)
+            place: Resume {
+                at,
+                taken: [taken(0), taken(1)],
             },
+            unit: start.unit + count_chars(&text[from..at]),
         }
+    }
+
+    /// Read on in a text of which there is more now: `from` says how far it was read, and `marks` ends in
+    /// the control tokens that were read in it. How far it is read now.
+    pub(crate) fn read_on(&self, text: &str, from: Scanned, marks: &mut Vec<Mark>) -> Scanned {
+        // What is past that place is read again.
+        marks.truncate(marks.partition_point(|(at, _)| *at < from.unit));
+        let upon = self.added(text, None, from);
+        self.mark(text, &upon, from, marks);
+        self.settled(text, &upon, from)
     }
 
     /// The control tokens the tokenizer reads in `text` (`own`: as `matches`), at their offsets in
     /// code points, with their text.
     pub(crate) fn in_text(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<Mark> {
         let mut out = vec![];
-        self.mark(text, &self.matches(text, own), Scanned::default(), &mut out);
+        self.mark(
+            text,
+            &self.added(text, own, Scanned::default()),
+            Scanned::default(),
+            &mut out,
+        );
         out
     }
 
-    /// Put the control tokens among `found` in `out`, at their offsets in code points, counting on
-    /// from a place before them.
-    fn mark(&self, text: &str, found: &[(usize, usize, u32)], from: Scanned, out: &mut Vec<Mark>) {
-        let Scanned {
-            mut byte, unit: mut at, ..
-        } = from;
-        for &(start, _, id) in found {
+    /// Put the control tokens that a scan read in `out`, at their offsets in code points, counting
+    /// on from the place it went on from.
+    fn mark(&self, text: &str, upon: &Upon, from: Scanned, out: &mut Vec<Mark>) {
+        let (mut byte, mut at) = (from.place.at, from.unit);
+        for (start, _, id) in self.read(upon) {
             let Some(name) = self.name(id) else { continue };
             at += count_chars(&text[byte..start]);
             out.push((at, name));
             byte = start;
         }
     }
+}
+
+/// The last place of a text that is at least `ahead` bytes before its end, at the start of a character and
+/// inside no token: `over` says where the token starts that goes over a place, if one does. Never before
+/// `start`, a place that an earlier and shorter text had.
+fn settled_place(text: &[u8], ahead: usize, start: usize, over: impl Fn(usize) -> Option<usize>) -> usize {
+    let mut at = text.len().saturating_sub(ahead).max(start);
+    loop {
+        while at > start && at < text.len() && text[at] & 0xC0 == 0x80 {
+            at -= 1;
+        }
+        match over(at) {
+            Some(token) if at > start => at = token.max(start),
+            _ => return at,
+        }
+    }
+}
+
+/// Where the token starts that goes over a place: it starts before it and ends after it. `tokens` are in
+/// order, and `range` says where one starts and ends.
+fn token_over<T>(tokens: &[T], range: impl Fn(&T) -> (usize, usize), at: usize) -> Option<usize> {
+    let before = tokens.partition_point(|token| range(token).0 < at);
+    let (start, end) = range(&tokens[before.checked_sub(1)?]);
+    (end > at).then_some(start)
 }
 
 /// Whether a string has the shape of a control or protocol token (excluding bare punctuation like
@@ -816,17 +754,13 @@ pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
             for (id, piece) in unlisted_ignore_merges_controls(enc.tok.inner()) {
                 names.entry(id).or_insert(piece);
             }
-            let passes = [false, true]
-                .into_iter()
-                .filter_map(|normalized| {
-                    let of = move |t: &&Added| t.normalized == normalized;
-                    Some(Pass {
-                        all: Patterns::new(added.values().filter(of))?,
-                        words: Patterns::new(added.values().filter(of).filter(|t| !is_control(t))),
-                    })
-                })
-                .collect();
-            std::sync::Arc::new(Controls::new(names, passes))
+            let own = enc.tok.inner().added();
+            let named = added
+                .values()
+                .filter(|t| own.binary_search_by_key(&t.id, |t| t.id).is_err());
+            let named: Vec<Added> = named.cloned().collect();
+            let search = (!added.is_empty()).then(|| enc.tok.inner().added_search(&named));
+            std::sync::Arc::new(Controls::new(names, search))
         })
         .clone()
 }
@@ -1145,7 +1079,15 @@ fn with_tokens(s: &str, start: usize, marks: &[Mark], cx: &Cx) -> Value {
         let Some(&id) = cx.names.by_text.get(&**name) else {
             continue;
         };
-        let (b0, b1) = (byte_at(unit - start), byte_at(unit - start + name.chars().count()));
+        let b0 = byte_at(unit - start);
+        let b1 = if s[b0..].starts_with(&**name) {
+            byte_at(unit - start + name.chars().count())
+        } else {
+            match cx.names.written_at(&s[b0..], id) {
+                Some(len) => b0 + len,
+                None => continue,
+            }
+        };
         if b0 > byte {
             items.push(Value::str(&s[byte..b0]));
         }
@@ -1179,7 +1121,12 @@ pub(crate) fn piece_controls(pieces: &[Value], enc: &Encoder) -> Vec<Mark> {
         let Some(Value::Str(s)) = pair.first() else { continue };
         // (A piece is the format's own only when it says so: data may carry a tag.)
         if matches!(pair.get(1), Some(Value::Bool(false))) {
-            own.push(text.len()..text.len() + s.len());
+            let end = text.len() + s.len();
+            // (Two of them side by side are one text, and may hold a token together.)
+            match own.last_mut() {
+                Some(std::ops::Range { end: last, .. }) if *last == text.len() => *last = end,
+                _ => own.push(text.len()..end),
+            }
         }
         text.push_str(s);
     }
@@ -1220,22 +1167,22 @@ impl WalkCheckpoint {
     }
 }
 
-/// How far a text was scanned for control tokens (`Controls::settled`), in bytes and in code points.
+/// How far a text was scanned for control tokens (`Controls::settled`): where the search goes on, and
+/// how many code points are before that.
 #[derive(Clone, Copy, Debug, Default)]
-struct Scanned {
-    byte: usize,
+pub(crate) struct Scanned {
+    place: Resume,
     unit: usize,
-    /// Whether a token of the first pass ends there.
-    after_raw: bool,
 }
 
-/// What a scan of a text for added tokens found (`Controls::added`).
-struct Found {
-    /// The byte offset, byte length and id of each, in order.
-    tokens: Vec<(usize, usize, u32)>,
-    /// What each pass came upon, in order: where it starts and ends, and whether it was read. One
-    /// that was not is part of a word, and nothing inside it is read either.
-    tried: Vec<Vec<(usize, usize, bool)>>,
+impl Scanned {
+    /// The start of a text with `unit` code points before it.
+    pub(crate) fn from(unit: usize) -> Self {
+        Scanned {
+            unit,
+            ..Default::default()
+        }
+    }
 }
 
 /// A part of the last prompt.
@@ -1389,15 +1336,13 @@ fn scan(text: &str, last: Option<&PublisherCache>, cx: &Cx) -> (Vec<Mark>, Scann
     let on = last.and_then(|last| {
         let from = last.scanned?;
         let before = last.parts.first()?.text()?;
-        text.as_bytes().starts_with(before.as_bytes()).then(|| {
-            let kept = last.marks.partition_point(|(at, _)| *at < from.unit);
-            (from, last.marks[..kept].to_vec())
-        })
+        text.as_bytes()
+            .starts_with(before.as_bytes())
+            .then(|| (from, last.marks.clone()))
     });
     let (from, mut marks) = on.unwrap_or_default();
-    let found = cx.names.added(text, None, from);
-    cx.names.mark(text, &found.tokens, from, &mut marks);
-    (marks, cx.names.settled(text, &found, from))
+    let scanned = cx.names.read_on(text, from, &mut marks);
+    (marks, scanned)
 }
 
 static VERIFY_PUBLISHER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1756,6 +1701,10 @@ mod tests {
     /// are found only between characters that are part of no word, and `bc` and `d ` anywhere.
     /// Those `after` normalizing are looked for in what the others leave.
     fn overlapping(after: &[&str]) -> Encoder {
+        encoder_of(&overlapping_file(after))
+    }
+
+    fn overlapping_file(after: &[&str]) -> serde_json::Value {
         let vocab: serde_json::Map<_, _> = "abcdx .".chars().map(|c| (c.to_string(), 0.into())).collect();
         let vocab: serde_json::Map<_, _> = vocab
             .into_iter()
@@ -1771,11 +1720,11 @@ mod tests {
                     "rstrip": false, "normalized": after.contains(content), "special": true})
             })
             .collect();
-        encoder_of(&serde_json::json!({
+        serde_json::json!({
             "added_tokens": added,
             "normalizer": {"type": "NFC"},
             "model": {"type": "BPE", "vocab": vocab, "merges": []},
-        }))
+        })
     }
 
     /// The control tokens the tokenizer itself reads in a text, and where.
@@ -1832,11 +1781,9 @@ mod tests {
                     let case = format!("seed {seed}, {after:?} after normalizing, {text:?}");
                     assert_eq!(said(&controls.in_text(&text, None)), tokens, "whole: {case}");
                     // What the last scan settled is not read again.
-                    kept.retain(|(at, _)| *at < from.unit);
-                    let found = controls.added(&text, None, from);
-                    controls.mark(&text, &found.tokens, from, &mut kept);
+                    let next = controls.read_on(&text, from, &mut kept);
                     assert_eq!(said(&kept), tokens, "from {from:?}: {case}");
-                    from = controls.settled(&text, &found, from);
+                    from = next;
                     // An agent's prompt has them too.
                     let mut cache = crate::emit::RunCache::new(true);
                     let mut live = crate::emit::Live::new(&enc, &mut cache);
@@ -1851,6 +1798,53 @@ mod tests {
             }
         }
         assert!(read > 100_000, "{read} tokens were read");
+    }
+
+    #[test]
+    fn a_text_that_grows_is_read_on_from_near_its_end() {
+        for normalizer in ["NFC", "NFKC", "Lowercase"] {
+            let mut file = overlapping_file(&["abc", "bc"]);
+            file["normalizer"]["type"] = normalizer.into();
+            let controls = controls_of(&encoder_of(&file));
+            let ahead = controls.search.as_ref().unwrap().ahead();
+            let (mut text, mut from, mut marks) = (String::new(), Scanned::default(), vec![]);
+            for turn in 0..200 {
+                text.push_str(&"a cab. é xabc d bc, ".repeat(1 + turn % 7));
+                from = controls.read_on(&text, from, &mut marks);
+                let left = text.len() - from.place.at;
+                assert!(
+                    left <= ahead + 16,
+                    "{normalizer}: {left} bytes are read again, {ahead} ahead"
+                );
+                assert_eq!(from.unit, count_chars(&text[..from.place.at]));
+            }
+            assert_eq!(marks, controls.in_text(&text, None), "{normalizer}");
+            assert!(marks.len() > 1000, "{} tokens", marks.len());
+        }
+    }
+
+    #[test]
+    fn a_settled_place_is_inside_no_token_and_no_character() {
+        let text = "aé日👍b".as_bytes();
+        let tokens = [(1, 3), (3, 6), (6, 11)];
+        let over = |at: usize| token_over(&tokens, |token| *token, at);
+        for ahead in 0..text.len() + 3 {
+            for start in [0, 1, 3, 6] {
+                let at = settled_place(text, ahead, start, over);
+                assert!(at >= start && at <= text.len().saturating_sub(ahead).max(start));
+                assert!(
+                    std::str::from_utf8(&text[..at]).is_ok(),
+                    "{ahead} ahead, from {start}: {at}"
+                );
+                assert!(
+                    tokens.iter().all(|(from, to)| at <= *from || *to <= at),
+                    "{ahead} ahead, from {start}: {at}"
+                );
+            }
+        }
+        assert_eq!(settled_place(text, 0, 0, over), text.len());
+        assert_eq!(settled_place(text, 1, 0, over), 6);
+        assert_eq!(settled_place(text, 6, 0, over), 3);
     }
 
     #[test]
@@ -1955,7 +1949,7 @@ mod tests {
     fn a_control_token_is_found_by_its_id_whatever_the_ids_size() {
         let ids = [0, 63, 64, 1000, BITS - 1, BITS, BITS + 64, u32::MAX];
         for held in [&ids[..], &ids[..4], &ids[5..], &[]] {
-            let controls = Controls::new(held.iter().map(|id| (*id, format!("<|{id}|>"))), vec![]);
+            let controls = Controls::new(held.iter().map(|id| (*id, format!("<|{id}|>"))), None);
             let near = ids
                 .iter()
                 .flat_map(|id| [id.saturating_sub(1), *id, id.saturating_add(1)]);

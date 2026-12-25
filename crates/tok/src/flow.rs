@@ -216,29 +216,58 @@ impl Flow {
 }
 
 /// The tokens of a text, and with `offsets` the range of the text that each covers. `first`: it starts the
-/// whole text. `safe`: it has no control tokens. When the model has no token for a part of it, there are none.
-pub fn run(t: &Tokenizer, text: &str, first: bool, safe: bool, offsets: bool) -> Result<Tokens, EncodeError> {
+/// whole text. `safe`: it has no control tokens. `between`: it lies between two added tokens that part a text
+/// ([`AddedSearch::boundaries`]), and has none that does. When the model has no token for a part of it, there are
+/// none.
+///
+/// [`AddedSearch::boundaries`]: super::AddedSearch::boundaries
+pub fn run(
+    t: &Tokenizer,
+    text: &str,
+    first: bool,
+    safe: bool,
+    between: bool,
+    offsets: bool,
+) -> Result<Tokens, EncodeError> {
     last_end(text.len())?;
     let (mut flow, mut whole) = (Flow::default(), Text::default());
-    t.added.raw.split(text, safe, |part| {
+    let search = &t.added.search;
+    let mut stretch = |part: Part| {
         whole.set(text, part.start..part.end);
-        let all = Part {
+        let all = |whole: &Text| Part {
             id: part.id,
             start: 0,
             end: whole.text.len(),
         };
         if part.id != NONE {
-            flow.add(&whole, all);
+            flow.add(&whole, all(&whole));
             return Ok(());
         }
-        if let Some(normalizer) = &t.normalizer {
-            normalizer.run(&mut whole)?;
-        }
-        t.added.normalized.split(&whole.text, safe, |part| {
+        let Some(normalizer) = &t.normalizer else {
+            if between {
+                flow.add(&whole, all(&whole));
+                return Ok(());
+            }
+            return search.normalized.split(&whole.text, safe, |part| {
+                flow.add(&whole, part);
+                Ok(())
+            });
+        };
+        normalizer.run(&mut whole)?;
+        search.normalized.split(&whole.text, safe, |part| {
             flow.add(&whole, part);
             Ok(())
         })
-    })?;
+    };
+    if between {
+        stretch(Part {
+            id: NONE,
+            start: 0,
+            end: text.len(),
+        })?;
+    } else {
+        search.raw.split(text, safe, stretch)?;
+    }
     let mut scratch = Scratch::default();
     for stage in &t.stages {
         flow = flow.staged(stage, first, &mut scratch)?;

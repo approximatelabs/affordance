@@ -48,6 +48,19 @@ impl Find {
         }
     }
 
+    /// Whether it is one character.
+    pub fn is_character(&self) -> bool {
+        self.regex.is_none() && matches!(&self.pattern, Pattern::String(text) if text.chars().count() == 1)
+    }
+
+    /// Whether it is somewhere in a text. For a regular expression that takes looking for it.
+    pub fn is_in(&self, text: &str) -> Option<bool> {
+        match &self.pattern {
+            Pattern::String(what) if self.regex.is_none() => Some(text.contains(what.as_str())),
+            _ => None,
+        }
+    }
+
     /// Call `found` with the start and the end of each match. An empty text has none.
     pub fn each(&self, s: &mut Scratch, text: &str, mut found: impl FnMut(usize, usize)) -> Result<(), EncodeError> {
         match (&self.regex, &self.pattern) {

@@ -31,15 +31,15 @@ mod unicode;
 mod unicode_data;
 mod vocab;
 
-pub use added::Added;
+pub use added::{Added, AddedMatch, AddedSearch, Reading, Resume, Upon};
 pub use config::Pattern;
-use config::{Decoder, Normalizer, PostProcessor};
+use config::{Decoder, Normalizer, PostProcessor, Scheme};
 use flow::Stage;
 pub use model::byte_char;
 use model::{Kind, Model};
 use onig::MatchError;
 use split::Cut;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 pub use strings::{Found, Strings};
 pub use unicode::is_word;
 
@@ -93,7 +93,7 @@ pub struct BpeInfo {
 #[derive(Clone, Debug)]
 pub struct Tokenizer {
     added: added::Table,
-    normalizer: Option<Normalizer>,
+    normalizer: Option<Arc<Normalizer>>,
     stages: Vec<Stage>,
     /// Whether the pre-tokenizer cuts ASCII punctuation from words.
     cuts_punctuation: bool,
@@ -112,6 +112,11 @@ pub struct Tokenizer {
 /// Ids, and the range of the text that each covers.
 pub type Offsets = (Vec<u32>, Vec<(usize, usize)>);
 
+fn offsets(tokens: model::Tokens) -> Offsets {
+    let ranges = tokens.ranges.iter().map(|r| (r.0 as usize, r.1 as usize));
+    (tokens.ids, ranges.collect())
+}
+
 impl Tokenizer {
     /// Read a `tokenizer.json`. That it asks for texts to be cut or padded to a length does not matter here,
     /// and neither do the special tokens that its post-processor adds.
@@ -126,9 +131,9 @@ impl Tokenizer {
         if let Some(p) = file.post_processor {
             p.trims(&mut trims);
         }
-        let normalizer = file.normalizer.filter(|n| !n.is_empty());
+        let normalizer = file.normalizer.filter(|n| !n.is_empty()).map(Arc::new);
         let added = added::Table::new(file.added_tokens, &file.model.vocab, normalizer.as_ref())?;
-        let plan = fast::Plan::new(&file.model, normalizer.as_ref(), &stages);
+        let plan = fast::Plan::new(&file.model, normalizer.as_deref(), &stages);
         Ok(Tokenizer {
             added,
             normalizer,
@@ -146,11 +151,11 @@ impl Tokenizer {
     /// This tokenizer with another normalizer: one that makes text lower case, or none.
     #[doc(hidden)]
     pub fn with_lowercase(&self, lowercase: bool) -> Result<Tokenizer, EncodeError> {
-        let normalizer = lowercase.then_some(Normalizer::Lowercase);
+        let normalizer = lowercase.then(|| Arc::new(Normalizer::Lowercase));
         let mut added = added::Table::new(self.added.tokens.clone(), &self.model.vocab, normalizer.as_ref())?;
         added.set_controls(&self.added.controls());
         Ok(Tokenizer {
-            plan: fast::Plan::new(&self.model, normalizer.as_ref(), &self.stages),
+            plan: fast::Plan::new(&self.model, normalizer.as_deref(), &self.stages),
             added,
             normalizer,
             bytes: OnceLock::new(),
@@ -178,7 +183,7 @@ impl Tokenizer {
 
     /// [`Tokenizer::encode`], one step of the pipeline after another.
     pub fn encode_steps(&self, text: &str, first: bool, safe: bool) -> Result<Vec<u32>, EncodeError> {
-        Ok(flow::run(self, text, first, safe, false)?.ids)
+        Ok(flow::run(self, text, first, safe, false, false)?.ids)
     }
 
     /// Whether the file has a post-processor that adds special tokens to a text. Nothing here adds them.
@@ -193,9 +198,14 @@ impl Tokenizer {
 
     /// [`Tokenizer::encode`], and the range of the text that each id covers.
     pub fn encode_offsets(&self, text: &str, first: bool, safe: bool) -> Result<Offsets, EncodeError> {
-        let tokens = flow::run(self, text, first, safe, true)?;
-        let ranges = tokens.ranges.iter().map(|r| (r.0 as usize, r.1 as usize));
-        Ok((tokens.ids, ranges.collect()))
+        Ok(offsets(flow::run(self, text, first, safe, false, true)?))
+    }
+
+    /// [`Tokenizer::encode_offsets`] for a text that lies between two added tokens of a longer one
+    /// ([`AddedSearch::boundaries`]). Alone it can hold a token that is part of a word in the longer text, and
+    /// that is not read here.
+    pub fn encode_between(&self, text: &str, first: bool, safe: bool) -> Result<Offsets, EncodeError> {
+        Ok(offsets(flow::run(self, text, first, safe, true, true)?))
     }
 
     /// The text that ids stand for. One that the tokenizer does not know is left out.
@@ -255,6 +265,27 @@ impl Tokenizer {
     /// The added tokens in order of their ids.
     pub fn added(&self) -> &[Added] {
         &self.added.tokens
+    }
+
+    /// How the added tokens are found in a text, together with `more`: control tokens that it is to find in a text as
+    /// it is, like those that are not `normalized`.
+    pub fn added_search(&self, more: &[Added]) -> AddedSearch {
+        self.added.search_with(more)
+    }
+
+    /// Whether a text can get other ids at the start of the whole text than after it: a mark is put before it only
+    /// there.
+    pub fn marks_start(&self) -> bool {
+        let first = |stage: &Stage| {
+            matches!(
+                stage,
+                Stage::Marks {
+                    scheme: Scheme::First,
+                    ..
+                }
+            )
+        };
+        self.stages.iter().any(first)
     }
 
     /// Whether a text is changed before it is cut into pieces. Without that, the added tokens that are looked for

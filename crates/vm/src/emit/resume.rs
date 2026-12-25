@@ -59,7 +59,7 @@ struct Place {
     marks: usize,
     segs: usize,
     open: Vec<OpenSpan>,
-    strip_next_ws: bool,
+    strips: Option<usize>,
     started: bool,
 }
 
@@ -290,7 +290,7 @@ impl<'e> Live<'e> {
         };
         for (i, item) in laid.iter().enumerate().skip(start) {
             self.item(item)?;
-            self.place(i + 1);
+            self.keep_place(i + 1);
         }
         let out = Rc::new(self.tail(tail)?);
         if resumed && verify() {
@@ -364,7 +364,7 @@ impl<'e> Live<'e> {
         segs.truncate(place.segs);
         (self.marks, self.segs) = (marks, segs);
         self.open = place.open.clone();
-        self.strip_next_ws = place.strip_next_ws;
+        self.strips = place.strips;
         self.started = place.started;
         let (item, next) = (place.item, place.ids + self.cache.lengths.place);
         self.places = Some(Places {
@@ -377,7 +377,7 @@ impl<'e> Live<'e> {
 
     /// Note that layout can go on here, before `item`, if it can and the last such place is far
     /// enough back.
-    fn place(&mut self, item: usize) {
+    fn keep_place(&mut self, item: usize) {
         let here = self.ids.len();
         if self.places.as_ref().is_none_or(|p| here < p.next)
             || !self.run.is_empty()
@@ -397,7 +397,7 @@ impl<'e> Live<'e> {
             marks: self.marks.len(),
             segs: self.segs.len(),
             open: self.open.clone(),
-            strip_next_ws: self.strip_next_ws,
+            strips: self.strips,
             started: self.started,
         };
         if let Some(places) = &mut self.places {
