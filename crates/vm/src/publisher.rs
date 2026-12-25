@@ -15,7 +15,8 @@
 use crate::emit::{Encoder, Item, SpanKind};
 use crate::value::{Map, Value};
 use affordance_library::sha256::Sha256;
-use std::collections::HashMap;
+use affordance_tok::{Added, Pattern, Strings, Tokenizer};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 /// What hashing a held value needs: the tokenizer, its control tokens by id, and whether the
@@ -383,35 +384,25 @@ struct Pass {
 }
 
 struct Patterns {
-    ac: aho_corasick::AhoCorasick,
+    strings: Strings,
     tokens: Vec<(u32, bool)>,
 }
 
 impl Patterns {
-    fn new(tokens: Vec<(u32, &tokenizers::AddedToken)>) -> Option<Patterns> {
-        let mut builder = aho_corasick::AhoCorasick::builder();
-        builder
-            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-            .start_kind(aho_corasick::StartKind::Both);
-        if tokens.len() <= 2048 {
-            builder.kind(Some(aho_corasick::AhoCorasickKind::DFA));
-        }
-        let ac = builder.build(tokens.iter().map(|(_, t)| t.content.as_str())).ok()?;
-        let tokens = tokens
-            .into_iter()
-            .map(|(id, t)| (id, t.single_word))
-            .collect::<Vec<_>>();
-        (!tokens.is_empty()).then_some(Patterns { ac, tokens })
+    fn new<'a>(tokens: impl Iterator<Item = &'a Added> + Clone) -> Option<Patterns> {
+        let strings = Strings::new(tokens.clone().map(|t| t.content.as_str()));
+        let tokens = tokens.map(|t| (t.id, t.single_word)).collect();
+        (!strings.is_empty()).then_some(Patterns { strings, tokens })
     }
+    /// The first token in a span of the text, the longest there, or with `anchored` the longest at its start.
     fn find(&self, text: &str, span: std::ops::Range<usize>, anchored: bool) -> Option<(usize, usize, u32, bool)> {
-        let input = aho_corasick::Input::new(text).span(span).anchored(if anchored {
-            aho_corasick::Anchored::Yes
+        let found = if anchored {
+            self.strings.find_here(text, span)
         } else {
-            aho_corasick::Anchored::No
-        });
-        let m = self.ac.find(input)?;
-        let (id, single) = self.tokens[m.pattern().as_usize()];
-        Some((m.start(), m.end(), id, single))
+            self.strings.find(text, span)
+        }?;
+        let (id, single) = self.tokens[found.number];
+        Some((found.start, found.end, id, single))
     }
 }
 
@@ -437,10 +428,7 @@ impl Controls {
     /// added token at its place instead (a shorter control token that ends in the format's text, or
     /// a token that is not one).
     fn matches(&self, text: &str, own: Option<&[std::ops::Range<usize>]>) -> Vec<(usize, usize, u32)> {
-        // (A word character as the tokenizer's `\w` reads one.)
-        static WORD: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"^\w$").unwrap());
-        let word = |c: Option<char>| c.is_some_and(|c| WORD.is_match(c.encode_utf8(&mut [0; 4])));
+        let word = |c: Option<char>| c.is_some_and(affordance_tok::is_word);
         let allowed = |(start, end, id, single): (usize, usize, u32, bool)| {
             (!single || (!word(text[..start].chars().next_back()) && !word(text[end..].chars().next())))
                 && (!self.names.contains_key(&id)
@@ -562,7 +550,7 @@ pub(crate) fn is_control_str(content: &str) -> bool {
 /// (`is_control_str`). Safe text never writes one; an added token that is neither (a word, a digit,
 /// punctuation or `\n\n` a tokenizer added) stays text, and data writes it as the publisher's
 /// tokenizer does.
-pub(crate) fn is_control(t: &tokenizers::AddedToken) -> bool {
+pub(crate) fn is_control(t: &Added) -> bool {
     t.special || is_control_str(&t.content)
 }
 
@@ -624,90 +612,45 @@ fn regex_literal_alternatives(pattern: &str) -> Vec<String> {
     out
 }
 
-/// Collect literal split patterns from a typed `PreTokenizerWrapper`.
-fn collect_split_literals(pt: &tokenizers::pre_tokenizers::PreTokenizerWrapper, out: &mut Vec<String>) {
-    use tokenizers::pre_tokenizers::{PreTokenizerWrapper, split::SplitPattern};
-    match pt {
-        PreTokenizerWrapper::Sequence(seq) => {
-            for child in seq.as_ref() {
-                collect_split_literals(child, out);
-            }
-        }
-        PreTokenizerWrapper::Split(split) => match &split.pattern {
-            SplitPattern::String(s) => out.push(s.clone()),
-            SplitPattern::Regex(r) => out.extend(regex_literal_alternatives(r)),
-        },
-        _ => {}
-    }
+/// The unknown token of a BPE model that needs it for the characters it does not know. With
+/// `byte_fallback` it writes those as bytes.
+pub(crate) fn kept_unknown(tok: &Tokenizer) -> Option<&str> {
+    tok.bpe().filter(|bpe| !bpe.byte_fallback).and_then(|_| tok.unknown())
 }
 
-/// Whether `pt` splits ASCII punctuation before BPE (`ByteLevel { use_regex: true }`, or a
-/// `Sequence` with both a `Split` and a `ByteLevel` stage). A `ByteLevel { use_regex: false }`
-/// alone leaves ASCII delimiters intact, so an `ignore_merges` vocabulary could still match raw
-/// `<...>` control tokens.
-pub(crate) fn splits_ascii_before_bpe(pt: &tokenizers::pre_tokenizers::PreTokenizerWrapper) -> bool {
-    use tokenizers::pre_tokenizers::PreTokenizerWrapper;
-    fn has_split(p: &PreTokenizerWrapper) -> bool {
-        match p {
-            PreTokenizerWrapper::Split(_) => true,
-            PreTokenizerWrapper::Sequence(seq) => seq.as_ref().iter().any(has_split),
-            _ => false,
-        }
-    }
-    fn has_bl(p: &PreTokenizerWrapper) -> bool {
-        match p {
-            PreTokenizerWrapper::ByteLevel(_) => true,
-            PreTokenizerWrapper::Sequence(seq) => seq.as_ref().iter().any(has_bl),
-            _ => false,
-        }
-    }
-    match pt {
-        PreTokenizerWrapper::ByteLevel(bl) => bl.use_regex,
-        PreTokenizerWrapper::Sequence(seq) => {
-            seq.as_ref().iter().any(splits_ascii_before_bpe) || (has_split(pt) && has_bl(pt))
-        }
-        _ => false,
-    }
-}
-
-/// Unlisted wrapped control pieces in a non-splitting `ignore_merges` BPE vocabulary (such as
-/// ERNIE 4.5 VL PT's `<think>` and `</think>` or Xing 4.0's `<_observation>` / `<reserve*>`).
-pub(crate) fn unlisted_ignore_merges_controls(tok: &crate::fasttok::FastTokenizer) -> Vec<(u32, String)> {
-    if tok
-        .get_pre_tokenizer()
-        .is_some_and(|pt| splits_ascii_before_bpe(pt.inner()))
-    {
+/// Unlisted wrapped control pieces in an `ignore_merges` BPE vocabulary whose pre-tokenizer leaves
+/// them whole (such as ERNIE 4.5 VL PT's `<think>` and `</think>` or Xing 4.0's `<_observation>` /
+/// `<reserve*>`).
+pub(crate) fn unlisted_ignore_merges_controls(tok: &Tokenizer) -> Vec<(u32, String)> {
+    if tok.cuts_punctuation() || !tok.bpe().is_some_and(|bpe| bpe.ignore_merges) {
         return vec![];
     }
-    let tokenizers::ModelWrapper::BPE(bpe) = tok.get_model() else {
-        return vec![];
-    };
-    if !bpe.ignore_merges {
-        return vec![];
-    }
-    let keep_unk = (!bpe.byte_fallback).then_some(bpe.unk_token.as_deref()).flatten();
-    tokenizers::Model::get_vocab(bpe)
-        .into_iter()
-        .filter(|(piece, _)| keep_unk != Some(piece.as_str()) && is_wrapped_vocab_control(piece))
-        .map(|(piece, id)| (id, piece))
+    let keep_unk = kept_unknown(tok);
+    tok.pieces()
+        .filter(|(_, piece)| keep_unk != Some(piece) && is_wrapped_vocab_control(piece))
+        .map(|(id, piece)| (id, piece.to_string()))
         .collect()
 }
 
-/// A tokenizer's added tokens, together with control pieces its pre-tokenizer cuts out by name
-/// (ERNIE 4.5 VL Thinking's `<think>` and `<tool_call>`).
-pub(crate) fn added_with_named(tok: &crate::fasttok::FastTokenizer) -> HashMap<u32, tokenizers::AddedToken> {
-    let mut added: HashMap<u32, tokenizers::AddedToken> = tok.get_added_tokens_decoder().into_iter().collect();
-    let mut pieces = Vec::new();
-    if let Some(pt) = tok.get_pre_tokenizer() {
-        collect_split_literals(pt.inner(), &mut pieces);
-    }
-    for piece in pieces {
-        if is_control_str(&piece)
-            && let Some(id) = tokenizers::Model::token_to_id(tok.get_model(), &piece)
-        {
-            added
-                .entry(id)
-                .or_insert_with(|| tokenizers::AddedToken::from(piece, true));
+/// A tokenizer's added tokens by id, together with control pieces its pre-tokenizer cuts out by
+/// name (ERNIE 4.5 VL Thinking's `<think>` and `<tool_call>`).
+pub(crate) fn added_with_named(tok: &Tokenizer) -> BTreeMap<u32, Added> {
+    let mut added: BTreeMap<u32, Added> = tok.added().iter().map(|t| (t.id, t.clone())).collect();
+    let named = tok.cut_patterns().flat_map(|pattern| match pattern {
+        Pattern::String(text) => vec![text.clone()],
+        Pattern::Regex(source) => regex_literal_alternatives(source),
+    });
+    for content in named.filter(|piece| is_control_str(piece)) {
+        if let Some(id) = tok.model_token_id(&content) {
+            added.entry(id).or_insert(Added {
+                id,
+                content,
+                special: true,
+                single_word: false,
+                lstrip: false,
+                rstrip: false,
+                normalized: false,
+            });
         }
     }
     added
@@ -717,30 +660,20 @@ pub(crate) fn added_with_named(tok: &crate::fasttok::FastTokenizer) -> HashMap<u
 pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
     enc.controls
         .get_or_init(|| {
-            let added = added_with_named(&enc.tok);
-            let mut names: HashMap<u32, String, ahash::RandomState> = added
-                .iter()
-                .filter(|(_, t)| is_control(t))
-                .map(|(id, t)| (*id, t.content.clone()))
-                .collect();
-            for (id, piece) in unlisted_ignore_merges_controls(&enc.tok) {
+            let added = added_with_named(enc.tok.inner());
+            let controls = added.values().filter(|t| is_control(t));
+            let mut names: HashMap<u32, String, ahash::RandomState> =
+                controls.map(|t| (t.id, t.content.clone())).collect();
+            for (id, piece) in unlisted_ignore_merges_controls(enc.tok.inner()) {
                 names.entry(id).or_insert(piece);
             }
             let passes = [false, true]
                 .into_iter()
                 .filter_map(|normalized| {
-                    let of = |words: bool| {
-                        let mut tokens: Vec<(u32, &tokenizers::AddedToken)> = added
-                            .iter()
-                            .filter(|(_, t)| t.normalized == normalized && (!words || !is_control(t)))
-                            .map(|(id, t)| (*id, t))
-                            .collect();
-                        tokens.sort_by_key(|(id, _)| *id);
-                        Patterns::new(tokens)
-                    };
+                    let of = move |t: &&Added| t.normalized == normalized;
                     Some(Pass {
-                        all: of(false)?,
-                        words: of(true),
+                        all: Patterns::new(added.values().filter(of))?,
+                        words: Patterns::new(added.values().filter(of).filter(|t| !is_control(t))),
                     })
                 })
                 .collect();
@@ -1191,9 +1124,9 @@ pub(crate) fn check(
         && cs.as_bytes()[..ps.len()] == ps.as_bytes()[..]
         && !prev.checkpoints.is_empty()
     {
-        // Incremental Aho-Corasick scan: reuse all marks strictly before the overlap margin at the
-        // end of `prev`, and only scan the new suffix (with a 128-byte overlap for any control
-        // token that could straddle the boundary).
+        // An incremental scan: reuse all marks strictly before the overlap margin at the end of
+        // `prev`, and only scan the new suffix (with a 128-byte overlap for any control token that
+        // could straddle the boundary).
         let overlap = 128usize;
         let mut resume_byte = ps.len().saturating_sub(overlap);
         while resume_byte > 0 && !cs.is_char_boundary(resume_byte) {

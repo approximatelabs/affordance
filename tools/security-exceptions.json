@@ -9,10 +9,6 @@
       "package": "quick-xml",
       "version": "0.26.0"
     },
-    "RUSTSEC-2024-0436": {
-      "package": "paste",
-      "version": "1.0.15"
-    },
     "RUSTSEC-2026-0543": {
       "package": "chrono",
       "version": "0.4.45"
@@ -30,10 +26,6 @@
     "quick-xml": {
       "version": "0.26.0",
       "checksum": "7f50b1c63b38611e7d4d7f68b82d3ad0cc71a2ad2e7f61fc10f1328d917c93cd"
-    },
-    "paste": {
-      "version": "1.0.15",
-      "checksum": "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
     },
     "chrono": {
       "version": "0.4.45",

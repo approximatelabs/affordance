@@ -642,7 +642,7 @@ fn media_part(s: &Span) -> Result<serde_json::Value, String> {
 /// history, and past messages do not change: each is tokenized once per thread (and tokenizer),
 /// keyed by its SHA-256, so a render tokenizes only the messages that are new (it still writes
 /// and hashes each one, which costs far less).
-fn message_tokens(enc: &crate::emit::Encoder, text: &str) -> usize {
+fn message_tokens(enc: &crate::emit::Encoder, text: &str) -> Result<usize, String> {
     use std::collections::HashMap;
     /// Counts kept before the cache starts over (about 10 MB).
     const ENTRIES: usize = 1 << 17;
@@ -653,9 +653,9 @@ fn message_tokens(enc: &crate::emit::Encoder, text: &str) -> usize {
     let digest = affordance_library::sha256::Sha256::digest(text.as_bytes());
     let known = COUNTS.with(|c| c.borrow().1.get(&enc.identity).and_then(|m| m.get(&digest)).copied());
     if let Some(n) = known {
-        return n;
+        return Ok(n);
     }
-    let n = enc.encode_run(text, false, false).len();
+    let n = enc.try_encode_run(text, false, false)?.len();
     COUNTS.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 >= ENTRIES {
@@ -664,7 +664,7 @@ fn message_tokens(enc: &crate::emit::Encoder, text: &str) -> usize {
         c.0 += 1;
         c.1.entry(enc.identity.clone()).or_default().insert(digest, n);
     });
-    n
+    Ok(n)
 }
 
 /// The hosted history after its `history` rule (see `messages_json`).
@@ -700,8 +700,11 @@ fn drop_history(
     }
     let mut bounds = vec![0usize];
     for &(a, b) in &units {
-        let tokens: usize = messages[a..b].iter().map(|m| message_tokens(enc, &m.to_string())).sum();
-        bounds.push(bounds.last().unwrap() + tokens);
+        let mut bound = *bounds.last().unwrap();
+        for m in &messages[a..b] {
+            bound += message_tokens(enc, &m.to_string())?;
+        }
+        bounds.push(bound);
     }
     if units.is_empty() || *bounds.last().unwrap() <= lim {
         return Ok(serde_json::Value::Array(messages));

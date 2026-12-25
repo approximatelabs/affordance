@@ -26,7 +26,6 @@ affordance-vm = { version = "=0.2.0", path = "crates/vm" }
 # No version: a published crate does not name it.
 affordance-test-support = { path = "crates/test-support" }
 ahash = "0.8.12"
-aho-corasick = "1.1.5"
 bytes = "1"
 chrono = "0.4.45"
 http-body-util = { version = "0.1.5", features = ["channel"] }
@@ -41,14 +40,16 @@ memmap2 = "0.9"
 png = "0.18"
 zune-jpeg = "0.5"
 pprof = { version = "0.15", features = ["flamegraph"] }
-regex = "1"
+# All of its engines but the search for plain strings (`perf-literal`), which needs aho-corasick.
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-cache", "perf-dfa", "perf-onepass"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde-saphyr = "2.1.1"
 serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 stacker = "0.1.25"
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+# The name by which the test programs know the tokenizer crate.
+tokenizers = { package = "affordance-tok", version = "=0.2.0", path = "crates/tok" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
 # For the tests only: nothing a user builds includes it. Loading a tokenizer is hundreds of
 # thousands of small allocations, and the test programs load many on many threads: with the

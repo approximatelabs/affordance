@@ -835,8 +835,7 @@ impl<'p> Interp<'p> {
                                         let enc = self.encoder.ok_or("a video is laid out with its model's tokenizer")?;
                                         let mut ids = vec![];
                                         for stamp in &placed.stamps {
-                                            let stamp = enc.tok.encode(stamp.as_str(), false).map_err(|e| e.to_string())?;
-                                            ids.extend_from_slice(stamp.get_ids());
+                                            ids.extend(enc.try_encode_run(stamp, true, false)?);
                                             ids.push(open);
                                             ids.extend(std::iter::repeat_n(id, placed.cells));
                                             ids.push(close);
@@ -909,8 +908,7 @@ impl<'p> Interp<'p> {
                                                     let n = crate::media::piece_tokens(piece);
                                                     if let Some(text) = name.strip_prefix("text:") {
                                                         for _ in 0..n {
-                                                            let encoded = enc.tok.encode(text, false).map_err(|e| fail(e.to_string()))?;
-                                                            ids.extend_from_slice(encoded.get_ids());
+                                                            ids.extend(enc.try_encode_run(text, true, false).map_err(&mut fail)?);
                                                         }
                                                     } else {
                                                         // An added token, or one of the vocabulary's own (a line end, `Ċ`).

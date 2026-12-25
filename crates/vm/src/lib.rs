@@ -22,6 +22,8 @@ mod jsmath;
 mod jsregex;
 mod jsvalue;
 pub mod lint;
+pub mod media;
+pub mod media_kinds;
 mod memo;
 mod microtasks;
 mod migrate;
@@ -31,14 +33,6 @@ mod parser;
 pub mod profile;
 mod publisher;
 mod regvm;
-// The library's own tests allocate with mimalloc (a test-only dependency: Cargo.toml says why).
-// The library sets no allocator.
-#[cfg(test)]
-#[global_allocator]
-static TEST_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-pub mod media;
-pub mod media_kinds;
 pub mod reply;
 mod reply_formats;
 pub mod reply_pattern;

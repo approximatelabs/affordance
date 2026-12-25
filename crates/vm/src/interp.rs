@@ -1886,10 +1886,10 @@ impl<'p> Interp<'p> {
             "countTokens" => {
                 let enc = self.encoder.ok_or("countTokens requires a bound encoder")?;
                 Value::Int(match &a0 {
-                    Value::Str(s) => enc.count_run(s),
-                    Value::Frag(f) => enc.count_run(&self.frag_text(f)?),
-                    v => enc.count_run(&crate::jsvalue::to_string(v)),
-                } as i64)
+                    Value::Str(s) => enc.try_count_run(s),
+                    Value::Frag(f) => enc.try_count_run(&self.frag_text(f)?),
+                    v => enc.try_count_run(&crate::jsvalue::to_string(v)),
+                }? as i64)
             }
             // textContent(content): the text laid-out content stands for, as the browser's
             // Node.textContent reads a node: for a template whose model tokenizes one whole string.
