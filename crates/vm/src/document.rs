@@ -515,6 +515,7 @@ impl<'p> Interp<'p> {
                 for x in l.take_items() {
                     out.segment();
                     emit_owned(x, out)?;
+                    out.room()?;
                 }
                 Ok(())
             }
@@ -522,6 +523,7 @@ impl<'p> Interp<'p> {
                 for x in l.read().iter() {
                     out.segment();
                     emit_child(x, out)?;
+                    out.room()?;
                 }
                 Ok(())
             }

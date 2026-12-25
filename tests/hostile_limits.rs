@@ -150,6 +150,7 @@ fn a_program_that_grows_or_nests_without_end_is_an_error() {
     let array = "RangeError: Invalid array length";
     let calls = "RangeError: Maximum call stack size exceeded";
     let regex = "SyntaxError: invalid regular expression";
+    let parts = "RangeError: a part of the prompt nests more than 400 levels";
     for (body, error) in [
         (deep("(", "1", ")").as_str(), depth),
         (&deep("[", "", "]"), depth),
@@ -179,6 +180,15 @@ fn a_program_that_grows_or_nests_without_end_is_an_error() {
             "const a = {}; a.a = a; return JSON.stringify(a);",
             "TypeError: Converting circular structure to JSON",
         ),
+        ("const a = []; a.push(a); return publisherCheck([a], []).digest;", parts),
+        (
+            "const a = []; a.push(a); return publisherCheck([{laid: a}], []).digest;",
+            parts,
+        ),
+        (
+            "let a = {}; for (let i = 0; i < 100000; i++) a = {content: a}; return publisherCheck([a], []).digest;",
+            parts,
+        ),
         ("return new RegExp('('.repeat(100000)).source;", regex),
         ("return new RegExp('a{1000}{1000}{1000}').source;", regex),
     ] {
@@ -194,6 +204,38 @@ fn a_program_that_grows_or_nests_without_end_is_an_error() {
     let patterns = "const a = 'a'.repeat(5000); return `${/(a+)+b/.test(a)} ${/^(([a-z])+.)+[A-Z]([a-z])+$/.test(a)}`;";
     let said = render("program", &format!("export default function Main() {{ {patterns} }}"));
     assert_eq!(said.unwrap(), "false false");
+}
+
+/// What a program repeats is shared until it is read or laid out as one text, which would take all the
+/// memory there is.
+#[test]
+fn a_program_that_makes_more_text_than_memory_holds_is_an_error() {
+    let string = "RangeError: Invalid string length";
+    let content = "RangeError: Invalid content size";
+    for (body, error) in [
+        ("return s.replace('x', \"$'\".repeat(100000));", string),
+        ("return s.replace(/x/, '$`$&$\\''.repeat(100000));", string),
+        ("return s.replaceAll('x', s);", string),
+        ("return (<>{Array(100000).fill(s)}</>).includes('y');", content),
+        ("return textContent(<>{Array(100000).fill(s)}</>);", content),
+        ("return laidText(Array(100000).fill(s));", content),
+        ("return <>{Array(100000).fill(s)}</>;", content),
+        ("return Array(100000).fill(s);", content),
+        ("let a = <>{'x'}</>; for (;;) a = <>{a}{a}</>;", content),
+        ("let a = <><tok.user/></>; for (;;) a = a + a;", content),
+        (
+            "const a = tokens(Array(1000000).fill(5)); return <>{Array(100000).fill(a)}</>;",
+            content,
+        ),
+    ] {
+        let source = format!("export default function Main() {{ const s = 'x'.repeat(1000000); {body} }}");
+        let said = render("repeats", &source).unwrap_err();
+        assert!(
+            said.contains(error),
+            "{body}: {}",
+            said.chars().take(200).collect::<String>()
+        );
+    }
 }
 
 /// What a program's source is read as is sometimes told only by its end. However deep such text nests,

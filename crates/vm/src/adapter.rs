@@ -171,7 +171,7 @@ pub(crate) fn project(
 ) -> Result<Value, String> {
     let mut capture = Capture::default();
     emit_child(children, &mut capture)?;
-    let items = capture.into_items();
+    let items = capture.into_items()?;
     let mut live = Live::new(enc, cache);
     live.window = window;
     live.start_in_prompt();

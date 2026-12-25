@@ -424,17 +424,17 @@ fn tdz_error<T>(name: &str) -> RResult<T> {
 impl Interp<'_> {
     /// The string a fragment stands for: text as is, tokens as their token text.
     fn frag_text(&self, f: &[Item]) -> RResult<String> {
-        let mut out = String::new();
+        let mut out = crate::jsvalue::StrBuf::default();
         for it in f {
             match it {
-                Item::Text(t) => out.push_str(t),
+                Item::Text(t) => out.append(t)?,
                 Item::Tok(id) => {
                     if let Some((k, _)) = self
                         .specials
                         .iter()
                         .find(|(_, v)| matches!(v, Value::Int(i) if *i == *id as i64))
                     {
-                        out.push_str(k);
+                        out.append(k)?;
                     }
                 }
                 Item::Tokens(..) => {
@@ -446,7 +446,7 @@ impl Interp<'_> {
                 _ => {}
             }
         }
-        Ok(out)
+        Ok(out.into_string())
     }
 }
 
@@ -1812,7 +1812,7 @@ impl<'p> Interp<'p> {
                     Value::List(_) => {
                         let mut cap = crate::emit::Capture::default();
                         emit_child(&a0, &mut cap)?;
-                        Value::Frag(Rc::new(cap.into_items()))
+                        Value::Frag(Rc::new(cap.into_items()?))
                     }
                     v => v.clone(),
                 };
@@ -2413,6 +2413,7 @@ fn emit_last(v: Value, out: &mut dyn Out, open: Option<&Open>) -> RResult<()> {
             };
             for x in list.take_items() {
                 emit_last(x, out, Some(&here))?;
+                out.room()?;
             }
             Ok(())
         }
@@ -2453,7 +2454,10 @@ fn emit_nested(v: &Value, out: &mut dyn Out, open: Option<&Open>) -> RResult<()>
                 up: open,
             };
             stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
-                l.read().iter().try_for_each(|x| emit_nested(x, out, Some(&here)))
+                l.read().iter().try_for_each(|x| {
+                    emit_nested(x, out, Some(&here))?;
+                    out.room()
+                })
             })?;
         }
         Value::Frag(f) => out.replay(f)?,
@@ -2627,8 +2631,11 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> RResult<Value> {
         // Tokens and text concatenate into a fragment (a token is never text). Other values are
         // not silently printed into a prompt: convert them first (`String(x)`, `JSON.stringify(x)`).
         BinOp::Add if matches!(a, Token(..) | Frag(_)) || matches!(b, Token(..) | Frag(_)) => {
-            let room = |v: &Value| if let Frag(f) = v { f.len() } else { 1 };
-            let mut items = Vec::with_capacity(room(a) + room(b));
+            fn held(v: &Value) -> &[crate::emit::Item] {
+                if let Frag(f) = v { f } else { &[] }
+            }
+            crate::emit::one_fragment(held(a).iter().chain(held(b)))?;
+            let mut items = Vec::with_capacity(held(a).len() + held(b).len() + 1);
             for v in [a, b] {
                 match v {
                     Token(id, _) => items.push(crate::emit::Item::Tok(*id)),

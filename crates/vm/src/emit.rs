@@ -668,6 +668,10 @@ pub(crate) trait Out {
     fn close(&mut self) -> Result<(), String>;
     /// Mark an item boundary (used by boxes that drop whole items).
     fn segment(&mut self) {}
+    /// `Err` once it was given more than it can hold.
+    fn room(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn tokens(&mut self, _ids: &Rc<[u32]>, _spans: &Rc<[Span]>) -> Result<(), String> {
         Err("this output sink does not support laid-out subtrees".into())
     }
@@ -695,18 +699,59 @@ pub(crate) trait Out {
     }
 }
 
+/// The most bytes a fragment holds, and a prompt: as many as the longest string has characters.
+/// What is in a fragment several times is shared, so a small program can name far more than there
+/// is memory for, which reading the fragment would then take.
+const MAX_CONTENT: usize = crate::jsvalue::MAX_STRING_LENGTH;
+const ITEM: usize = std::mem::size_of::<Item>();
+
+/// What an item counts as in a fragment: itself, and its text or its ids.
+#[inline(always)]
+fn weight(item: &Item) -> usize {
+    ITEM + match item {
+        Item::Text(s) => s.len(),
+        Item::Tokens(ids, _) => 4 * ids.len(),
+        _ => 0,
+    }
+}
+
+/// `Err` when these items are more than one fragment holds.
+pub(crate) fn one_fragment<'a>(items: impl Iterator<Item = &'a Item>) -> Result<(), String> {
+    held(items.map(weight).sum())
+}
+
+fn held(size: usize) -> Result<(), String> {
+    if size > MAX_CONTENT {
+        return Err(format!(
+            "RangeError: Invalid content size: its text and tokens take more than {MAX_CONTENT} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// What a fragment or a component's children hold. Texts that meet are one item.
 #[derive(Default)]
 pub(crate) struct Capture {
     items: Vec<Item>,
     /// The text at the end, once it is joined from several.
     joined: String,
+    /// The `weight` of all it was given. Past `MAX_CONTENT` it keeps nothing more.
+    size: usize,
 }
 
 impl Capture {
+    /// Count something of this weight; whether there is room for it.
+    #[inline(always)]
+    fn fits(&mut self, weight: usize) -> bool {
+        self.size += weight;
+        self.size <= MAX_CONTENT
+    }
     /// Add an item that is not text.
     #[inline(always)]
     fn push(&mut self, item: Item) {
+        if !self.fits(weight(&item)) {
+            return;
+        }
         if !self.joined.is_empty() {
             self.end_text();
         }
@@ -723,11 +768,12 @@ impl Capture {
         !self.joined.is_empty() || matches!(self.items.last(), Some(Item::Text(_)))
     }
     #[inline]
-    pub(crate) fn into_items(mut self) -> Vec<Item> {
+    pub(crate) fn into_items(mut self) -> Result<Vec<Item>, String> {
+        self.room()?;
         if !self.joined.is_empty() {
             self.end_text();
         }
-        self.items
+        Ok(self.items)
     }
 }
 
@@ -741,7 +787,7 @@ impl Out for Capture {
         Ok(())
     }
     fn text(&mut self, s: &str) {
-        if s.is_empty() {
+        if s.is_empty() || !self.fits(ITEM + s.len()) {
             return;
         }
         if self.joined.is_empty()
@@ -760,7 +806,7 @@ impl Out for Capture {
         }
         if self.ends_in_text() {
             self.text(s);
-        } else {
+        } else if self.fits(ITEM + s.len()) {
             self.items.push(Item::Text(s.clone()));
         }
     }
@@ -776,6 +822,9 @@ impl Out for Capture {
     }
     fn segment(&mut self) {
         self.push(Item::Segment);
+    }
+    fn room(&self) -> Result<(), String> {
+        held(self.size)
     }
     /// As item by item: a conversation passes through one capture for each component around it.
     fn replay(&mut self, items: &[Item]) -> Result<(), String> {
@@ -793,23 +842,30 @@ impl Out for Capture {
     }
     /// The items move here whole when their texts are joined as they would be here.
     fn take(&mut self, items: Vec<Item>) -> Result<(), String> {
-        let mut after_text = false;
-        let joined = items.iter().all(|item| match item {
-            Item::Text(s) => !std::mem::replace(&mut after_text, true) && !s.is_empty(),
-            _ => {
-                after_text = false;
-                true
+        let (mut after_text, mut size) = (false, 0);
+        let joined = items.iter().all(|item| {
+            size += weight(item);
+            match item {
+                Item::Text(s) => !std::mem::replace(&mut after_text, true) && !s.is_empty(),
+                _ => {
+                    after_text = false;
+                    true
+                }
             }
         });
         if !joined {
             return self.replay(&items);
         }
         let mut items = items.into_iter();
-        if let Some(Item::Text(first)) = items.as_slice().first()
+        if let Some(first @ Item::Text(text)) = items.as_slice().first()
             && self.ends_in_text()
         {
-            self.text(first);
+            size -= weight(first);
+            self.text(text);
             items.next();
+        }
+        if !self.fits(size) {
+            return self.room();
         }
         if !self.joined.is_empty() && items.len() > 0 {
             self.end_text();
@@ -1152,6 +1208,9 @@ impl<'e> Out for Live<'e> {
         }
         Ok(())
     }
+    fn room(&self) -> Result<(), String> {
+        held(self.run.len() + 4 * self.ids.len())
+    }
     fn segment(&mut self) {
         if self.recording(|| Item::Segment) {
             return;
@@ -1416,6 +1475,10 @@ impl<'e> Out for Live<'e> {
                 } else {
                     vec![]
                 };
+                // A fixed size is filled with its pad, whatever size the app says.
+                if let (Some(size), Some(_)) = (tok_size, pad) {
+                    held(start.saturating_add(*size).saturating_mul(4))?;
+                }
                 // The box's tokens, and each kept range: (content start, content end, output offset).
                 let ranges = if fit.unchanged(*pad) {
                     vec![]
@@ -1759,9 +1822,9 @@ mod capture_tests {
                         moved.take(fragment.clone()).unwrap();
                         fragment.iter().for_each(|item| put(&mut single, item));
                     }
-                    let (whole, single) = (whole.into_items(), single.into_items());
+                    let (whole, single) = (whole.into_items().unwrap(), single.into_items().unwrap());
                     assert_eq!(format!("{whole:?}"), format!("{single:?}"), "{a} {b} {c}");
-                    let moved = moved.into_items();
+                    let moved = moved.into_items().unwrap();
                     assert_eq!(format!("{moved:?}"), format!("{single:?}"), "{a} {b} {c}, moved");
                     let texts_meet = |w: &[Item]| matches!(w, [Item::Text(_), Item::Text(_)]);
                     assert!(!whole.windows(2).any(texts_meet), "{a} {b} {c}: {whole:?}");

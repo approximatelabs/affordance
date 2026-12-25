@@ -176,7 +176,18 @@ fn canonical(v: &serde_json::Value) -> String {
 /// and the source of each picture, sound or video in it. A screen laid out live and the same
 /// screen logged as the ids the model saw read the same; two screens a model reads differently
 /// (a control token and the same text, a picture with and without its file) do not.
-fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
+///
+/// A value that nests past `MAX_CHILD_NESTING` levels, as one that contains itself does, or that
+/// reads as more than the longest string is an error. `depth`: the levels around it.
+fn write_value(v: &Value, cx: &Cx, depth: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    use crate::interp::MAX_CHILD_NESTING;
+    let deep = || format!("RangeError: a part of the prompt nests more than {MAX_CHILD_NESTING} levels");
+    if depth > MAX_CHILD_NESTING {
+        return Err(deep());
+    }
+    if out.len() > crate::jsvalue::MAX_STRING_LENGTH {
+        return Err(crate::jsvalue::INVALID_STRING_LENGTH.into());
+    }
     match v {
         Value::Str(s) => write_text(s, cx, out),
         // A fragment: its text, ids and pictures, and each box (something laid out other than as
@@ -216,7 +227,7 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
         }
         Value::List(l) => {
             for x in l.read().iter() {
-                write_value(x, cx, out);
+                write_value(x, cx, depth + 1, out)?;
             }
         }
         Value::Map(m) => {
@@ -236,16 +247,18 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
                     tag(&mut b, b'm', src.as_bytes());
                     b.extend(cx.media.get(&(kind, last)).cloned().unwrap_or_default());
                 }
-                return tag(out, b'p', &b);
+                tag(out, b'p', &b);
+                return Ok(());
             }
             // A content part: its text, or its picture's (sound's, video's) source, and how it was
             // laid out (`laid`, from `laidText`).
             if let Some(laid) = m.get("laid") {
+                crate::value::check_graph(laid, MAX_CHILD_NESTING).map_err(|_| deep())?;
                 tag(out, b'l', canonical(&laid.to_wire()).as_bytes());
             }
             for key in ["text", "held", "content"] {
                 if let Some(x) = m.get(key) {
-                    write_value(x, cx, out);
+                    write_value(x, cx, depth + 1, out)?;
                 }
             }
             for (k, x) in m.iter() {
@@ -272,6 +285,7 @@ fn write_value(v: &Value, cx: &Cx, out: &mut Vec<u8>) {
         }
         other => tag(out, b'v', other.to_wire().to_string().as_bytes()),
     }
+    Ok(())
 }
 
 fn opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
@@ -350,12 +364,12 @@ fn kind_bytes(kind: &SpanKind, out: &mut Vec<u8>) {
 
 /// What a held part contributes to the digest: a byte no UTF-8 text holds, then the digest of
 /// what it reads as.
-fn held_bytes(v: &Value, cx: &Cx) -> Vec<u8> {
+fn held_bytes(v: &Value, cx: &Cx) -> Result<Vec<u8>, String> {
     let mut body = vec![];
-    write_value(v, cx, &mut body);
+    write_value(v, cx, 1, &mut body)?;
     let mut out = vec![0xFF, 0x00];
     out.extend_from_slice(&Sha256::digest(&body));
-    out
+    Ok(out)
 }
 
 fn hex(hasher: &Sha256) -> String {
@@ -949,11 +963,11 @@ impl<'a> Walk<'a> {
         }
     }
     /// Pass `n` units, hashing them; false when the parts end first.
-    fn advance(&mut self, n: usize) -> bool {
+    fn advance(&mut self, n: usize) -> Result<bool, String> {
         let mut left = n;
         while left > 0 {
             let Some(p) = self.parts.get(self.part) else {
-                return false;
+                return Ok(false);
             };
             // A control token that starts here: marked before its text.
             while self.mark < self.marks.len() && self.marks[self.mark].0 <= self.pos {
@@ -992,7 +1006,7 @@ impl<'a> Walk<'a> {
                     }
                 }
                 held => {
-                    self.hasher.update(held_bytes(held, self.cx));
+                    self.hasher.update(held_bytes(held, self.cx)?);
                     self.pos += 1;
                     left -= 1;
                     self.part += 1;
@@ -1000,7 +1014,7 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -1168,14 +1182,14 @@ enum Kept {
 }
 
 impl Kept {
-    fn of(part: &Value, cx: &Cx) -> Kept {
+    fn of(part: &Value, cx: &Cx) -> Result<Kept, String> {
         use crate::heap::is_frozen_value;
-        match part {
+        Ok(match part {
             part if is_frozen_value(part) => Kept::Same(part.clone()),
             // A new object around frozen content: the object may change, a copy of it does not.
             Value::Map(m) if m.read().values().all(is_frozen_value) => Kept::Same(Value::map(m.read().clone())),
-            part => Kept::Read(held_bytes(part, cx)),
-        }
+            part => Kept::Read(held_bytes(part, cx)?),
+        })
     }
 
     /// Whether a part of the next prompt reads the same as this one did.
@@ -1183,7 +1197,7 @@ impl Kept {
         match (self, part) {
             (Kept::Same(kept), part) => part_same(kept, part),
             (Kept::Read(_), Value::Str(_)) => false,
-            (Kept::Read(bytes), part) => *bytes == held_bytes(part, cx),
+            (Kept::Read(bytes), part) => held_bytes(part, cx).is_ok_and(|now| now == *bytes),
         }
     }
 
@@ -1396,7 +1410,7 @@ pub(crate) fn check(
     // Every length asked for up to here has been stopped at.
     let resumed = checkpoints.last().map(|cp| cp.pos);
     for &len in lens.iter().skip_while(|len| resumed.is_some_and(|pos| **len <= pos)) {
-        if !walk.advance(len - walk.pos) {
+        if !walk.advance(len - walk.pos)? {
             break;
         }
         checkpoints.push(WalkCheckpoint::at(&walk));
@@ -1419,7 +1433,7 @@ pub(crate) fn check(
         walk.pos
     };
     if total > walk.pos {
-        walk.advance(total - walk.pos);
+        walk.advance(total - walk.pos)?;
     }
     let mut end = WalkCheckpoint::at(&walk);
     let digest = end.hex.clone();
@@ -1580,7 +1594,7 @@ pub(crate) fn check(
             safe: cx.safe,
             window: cx.window,
             media: cx.media.clone(),
-            parts: parts.iter().map(|part| Kept::of(part, cx)).collect(),
+            parts: parts.iter().map(|part| Kept::of(part, cx)).collect::<Result<_, _>>()?,
             scanned,
             marks: publisher,
             checkpoints,

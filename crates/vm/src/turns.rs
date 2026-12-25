@@ -514,7 +514,7 @@ pub fn template_input(
 ) -> Result<(Value, Rc<TurnPlan>), String> {
     let mut cap = Capture::default();
     emit_child(children, &mut cap)?;
-    let items = cap.into_items();
+    let items = cap.into_items()?;
     let mut found = None;
     for item in &items {
         match item {
