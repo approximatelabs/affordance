@@ -772,7 +772,7 @@ fn item_same_for_laid(a: &Item, b: &Item) -> bool {
         }
         (Item::Open(x), Item::Open(y)) => {
             Rc::ptr_eq(x, y)
-                || (written_as_text(x) && written_as_text(y))
+                || (x.kind == y.kind && written_as_text(x) && written_as_text(y))
                 || (x.label == y.label && x.kind == y.kind && x.meta == y.meta)
         }
         (Item::Close, Item::Close) | (Item::Segment, Item::Segment) => true,
@@ -1273,4 +1273,26 @@ pub fn messages_json(
         Item::Text(Rc::from(format!("{}\n", doc))),
         Item::Close,
     ])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn laid_cache_distinguishes_label_from_affordance() {
+        let label = Item::Open(Rc::new(crate::emit::SpanSpec {
+            label: Rc::from("s"),
+            kind: crate::emit::SpanKind::Label,
+            meta: serde_json::Value::Null,
+        }));
+        let aff = Item::Open(Rc::new(crate::emit::SpanSpec {
+            label: Rc::from("s"),
+            kind: crate::emit::SpanKind::Affordance,
+            meta: serde_json::Value::Null,
+        }));
+        assert!(!item_same_for_laid(&label, &aff));
+        assert!(item_same_for_laid(&label, &label));
+        assert!(item_same_for_laid(&aff, &aff));
+    }
 }

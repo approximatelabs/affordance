@@ -160,7 +160,7 @@ impl Pattern {
         // The arguments as one JSON object: the braces around the key and the value.
         let object = one[..at_key].rfind('{').and_then(|open| {
             let close = at_value + v1.len() + one[at_value + v1.len()..].find('}')? + 1;
-            (serde_json::from_str::<J>(&one[open..close]).ok()? == json!({k1.clone(): v1.clone()}))
+            (serde_json::from_str::<J>(one.get(open..close)?).ok()? == json!({k1.clone(): v1.clone()}))
                 .then_some(open..close)
         });
         let args = match object {
@@ -219,10 +219,13 @@ impl Pattern {
             let period = p2 - p1;
             let shared = common_suffix(&second(&two[..p1]), &two[..p2]).min(period).min(p1);
             let leftmost = p1 - shared;
-            let start = (leftmost..=p1)
-                .filter(|at| two.is_char_boundary(*at))
+            // The text before the first call may differ from the text before a single one.
+            let mut starts = (leftmost..=p1).filter(|at| two.is_char_boundary(*at) && one.is_char_boundary(*at));
+            let start = starts
+                .clone()
                 .find(|at| *at == 0 || two[..*at].chars().next_back().is_some_and(closes))
-                .unwrap_or(leftmost);
+                .or(starts.next())
+                .unwrap_or(p1);
             let same = one[start..]
                 .char_indices()
                 .zip(two[start..].chars())
@@ -242,7 +245,11 @@ impl Pattern {
             }
         }
         let (body, tail) = (&one[head..end], &one[end..]);
-        let (start, end) = (args.0.start - head, args.0.end - head);
+        // Splitting the call would never get past arguments that end where they begin, or before.
+        if args.0.end <= args.0.start && args.0.start < end {
+            return Err("the format wrote an argument's value before its name".into());
+        }
+        let (start, end) = (args.0.start - head, args.0.end.saturating_sub(head));
         let call = pieces(body, Some((start..end, args.1)));
         let has = |p: &Piece| call.contains(p);
         let id_name = probe["id_name"]
@@ -322,6 +329,7 @@ impl Pattern {
             at = lit(rest, at, &self.head).ok_or("the calls do not begin as the format writes them")?;
             let mut calls = vec![];
             loop {
+                let from = at;
                 let (call, next) = match self.one(rest, at, &self.call) {
                     Ok(done) => done,
                     Err(error) => match self.bare.as_ref().map(|bare| self.one(rest, at, bare)) {
@@ -340,6 +348,14 @@ impl Pattern {
                     break;
                 }
                 at = lit(rest, at, &self.between).unwrap_or(at);
+                // A call that takes no text would be found here again for ever: it is none.
+                if at == from {
+                    calls.pop();
+                    if calls.is_empty() {
+                        return Err("the calls do not begin as the format writes them".into());
+                    }
+                    break;
+                }
             }
             // The tail may be missing: the reply's stop token is cut off, and often is the tail.
             at = lit(rest, at, &self.tail).unwrap_or(at);
@@ -597,4 +613,52 @@ fn lit(text: &str, at: usize, want: &str) -> Option<usize> {
         }
     }
     Some(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_width_call_stops_instead_of_looping_forever() {
+        let probe = json!({
+            "one": "\u{E040}0 \u{E020}1 \u{E030}1!",
+            "pair": "\u{E040}0 \u{E020}1 \u{E030}1 ; \u{E020}2 \u{E030}2!",
+            "number": "\u{E040}0 \u{E020}1 7!",
+            "id_name": ["", ""],
+        });
+        let pat = Pattern::derive(&probe).unwrap();
+        let r = pat.read("hello", false);
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(r.calls[0].name, "hello");
+        assert!(r.trailing.is_empty());
+        let two = pat.read("go a b!stop a b!", false);
+        assert_eq!(two.calls.len(), 2);
+        let none = pat.read("", false);
+        assert!(none.calls.is_empty() && none.prose.is_empty() && none.errors.is_empty());
+    }
+
+    #[test]
+    fn derive_refuses_value_before_name_and_reversed_braces_without_panicking() {
+        for one in ["[\u{E010}1 \u{E030}1 \u{E020}1]", "[\u{E010}1 \u{E030}1} {\u{E020}1]"] {
+            let probe = json!({
+                "one": one,
+                "pair": "[\u{E010}1 \u{E020}1 \u{E030}1 \u{E020}2 \u{E030}2]",
+            });
+            let err = Pattern::derive(&probe).unwrap_err();
+            assert_eq!(err, "the format wrote an argument's value before its name");
+        }
+    }
+
+    #[test]
+    fn derive_handles_multibyte_char_boundary_between_single_and_double_call() {
+        let probe = json!({
+            "one": "<\u{FF5C}call:\u{E010}1{\u{E020}1:\u{E030}1}",
+            "pair": "<\u{FF5C}call:\u{E010}1{\u{E020}1:\u{E030}1,\u{E020}2:\u{E030}2}",
+            "two": "<a>>call:\u{E010}1{\u{E020}1:\u{E030}1}<b>>call:\u{E010}2{\u{E020}2:\u{E030}2}",
+        });
+        let pat = Pattern::derive(&probe).unwrap();
+        assert_eq!(pat.head, "<\u{FF5C}");
+        assert_eq!(pat.between, "<b>>");
+    }
 }

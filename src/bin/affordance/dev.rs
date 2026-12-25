@@ -63,12 +63,25 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 /// A case file. Its integers past 64 bits keep their digits (a few conformance cases have
 /// one, as Python does): see `parse_json_exact`.
 fn load_cases(p: &Path) -> J {
-    let text = std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {}", p.display(), e));
-    affordance::value::parse_json_exact(&text).unwrap_or_else(|e| panic!("{}: {}", p.display(), e))
+    let text = std::fs::read_to_string(p).unwrap_or_else(|e| {
+        eprintln!("ERROR {}: {e}", p.display());
+        std::process::exit(1)
+    });
+    affordance::value::parse_json_exact(&text).unwrap_or_else(|e| {
+        eprintln!("ERROR {}: {e}", p.display());
+        std::process::exit(1)
+    })
 }
 
 fn load_json(p: &Path) -> J {
-    serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {}", p.display(), e))).unwrap()
+    let text = std::fs::read_to_string(p).unwrap_or_else(|e| {
+        eprintln!("ERROR {}: {e}", p.display());
+        std::process::exit(1)
+    });
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        eprintln!("ERROR {}: {e}", p.display());
+        std::process::exit(1)
+    })
 }
 
 /// Error kind: an explicit raise (Jinja raise_exception, encoder asserts/validation) vs a type /
