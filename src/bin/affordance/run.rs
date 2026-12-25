@@ -6,7 +6,7 @@
 use affordance::connectors::http::{Http, HttpConfig};
 use affordance::emit::Encoder;
 use affordance::runtime::{
-    CommandMachine, CompactConfig, Exec, Executor, InstanceSpec, Model, Persistence, PersistentCommandMachine, Runtime,
+    CommandMachine, CompactConfig, Exec, Executor, InstanceSpec, Model, PersistentCommandMachine, Runtime,
     RuntimeConfig, Target,
 };
 use serde_json::{Value as J, json};
@@ -189,7 +189,7 @@ fn machine(
         Some("http") => {
             let mut config = spec.clone();
             config.as_object_mut().unwrap().remove("kind");
-            let config: HttpConfig = serde_json::from_value(config).map_err(|e| format!("machine {role}: {e}"))?;
+            let config: HttpConfig = crate::format::typed(config, &format!("machine {role}"))?;
             return Ok(Arc::new(Http::new(config)?));
         }
         #[cfg(not(feature = "http"))]
@@ -204,7 +204,9 @@ fn machine(
                 .map(|a| match a {
                     J::String(s) => Ok(s.clone()),
                     J::Number(_) | J::Bool(_) => Ok(a.to_string()),
-                    other => Err(format!("machine {role}: argv holds {other}, which is not an argument")),
+                    _ => Err(format!(
+                        "machine {role}: argv must be a list of texts, numbers and booleans"
+                    )),
                 })
                 .collect::<Result<_, _>>()?;
             if argv.is_empty() {
@@ -266,9 +268,9 @@ fn machine(
                     .collect(),
             },
         },
-        other => {
+        _ => {
             return Err(format!(
-                "machine {role}: unknown kind {other:?} (local, ssh, docker, bwrap, command, http)"
+                "machine {role}: kind must be local, ssh, docker, bwrap, command or http"
             ));
         }
     };
@@ -324,20 +326,6 @@ pub fn run(
     {
         return Err("replay must be strict or warn".into());
     }
-    for key in [
-        "input_batch",
-        "long_input_ms",
-        "model_threads",
-        "exec_threads",
-        "model_inflight",
-        "restore_concurrency",
-        "spill_bytes",
-        "max_trace_bytes",
-    ] {
-        if cfg.get(key).is_some_and(|v| !v.is_u64()) {
-            return Err(format!("{key} must be a nonnegative integer"));
-        }
-    }
     if cfg.get("keep_running").is_some_and(|v| !v.is_boolean()) {
         return Err("keep_running must be a boolean".into());
     }
@@ -391,16 +379,10 @@ pub fn run(
     rc.dir = match &cfg["dir"] {
         J::Null => None,
         J::String(dir) => Some(dir.into()),
-        other => return Err(format!("dir must be a path, not {other}")),
+        _ => return Err("dir must be a path".into()),
     };
     rc.workers = cfg["workers"].as_u64().unwrap_or(WORKERS) as usize;
     rc.input_batch = cfg["input_batch"].as_u64().unwrap_or(1) as usize;
-    if cfg
-        .get("input_batch")
-        .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=64).contains(&n)))
-    {
-        return Err("input_batch must be an integer from 1 to 64".into());
-    }
     rc.syncfs = cfg["syncfs"].as_bool().unwrap_or(true);
     rc.fsync = cfg["fsync"].as_bool().unwrap_or(true);
     // 0 turns long-input records off.
@@ -415,13 +397,10 @@ pub fn run(
         rc.spill_bytes = n as usize;
     }
     if let Some(p) = cfg.get("persistence") {
-        let s = p
-            .as_str()
-            .ok_or("persistence must be \"full\", \"compact\", or \"ephemeral\"")?;
-        rc.persistence = Persistence::parse(s)?;
+        rc.persistence = crate::format::typed(p.clone(), "persistence")?;
     }
     if let Some(c) = cfg.get("compact") {
-        let parsed: CompactConfig = serde_json::from_value(c.clone()).map_err(|e| format!("compact: {e}"))?;
+        let parsed: CompactConfig = crate::format::typed(c.clone(), "compact")?;
         if parsed.every_inputs == 0 || parsed.max_journal_bytes == 0 {
             return Err("compact: every_inputs and max_journal_bytes must be positive integers".into());
         }
@@ -449,8 +428,7 @@ pub fn run(
             )
         })
         .collect();
-    rc.secrets = serde_json::from_value(cfg.get("secrets").cloned().unwrap_or(json!([])))
-        .map_err(|e| format!("secrets: {e}"))?;
+    rc.secrets = crate::format::typed(cfg.get("secrets").cloned().unwrap_or(json!([])), "secrets")?;
     let model = model_client(&cfg["model"], &enc)?;
     // Validate every binding before opening journals. Bindings with the same tokenizer
     // share its immutable encoder while keeping distinct clients and credentials.
@@ -486,7 +464,7 @@ pub fn run(
                 }
             }
             base["id"] = json!(name);
-            specs.push(serde_json::from_value(base).map_err(|e| format!("instance {name}: {e}"))?);
+            specs.push(crate::format::typed(base, &format!("instance {name}"))?);
         }
     }
     // Checked when the deployment was loaded, and again by the runtime under the directory's lock.

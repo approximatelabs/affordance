@@ -48,7 +48,7 @@ impl Flags {
             }
         }
         for o in overrides {
-            set(&mut flags, o).map_err(|e| format!("--flag {o}: {e}"))?;
+            set(&mut flags, o).map_err(|e| format!("--flag: {e}"))?;
         }
         let f = Flags(flags);
         f.cache_warn()?;
@@ -64,7 +64,7 @@ impl Flags {
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .ok_or_else(|| format!("flag {name}: expected a nonnegative number, got {:?}", self.get(name)))
+            .ok_or_else(|| format!("flag {name}: expected a nonnegative number"))
     }
 
     /// The cache warning's settings, or `None` when it is off.
@@ -73,13 +73,11 @@ impl Flags {
             "on" => true,
             "off" => false,
             "auto" => std::io::stderr().is_terminal(),
-            v => return Err(format!("flag cache-warn: expected on, off or auto, got {v:?}")),
+            _ => return Err("flag cache-warn: expected on, off or auto".into()),
         };
         let below = self.number("cache-warn-below")?;
         if below > 1.0 {
-            return Err(format!(
-                "flag cache-warn-below: expected a share from 0 to 1, got {below}"
-            ));
+            return Err("flag cache-warn-below: expected a share from 0 to 1".into());
         }
         let min_tokens = self.number("cache-warn-min-tokens")? as usize;
         Ok(on.then_some(CacheWarn { below, min_tokens }))
@@ -100,7 +98,7 @@ fn set(flags: &mut BTreeMap<String, String>, line: &str) -> Result<(), String> {
     let (name, value) = (name.trim(), value.trim());
     if !flags.contains_key(name) {
         let names: Vec<&str> = KNOWN.iter().map(|(k, _, _)| *k).collect();
-        return Err(format!("unknown flag {name:?} (known: {})", names.join(", ")));
+        return Err(format!("unknown flag (known: {})", names.join(", ")));
     }
     flags.insert(name.to_string(), value.to_string());
     Ok(())

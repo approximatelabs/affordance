@@ -723,11 +723,11 @@ fn a_run_raises_its_open_file_limit_to_the_hard_limit() {
     assert_eq!(limits[0], hard.min(65_536).to_string(), "{output}");
 }
 
-/// A Unix command line may hold any bytes. An argument that is not UTF-8 is an error that names it,
-/// for every command, wherever it stands.
+/// A Unix command line may hold any bytes. An argument that is not UTF-8 is an error that says which
+/// one it is, for every command, wherever it stands.
 #[test]
 #[cfg(unix)]
-fn an_argument_that_is_not_utf_8_is_an_error_that_names_it() {
+fn an_argument_that_is_not_utf_8_is_an_error_that_gives_its_place() {
     use std::os::unix::ffi::OsStrExt;
     let dir = temp("not-utf-8");
     let odd = std::ffi::OsStr::from_bytes(b"app-\xff.tsx");
@@ -746,7 +746,7 @@ fn an_argument_that_is_not_utf_8_is_an_error_that_names_it() {
         let said = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{before:?}: {said}");
         assert!(
-            said.starts_with(&format!("affordance: {place} is not valid UTF-8")) && said.contains("app-\u{fffd}.tsx"),
+            said.starts_with(&format!("affordance: {place} is not valid UTF-8")),
             "{before:?}: {said}"
         );
     }
@@ -790,7 +790,7 @@ fn runs_a_command(dir: &Path) {
 }
 
 /// A number that no run can work with is refused when the deployment is read, by `config` and by
-/// `run`, with the field, the range it takes and what it was given.
+/// `run`, with the field and the range it takes.
 #[test]
 fn a_limit_or_count_out_of_range_is_refused_with_the_range_it_takes() {
     let dir = temp("ranges");
@@ -802,6 +802,9 @@ fn a_limit_or_count_out_of_range_is_refused_with_the_range_it_takes() {
         ("workers=1025", "workers", "from 1 to 1024"),
         ("workers=18446744073709551615", "workers", "from 1 to 1024"),
         ("workers=two", "workers", "from 1 to 1024"),
+        ("input_batch=0", "input_batch", "must be a whole number from 1 to 64"),
+        ("input_batch=65", "input_batch", "from 1 to 64"),
+        ("exec_threads=-1", "exec_threads", "must be a whole number from 0"),
         ("call_timeout_s=0", "call_timeout_s", limit),
         ("call_timeout_s=-1", "call_timeout_s", limit),
         ("call_timeout_s=9223372036854775807", "call_timeout_s", limit),
@@ -819,6 +822,11 @@ fn a_limit_or_count_out_of_range_is_refused_with_the_range_it_takes() {
         ("machines.home.count=many", "machine home: count", copies),
         ("instances[0].count=4294967296", "instance 0: count", copies),
         ("instances[0].count=-1", "instance 0: count", copies),
+        (
+            "instances[0].max_new=many",
+            "instance 0: max_new",
+            "must be a whole number from 0",
+        ),
         ("serve.timeout_s=18446744073709551615", "serve.timeout_s", limit),
         ("serve.timeout_s=soon", "serve.timeout_s", limit),
         (
@@ -838,16 +846,28 @@ fn a_limit_or_count_out_of_range_is_refused_with_the_range_it_takes() {
     // Not numbers of JSON, which a deployment is.
     for set in ["call_timeout_s=.nan", "machines.home.timeout_s=.inf"] {
         let said = stderr(&affordance(&dir, &["run", "--set", set]));
-        assert!(said.contains("JSON has no number for"), "{said}");
+        assert!(
+            said.starts_with("affordance: argument 3 (--set): VALUE is not YAML with a value in JSON"),
+            "{said}"
+        );
     }
     // Together, over the limit that each entry is within.
-    std::fs::write(
-        dir.join("many.yaml"),
-        "instances: [{id: a, count: 600000}, {id: b, count: 600000}]\n",
-    )
-    .unwrap();
-    let said = stderr(&affordance(&dir, &["config", "-f", "many.yaml"]));
-    assert!(said.contains("at most 1000000"), "{said}");
+    for (section, entries) in [
+        ("instances", "[{id: a, count: 600000}, {id: b, count: 600000}]"),
+        (
+            "machines",
+            "{\"a-{n}\": {kind: local, count: 600000}, \"b-{n}\": {kind: local, count: 600000}}",
+        ),
+    ] {
+        std::fs::write(dir.join("many.yaml"), format!("{section}: {entries}\n")).unwrap();
+        for command in ["config", "run"] {
+            let said = stderr(&affordance(&dir, &[command, "-f", "many.yaml"]));
+            assert!(
+                said.starts_with(&format!("affordance: {section}: ")) && said.contains("at most 1000000"),
+                "{said}"
+            );
+        }
+    }
     // Nothing ran.
     assert!(!dir.join(".affordance").exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -907,10 +927,7 @@ fn a_model_binding_takes_a_time_limit_without_end_and_refuses_ranks_no_server_ha
                 &agent,
                 &["run", "--fresh", "--set", "model=null", "--set", &model],
             ));
-            assert!(
-                said.contains(&format!("ranks is {ranks}, over the limit of 65536")),
-                "{said}"
-            );
+            assert!(said.contains("ranks is over the limit of 65536"), "{said}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -943,9 +960,119 @@ fn a_set_key_that_names_nothing_or_goes_too_deep_is_an_error() {
     ] {
         let said = stderr(&affordance(&dir, &["config", "--set", set]));
         assert!(
-            said.contains(&format!("--set {set}: ")) && said.contains(why),
+            said.starts_with("affordance: argument 3 (--set): ") && said.contains(why),
             "{set}: {said}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An error about an argument or a field says which one it is and what it takes. What was given is
+/// not repeated: it may be a secret, and nothing has hidden the deployment's secrets yet.
+#[test]
+#[cfg(unix)]
+fn an_error_never_repeats_an_argument_or_a_refused_value() {
+    use std::os::unix::ffi::OsStringExt;
+    const SECRET: &str = "sk-5en71ne1";
+    let dir = temp("no-echo");
+    runs_a_command(&dir);
+    let refused = |args: &[&str], why: &str| {
+        // `\u{1}` stands for the byte 0xff, which a `&str` cannot hold.
+        let bytes = |arg: &&str| {
+            let arg = arg.replace("SECRET", SECRET).into_bytes().into_iter();
+            std::ffi::OsString::from_vec(arg.map(|b| if b == 1 { 0xff } else { b }).collect())
+        };
+        let out = Command::new(env!("CARGO_BIN_EXE_affordance"))
+            .args(args.iter().map(bytes))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let said = stderr(&out);
+        assert!(said.contains(why), "{args:?}: expected {why:?}: {said}");
+        assert!(!said.contains(SECRET), "{args:?}: {said}");
+    };
+    refused(&["SECRET"], "argument 1 is not a command");
+    refused(
+        &["run", "--set", "env.TOKEN=SECRET\u{1}"],
+        "argument 3 is not valid UTF-8",
+    );
+    refused(&["run", "--set=env.TOKEN=SECRET"], "argument 2 is not an option");
+    refused(&["run", "env.TOKEN=SECRET"], "argument 2 is not one this command takes");
+    refused(&["run", ".", "SECRET"], "argument 3 is not one this command takes");
+    refused(
+        &["run", "--flag", "cache-warn=SECRET"],
+        "flag cache-warn: expected on, off or auto",
+    );
+    refused(&["run", "--flag", "SECRET=on"], "--flag: unknown flag");
+    for (set, why) in [
+        ("SECRET", "expected KEY=VALUE"),
+        ("env.TOKEN: SECRET", "expected KEY=VALUE"),
+        ("env..TOKEN=SECRET", "empty key"),
+        ("env[TOKEN]=SECRET", "bad index"),
+        ("env[SECRET].TOKEN=1", "bad index"),
+        ("[0]=SECRET", "an index names no list"),
+        ("env.TOKEN='SECRET", "VALUE is not YAML"),
+        ("env.TOKEN=*SECRET", "VALUE is not YAML"),
+        ("env.TOKEN=!!int SECRET", "VALUE is not YAML"),
+        ("env.TOKEN={SECRET: 1, SECRET: 2}", "VALUE is not YAML"),
+    ] {
+        for command in ["config", "run"] {
+            refused(&[command, "--set", set], &format!("argument 3 (--set): {why}"));
+        }
+    }
+    for (field, why) in [
+        ("workers", "must be a whole number from 1 to 1024"),
+        ("input_batch", "must be a whole number from 1 to 64"),
+        ("call_timeout_s", "must be a whole number from 1 to 1000000000"),
+        ("max_wall_s", "must be a number from 0 to 1000000000"),
+        ("serve.timeout_s", "must be a whole number from 1 to 1000000000"),
+        ("machines.home.count", "must be a whole number from 0 to 1000000"),
+        (
+            "machines.home.kind",
+            "kind must be local, ssh, docker, bwrap, command or http",
+        ),
+        ("instances[0].max_new", "max_new must be a whole number"),
+    ] {
+        for command in ["config", "run"] {
+            refused(&[command, "--set", &format!("{field}=SECRET")], why);
+        }
+    }
+    for (set, why) in [
+        ("dir=[SECRET]", "dir must be a path"),
+        ("persistence=SECRET", "persistence: a value has the wrong type or range"),
+        (
+            "compact.every_inputs=SECRET",
+            "compact: a value has the wrong type or range",
+        ),
+        ("secrets=SECRET", "secrets: a value has the wrong type or range"),
+        (
+            "instances[0].machines=SECRET",
+            "instance root: a value has the wrong type or range",
+        ),
+        (
+            "machines.home={kind: command, argv: [{a: SECRET}]}",
+            "machine home: argv must be",
+        ),
+        (
+            "machines.home={kind: http, url: \"http://127.0.0.1:9\", timeout_ms: SECRET}",
+            "machine home: a value has the wrong type or range: expected u64",
+        ),
+        ("model.context=SECRET", "model.context must be a positive integer"),
+        (
+            "model.request_timeout_s=SECRET",
+            "model.request_timeout_s must be finite positive seconds",
+        ),
+        ("model.retry.on=[SECRET]", "model.retry.on: each kind must be"),
+    ] {
+        refused(&["run", "--set", set], why);
+    }
+    // A binding of an unknown kind has to name a tokenizer before its kind is read.
+    let tokenizer = Path::new(&crate::tokenizer::path()).canonicalize().unwrap();
+    let tokenizer = format!("model.tokenizer={}", tokenizer.display());
+    refused(
+        &["run", "--set", "model.kind=SECRET", "--set", &tokenizer],
+        "model.kind must be",
+    );
+    assert!(!dir.join(".affordance").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -646,11 +646,7 @@ impl RetryPolicy {
                                     name.as_str()
                                         .and_then(FailureKind::named)
                                         .filter(|kind| kind.may_pass())
-                                        .ok_or_else(|| {
-                                            format!(
-                                                "retry.on: {name} is not one of unreachable, interrupted, busy, server"
-                                            )
-                                        })
+                                        .ok_or("retry.on: each kind must be unreachable, interrupted, busy or server")
                                 })
                                 .collect::<Result<_, _>>()?;
                         }
