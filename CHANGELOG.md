@@ -71,9 +71,9 @@
 
 ### Changed
 
-- All TSX evaluation now compiles to and executes on the register bytecode VM (`src/regvm/`),
+- All TSX evaluation now compiles to and executes on the register bytecode VM (`crates/vm/src/regvm/`),
   removing the previous AST tree-walking interpreter. Converted Jinja templates run through native
-  fast paths (`src/jinja_fast.rs`) and fused dict/namespace register instructions, alongside
+  fast paths (`crates/vm/src/jinja_fast.rs`) and fused dict/namespace register instructions, alongside
   incremental prefix caches for `laidText` and `publisherCheck` and linear `Capture` buffering.
   A 100k-token DeepSeek-V4.1-Flash-1214 turn runs in 7.0 ms (down from 251.8 ms before the
   register VM), and a 200k-token turn runs in 11.4 ms.
@@ -99,10 +99,10 @@
 
 ### Fixed
 
-- Fixed two unbounded loops and two panics in measured reply-format parsing (`src/reply_pattern.rs`),
-  a walk-checkpoint cache drift bug in `src/publisher.rs` when parts are appended after a text part,
-  a `laidText` cache alias between `<span label>` and `<aff label>` in `src/turns.rs`, panics on
-  non-object `image_url`/`function` fields in `src/runtime/model/hosted.rs`, and CLI panics on
+- Fixed two unbounded loops and two panics in measured reply-format parsing (`crates/vm/src/reply_pattern.rs`),
+  a walk-checkpoint cache drift bug in `crates/vm/src/publisher.rs` when parts are appended after a text part,
+  a `laidText` cache alias between `<span label>` and `<aff label>` in `crates/vm/src/turns.rs`, panics on
+  non-object `image_url`/`function` fields in `crates/runtime/src/runtime/model/hosted.rs`, and CLI panics on
   missing or invalid JSON in `affordance test` and `affordance check`.
 - `replace` with an empty pattern in a converted template inserts at every position, as Python
   does (`"hi"` gave `hxi`, not `xhxix`).

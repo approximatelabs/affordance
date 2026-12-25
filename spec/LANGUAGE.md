@@ -1,9 +1,10 @@
 # The view language
 
 Views are TypeScript/JSX files (`*.tsx`) implementing the JavaScript subset specified here.
-Intentional differences are in §7.3; unsupported features are in §7.4. Everything here is implemented in `src/` (`tsx.rs`,
-`parser.rs`, `regvm/`, `interp.rs`, `jsvalue.rs`) and exercised by `views/`, including the
-conformance views that reproduce 986 models' official chat templates token for token.
+Intentional differences are in §7.3; unsupported features are in §7.4. Everything here is
+implemented in `crates/vm/src/` (`tsx.rs`, `parser.rs`, `regvm/`, `interp.rs`, `jsvalue.rs`) and
+exercised by `views/`, including the conformance views that reproduce 986 models' official chat
+templates token for token.
 
 ## 1. What a view is
 
@@ -398,9 +399,10 @@ boundaries. `docs/MIDDLE_LAYER.md` shows an app written once and rendered for ea
 A model reply is optional thinking, then tool calls in the model's own format, then the end. The
 template app's zero-token `protocol` span names the format (`syntax`), so the harness reads each
 call as `(name, args)`, checks it against the rendered affordances and their `args_schema`, and runs
-the named `on*` handler (`src/reply.rs`; the harness side is `spec/HARNESS.md` §3). A call to an
-action that is not in the render, or with arguments that fail the schema, becomes an error result
-the model sees. A reply with no call is allowed; whether the model is called again is the app's (`model()`).
+the named `on*` handler (`crates/vm/src/reply.rs`; the harness side is `spec/HARNESS.md` §3). A call
+to an action that is not in the render, or with arguments that fail the schema, becomes an error
+result the model sees. A reply with no call is allowed; whether the model is called again is the
+app's (`model()`).
 
 The screen's actions stay callable however the template writes the screen, as a page keeps its
 listeners whether it is shown, printed or read aloud. A template that writes the screen in place
@@ -500,11 +502,11 @@ the view also says `"use safe_text"` (6.3).
 
 ## 7. Expressions and statements
 
-The semantics are JavaScript's (`src/jsvalue.rs`, `src/jsbuiltins.rs`, `src/jsmath.rs`).
-`tests/js_semantics.rs` checks expressions against what JavaScript prints, and
-`tests/js_differential.rs` runs a corpus (`tests/js_corpus/*.js`) and seeded random programs
-(`tools/jsgen.mjs`) through both the views and Node, and requires the same printout. The few
-differences left are listed in 7.3, and what is not supported fails with an error (7.4).
+The semantics are JavaScript's (`crates/vm/src/jsvalue.rs`, `crates/vm/src/jsbuiltins.rs`,
+`crates/vm/src/jsmath.rs`). `tests/js_semantics.rs` checks expressions against what JavaScript
+prints, and `tests/js_differential.rs` runs a corpus (`tests/js_corpus/*.js`) and seeded random
+programs (`tools/jsgen.mjs`) through both the views and Node, and requires the same printout. The
+few differences left are listed in 7.3, and what is not supported fails with an error (7.4).
 
 - Literals: numbers (`12`, `1.5`, `.5`, `1e3`, `0x1F`, `0o17`, `0b101`, `1_000`; an integer
   beyond 2^53 is the double JavaScript reads), `NaN`, `Infinity`, strings (`"s"`, `'s'`, template
@@ -634,8 +636,8 @@ JavaScript APIs or sparse arrays; `Array(n).fill(x)` remains a supported dense c
 `laidText(content)` (what `textContent` reads in a format's content, with where the format's own
 tokens are in it and its `generation` span), `publisherCheck(parts, controls, replies, splice)` (a
 publisher prompt's length and digest, and the past replies it writes as generated:
-`src/publisher.rs`), `pieceControls(pieces)` (the control tokens in a converted format's own
-pieces of text, `J.join`'s, where the tokenizer reads them), `safeText()` (whether the program
+`crates/vm/src/publisher.rs`), `pieceControls(pieces)` (the control tokens in a converted format's
+own pieces of text, `J.join`'s, where the tokenizer reads them), `safeText()` (whether the program
 says `"use safe_text"`), `thinkingMarks(syntax)` (the text that opens a reply's thinking and those
 that end it, for a reply syntax),
 `textOrToken(s)` (6.4), `formatNow(fmt)` (the render clock, strftime format), `asChatTools`
@@ -678,7 +680,7 @@ functions. Where text is wanted `toString` is asked first, elsewhere `valueOf`; 
 an object the other is asked, and if neither gives a primitive it is a `TypeError`. The array
 methods that take a position (`xs.slice(o)`, `xs.at(o)`) do not ask.
 
-### 7.1 Regular expressions (`src/jsregex.rs`)
+### 7.1 Regular expressions (`crates/vm/src/jsregex.rs`)
 
 JavaScript regexes on the Rust `regex` crate. `/src/flags` literals (compiled at load time; `/` after an operand is
 still division) and `new RegExp(src, flags)` / `RegExp(src, flags)` make a `RegExp` value with
@@ -842,7 +844,7 @@ What the language contributes:
   is `nameOf(f)` (a declaration's name, or the `const` it is bound to), its description `docOf(f)`
   (the summary of the `/** */` comment before the declaration, up to the first `@tag`), its
   argument schema `schemaOf(f)`, the props parameter's type as JSON Schema
-  (`src/schema.rs`: string, number, boolean, arrays, object types with optional members,
+  (`crates/vm/src/schema.rs`: string, number, boolean, arrays, object types with optional members,
   string-literal unions as enums, `T | null`, `type` and `interface` aliases from the function's defining file;
   properties and `required` in declaration order; anything else is an error naming the type).
 - **A model call is a fetch of a view** (`model()` for the page's own view, or `model(<App/>)` for
@@ -860,7 +862,7 @@ knows them, reaches for Python idioms (`str()`, `len()`, slices, keyword argumen
 truthiness). The language is the one in sections 2-8; its directives are `"use strict_tokens"`
 (6.4) and `"use safe_text"` (6.3).
 
-The table below is generated from `src/migrate.rs`, the table the parser, the runtime and
+The table below is generated from `crates/vm/src/migrate.rs`, the table the parser, the runtime and
 `affordance lint` use. A Python idiom fails with its replacement in the message, at load time for syntax
 (`Python slice syntax ... use x.slice(a, b)`) and at run time for names
 (`ReferenceError: enumerate is not defined (... use xs.entries())`). `affordance lint [paths]` flags all
@@ -956,12 +958,12 @@ view that no longer parses. So:
 1. **Syntax or builtins are not removed without migrating every consumer in the same change.**
    The consumers are this tree's `views/`, `tests/fixtures/`, the docs' code examples, and the
    out-of-tree directories listed (one per line) in a local, untracked `tools/view_consumers.txt`.
-2. **A removal adds its migration** to `src/migrate.rs` (and so to the errors and to `affordance lint`)
-   and to the table in section 11. `tests/lint.rs` fails if the two disagree.
+2. **A removal adds its migration** to `crates/vm/src/migrate.rs` (and so to the errors and to
+   `affordance lint`) and to the table in section 11. `tests/lint.rs` fails if the two disagree.
 3. **`affordance lint` must be clean** (`tests/lint.rs` runs it over all of the above), and the runtime's
    acceptance port (`tests/session_agent.rs`) is run against the real agent views before the tree
    is left in that state: `VIEW=<consumer view> PROPS='{...}' cargo test --release
-   --test session_agent`.
+   --test suite session_agent::`.
 4. **Consumers import, they do not copy.** An app that is a variant of a view in this tree imports
    it and overrides props (`SessionAgent({...props})`), so it follows
    the language with its source.

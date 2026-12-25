@@ -11,14 +11,14 @@ the PR gate.
 
 ## What is checked, and how it relates to the code that runs
 
-The arithmetic that fits a box to its token limit is `src/fit.rs`. Layout (`Live::close` in
-`src/emit.rs`) calls it for every box it closes. Verus reads that same file: there is no
-separate model. The specifications are attributes under `cfg(verus_keep_ghost)`, which only
+The arithmetic that fits a box to its token limit is `crates/vm/src/fit.rs`. Layout (`Live::close`
+in `crates/vm/src/emit.rs`) calls it for every box it closes. Verus reads that same file: there is
+no separate model. The specifications are attributes under `cfg(verus_keep_ghost)`, which only
 Verus sets, so `cargo build` compiles the functions as plain Rust with no new dependency.
 
 ```sh
-./tools/verify.sh            # Verus on src/fit.rs; expects "20 verified, 0 errors"
-cargo kani                   # the bounded harnesses in src/emit_proofs.rs
+./tools/verify.sh            # Verus on crates/vm/src/fit.rs; expects "20 verified, 0 errors"
+cargo kani -p affordance-vm  # the bounded harnesses in crates/vm/src/emit_proofs.rs
 ```
 
 `tools/verify.sh` finds Verus through `VERUS=/path/to/verus`, then `PATH`, then
@@ -26,9 +26,9 @@ cargo kani                   # the bounded harnesses in src/emit_proofs.rs
 Rust toolchain it needs (`rustup install ...`). The proofs were last checked with Verus
 `0.2026.11.02.8bf68ee` (toolchain 1.99.1) and Kani 0.68.0.
 
-The proofs were also checked not to be empty: five deliberate bugs in `src/fit.rs` (a clip that
-keeps one token too many, a scroll viewport that ignores the marker's room, a drop that does not
-clip its last item, a marker that is not cut to its room, padding one token past the size) each
+The proofs were also checked not to be empty: five deliberate bugs in `crates/vm/src/fit.rs` (a clip
+that keeps one token too many, a scroll viewport that ignores the marker's room, a drop that does
+not clip its last item, a marker that is not cut to its room, padding one token past the size) each
 make Verus fail.
 
 ## Claim 1: a box never emits more tokens than its limit
@@ -38,11 +38,11 @@ that limit, whatever its content, its `more` marker and its overflow policy (cli
 clip-start, clip-middle, elide, scroll, drop-start, drop-end, drop-children, with or without
 `drop-step`). There is no exception.
 
-**The statement proved.** `a_box_emits_at_most_its_limit` in `src/fit.rs`. It is the sequence
-of calls `Live::close` makes (`room`, `over`, then one of `whole`, `scroll`, `drop`, `clip`,
-then `assemble`), with everything layout obtains elsewhere left arbitrary: the content's tokens,
-`tok-size`, the cap in tokens, the policy, the scroll offset, the item boundaries, the step, and
-both answers of the tokenizer (the marker's length at its longest, and the marker's tokens). For
+**The statement proved.** `a_box_emits_at_most_its_limit` in `crates/vm/src/fit.rs`. It is the
+sequence of calls `Live::close` makes (`room`, `over`, then one of `whole`, `scroll`, `drop`,
+`clip`, then `assemble`), with everything layout obtains elsewhere left arbitrary: the content's
+tokens, `tok-size`, the cap in tokens, the policy, the scroll offset, the item boundaries, the step,
+and both answers of the tokenizer (the marker's length at its longest, and the marker's tokens). For
 all of them:
 
 > if the box has a limit `lim` (its `tok-size`, else its cap), the tokens it emits number at
@@ -67,8 +67,8 @@ its limit), the claim is proved without the exception, and the case is a regress
 
 **Assumed (trusted, not proved).**
 
-- *The glue in `Live::close`* (`src/emit.rs`, about eighty lines around the calls): that the
-  limit it passes is the box's (`tok-size`, else `max-tokens` resolved against the window), that
+- *The glue in `Live::close`* (`crates/vm/src/emit.rs`, about eighty lines around the calls): that
+  the limit it passes is the box's (`tok-size`, else `max-tokens` resolved against the window), that
   it passes the content it split off, and that it appends the tokens `assemble` returns
   unchanged. It is short and has no arithmetic on lengths left in it except the two below.
 - *`Room::drop`'s precondition*: the item boundaries layout passes never decrease and end at or
@@ -91,11 +91,11 @@ its limit), the claim is proved without the exception, and the case is a regress
 - *The prompt as a whole.* Layout does not bound the whole prompt; boxes do, where a sheet puts
   them. What the runtime guarantees instead is a check, not a layout property: a prompt that
   with its reply's room is over the model's context is never sent, and the call fails with a
-  `ContextError` naming the largest boxes (`Instance::over_context` in `src/runtime/instance.rs`).
-  That check is one comparison and is not verified here. With no stated context there is no
-  check.
+  `ContextError` naming the largest boxes (`Instance::over_context` in
+  `crates/runtime/src/runtime/instance.rs`). That check is one comparison and is not verified here.
+  With no stated context there is no check.
 - *A hosted (Messages) history.* `history { max-tokens: ... }` on a hosted binding drops whole
-  units before serialization (`drop_history` in `src/turns.rs`). It uses the verified cut
+  units before serialization (`drop_history` in `crates/vm/src/turns.rs`). It uses the verified cut
   (`drop_cut`) but never clips the unit it keeps, and it measures JSON with the bound tokenizer,
   not the provider's: the cap is approximate there and no bound is claimed.
 - *Spans.* Where labels, actions and nested boxes land after a crop (`rebase`) is checked by
@@ -119,7 +119,7 @@ it must keep and that item alone is too big (`drop-children` keeps none in that 
 never cuts).
 
 **The statement proved.** The postcondition of `Room::drop` with `drop_cut`'s (`cut_spec`) in
-`src/fit.rs`. For a box over its limit whose items are measured as they are (the measured
+`crates/vm/src/fit.rs`. For a box over its limit whose items are measured as they are (the measured
 boundaries equal the real ones: no graded result inside), with `(lo, hi)` the cut returned:
 
 > the number of tokens shown is exactly the length of the content between boundary `lo` and
@@ -136,15 +136,15 @@ content's length plus the limit over `usize::MAX`).
 so kept items may then be clipped to the limit (this is what keeps claim 1 true for it). That
 the cut is the *best* one (keeping one more item would not fit), that it equals the simple
 one-item-at-a-time loop, and that with `drop-step` it only moves forward as content is appended:
-Kani checks these in `src/emit_proofs.rs` for up to 8 items and 64 tokens, not for all sizes.
-The error raised when a cut would fall inside a token two items share is in the glue.
+Kani checks these in `crates/vm/src/emit_proofs.rs` for up to 8 items and 64 tokens, not for all
+sizes. The error raised when a cut would fall inside a token two items share is in the glue.
 
 ## Checked up to a size (Kani)
 
-`src/emit_proofs.rs` holds harnesses for `drop_cut` and `rebase`, each over every input within
-its bounds (up to 8 items, lengths up to 64 tokens, every step up to 130): the cut is in range,
-on the right side, fits unless only the minimum is left, is maximal without a step, equals the
-reference loop without a step, is the first boundary past the stepped amount, and only moves
+`crates/vm/src/emit_proofs.rs` holds harnesses for `drop_cut` and `rebase`, each over every input
+within its bounds (up to 8 items, lengths up to 64 tokens, every step up to 130): the cut is in
+range, on the right side, fits unless only the minimum is left, is maximal without a step, equals
+the reference loop without a step, is the first boundary past the stepped amount, and only moves
 forward as items are appended; rebased spans land inside the output. These are evidence, not
 proofs for all sizes; the first of them is subsumed by claims 1 and 2.
 

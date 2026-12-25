@@ -95,9 +95,9 @@ historical fragment isolation and visibility after layout. This is a rendering
 and plumbing result, with no learning claim.
 
 ```sh
-cargo build --offline --release --example middle_demo
-./target/release/examples/middle_demo --sample --family qwen36 --seed 20261008 --budget 96
-./target/release/examples/middle_demo --sample --family nemotron3 --seed 20261008 --budget 96
+cargo build --offline --release -p affordance-tools --bin middle_demo
+./target/release/middle_demo --sample --family qwen36 --seed 20261008 --budget 96
+./target/release/middle_demo --sample --family nemotron3 --seed 20261008 --budget 96
 # stdin: {"states":[STATE],"calls":[[{"name":"scroll__notebook","arguments":{"by":100}}]]}
 ```
 
@@ -111,7 +111,7 @@ repository does. Fetch the pinned NVIDIA files, then generate references on CPU:
 ```sh
 .venv/bin/python tools/fetch_middle_reference.py --destination ref/middle_models/nvidia__NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
 TOKENIZERS_PARALLELISM=false .venv/bin/python tools/middle_references.py
-cargo test --offline --release --test middle
+cargo test --offline --release --features reference-tests --test suite middle::
 cargo test --offline --release
 ```
 

@@ -4,7 +4,7 @@
     uv run python tools/measure_media.py ORG/NAME   one model
 
 A model's processor turns a picture into tokens by a rule. Layout needs that rule to give a
-picture a size in tokens (src/media.rs): the row `agent.media_metrics.image`. This reads the
+picture a size in tokens (crates/vm/src/media.rs): the row `agent.media_metrics.image`. This reads the
 rule from the publisher's processor configuration (`preprocessor_config.json`, fetched into
 ref/models beside the template) for the processor designs it knows:
 

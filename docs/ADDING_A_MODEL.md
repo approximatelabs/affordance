@@ -25,13 +25,15 @@ have the same `chat_template.jinja` and tokenizer.
 
 ## Add a model with one command
 
-You need a checkout of this repository, Python through `uv`, and a release build:
+You need a checkout of this repository, Python through `uv`, and release builds of the command and
+of the program that measures a model's replies:
 
 ```sh
 uv sync
-cargo build --release --features reference-tests --examples
+cargo build --release --bin affordance
+cargo build --release -p affordance-tools --bin protocol_survey
 uv run python tools/add_model.py ORG/NAME
-cargo build --release
+cargo build --release --bin affordance
 ```
 
 The command does five things and says which one it is on:
@@ -48,7 +50,7 @@ The command does five things and says which one it is on:
    records how the model's processor turns a picture into tokens, where the processor is a
    design it knows, so a style sheet can size the model's pictures (`img { max-tokens: .. }`).
 
-If a step fails, the command names the step and the reason, and registers nothing. The second
+If a step fails, the command names the step and the reason, and registers nothing. The last
 `cargo build` puts the new index into the binary.
 
 ## Try it

@@ -184,8 +184,8 @@ added, from the model's own processor configuration.
     token, between a start and an end token.
   - Llama 4, InternVL and Intern-S1, Nemotron's vision models, Command A Vision and Granite
     Vision cut a picture into tiles and add a thumbnail of the whole picture.
-  - Some families have a rule of their own, each in its own file under `src/media_kinds/`, with
-    a test that reproduces its processor's counts: Step3, R-4B, Youtu, GLM-5.3-Flash,
+  - Some families have a rule of their own, each in its own file under `crates/vm/src/media_kinds/`,
+    with a test that reproduces its processor's counts: Step3, R-4B, Youtu, GLM-5.3-Flash,
     HunyuanOCR, Inkling, Unlimited-OCR, Command A Vision, Nemotron, Muse Glimmer, MiniMax,
     Ovis, SmolVLM2, Granite Docling, Molmo2 and MiniCPM-V.
   - MiniCPM-V numbers its pictures (`<image_id>0</image_id>` before the first). Each picture

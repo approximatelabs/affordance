@@ -777,7 +777,7 @@ export default function Main({{ effort }}) {{
 
 /// A box's limit holds also when a graded rule makes old results larger than their static
 /// style (so the history's measured length is under its limit while its content is over):
-/// the box is then treated as over, not laid out whole. Found by the proof in `src/fit.rs`,
+/// the box is then treated as over, not laid out whole. Found by the proof in `crates/vm/src/fit.rs`,
 /// whose claim had this as its one exception.
 #[test]
 #[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]

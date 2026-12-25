@@ -1,9 +1,9 @@
 //! For every model in views/index.json, measure from its view what an agent needs beyond a
 //! rendered prompt: the generation prompt, the token that ends a turn, whether the prompt ends
 //! inside open thinking, whether a reply appended to the prompt is what the view renders for
-//! the next turn, and which reply parser (src/reply.rs) reads back the tool calls it renders.
+//! the next turn, and which reply parser (crates/vm/src/reply.rs) reads back the tool calls it renders.
 //!
-//!     cargo run --release --example protocol_survey > target/protocol_survey.json
+//!     cargo run --release -p affordance-tools --bin protocol_survey > target/protocol_survey.json
 //!
 //! Needs the reference tokenizers (ref/tokenizers). Development program, not a product binary.
 use affordance::emit::{Encoder, RunCache};
@@ -288,7 +288,7 @@ fn survey(model: &str, e: &J) -> J {
                 }
             }
         }
-        // No parser reads it: the format's own way of writing a call (src/reply_pattern.rs),
+        // No parser reads it: the format's own way of writing a call (crates/vm/src/reply_pattern.rs),
         // measured as `callProbe` in views/template_apps/chat.tsx measures it, and kept if it
         // reads the call back.
         if found.is_empty() && !sample.is_empty() {

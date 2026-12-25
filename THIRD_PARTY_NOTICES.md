@@ -10,9 +10,10 @@ revision it was read at.
 
 ## V8
 
-`src/jsbuiltins.rs` ports V8's `Array.prototype.sort` (TimSort, `third_party/v8/builtins/array-sort.tq`),
-`Number.prototype.toString(radix)` (`DoubleToRadixCString`), string-to-number parsing and
-`Math.hypot`; `src/jsmath.rs` ports V8's `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh`.
+`crates/vm/src/jsbuiltins.rs` ports V8's `Array.prototype.sort` (TimSort,
+`third_party/v8/builtins/array-sort.tq`), `Number.prototype.toString(radix)`
+(`DoubleToRadixCString`), string-to-number parsing and `Math.hypot`; `crates/vm/src/jsmath.rs` ports
+V8's `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh`.
 
 ```text
 Copyright 2006-2011, the V8 project authors. All rights reserved.
@@ -45,8 +46,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## fdlibm
 
-`src/jsmath.rs` ports fdlibm's `log`, `log10`, `log1p`, `pow` and related routines, and FreeBSD's
-`s_cbrt.c`, as V8 uses them.
+`crates/vm/src/jsmath.rs` ports fdlibm's `log`, `log10`, `log1p`, `pow` and related routines, and
+FreeBSD's `s_cbrt.c`, as V8 uses them.
 
 ```text
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.

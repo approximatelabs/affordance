@@ -1,4 +1,4 @@
-//! `memoScan` (src/memo.rs): a fold whose per-item results an agent keeps between renders. Its
+//! `memoScan` (crates/vm/src/memo.rs): a fold whose per-item results an agent keeps between renders. Its
 //! result is the plain fold's; across renders of a growing list only the new items are computed;
 //! other deps start over; verify mode catches a step
 //! that reads outside its arguments.

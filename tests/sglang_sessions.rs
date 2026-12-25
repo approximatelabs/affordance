@@ -287,7 +287,7 @@ fn a_server_prompt_of_another_length_turns_sessions_off() {
 }
 
 /// Live, on demand: one agent, 20 turns, against the SGLang server at `AFFORDANCE_SGLANG_URL` (e.g.
-/// `AFFORDANCE_SGLANG_URL=http://host:port cargo test --release --test sglang_sessions live -- --ignored`).
+/// `AFFORDANCE_SGLANG_URL=http://host:port cargo test --release --test suite sglang_sessions::live -- --ignored`).
 /// Every turn's prompt_tokens must equal the prompt (checked by the client: a mismatch turns
 /// sessions off), and turns after the first of each session send only the new ids.
 #[test]

@@ -467,7 +467,7 @@ fn the_newest_picture_gets_more_room_than_the_ones_before_it() {
     let sizes: Vec<usize> = pictures.iter().map(|s| s.end - s.start).collect();
     assert_eq!(sizes, [64, 64, 64, 220]);
     // The digest a reply records of this prompt (its text, pictures and their size rules) is
-    // fixed: a change to what the digest takes in, or how, is deliberate (src/publisher.rs).
+    // fixed: a change to what the digest takes in, or how, is deliberate (crates/vm/src/publisher.rs).
     let publisher = &prompt.spans.iter().find(|s| s.label == "protocol").unwrap().meta["publisher"];
     assert_eq!(
         publisher,
@@ -478,7 +478,7 @@ fn the_newest_picture_gets_more_room_than_the_ones_before_it() {
 #[test]
 #[cfg_attr(not(feature = "reference-tests"), ignore = "needs ref/ data: docs/DEVELOPING.md")]
 fn a_picture_under_one_familys_own_rule_takes_its_tokens_and_markers() {
-    // A rule from src/media_kinds (MiniMax M3's: the grid's cells between a start and an end
+    // A rule from crates/vm/src/media_kinds (MiniMax M3's: the grid's cells between a start and an end
     // token), here with Qwen's tokens: a 640 by 480 picture is 20 by 15 cells of 32 pixels.
     let enc = encoder();
     let rule = r#"{kind: "marked_grid", cell: 32, min: 65536, max: 16777216, start: "<|vision_start|>", end: "<|vision_end|>"}"#;

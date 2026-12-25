@@ -9,7 +9,7 @@ app's handlers, and serves the effects they ask for. The runtime knows nothing a
 It defines no app-specific tool vocabulary, state schema, template tokens or fold policy.
 
 - Contract: [HARNESS.md](../spec/HARNESS.md); ownership: [CONTRACTS.md](../spec/CONTRACTS.md).
-- Code: `src/runtime/`.
+- Code: `crates/runtime/src/runtime/`.
 - Binary: `src/bin/affordance/`.
 - Example apps:
   - `views/demo/runtime/agent.tsx` (minimal);

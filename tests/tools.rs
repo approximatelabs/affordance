@@ -1,6 +1,6 @@
 //! Tools from functions (views/lib/tool.tsx): a function's name, its JSDoc summary and its props
 //! parameter's type are a tool's name, description and argument schema (`nameOf`, `docOf`,
-//! `schemaOf`, src/schema.rs). The schema's bytes are prompt bytes, so the mapping is pinned here.
+//! `schemaOf`, crates/vm/src/schema.rs). The schema's bytes are prompt bytes, so the mapping is pinned here.
 use affordance::View;
 use affordance::emit::{Encoder, RunCache};
 use std::path::PathBuf;

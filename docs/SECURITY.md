@@ -51,8 +51,8 @@ credential and strip it before the request reaches the app, prefer that.
 
 ## The network
 
-Every request Affordance makes goes through one HTTP client (`src/runtime/http.rs`): model
-calls of every kind and an app's `fetch`. It is reqwest, on hyper and rustls. A server's
+Every request Affordance makes goes through one HTTP client (`crates/runtime/src/runtime/http.rs`):
+model calls of every kind and an app's `fetch`. It is reqwest, on hyper and rustls. A server's
 certificate must chain to a root the operating system trusts or to the Mozilla roots, so a private
 certificate authority installed on the machine works. Proxies come from the environment
 (`HTTPS_PROXY`, `http_proxy`, `ALL_PROXY`, `NO_PROXY`) and are never used for loopback addresses.
