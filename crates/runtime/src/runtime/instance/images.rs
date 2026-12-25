@@ -28,7 +28,7 @@ pub(super) fn image_sources(spans: &[crate::emit::Span]) -> Result<Vec<String>, 
                 .as_str()
                 .ok_or_else(|| format!("an <{element}> in a model's prompt needs src= (what its request sends)"))?;
             match element {
-                // A picture layout gave another size is sent at that size (src/media.rs).
+                // A picture layout gave another size is sent at that size (crates/vm/src/media.rs).
                 "img" => match (s.meta["size"][0].as_u64(), s.meta["size"][1].as_u64()) {
                     (Some(w), Some(h)) => crate::media::at_size(&image_source(src)?, (w as u32, h as u32)),
                     _ => image_source(src),
