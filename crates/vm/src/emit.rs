@@ -455,9 +455,9 @@ fn text_only(tok: &mut Tokenizer) -> Result<(), String> {
 #[derive(Default)]
 pub struct RunCache {
     /// [safe][first]
-    maps: [[HashMap<Box<str>, Rc<[u32]>, ahash::RandomState>; 2]; 2],
+    maps: [[crate::hash::HashMap<Box<str>, Rc<[u32]>>; 2]; 2],
     /// The previous generation: an entry found here moves to `maps`.
-    old: [[HashMap<Box<str>, Rc<[u32]>, ahash::RandomState>; 2]; 2],
+    old: [[crate::hash::HashMap<Box<str>, Rc<[u32]>>; 2]; 2],
     /// The bytes of the runs in `maps` (text and ids): past `RUN_CACHE_BYTES` a new generation
     /// starts, so a cache that is not rotated per layout (a view's, shared by a worker's agents
     /// for `textContent` and `messagesJson`) keeps the runs in use and drops the rest.
@@ -477,7 +477,7 @@ pub struct RunCache {
     pub tools: crate::adapter::KeptTools,
     /// Overflow markers (`more`, filled in) as encoded, by text and safe-text mode: a clipped
     /// box's marker is the same text every render.
-    markers: HashMap<(Box<str>, bool), Rc<[u32]>, ahash::RandomState>,
+    markers: crate::hash::HashMap<(Box<str>, bool), Rc<[u32]>>,
     /// Prefix cache for `laidText` across append-only turns.
     pub(crate) laid_cache: Option<crate::turns::LaidCache>,
     /// Prefix + decoded-reply cache for `publisherCheck` across append-only turns.

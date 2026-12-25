@@ -210,7 +210,7 @@ pub(crate) enum IcEntry {
 #[derive(Default)]
 pub(crate) struct IcStore {
     pub(crate) arena: Vec<Vec<IcEntry>>,
-    pub(crate) map: ahash::AHashMap<(u64, u64), usize>,
+    pub(crate) map: crate::hash::HashMap<(u64, u64), usize>,
 }
 
 impl Clone for IcStore {

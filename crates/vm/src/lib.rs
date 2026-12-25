@@ -13,6 +13,7 @@ pub mod effects;
 pub mod emit;
 mod fasttok;
 mod fit;
+mod hash;
 mod heap;
 mod interp;
 mod intrinsic;

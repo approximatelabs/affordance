@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::ast::Lambda;
 
 /// An object's properties, in insertion order.
-pub type Map = IndexMap<Rc<str>, Value, ahash::RandomState>;
+pub type Map = IndexMap<Rc<str>, Value, crate::hash::RandomState>;
 
 /// An array's or an object's storage: shared by every reference to it, as in JavaScript.
 /// A write goes through `write`, which refuses a frozen object with
@@ -32,7 +32,7 @@ pub struct Obj<T: Contents> {
 pub struct Ext {
     pub(crate) class: Rc<Class>,
     pub(crate) private: std::cell::RefCell<PrivateMap>,
-    pub(crate) brands: std::cell::RefCell<ahash::AHashSet<ClassBrand>>,
+    pub(crate) brands: std::cell::RefCell<crate::hash::HashSet<ClassBrand>>,
     pub(crate) hidden: std::cell::RefCell<Map>,
 }
 
@@ -41,7 +41,7 @@ pub(crate) enum ClassBrand {
     Definition(usize),
     Evaluation(usize),
 }
-pub(crate) type PrivateMap = IndexMap<(ClassBrand, Rc<str>), Value, ahash::RandomState>;
+pub(crate) type PrivateMap = IndexMap<(ClassBrand, Rc<str>), Value, crate::hash::RandomState>;
 pub(crate) struct Field {
     pub name: Rc<str>,
     pub init: Option<Value>,
@@ -76,7 +76,7 @@ pub struct Class {
     pub(crate) setters: Map,
     /// Instance fields, in order: name and initializer (a function called with `this`).
     pub(crate) fields: Vec<Field>,
-    pub(crate) private_members: IndexMap<Rc<str>, PrivateMember, ahash::RandomState>,
+    pub(crate) private_members: IndexMap<Rc<str>, PrivateMember, crate::hash::RandomState>,
     pub(crate) private_statics: Rc<Object>,
     pub(crate) static_methods: Map,
     /// Static members (fields and methods), and static accessors.
@@ -403,7 +403,7 @@ pub struct Coll {
     pub set: bool,
     /// (key, value); a Set's value is its key.
     pub entries: Vec<Option<(Value, Value)>>,
-    index: std::collections::HashMap<Key, usize, ahash::RandomState>,
+    index: crate::hash::HashMap<Key, usize>,
     /// Iterations in progress (no compaction while one runs).
     pub iterating: u32,
 }
@@ -730,7 +730,7 @@ pub fn freeze(v: &Value) {
     if work.is_empty() {
         return;
     }
-    let mut seen = ahash::AHashSet::new();
+    let mut seen = crate::hash::HashSet::default();
     while let Some(node) = work.pop() {
         if !seen.insert(node.id()) || node.already_frozen() {
             continue;
@@ -755,7 +755,7 @@ pub fn freeze_derived(v: &Value) {
     if work.is_empty() {
         return;
     }
-    let mut seen = ahash::AHashSet::new();
+    let mut seen = crate::hash::HashSet::default();
     while let Some(node) = work.pop() {
         if !seen.insert(node.id()) || node.already_frozen() {
             continue;

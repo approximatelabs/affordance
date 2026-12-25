@@ -12,7 +12,6 @@ include = ["/src/**", "/Cargo.toml", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 [dependencies]
 affordance-library.workspace = true
 affordance-tok.workspace = true
-ahash.workspace = true
 chrono.workspace = true
 indexmap.workspace = true
 libm.workspace = true

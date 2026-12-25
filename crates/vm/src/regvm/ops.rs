@@ -1931,7 +1931,7 @@ impl Interp<'_> {
     #[inline(never)]
     pub(super) fn exec_object_rest(&mut self, base: usize, dst: u16, src: u16, keys_base: u16, n_keys: u16) {
         let k_start = base + keys_base as usize;
-        let mut exclude = ahash::AHashSet::with_capacity(n_keys as usize);
+        let mut exclude = crate::hash::HashSet::with_capacity_and_hasher(n_keys as usize, Default::default());
         for i in 0..n_keys as usize {
             exclude.insert(crate::jsvalue::to_string(&self.reg_stack[k_start + i]));
         }

@@ -1,7 +1,7 @@
 //! The runtime reference graph. Keep this match exhaustive when Value gains a new kind.
 //! Safe owning handles protect every discovered node while unreachable mutable edges are cleared.
+use crate::hash::{HashMap, HashSet};
 use crate::value::{Arr, Class, Coll, Env, Obj, Object, Value, VarCell};
-use ahash::{AHashMap, AHashSet};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
@@ -435,20 +435,19 @@ pub(crate) fn sweep() {
         return;
     }
     let mut nodes: Vec<Node> = Vec::new();
-    let mut index: AHashMap<usize, usize> = AHashMap::new();
+    let mut index: HashMap<usize, usize> = HashMap::default();
     let mut edges: Vec<Vec<usize>> = Vec::new();
-    let insert =
-        |node: Node, nodes: &mut Vec<Node>, index: &mut AHashMap<usize, usize>, edges: &mut Vec<Vec<usize>>| {
-            let id = node.id();
-            if let Some(&i) = index.get(&id) {
-                return i;
-            }
-            let i = nodes.len();
-            index.insert(id, i);
-            nodes.push(node);
-            edges.push(Vec::new());
-            i
-        };
+    let insert = |node: Node, nodes: &mut Vec<Node>, index: &mut HashMap<usize, usize>, edges: &mut Vec<Vec<usize>>| {
+        let id = node.id();
+        if let Some(&i) = index.get(&id) {
+            return i;
+        }
+        let i = nodes.len();
+        index.insert(id, i);
+        nodes.push(node);
+        edges.push(Vec::new());
+        i
+    };
     for candidate in &candidates {
         if let Some(node) = candidate.node() {
             if node.is_cycle_leaf() {
@@ -521,7 +520,7 @@ pub(crate) fn sweep() {
     // Any live deep-frozen container that does not lie on any cycle and cannot reach a mutable
     // node can never join a cycle in the future: mark it acyclic so later sweeps skip it.
     mark_frozen_acyclic(&nodes, &edges, &live);
-    let mut seen = AHashSet::with_capacity(candidates.len());
+    let mut seen = HashSet::with_capacity_and_hasher(candidates.len(), Default::default());
     let again = candidates
         .into_iter()
         .filter(|c| {

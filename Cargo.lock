@@ -106,7 +106,6 @@ dependencies = [
  "affordance-library",
  "affordance-test-support",
  "affordance-tok",
- "ahash",
  "chrono",
  "indexmap",
  "libm",

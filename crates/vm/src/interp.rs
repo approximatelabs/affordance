@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub type RResult<T> = Result<T, String>;
 /// Private unwind used only by resumable action dispatch.
 /// Turn maps a template was handed, by address: the log record index and kind each came from.
-type TurnOrigins = std::collections::HashMap<usize, (usize, Rc<str>), ahash::RandomState>;
+type TurnOrigins = crate::hash::HashMap<usize, (usize, Rc<str>)>;
 
 pub const SUSPEND: &str = "\u{0}suspend";
 
@@ -265,9 +265,9 @@ pub struct Interp<'p> {
     /// Reusable `Vec<VmFrame>` pool for re-entrant `regvm` calls.
     pub(crate) vm_frame_pool: crate::regvm::VmFramePool,
     /// Per-run frozen module lookup cache `(module_id, sym) -> Value` for `regvm`.
-    pub(crate) mod_cache: ahash::AHashMap<(u64, Sym), Value>,
+    pub(crate) mod_cache: crate::hash::HashMap<(u64, Sym), Value>,
     /// Per-run frozen module property cache `(module_id, mod_sym, prop_sym) -> (recv, prop)`.
-    pub(crate) mod_prop_cache: ahash::AHashMap<(u64, Sym, Sym), (Value, Value)>,
+    pub(crate) mod_prop_cache: crate::hash::HashMap<(u64, Sym, Sym), (Value, Value)>,
     /// Per-run dense per-chunk inline caches for `regvm`.
     pub(crate) ic_store: crate::regvm::IcStore,
     pub(crate) realm: Option<crate::microtasks::Realm>,
@@ -469,8 +469,8 @@ impl<'p> Interp<'p> {
             prog,
             reg_stack: Vec::with_capacity(256),
             vm_frame_pool: crate::regvm::VmFramePool::default(),
-            mod_cache: ahash::AHashMap::default(),
-            mod_prop_cache: ahash::AHashMap::default(),
+            mod_cache: crate::hash::HashMap::default(),
+            mod_prop_cache: crate::hash::HashMap::default(),
             ic_store: crate::regvm::IcStore::default(),
             realm: crate::microtasks::current(),
             task: if crate::microtasks::current().is_some() {
@@ -2982,7 +2982,8 @@ impl Interp<'_> {
             Map::default(),
             Map::default(),
         );
-        let mut private_members: indexmap::IndexMap<Rc<str>, PrivateMember, ahash::RandomState> = Default::default();
+        let mut private_members: indexmap::IndexMap<Rc<str>, PrivateMember, crate::hash::RandomState> =
+            Default::default();
         let mut fields = vec![];
         let mut static_fields = vec![];
         for member in &def.members {

@@ -25,7 +25,6 @@ affordance-tok = { version = "=0.2.0", path = "crates/tok" }
 affordance-vm = { version = "=0.2.0", path = "crates/vm" }
 # No version: a published crate does not name it.
 affordance-test-support = { path = "crates/test-support" }
-ahash = "0.8.12"
 bytes = "1"
 chrono = "0.4.45"
 http-body-util = { version = "0.1.5", features = ["channel"] }

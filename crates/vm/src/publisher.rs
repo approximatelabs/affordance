@@ -365,9 +365,9 @@ fn hex(hasher: &Sha256) -> String {
 /// `[...]`, `｜...｜`). Other added tokens (a run of newlines, a normalized word) are text. The
 /// same set is found in ids and in text.
 pub(crate) struct Controls {
-    names: HashMap<u32, String, ahash::RandomState>,
+    names: crate::hash::HashMap<u32, String>,
     /// Their ids, by text.
-    by_text: HashMap<String, u32, ahash::RandomState>,
+    by_text: crate::hash::HashMap<String, u32>,
     /// The tokenizer's added tokens as it finds them in text: those read before normalizing, then
     /// in what is left those read after (each leftmost-longest). An added token that is not a
     /// control can take a control's text (Surya's `.<` takes the `<` of `<|im_end|>` after a full
@@ -662,8 +662,7 @@ pub(crate) fn controls_of(enc: &Encoder) -> std::sync::Arc<Controls> {
         .get_or_init(|| {
             let added = added_with_named(enc.tok.inner());
             let controls = added.values().filter(|t| is_control(t));
-            let mut names: HashMap<u32, String, ahash::RandomState> =
-                controls.map(|t| (t.id, t.content.clone())).collect();
+            let mut names: crate::hash::HashMap<u32, String> = controls.map(|t| (t.id, t.content.clone())).collect();
             for (id, piece) in unlisted_ignore_merges_controls(enc.tok.inner()) {
                 names.entry(id).or_insert(piece);
             }
@@ -1025,7 +1024,7 @@ struct WalkCheckpoint {
 }
 
 type DecodedReply = Option<(String, Vec<(usize, String)>)>;
-type ReplyTextCache = HashMap<(Vec<u32>, Vec<u32>), DecodedReply, ahash::RandomState>;
+type ReplyTextCache = crate::hash::HashMap<(Vec<u32>, Vec<u32>), DecodedReply>;
 
 /// Prefix + decoded-reply cache kept on `RunCache` across turns for `publisher::check`.
 pub(crate) struct PublisherCache {

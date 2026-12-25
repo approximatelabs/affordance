@@ -214,7 +214,7 @@ pub struct Instance {
     /// Monotonic id used as a cache key (immune to allocator address reuse after `loadModule` drops).
     pub(crate) id: u64,
     pub(crate) types: Rc<HashMap<String, crate::tsx::TsType>>,
-    pub(crate) bindings: std::cell::RefCell<ahash::AHashMap<Sym, Cell>>,
+    pub(crate) bindings: std::cell::RefCell<crate::hash::HashMap<Sym, Cell>>,
     pub(crate) frozen: std::cell::Cell<bool>,
 }
 #[derive(Debug)]
