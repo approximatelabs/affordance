@@ -326,7 +326,7 @@ impl Image {
         a.last_prompt = self.last_prompt;
         if self.hash_ready {
             let (prompt, reply) = a.last_full.as_ref().ok_or_else(invalid)?;
-            let mut hash = sha2::Sha256::default();
+            let mut hash = affordance_library::sha256::Sha256::default();
             sha_ids(&mut hash, prompt);
             sha_ids(&mut hash, reply);
             a.last_hasher = Some(hash);

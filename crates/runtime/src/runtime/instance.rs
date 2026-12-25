@@ -453,9 +453,9 @@ struct ModelCall {
     /// `prompt_hash(prompt)` and the hasher that produced it (continued over the reply): replay
     /// checks a page call's prompt against it.
     hash: String,
-    hasher: sha2::Sha256,
+    hasher: affordance_library::sha256::Sha256,
     /// The hasher's state at every `HASH_MARK` ids of the prompt (`hash_from`).
-    marks: Vec<(usize, sha2::Sha256)>,
+    marks: Vec<(usize, affordance_library::sha256::Sha256)>,
     prompt: Arc<[u32]>,
     actions: ActionSet,
     syntax: Syntax,
@@ -654,10 +654,10 @@ pub struct Instance {
     /// The prompt and reply of the last page call (for the exact-append check).
     last_full: Option<(Arc<[u32]>, Vec<u32>)>,
     /// A hasher over `last_full`'s ids: the next prompt's hash continues it when that prompt is an exact append.
-    last_hasher: Option<sha2::Sha256>,
+    last_hasher: Option<affordance_library::sha256::Sha256>,
     /// The hasher's states inside `last_full`'s prompt (`ModelCall::marks`): a prompt that
     /// shares a prefix with it but rewrites what follows resumes from the last one in the prefix.
-    last_marks: Vec<(usize, sha2::Sha256)>,
+    last_marks: Vec<(usize, affordance_library::sha256::Sha256)>,
     /// Effect outcomes applied so far (each one's `settled` number).
     /// Token length of the last page prompt sent to the model (`harness.prompt_tokens`).
     last_prompt: usize,
@@ -2733,8 +2733,7 @@ fn trace_tool_name(name: &str) -> String {
     if name.chars().count() <= 128 {
         return name.to_owned();
     }
-    use sha2::Digest;
-    let mut hash = sha2::Sha256::default();
+    let mut hash = affordance_library::sha256::Sha256::default();
     hash.update(name.as_bytes());
     format!("{}#{}", name.chars().take(63).collect::<String>(), hex_digest(&hash))
 }
@@ -2819,7 +2818,7 @@ pub fn starts_in_think(spans: &[crate::emit::Span], ids: &[u32], enc: &crate::em
 
 /// The identity of a prompt (sha256 over its ids, little-endian u32).
 pub fn prompt_hash(ids: &[u32]) -> String {
-    let mut h = sha2::Sha256::default();
+    let mut h = affordance_library::sha256::Sha256::default();
     sha_ids(&mut h, ids);
     hex_digest(&h)
 }
@@ -2829,7 +2828,12 @@ const HASH_MARK: usize = 4096;
 
 /// Hash `ids[from..]` into `h` (which holds `ids[..from]`), keeping the state at each multiple
 /// of `HASH_MARK` ids it passes, after those in `marks` (positions before `from`).
-fn hash_from(h: &mut sha2::Sha256, ids: &[u32], from: usize, marks: &mut Vec<(usize, sha2::Sha256)>) {
+fn hash_from(
+    h: &mut affordance_library::sha256::Sha256,
+    ids: &[u32],
+    from: usize,
+    marks: &mut Vec<(usize, affordance_library::sha256::Sha256)>,
+) {
     let mut at = from;
     while at < ids.len() {
         let next = ((at / HASH_MARK) + 1) * HASH_MARK;
@@ -2842,17 +2846,15 @@ fn hash_from(h: &mut sha2::Sha256, ids: &[u32], from: usize, marks: &mut Vec<(us
     }
 }
 
-fn sha_ids(h: &mut sha2::Sha256, ids: &[u32]) {
-    use sha2::Digest;
+fn sha_ids(h: &mut affordance_library::sha256::Sha256, ids: &[u32]) {
     for chunk in ids.chunks(4096) {
         let bytes: Vec<u8> = chunk.iter().flat_map(|i| i.to_le_bytes()).collect();
         h.update(&bytes);
     }
 }
 
-fn hex_digest(h: &sha2::Sha256) -> String {
-    use sha2::Digest;
-    h.clone().finalize().iter().map(|b| format!("{b:02x}")).collect()
+fn hex_digest(h: &affordance_library::sha256::Sha256) -> String {
+    affordance_library::sha256::hex(&h.finalize())
 }
 
 /// The tokens a prompt sends: a hosted prompt's JSON line (its `hosted` span), else all of its ids.
@@ -2876,7 +2878,7 @@ mod hash_tests {
     fn a_resumed_prompt_hash_equals_the_whole_one() {
         let old: Vec<u32> = (0..10_000).collect();
         let mut marks = vec![];
-        let mut h = sha2::Sha256::default();
+        let mut h = affordance_library::sha256::Sha256::default();
         hash_from(&mut h, &old, 0, &mut marks);
         assert_eq!(hex_digest(&h), prompt_hash(&old));
         assert_eq!(marks.iter().map(|(at, _)| *at).collect::<Vec<_>>(), vec![4096, 8192]);

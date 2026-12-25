@@ -146,7 +146,7 @@ impl Instance {
                     let (at, h) = marks[i].clone();
                     (h, at, marks[..=i].to_vec())
                 }
-                None => (sha2::Sha256::default(), 0, vec![]),
+                None => (affordance_library::sha256::Sha256::default(), 0, vec![]),
             },
         };
         hash_from(&mut hasher, &r.ids, from, &mut marks);

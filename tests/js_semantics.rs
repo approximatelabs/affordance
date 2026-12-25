@@ -157,6 +157,15 @@ fn javascript_expressions_evaluate_as_in_javascript() {
         ("String(12)", "12"),
         ("Array.isArray([])", "true"),
         (r#"Object.entries({a: 1}).length"#, "1"),
+        // an object may be its own key, or stand in it
+        (
+            r#"(() => { const o = {}; o[o] = 1; o[[o]] = 2; return JSON.stringify(o); })()"#,
+            r#"{"[object Object]":2}"#,
+        ),
+        (
+            r#"(() => { const o = {k: 1}; o[o] = 2; delete o[o]; return JSON.stringify(o); })()"#,
+            r#"{"k":1}"#,
+        ),
     ];
     let failures: Vec<String> = cases
         .iter()

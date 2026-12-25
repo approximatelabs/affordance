@@ -12,7 +12,7 @@ pub(crate) fn install(program: &mut Program) -> RResult<()> {
             name.clone(),
             Expr::Lit(Value::Native(Rc::<str>::from("\0compiler.loadModule").into())),
         )],
-        exports: HashMap::from([(name.clone(), name)]),
+        exports: [(name.clone(), name)].into(),
         ..Default::default()
     };
     crate::modules::link(program, "affordance:compiler".into(), module, Scope::default())

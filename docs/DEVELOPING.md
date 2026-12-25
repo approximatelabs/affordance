@@ -187,7 +187,7 @@ time a command takes after one function was edited, in layout (`crates/vm`) and 
 | `cargo build` | 5.9 to 11.9 s | 2.9 to 7.0 s |
 | `cargo test --profile ci --lib -p affordance-vm` | 7.1 to 12.6 s | 6.3 to 9.2 s |
 | `cargo test --profile ci --no-run` | 8.0 to 18.6 s | 6.9 to 16.9 s |
-| `cargo build --release` | 4.5 to 10.5 s | 4.2 to 7.3 s |
+| `cargo build --profile fast-release` | 4.5 to 10.5 s | 4.2 to 7.3 s |
 
 The third row builds and runs the unit tests of the edited crate, for the runtime with
 `-p affordance-runtime`. The fourth builds every test. Running them takes about half a minute more.
@@ -201,13 +201,14 @@ compiler jobs, on a machine with 192 hardware threads that other work kept busy.
 |---|---|---|
 | `dev` | `cargo check`, a debugger | not optimized |
 | `ci` | tests | optimized, with overflow checks and debug assertions |
-| `release` | running the program after an edit | optimized, one unit at a time |
+| `fast-release` | running an optimized program after an edit | optimized, incrementally, one unit at a time |
+| `release` | standard Cargo release builds | standard Cargo defaults |
 | `dist` | what ships, and measuring a speed | optimized together with their dependencies |
 
 **Units.** The compiler divides a crate into units, about two for each module, and optimizes each by
 itself. An incremental build optimizes again only the units that an edit changed. All methods of a
 type are in the unit of the module that defines the type, whichever file they are written in.
-`Interp` has the largest unit: after an edit to one of its methods, `cargo build --release` takes 12 to
+`Interp` has the largest unit: after an edit to one of its methods, `cargo build --profile fast-release` takes 12 to
 14 s.
 
 **Generic code.** Generic code of the standard library, such as the sort of a list, is compiled once
@@ -218,15 +219,15 @@ the compiler shares more of this code between crates. Building the tests after s
 take 1.7 to 1.8 times the CPU time.
 
 **Link-time optimization.** By default the compiler optimizes the units of a crate a second time, with
-small functions copied between them. The incremental profiles, `release` and `ci`, turn this off
+small functions copied between them. The incremental profiles, `fast-release` and `ci`, turn this off
 (`lto = "off"`), because it can produce a program with old code in it. When a build is stopped in that
 second step, for example with Ctrl-C, the next build takes old copies for new ones. It reports success,
 and the program still contains the functions as they were before the edit. All five compilers tried do
 this, from Rust 1.89 to a nightly build of 1.100.
 
-- A session of agent turns takes 17% more CPU time in `release` than in `dist`, and one render takes 21
-  to 25% longer. Measure speeds in `dist`.
-- In `release` and `ci`, a function is inlined into the code of another module only if it is marked
+- A session of agent turns takes 17% more CPU time in `fast-release` than in `dist`, and one render takes 21
+  to 25% longer. Measure speeds in `dist` or `release`.
+- In `fast-release` and `ci`, a function is inlined into the code of another module only if it is marked
   `#[inline]`. `Controls::get`, which layout calls for every token, is an example. Mark a small
   function when a profile shows calls to it.
 

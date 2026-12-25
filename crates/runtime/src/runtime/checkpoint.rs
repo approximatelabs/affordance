@@ -5,12 +5,12 @@ use super::{
     instance::{Instance, Persistence, recovery::Image},
 };
 use crate::View;
+use affordance_library::sha256::{self, Sha256};
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Value as J, json, value::RawValue};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     io::{Read, Seek, SeekFrom},
@@ -189,13 +189,13 @@ fn tail_hash(path: &Path, offset: u64) -> Result<String, String> {
     let mut hash = Sha256::new();
     hash.update(offset.to_le_bytes());
     hash.update(&buffer);
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(sha256::hex(&hash.finalize()))
 }
 
 fn empty_tail_hash() -> String {
     let mut hash = Sha256::new();
     hash.update(0u64.to_le_bytes());
-    format!("{:x}", hash.finalize())
+    sha256::hex(&hash.finalize())
 }
 
 /// Read the logical clock stored in `checkpoint.<generation>.json` (used on restore when the active

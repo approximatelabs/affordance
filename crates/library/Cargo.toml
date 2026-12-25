@@ -9,12 +9,11 @@ homepage.workspace = true
 repository.workspace = true
 # `views` and `assets` here are links to the repository's own directories: a package holds only
 # files under its own directory.
+# The bundled library (`views/`) and default tokenizer, packed at build time.
 include = ["/build.rs", "/src/**", "/views/**", "/assets/gpt2-tokenizer.json", "/Cargo.toml", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
 
 [dependencies]
-include_dir.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 
 [lints]
 workspace = true

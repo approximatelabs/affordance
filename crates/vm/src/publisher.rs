@@ -14,7 +14,7 @@
 
 use crate::emit::{Encoder, Item, SpanKind};
 use crate::value::{Map, Value};
-use sha2::{Digest, Sha256};
+use affordance_library::sha256::Sha256;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -357,7 +357,7 @@ fn held_bytes(v: &Value, cx: &Cx) -> Vec<u8> {
 }
 
 fn hex(hasher: &Sha256) -> String {
-    hasher.clone().finalize().iter().map(|b| format!("{b:02x}")).collect()
+    affordance_library::sha256::hex(&hasher.finalize())
 }
 
 /// A tokenizer's control tokens: its added tokens that are `special`, or delimited (`<...>`,

@@ -11,9 +11,9 @@
 //! they are synced by the journal commit that covers the first line referring to them
 //! (`Unsynced`); without one, at once.
 use crate::value::{HostResolver, HostText};
+use affordance_library::sha256::{self, Sha256};
 use memmap2::Mmap;
 use serde_json::Value as J;
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -573,7 +573,7 @@ impl Blobs {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return Ok(None);
         };
-        let hash: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let hash = sha256::hex(&Sha256::digest(bytes));
         let chars = text.chars().count();
         let path = self.dir.join(&hash);
         if let Some(guard) = self.begin_put(&hash) {
@@ -593,10 +593,7 @@ impl Blobs {
 
     /// Store `text` (once per distinct text) and return its reference.
     pub fn put(&self, text: &str) -> Result<String, String> {
-        let hash: String = Sha256::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hash = sha256::hex(&Sha256::digest(text.as_bytes()));
         let path = self.dir.join(&hash);
         if let Some(guard) = self.begin_put(&hash) {
             let err = |e: std::io::Error| format!("blob {}: {e}", path.display());

@@ -38,7 +38,10 @@ def check():
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     errors, accepted = [], []
     for record in records:
-        advisory, package = record["advisory"], record["package"]
+        advisory, package = record.get("advisory"), record["package"]
+        if not advisory:
+            errors.append(f'{record.get("kind", "warning")}: {package["name"]} {package["version"]}')
+            continue
         rule = policy["advisories"].get(advisory["id"])
         label = f'{advisory["id"]}: {package["name"]} {package["version"]}'
         if not rule or rule["package"] != package["name"] or rule["version"] != package["version"]:

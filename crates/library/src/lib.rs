@@ -4,20 +4,29 @@
 //!
 //! A crate of its own, because embedding the files takes longer than compiling most edits: it is
 //! built again when `views/` changes. Use it through the `affordance` crate's `library`.
-use include_dir::{Dir, include_dir};
+pub mod bundle;
+pub mod sha256;
+
+use bundle::Bundle;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-static VIEWS: Dir = include_dir!("$CARGO_MANIFEST_DIR/views");
+static VIEWS: Bundle = Bundle(include_bytes!(concat!(env!("OUT_DIR"), "/library.bundle")));
 /// GPT-2's tokenizer: the default for bindings to chat servers, which tokenize the messages
 /// themselves, so the runtime's own tokenizer only sizes the layout.
-static DEFAULT_TOKENIZER: &[u8] = include_bytes!("../assets/gpt2-tokenizer.json");
+static DEFAULT_TOKENIZER: Bundle = Bundle(include_bytes!(concat!(env!("OUT_DIR"), "/tokenizer.bundle")));
+
+fn view_files() -> &'static BTreeMap<String, Vec<u8>> {
+    static FILES: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
+    FILES.get_or_init(|| VIEWS.files().into_iter().collect())
+}
 
 /// A register of the bundled library, read once.
 fn register(file: &str, read: &'static OnceLock<serde_json::Value>) -> &'static serde_json::Value {
     read.get_or_init(|| {
-        let text = VIEWS.get_file(file).expect("the bundled library has its registers");
-        serde_json::from_slice(text.contents()).expect("a register is JSON")
+        let bytes = view_files().get(file).expect("the bundled library has its registers");
+        serde_json::from_slice(bytes).expect("a register is JSON")
     })
 }
 
@@ -54,29 +63,18 @@ pub fn for_app(app: &std::path::Path) -> Result<PathBuf, String> {
 /// The bundled library's directory, written on first use under the user's cache directory
 /// (`$XDG_CACHE_HOME/affordance` or `~/.cache/affordance`).
 pub fn bundled() -> Result<PathBuf, String> {
-    let mut files = vec![];
-    collect(&VIEWS, &mut files);
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    unpack("library", &files)
+    unpack("library", &VIEWS)
 }
 
 /// The default tokenizer's file (GPT-2), written on first use beside the bundled library: for a
 /// chat, Anthropic or Responses binding that names none.
 pub fn default_tokenizer() -> Result<PathBuf, String> {
-    Ok(unpack("tokenizer", &[("gpt2-tokenizer.json".into(), DEFAULT_TOKENIZER)])?.join("gpt2-tokenizer.json"))
+    Ok(unpack("tokenizer", &DEFAULT_TOKENIZER)?.join("gpt2-tokenizer.json"))
 }
 
-/// `files` written once to `<cache>/affordance/<name>-<version>-<content hash>/`.
-fn unpack(name: &str, files: &[(String, &'static [u8])]) -> Result<PathBuf, String> {
-    use sha2::Digest;
-    let mut hash = sha2::Sha256::new();
-    for (path, bytes) in files {
-        hash.update(path.as_bytes());
-        hash.update([0]);
-        hash.update(bytes);
-        hash.update([0]);
-    }
-    let digest: String = hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+/// `bundle` written once to `<cache>/affordance/<name>-<version>-<content hash>/`.
+fn unpack(name: &str, bundle: &Bundle) -> Result<PathBuf, String> {
+    let digest = sha256::hex(&bundle.digest()[..8]);
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
@@ -90,7 +88,7 @@ fn unpack(name: &str, files: &[(String, &'static [u8])]) -> Result<PathBuf, Stri
     // Written beside its final name and renamed into place, so a reader never sees half of it.
     let tmp = dir.with_extension(format!("tmp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    for (path, bytes) in files {
+    for (path, bytes) in bundle.files() {
         let file = tmp.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| format!("{}: {e}", file.display()))?;
         std::fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -104,15 +102,6 @@ fn unpack(name: &str, files: &[(String, &'static [u8])]) -> Result<PathBuf, Stri
             Ok(dir)
         }
         Err(e) => Err(format!("{}: {e}", dir.display())),
-    }
-}
-
-fn collect(dir: &'static Dir<'static>, out: &mut Vec<(String, &'static [u8])>) {
-    for file in dir.files() {
-        out.push((file.path().to_string_lossy().into_owned(), file.contents()));
-    }
-    for sub in dir.dirs() {
-        collect(sub, out);
     }
 }
 

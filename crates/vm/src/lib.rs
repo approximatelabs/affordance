@@ -96,8 +96,7 @@ pub fn publisher_controls(enc: &crate::emit::Encoder) -> Vec<u32> {
 
 /// Lowercase hex sha256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    affordance_library::sha256::hex(&affordance_library::sha256::Sha256::digest(bytes))
 }
 
 /// A laid-out render: the prompt's token ids and what each range of them is.

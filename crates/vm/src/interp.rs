@@ -1465,8 +1465,8 @@ impl<'p> Interp<'p> {
     pub(crate) fn mutate_value(&mut self, recv: &Value, name: &str, pos: Vec<Value>) -> RResult<Value> {
         match (name, recv) {
             ("__delete", Value::Map(m)) => {
-                let key = self.primitive(&pos[0], true)?;
-                m.write()?.shift_remove(crate::jsvalue::to_string(&key).as_str());
+                let key = crate::jsvalue::to_string(&self.primitive(&pos[0], true)?);
+                m.write()?.shift_remove(key.as_str());
                 Ok(Value::Bool(true))
             }
             ("__delete", Value::List(_)) => {
@@ -2482,8 +2482,10 @@ fn set_prop(base: &Value, k: &Value, v: Value) -> RResult<()> {
     crate::value::note_write(base, &v);
     match base {
         Value::Map(m) => {
+            // The key may be the object itself: its text comes before the object is taken to be changed.
+            let key = Rc::from(crate::jsvalue::to_string(k));
             let mut w = m.write()?;
-            crate::jsvalue::obj_insert(&mut w, Rc::from(crate::jsvalue::to_string(k)), v);
+            crate::jsvalue::obj_insert(&mut w, key, v);
             Ok(())
         }
         Value::List(l) => {

@@ -265,6 +265,33 @@ fn imports_fail_explicitly_for_ambiguous_or_unsupported_graphs() {
     );
 }
 
+/// The message can reach an agent's state (`loadModule` in a handler), so a replay has to see the same one.
+#[test]
+#[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
+fn of_several_mistakes_in_a_module_the_first_is_reported() {
+    let f = Files::new();
+    f.write(
+        "lib.tsx",
+        "export function a(){} export function b(){} export function c(){}",
+    );
+    for (source, message) in [
+        ("export {d, c, b, a, e};", "undefined binding `d`"),
+        (
+            "import {a, b, c} from './lib.tsx'; function c(){} function a(){} function b(){}",
+            "duplicate module binding `c`",
+        ),
+    ] {
+        f.write(
+            "app.tsx",
+            &format!("{source} export default function Main(){{return '';}}"),
+        );
+        for _ in 0..20 {
+            let e = f.load().err().expect(source);
+            assert!(e.contains(message), "{source}: {e}");
+        }
+    }
+}
+
 #[test]
 #[cfg_attr(not(feature = "test-tokenizers"), ignore = "needs tools/fetch-test-tokenizers.sh")]
 fn module_constants_have_a_temporal_dead_zone_and_imports_are_read_only() {

@@ -145,10 +145,18 @@ impl Pattern {
             .filter(|open| !open.trim().is_empty() && thinking.is_none())
             .filter(|open| unescaped.get("one").is_some_and(|one| one.starts_with(open)))
             .map_or(0, str::len);
+        // The opener is cut by its length, also from a text that begins otherwise: back to where
+        // a character begins.
+        let cut = |s: &str| {
+            (0..=opener.min(s.len()))
+                .rev()
+                .find(|at| s.is_char_boundary(*at))
+                .unwrap_or(0)
+        };
         let text = |k: &str| {
             unescaped
                 .get(k)
-                .map(|s| &s[empty_thinking(s).map_or(opener.min(s.len()), |(length, _)| length)..])
+                .map(|s| &s[empty_thinking(s).map_or(cut(s), |(length, _)| length)..])
                 .filter(|s| !s.is_empty())
         };
         let one = text("one").ok_or("the format wrote no tool call")?;
@@ -660,5 +668,21 @@ mod tests {
         let pat = Pattern::derive(&probe).unwrap();
         assert_eq!(pat.head, "<\u{FF5C}");
         assert_eq!(pat.between, "<b>>");
+    }
+
+    #[test]
+    fn what_opens_thinking_is_cut_at_a_character_of_a_text_that_begins_otherwise() {
+        let probe = json!({
+            "one": "<\u{FF5C}{\u{E010}1 \u{E020}1:\u{E030}1}",
+            "pair": "\u{FF5C}{\u{E010}1 \u{E020}1:\u{E030}1,\u{E020}2:\u{E030}2}",
+            "think": ["<", ">"],
+        });
+        let pat = Pattern::derive(&probe).unwrap();
+        let r = pat.read("\u{FF5C}{go a:1,b:2}", false);
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(
+            (r.calls[0].name.as_str(), &r.calls[0].args),
+            ("go", &json!({"a": "1", "b": "2"}))
+        );
     }
 }

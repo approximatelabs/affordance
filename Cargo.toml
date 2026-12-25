@@ -31,7 +31,6 @@ chrono = "0.4.45"
 http-body-util = { version = "0.1.5", features = ["channel"] }
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
-include_dir = "0.7.4"
 indexmap = "2.14.2"
 itoa = "1"
 libm = "0.2"
@@ -45,8 +44,7 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde-saphyr = "2.1.1"
-serde_json = { version = "1.0.151", features = ["preserve_order", "float_roundtrip", "raw_value"] }
-sha2 = "0.10"
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 stacker = "0.1.25"
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
@@ -133,22 +131,18 @@ path = "tests/closures_freed.rs"
 
 # What an edit costs in each profile, and why: docs/DEVELOPING.md, "Rebuild times".
 
-# The optimized program. The workspace's crates are built incrementally: after an edit the compiler
-# optimizes again only the units the edit reaches. Cargo does that for path dependencies alone, so
-# `cargo install affordance` still builds each crate whole. A program that depends on this crate
-# uses its own profiles.
+# Fast incremental optimized rebuilds for local iteration: after an edit the compiler optimizes
+# again only the units the edit reaches. `[profile.release]` stays at standard Cargo defaults so
+# `cargo build --release` and `cargo install` keep full optimization speed.
 #
 # `lto = "off"` belongs with `incremental = true`, here and in `ci`. By default the compiler optimizes
 # the units of a crate a second time, with small functions copied between them. A build stopped in that
 # step (Ctrl-C) makes the next one keep old copies: it reports success, and the program still holds
 # the code from before the edit. Rust 1.89 to 1.99 do this.
-[profile.release]
+[profile.fast-release]
+inherits = "release"
 incremental = true
 lto = "off"
-
-# A dependency is compiled once, so it is optimized as one unit.
-[profile.release.package."*"]
-codegen-units = 1
 
 # What ships (.github/workflows/release.yml), and what to measure a speed with: the crates and their
 # dependencies optimized as one. It takes minutes to build.

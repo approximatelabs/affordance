@@ -75,13 +75,14 @@ The release gate runs `python3 tools/check-security.py`, using `cargo-audit` and
 database. Install the auditor with `cargo install cargo-audit --version 0.22.2 --locked`.
 New advisories fail the check. Python is development tooling; it is excluded from the published Rust package.
 
-Three advisory matches have narrow exceptions in `tools/security-exceptions.json`. The check
+Four advisory matches have narrow exceptions in `tools/security-exceptions.json`. The check
 fails once the file's `review_by` date passes, so each exception gets reviewed again:
 
 | Dependency and advisory | Reviewed exposure |
 |---|---|
 | quick-xml 0.26.0: [0194](https://rustsec.org/advisories/RUSTSEC-2026-0194.html), [0195](https://rustsec.org/advisories/RUSTSEC-2026-0195.html) | Optional `profile` → pprof 0.15.0 → inferno 0.11.21. These affect XML reading, duplicate-attribute checking and namespace allocation. Our benchmark programs call `Report::flamegraph` on profiler-generated data. Inferno writes SVG using `quick_xml::Writer`; this path does not parse XML or use `NsReader`. |
 | paste 1.0.15: [0436](https://rustsec.org/advisories/RUSTSEC-2024-0436.html) | An unmaintained build-time procedural macro, used by the `tokenizers` crate. Nothing of it runs in Affordance's binary. This is a maintenance exception; there is no patched release to select. |
+| chrono 0.4.45: [0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | Marked unmaintained upstream with no security vulnerability. `chrono::NaiveDateTime` is part of the public Rust API; this is a maintenance exception. |
 
 These are exceptions for Affordance's reviewed uses, not claims that those dependencies are
 fixed or safe for arbitrary use. The check verifies exact versions and registry checksums,

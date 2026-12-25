@@ -2,6 +2,7 @@
 
 use crate::ast::*;
 use crate::value::Value;
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -11,11 +12,11 @@ pub const BUILTIN_TAGS: &[&str] = &[
 
 #[derive(Default, Debug)]
 pub struct Module {
-    pub funcs: HashMap<Sym, Rc<Func>>,
+    pub funcs: IndexMap<Sym, Rc<Func>>,
     pub consts: Vec<(Sym, Expr)>,
     pub imports: Vec<Import>,
     /// Public name -> local binding. A default export is named `default`.
-    pub exports: HashMap<Sym, Sym>,
+    pub exports: IndexMap<Sym, Sym>,
     pub pragmas: Vec<String>,
     /// `type` and `interface` declarations, by name.
     pub types: HashMap<String, crate::tsx::TsType>,

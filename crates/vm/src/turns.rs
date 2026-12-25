@@ -643,7 +643,6 @@ fn media_part(s: &Span) -> Result<serde_json::Value, String> {
 /// keyed by its SHA-256, so a render tokenizes only the messages that are new (it still writes
 /// and hashes each one, which costs far less).
 fn message_tokens(enc: &crate::emit::Encoder, text: &str) -> usize {
-    use sha2::Digest;
     use std::collections::HashMap;
     /// Counts kept before the cache starts over (about 10 MB).
     const ENTRIES: usize = 1 << 17;
@@ -651,7 +650,7 @@ fn message_tokens(enc: &crate::emit::Encoder, text: &str) -> usize {
     thread_local! {
         static COUNTS: std::cell::RefCell<Counts> = Default::default();
     }
-    let digest = <[u8; 32]>::from(sha2::Sha256::digest(text.as_bytes()));
+    let digest = affordance_library::sha256::Sha256::digest(text.as_bytes());
     let known = COUNTS.with(|c| c.borrow().1.get(&enc.identity).and_then(|m| m.get(&digest)).copied());
     if let Some(n) = known {
         return n;
