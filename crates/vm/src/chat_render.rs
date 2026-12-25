@@ -112,9 +112,15 @@ struct Conversation<M> {
     tools: Option<(String, Value)>,
 }
 
+/// Going on from the last message instead of starting a new one. A server's template code cuts the
+/// prompt after that message; here only a view that reads the argument does.
+const CONTINUE: &str = "continue_final_message";
+
 struct Worker<M> {
     enc: Arc<Encoder>,
     view: View,
+    /// Whether the view reads `continue_final_message`.
+    continues: bool,
     special: J,
     convert: Convert<M>,
     /// Whether a kept message is the request's message: what the view reads of it is the same.
@@ -125,8 +131,19 @@ struct Worker<M> {
     kept_tokens: usize,
 }
 
+/// Whether the view's code names `continue_final_message` anywhere (its syntax tree, as text).
+fn reads_continue(view: &View) -> bool {
+    format!("{:?}{:?}", view.prog.funcs, view.prog.consts).contains(CONTINUE)
+}
+
 impl<M: PartialEq> Worker<M> {
     fn render(&mut self, key: u64, messages: Vec<M>, rest: &J) -> Result<Vec<u32>, RenderError> {
+        // A view that ignored it would end the message it was asked to go on with.
+        if !self.continues && !matches!(rest["kwargs"][CONTINUE], J::Null | J::Bool(false)) {
+            return Err(RenderError::Failed(format!(
+                "{CONTINUE} is not supported by this model's template view: leave it out, or send the text to go on from as the prompt"
+            )));
+        }
         self.clock += 1;
         let at = match self.conversations.iter().position(|c| c.key == key) {
             Some(at) => at,
@@ -282,6 +299,7 @@ impl<M: PartialEq + Clone + std::fmt::Debug + Send + 'static> ChatRenderer<M> {
                     let _ = loaded.send(Ok(()));
                     let mut worker = Worker {
                         enc,
+                        continues: reads_continue(&view),
                         view,
                         special: options.special,
                         convert,
@@ -308,7 +326,8 @@ impl<M: PartialEq + Clone + std::fmt::Debug + Send + 'static> ChatRenderer<M> {
 
     /// The prompt of a request, as token ids. `tools` is the request's tool list as the template
     /// reads it (or none); `kwargs` the template's keyword arguments, with
-    /// `add_generation_prompt` among them. Blocks while a rendering thread renders it.
+    /// `add_generation_prompt` among them. `continue_final_message` is an error for a view that
+    /// does not read it. Blocks while a rendering thread renders it.
     pub fn render(&self, messages: &[M], tools: Option<&J>, kwargs: &J) -> Result<Vec<u32>, RenderError> {
         // A conversation's key: its first two messages (a system prompt alone is shared by many).
         // Two conversations with the same key share a slot, which costs time, never correctness:
@@ -351,6 +370,7 @@ mod tests {
         let view = View::load(&view_path, "Main", &enc).unwrap();
         let mut worker: Worker<String> = Worker {
             enc,
+            continues: reads_continue(&view),
             view,
             special: json!({}),
             convert: |_| Err("bad message".into()),
