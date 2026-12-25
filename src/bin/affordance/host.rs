@@ -26,16 +26,27 @@ use std::time::Duration;
 
 /// Where events go: stdout, one line each, written whole.
 #[derive(Clone)]
-pub struct Out(Arc<Mutex<std::io::Stdout>>);
+pub struct Out {
+    stdout: Arc<Mutex<std::io::Stdout>>,
+    answering: crate::control::Answering,
+}
 
 impl Out {
     pub fn new() -> Self {
-        Out(Arc::new(Mutex::new(std::io::stdout())))
+        Out {
+            stdout: Arc::new(Mutex::new(std::io::stdout())),
+            answering: Default::default(),
+        }
     }
     pub fn send(&self, event: J) {
-        let mut out = self.0.lock().unwrap();
+        let mut out = self.stdout.lock().unwrap();
         let _ = writeln!(out, "{event}");
         let _ = out.flush();
+    }
+    /// The last event, once every command is answered.
+    pub fn exit(&self, event: J) {
+        self.answering.wait();
+        self.send(event);
     }
 }
 
@@ -195,6 +206,7 @@ fn read_commands(control: Control, out: Out, questions: Questions, target: Strin
     // not the end of the input.
     for line in std::io::stdin().lock().split(b'\n') {
         let Ok(line) = line else { break };
+        let request = out.answering.begin();
         let line = String::from_utf8_lossy(&line);
         if line.trim().is_empty() {
             continue;
@@ -206,7 +218,7 @@ fn read_commands(control: Control, out: Out, questions: Questions, target: Strin
                 continue;
             }
         };
-        if crate::control::handle(&control, &command, &target, &sink, &done).is_some() {
+        if crate::control::handle(&control, &command, &target, &sink, &done, request).is_some() {
             continue;
         }
         let error = match command["type"].as_str() {

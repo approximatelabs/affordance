@@ -45,7 +45,7 @@ pub fn with_profile(f: impl FnOnce() -> Result<(), String>) -> Result<(), String
                 &["MemoStore::resume", "MemoStore::put", "value::freeze"],
             ),
             ("turns (logTurns, templateInput)", &["turns::"]),
-            ("tokenize", &["fasttok::", "Encoder::encode"]),
+            ("tokenize", &["affordance_tok::", "fasttok::", "Encoder::encode"]),
             ("layout (emit, document)", &["emit::", "interp::document::"]),
             (
                 "state check, lower, sweep",
@@ -543,14 +543,16 @@ pub fn run(
         Some(path) => Some(crate::control::listen(path, control.clone(), default_target.clone())?),
         None => None,
     };
-    for (pm, target) in &persistent_machines {
+    let started = persistent_machines.iter().try_for_each(|(pm, target)| {
         pm.set_push(
             control.clone(),
             target.clone().unwrap_or_else(|| default_target.clone()),
         );
-        pm.start()?;
-    }
-    let report = rt.run();
+        pm.start()
+    });
+    // The socket waits for the answers to posted events. The runtime answers those that it has not
+    // delivered when it is dropped, so it must go before the socket if a machine did not start too.
+    let report = started.and_then(|()| rt.run());
     drop(persistent_machines);
     if let (Some(socket), Ok(report)) = (&socket, &report) {
         *socket.ended.lock().unwrap() = json!(report.ended);

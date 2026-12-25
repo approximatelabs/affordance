@@ -249,7 +249,7 @@ fn cmd_host(args: &[String]) -> Result<(), String> {
             host::start(rt, out.clone(), target)
         })
     });
-    out.send(match &result {
+    out.exit(match &result {
         Ok(()) => serde_json::json!({"type": "exit"}),
         Err(e) => serde_json::json!({"type": "exit", "error": e}),
     });
@@ -290,45 +290,9 @@ fn cmd_config(args: &[String]) -> Result<(), String> {
     let d = deploy::load(&base, &s.overrides)?;
     let files: Vec<String> = d.files.iter().map(|f| f.display().to_string()).collect();
     println!("# resolved from: {}", files.join(", "));
-    let text = serde_saphyr::to_string(&Plain(&deploy::redacted(&d.config))).map_err(|e| e.to_string())?;
+    let text = affordance_runtime::yaml::to_string(&deploy::redacted(&d.config));
     print!("{text}");
     Ok(())
-}
-
-/// A JSON value serialized as plain data (serde_json's own number type serializes as a private
-/// map under arbitrary precision, which a YAML writer would print verbatim).
-struct Plain<'a>(&'a serde_json::Value);
-
-impl serde::Serialize for Plain<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{SerializeMap, SerializeSeq};
-        use serde_json::Value as J;
-        match self.0 {
-            J::Null => s.serialize_unit(),
-            J::Bool(b) => s.serialize_bool(*b),
-            J::Number(n) => match (n.as_u64(), n.as_i64(), n.as_f64()) {
-                (Some(u), _, _) => s.serialize_u64(u),
-                (_, Some(i), _) => s.serialize_i64(i),
-                (_, _, Some(f)) => s.serialize_f64(f),
-                _ => s.serialize_str(&n.to_string()),
-            },
-            J::String(t) => s.serialize_str(t),
-            J::Array(a) => {
-                let mut seq = s.serialize_seq(Some(a.len()))?;
-                for v in a {
-                    seq.serialize_element(&Plain(v))?;
-                }
-                seq.end()
-            }
-            J::Object(o) => {
-                let mut map = s.serialize_map(Some(o.len()))?;
-                for (k, v) in o {
-                    map.serialize_entry(k, &Plain(v))?;
-                }
-                map.end()
-            }
-        }
-    }
 }
 
 /// Raise this process's soft limit on open files toward its hard limit, to at most 65,536 (on

@@ -86,9 +86,9 @@ impl Ack {
     }
     /// A coalesced event was replaced by a newer one before it was journaled.
     pub(super) fn superseded(mut self) {
-        if let Some(Reply::Posted(tx)) = self.reply.take() {
+        if let Some(Reply::Posted(tx)) = &self.reply {
             let _ = tx.send(Err("superseded by a newer coalesced event".into()));
-            return;
+            self.reply = None;
         }
         self.complete(false);
     }

@@ -553,9 +553,7 @@ fn drop_box_cut_inside_a_shared_token_is_an_error() {
 /// with, as the tokenizer does on the whole text: the boundary is not a tokenization boundary.
 #[test]
 fn drop_box_lstrip_across_an_item_boundary() {
-    let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
-        .into_iter()
-        .collect();
+    let mut alphabet: Vec<char> = (0..=255).map(affordance_tok::byte_char).collect();
     alphabet.sort_unstable();
     let vocab: serde_json::Map<String, serde_json::Value> = alphabet
         .into_iter()

@@ -54,9 +54,11 @@ impl Interp<'_> {
                 .borrow()
                 .clone();
             if crate::interp::is_uninitialized(&callee) {
+                self.drop_args(args);
                 return Err(format!("ReferenceError: Cannot access '{sym}' before initialization"));
             }
             if !callable(&callee) {
+                self.drop_args(args);
                 return Err(format!(
                     "TypeError: {sym} is not a function (it is {})",
                     crate::jsvalue::type_of(&callee)
@@ -78,6 +80,7 @@ impl Interp<'_> {
             v
         };
         if crate::interp::is_uninitialized(&callee) {
+            self.drop_args(args);
             return Err(format!("ReferenceError: Cannot access '{sym}' before initialization"));
         }
         if callable(&callee) {
@@ -97,6 +100,7 @@ impl Interp<'_> {
             return self.call_from(frames, dst, callee, None, args, profiling);
         }
         if self.is_declared_non_local(sym) {
+            self.drop_args(args);
             return Err(format!("TypeError: {sym} is not a function"));
         }
         if let Some((ic_id, ic)) = ic_slot {

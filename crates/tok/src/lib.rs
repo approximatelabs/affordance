@@ -319,22 +319,7 @@ impl Tokenizer {
     }
 }
 
-/// The two names of the `tokenizers` crate that the shared test programs of the workspace use.
-#[doc(hidden)]
-pub mod pre_tokenizers {
-    pub mod byte_level {
-        pub struct ByteLevel;
-
-        impl ByteLevel {
-            /// The characters that stand for the 256 bytes.
-            pub fn alphabet() -> std::collections::HashSet<char> {
-                (0..=255).map(crate::byte_char).collect()
-            }
-        }
-    }
-}
-
-/// See [`pre_tokenizers`].
+/// Marker type for `FastTokenizer::with_normalizer`.
 #[doc(hidden)]
 pub mod normalizers {
     pub mod utils {

@@ -3,11 +3,11 @@
 //! patterns, and digests for the published tokenizers. `AFFORDANCE_TOKENIZATION_CASES` names a directory
 //! with other cases that the tool made.
 use crate::each;
+use affordance_tok::{EncodeError, Tokenizer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use tokenizers::{EncodeError, Tokenizer};
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))

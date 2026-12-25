@@ -17,6 +17,7 @@ use super::cancel::CancelToken;
 use super::exec::{CallContext, Client, Executor};
 use super::instance::{Command, Input, Instance, InstanceConfig, Metrics, Persistence};
 use super::model::{GenRequest, Model};
+use super::pool::Pool;
 use super::store::Store;
 use crate::View;
 use crate::effects::Outcome;
@@ -327,58 +328,6 @@ enum InputKind {
         props: J,
     },
     Tick,
-}
-
-/// A fixed pool of threads running boxed jobs.
-struct Pool {
-    tx: Mutex<Sender<Box<dyn FnOnce() + Send>>>,
-    /// Jobs running now.
-    running: Arc<AtomicUsize>,
-}
-
-impl Pool {
-    fn new(n: usize, name: &str) -> Pool {
-        let (tx, rx) = channel::<Box<dyn FnOnce() + Send>>();
-        let rx = Arc::new(Mutex::new(rx));
-        let running = Arc::new(AtomicUsize::new(0));
-        for i in 0..n.max(1) {
-            let (rx, running) = (rx.clone(), running.clone());
-            std::thread::Builder::new()
-                .name(format!("{name}-{i}"))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let r = lock(&rx);
-                            r.recv()
-                        };
-                        // A job that panics loses its own work only: the thread serves the next one.
-                        match job {
-                            Ok(job) => {
-                                running.fetch_add(1, Ordering::SeqCst);
-                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                                running.fetch_sub(1, Ordering::SeqCst);
-                            }
-                            Err(_) => return,
-                        }
-                    }
-                })
-                .expect("spawn pool thread");
-        }
-        Pool {
-            tx: Mutex::new(tx),
-            running,
-        }
-    }
-    /// Wait until no job is running, at most `limit`.
-    fn settle(&self, limit: Duration) {
-        let until = Instant::now() + limit;
-        while self.running.load(Ordering::SeqCst) > 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    fn submit(&self, job: Box<dyn FnOnce() + Send>) {
-        let _ = lock(&self.tx).send(job);
-    }
 }
 
 #[derive(Default, Clone, Copy, Serialize)]
@@ -1833,6 +1782,17 @@ pub(super) fn wait_timeout<'a, T>(
     cv.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner())
 }
 
+/// Wait while `condition` holds, at most `dur`.
+pub(super) fn wait_timeout_while<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+    condition: impl FnMut(&mut T) -> bool,
+) -> (MutexGuard<'a, T>, std::sync::WaitTimeoutResult) {
+    cv.wait_timeout_while(guard, dur, condition)
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Run an instance's own code (loading its app, starting it, replaying its journal, handling an
 /// input) with a panic in it as its error. Like a crashed tab, the instance fails and nothing
 /// else does: an error stops it for good, so the state a panic left half-updated is never run
@@ -1843,7 +1803,8 @@ fn contained<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     })
 }
 
-fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
+/// What a caught panic said.
+pub(super) fn panicked(panic: Box<dyn std::any::Any + Send>) -> String {
     let text = panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
@@ -2043,5 +2004,36 @@ export default function Main({panics}) {
             Some("render worker 0 panicked: a broken binding")
         );
         assert_eq!(agent(&report, "healthy").error, None);
+    }
+
+    /// A `harness.send` that a newer one with the same `coalesce` key replaces before it is taken
+    /// completes with `delivered: false`: its sender does not wait for it forever.
+    #[test]
+    fn a_superseded_send_completes_undelivered() {
+        let scratch = Scratch::new("superseded");
+        let app = r#"export default function Main() {
+  const [got, setGot] = useState([], "got");
+  useEvent("message", ({n}) => { setGot(g => [...g, n]); harness.stop({got: [...got, n]}); });
+  useEffect(() => { if (harness.instance === "a") (async () => {
+    const sent = await Promise.all([1, 2, 3].map(n => harness.send("b", {n}, {coalesce: "latest"})));
+    harness.stop({delivered: sent.map(s => s.delivered)});
+  })(); }, []);
+  return "waiting";
+}"#;
+        std::fs::write(scratch.0.join("app.tsx"), app).unwrap();
+        let mut cfg = scratch.config(1);
+        cfg.serve = true;
+        let mut rt = Runtime::new(cfg, encoder(), model());
+        rt.add_instance(spec("a", json!({})))
+            .unwrap()
+            .add_instance(spec("b", json!({})))
+            .unwrap();
+        let report = rt.run().unwrap();
+        assert!(report.complete);
+        assert_eq!(
+            agent(&report, "a").stopped,
+            Some(json!({"delivered": [false, false, true]}))
+        );
+        assert_eq!(agent(&report, "b").stopped, Some(json!({"got": [3]})));
     }
 }

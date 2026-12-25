@@ -27,6 +27,15 @@ pub struct Constant {
     code: std::cell::OnceCell<Result<Rc<crate::regvm::Chunk>, String>>,
 }
 
+impl std::fmt::Debug for Constant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Constant")
+            .field("binding", &self.binding)
+            .field("init", &self.init)
+            .finish()
+    }
+}
+
 impl Constant {
     pub(crate) fn new(binding: Binding, init: Expr) -> Self {
         Self {

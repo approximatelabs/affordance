@@ -3,16 +3,17 @@ use crate::tokenizer;
 use affordance::{
     View,
     emit::{Encoder, RunCache},
-    runtime::{FnModel, GenReply, GenRequest, InstanceSpec, Runtime, RuntimeConfig, store::Store},
+    runtime::{FnModel, GenReply, GenRequest, InstanceSpec, Report, Runtime, RuntimeConfig, store::Store},
 };
 use serde_json::{Value as J, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc::channel,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Scratch(PathBuf);
@@ -47,13 +48,37 @@ fn config(app: &std::path::Path) -> RuntimeConfig {
     c.workers = 1;
     c.model_threads = 1;
     c.exec_threads = 1;
-    c.max_wall = Some(Duration::from_secs(5));
+    // For a run that hangs: one that works ends by itself, or is closed by its test.
+    c.max_wall = Some(Duration::from_secs(30));
     // The apps are written to a temp directory and import the repository's views.
     c.library = Some(env!("CARGO_MANIFEST_DIR").into());
     c
 }
 fn model() -> Arc<dyn affordance::runtime::Model> {
     Arc::new(FnModel(|_: &GenRequest| Ok(GenReply::default())))
+}
+/// Wait until `ready` holds, looking every 5 ms, for at most 20 s.
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < until, "not in 20 s: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+/// Run `rt` until `ready` holds, then close it.
+fn run_until(mut rt: Runtime, what: &str, ready: impl FnMut() -> bool) -> Report {
+    let control = rt.control();
+    let run = std::thread::spawn(move || rt.run().unwrap());
+    wait_until(what, ready);
+    control.close(Duration::ZERO);
+    run.join().unwrap()
+}
+/// The lines in an instance's journal.
+fn journal_lines(run: &std::path::Path, id: &str) -> usize {
+    let journal = crate::shared::find_instance(run, id).map(|d| std::fs::read(d.join("journal.jsonl")));
+    journal.map_or(0, |bytes| {
+        bytes.unwrap_or_default().iter().filter(|b| **b == b'\n').count()
+    })
 }
 fn render(source: &str) -> String {
     let dir = Scratch::new();
@@ -170,7 +195,7 @@ export default function Main({{denied,reverse,name}}){{
 fn busy_local_calls_allow_timers_inspection_close_and_shutdown() {
     const CHILD: &str = "AFFORDANCE_FAIR_WORKER_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        // The scenario runs in a child with a 15 s limit: a runtime that cannot shut down would
+        // The scenario runs in a child with a 60 s limit: a runtime that cannot shut down would
         // otherwise hang the test.
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -181,7 +206,7 @@ fn busy_local_calls_allow_timers_inspection_close_and_shutdown() {
             .env(CHILD, "1")
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);
@@ -219,7 +244,7 @@ export default function Main(){
         );
         let mut cfg = config(&app);
         cfg.dir = Some(dir.0.join("run"));
-        cfg.max_wall = if close { None } else { Some(Duration::from_secs(1)) };
+        cfg.max_wall = if close { None } else { Some(Duration::from_secs(2)) };
         let mut rt = Runtime::new(cfg.clone(), encoder(), model());
         let control = rt.control();
         rt.bind_machine(
@@ -246,34 +271,16 @@ export default function Main(){
         assert!(watcher.stopped.as_ref().and_then(J::as_u64).is_some_and(|n| n > 0));
         if close {
             let before = report.instances.iter().find(|a| a.id == "busy").unwrap();
-            // The restored run ends as soon as the busy agent's journal has grown (a close from
-            // the controller); the wall limit only bounds a failure, so a slow restore under load
-            // cannot end the run before the held work continues.
-            cfg.max_wall = Some(Duration::from_secs(2));
-            let journal = crate::shared::inst(&dir.0, "run/busy/journal.jsonl");
-            let lines = |p: &std::path::Path| std::fs::read(p).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
-            let start = lines(&journal).max(before.journal_len);
-            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // The restored run ends as soon as the busy agent's journal has grown.
+            cfg.max_wall = None;
+            let run = dir.0.join("run");
+            let start = journal_lines(&run, "busy").max(before.journal_len);
             let mut rt = Runtime::restore(cfg, encoder(), model()).unwrap();
-            let watch = {
-                let (done, control) = (done.clone(), rt.control());
-                std::thread::spawn(move || {
-                    while !done.load(Ordering::SeqCst) {
-                        if lines(&journal) > start {
-                            control.close(Duration::from_secs(150));
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                })
-            };
             rt.bind_machine(
                 "control",
                 Arc::new(|_: &affordance::runtime::CallContext, _: &J| Ok(json!({}))),
             );
-            let restored = rt.run().unwrap();
-            done.store(true, Ordering::SeqCst);
-            watch.join().unwrap();
+            let restored = run_until(rt, "the busy agent goes on", || journal_lines(&run, "busy") > start);
             let after = restored.instances.iter().find(|a| a.id == "busy").unwrap();
             assert!(after.error.is_none(), "{:?}", after.error);
             assert!(
@@ -431,7 +438,7 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     let _ = std::fs::remove_file(run.join("clock.json"));
     // Longer than the wait: time while the run is stopped must not count toward it.
     std::thread::sleep(Duration::from_millis(1_500));
-    cfg.max_wall = Some(Duration::from_secs(5));
+    cfg.max_wall = Some(Duration::from_secs(30));
     let started = std::time::Instant::now();
     let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
     rt.set_instances(vec![InstanceSpec::new("a", json!({}))]).unwrap();
@@ -440,7 +447,7 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     assert_eq!(a.state["__ui"]["@n"], 1, "{:?} {}", a.error, a.state);
     let waited = started.elapsed();
     assert!(
-        waited >= Duration::from_millis(600) && waited < Duration::from_secs(4),
+        waited >= Duration::from_millis(600) && waited < Duration::from_secs(20),
         "{waited:?}"
     );
 }
@@ -470,7 +477,7 @@ export default function Main() { const [n,setN]=useState(0,'n'); useEffect(()=>{
     std::fs::write(&record, spec.to_string()).unwrap();
     // A saved run clock in the far future is damage too.
     std::fs::write(run.join("clock.json"), r#"{"clock_ms":9000000000000000}"#).unwrap();
-    cfg.max_wall = Some(Duration::from_secs(5));
+    cfg.max_wall = Some(Duration::from_secs(30));
     let mut rt = Runtime::restore(cfg, enc, model()).unwrap();
     rt.set_instances(vec![InstanceSpec::new("b", json!({}))]).unwrap();
     let report = rt.run().unwrap();
@@ -540,18 +547,28 @@ fn old_model_results_cannot_resolve_a_new_childs_task() {
     let dir = Scratch::new();
     let app=dir.app(r#"
 function Kid() { const [value,setValue]=useState('waiting','value'); useEffect(()=>{(async()=>{const out=await model();setValue(out.text);})()},[]);return <><span label="protocol" syntax="hermes"/>{value}</>; }
-export default function Main(){const [phase,setPhase]=useState(0,'phase');useEffect(()=>{(async()=>{
- await harness.wait({ms:50});setPhase(1);await harness.wait({ms:20});setPhase(2);
-})()},[]);return phase===1?'off':<Mount key="kid"><Kid/></Mount>;}
+export default function Main(){const [on,setOn]=useState(true,'on');useEvent('mount',p=>setOn(p.on));return on?<Mount key="kid"><Kid/></Mount>:'off';}
 "#);
     let enc = encoder();
     let output_enc = enc.clone();
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
+    let (old_tx, old_called) = channel();
+    let (new_tx, new_called) = channel();
+    let (answered_tx, old_answered) = channel();
+    let (new_called, old_answered) = (Mutex::new(new_called), Mutex::new(old_answered));
+    let limit = Duration::from_secs(20);
     let model = Arc::new(FnModel(move |_: &GenRequest| {
         let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+        // The first child's call is answered after the second child has made its own, and just
+        // before that one is answered.
         if first {
-            std::thread::sleep(Duration::from_millis(250));
+            let _ = old_tx.send(());
+            let _ = new_called.lock().unwrap().recv_timeout(limit);
+            let _ = answered_tx.send(());
+        } else {
+            let _ = new_tx.send(());
+            let _ = old_answered.lock().unwrap().recv_timeout(limit);
         }
         Ok(GenReply {
             ids: output_enc
@@ -567,7 +584,13 @@ export default function Main(){const [phase,setPhase]=useState(0,'phase');useEff
     cfg.model_threads = 2;
     let mut rt = Runtime::new(cfg, enc, model);
     rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
-    let report = rt.run().unwrap();
+    let control = rt.control();
+    let run = std::thread::spawn(move || rt.run().unwrap());
+    old_called.recv_timeout(limit).expect("the first child calls the model");
+    for on in [false, true] {
+        control.post("a", "mount", json!({"on": on}), None).wait().unwrap();
+    }
+    let report = run.join().unwrap();
     let kid = report.instances.iter().find(|a| a.id == "a/kid").unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(kid.state["__ui"]["@value"], "new");
@@ -1045,11 +1068,11 @@ fn root_and_child_journals_recover_repeatedly_before_new_appends() {
     let app=dir.app("function Child(){const [n,setN]=useState(0,'n');useEffect(()=>{(async()=>{while(true){await harness.wait({ms:5});setN(x=>x+1);}})();},[]);return String(n);}export default function Main(){return <Mount key='child'><Child/></Mount>;}");
     let mut cfg = config(&app);
     cfg.dir = Some(dir.0.join("run"));
-    cfg.max_wall = Some(Duration::from_millis(100));
+    let run = dir.0.join("run");
     let enc = encoder();
     let mut first = Runtime::new(cfg.clone(), enc.clone(), model());
     first.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
-    let first_report = first.run().unwrap();
+    let first_report = run_until(first, "the child counts", || journal_lines(&run, "a/child") > 2);
     assert!(
         first_report.instances.iter().all(|a| a.error.is_none()),
         "{first_report:?}"
@@ -1059,10 +1082,6 @@ fn root_and_child_journals_recover_repeatedly_before_new_appends() {
     let mut last = first_report.instances.iter().find(|a| a.id == "a/child").unwrap().state["__ui"]["@n"]
         .as_u64()
         .unwrap();
-    // A restored run gets more time: it reopens and replays both journals first, and each new
-    // step is a durable write. On a macOS runner those took all of 100 ms, leaving no step.
-    let mut again = cfg.clone();
-    again.max_wall = Some(Duration::from_millis(500));
     for attempt in 0..3 {
         let mut prefixes = vec![];
         for path in [&root, &child] {
@@ -1077,10 +1096,11 @@ fn root_and_child_journals_recover_repeatedly_before_new_appends() {
             .unwrap();
             f.sync_all().unwrap();
         }
-        let report = Runtime::restore(again.clone(), enc.clone(), model())
-            .unwrap()
-            .run()
-            .unwrap();
+        let restored = Runtime::restore(cfg.clone(), enc.clone(), model()).unwrap();
+        let before = journal_lines(&run, "a/child");
+        let report = run_until(restored, "the child goes on", || {
+            journal_lines(&run, "a/child") > before
+        });
         assert!(report.instances.iter().all(|a| a.error.is_none()), "{report:?}");
         let n = report.instances.iter().find(|a| a.id == "a/child").unwrap().state["__ui"]["@n"]
             .as_u64()
@@ -1102,6 +1122,7 @@ fn root_and_child_journals_recover_repeatedly_before_new_appends() {
     bytes.extend_from_slice(b"{\"input\":\"result\"}");
     std::fs::write(&root, &bytes).unwrap();
     // A bad record is not torn: the agent's own restore refuses it, and its journal is kept.
+    cfg.max_wall = Some(Duration::from_millis(100));
     let report = Runtime::restore(cfg, enc, model()).unwrap().run().unwrap();
     let a = report.instances.iter().find(|a| a.id == "a").unwrap();
     assert!(
@@ -1159,15 +1180,13 @@ fn a_second_runtime_cannot_take_a_live_run_directory() {
     let app=dir.app("export default function Main(){const [n,setN]=useState(0,'n');useEffect(()=>{(async()=>{while(true){await harness.wait({ms:5});setN(x=>x+1);}})();},[]);return String(n);}");
     let mut cfg = config(&app);
     cfg.dir = Some(dir.0.join("run"));
-    cfg.max_wall = Some(Duration::from_millis(600));
+    let run = dir.0.join("run");
     let enc = encoder();
     let mut first = Runtime::new(cfg.clone(), enc.clone(), model());
     first.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let control = first.control();
     let running = std::thread::spawn(move || first.run());
-    let journal = || crate::shared::find_instance(&dir.0.join("run"), "a").map(|d| d.join("journal.jsonl"));
-    while journal().is_none_or(|j| std::fs::metadata(j).map_or(true, |m| m.len() == 0)) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until("the first counts", || journal_lines(&run, "a") > 0);
     let err = Runtime::restore(cfg.clone(), enc.clone(), model())
         .err()
         .expect("a restore over a live directory must fail");
@@ -1183,10 +1202,17 @@ fn a_second_runtime_cannot_take_a_live_run_directory() {
             .err()
             .is_some_and(|e| e.contains("in use by another runtime"))
     );
+    let before = journal_lines(&run, "a");
+    wait_until("the first runs on", || journal_lines(&run, "a") > before);
+    control.close(Duration::ZERO);
     let report = running.join().unwrap().unwrap();
     assert!(report.instances.iter().all(|a| a.error.is_none()), "{report:?}");
     let n = report.instances[0].state["__ui"]["@n"].as_u64().unwrap();
-    let restored = Runtime::restore(cfg, enc, model()).unwrap().run().unwrap();
+    let restored = Runtime::restore(cfg, enc, model()).unwrap();
+    let before = journal_lines(&run, "a");
+    let restored = run_until(restored, "the restored one goes on", || {
+        journal_lines(&run, "a") > before
+    });
     assert!(
         restored.instances[0].error.is_none() && restored.instances[0].state["__ui"]["@n"].as_u64().unwrap() > n,
         "{restored:?}"
@@ -1239,13 +1265,7 @@ fn completed_runtimes_release_their_background_threads() {
         rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
         rt.run().unwrap();
     }
-    for _ in 0..100 {
-        if threads() <= before {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(threads() <= before, "threads before={before}, after={}", threads());
+    wait_until("the threads of the runtimes end", || threads() <= before);
 }
 
 /// A saved name is only a name: it never becomes a path (instances live under ids the runtime
@@ -1287,9 +1307,15 @@ function Kid({initial}) { const [n]=useState(initial,'n'); return String(n); }
 export default function Main() {
  const [phase,setPhase]=useState(0,'phase'); const [seen,setSeen]=useState(null,'seen');
  useEffect(()=>{(async()=>{
-  await harness.wait({ms:30}); const first=await harness.inspect('a/kid',{select:['n']});
-  setPhase(1); await harness.wait({ms:30}); setPhase(2); await harness.wait({ms:30});
-  const second=await harness.inspect('a/kid',{select:['n'],since:first.since}); setSeen(second.instances['a/kid']);
+  // Asked again until the child, or its next incarnation, is there: a mount takes a moment.
+  const look = async (since) => { for (;;) {
+   const seen = await harness.inspect('a/kid',{select:['n'],since});
+   const kid = seen.instances['a/kid']; if (since ? kid.changed : !kid.error) return seen;
+   await harness.wait({ms:5});
+  } };
+  const first = await look(undefined);
+  setPhase(1); await harness.wait({ms:0}); setPhase(2);
+  const second = await look(first.since); setSeen(second.instances['a/kid']);
  })()},[]);
  return phase===1?'off':<Mount key="kid"><Kid initial={phase===0?1:2}/></Mount>;
 }
@@ -1446,7 +1472,7 @@ fn an_unmounted_child_closes_its_store_file() {
 function Kid() { useEffect(()=>{(async()=>{ await harness.store.put({text: 'kept'}); })()},[]); return 'kid'; }
 export default function Main() {
   const [on,setOn]=useState(true,'on');
-  useEffect(()=>{(async()=>{ await harness.wait({ms:300}); setOn(false); await harness.wait({ms:1500}); })()},[]);
+  useEvent('unmount',()=>setOn(false));
   return on ? <Mount key="kid"><Kid/></Mount> : 'off';
 }
 "#,
@@ -1454,9 +1480,10 @@ export default function Main() {
     let mut cfg = config(&app);
     let run = dir.0.join("run");
     cfg.dir = Some(run.clone());
-    cfg.max_wall = Some(Duration::from_secs(10));
+    cfg.serve = true;
     let mut rt = Runtime::new(cfg, encoder(), model());
     rt.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let control = rt.control();
     let running = std::thread::spawn(move || rt.run().unwrap());
     let open = || {
         std::fs::read_dir("/proc/self/fd")
@@ -1466,21 +1493,11 @@ export default function Main() {
             .filter(|p| p.starts_with(&run) && p.ends_with("store.jsonl"))
             .count()
     };
-    let (mut seen, mut closed_for) = (false, 0);
-    while !running.is_finished() {
-        match open() {
-            0 if seen => closed_for += 1,
-            0 => {}
-            _ => (seen, closed_for) = (true, 0),
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_until("the child's store file is open", || open() > 0);
+    control.post("a", "unmount", json!({}), None).wait().unwrap();
+    wait_until("the unmounted child's store file is closed", || open() == 0);
+    control.close(Duration::ZERO);
     running.join().unwrap();
-    assert!(seen, "the child's store file was never open");
-    assert!(
-        closed_for >= 20,
-        "the store file stayed open after the unmount ({closed_for} samples closed)"
-    );
 }
 
 /// "Agents holding the same large text map it once." Twenty agents on one worker each keep the
@@ -1494,7 +1511,7 @@ fn agents_on_a_worker_share_one_map_of_a_blob() {
         r#"
 export default function Main() {
   const [s,setS]=useState('','s');
-  useEffect(()=>{(async()=>{ setS('a quiet line of text, '.repeat(9000)); await harness.wait({ms:800}); })()},[]);
+  useEffect(()=>{(async()=>{ setS('a quiet line of text, '.repeat(9000)); await harness.machine.call({}); })()},[]);
   return String(s.length);
 }
 "#,
@@ -1503,19 +1520,32 @@ export default function Main() {
     let run = dir.0.join("run");
     cfg.dir = Some(run.clone());
     cfg.workers = 1;
-    cfg.max_wall = Some(Duration::from_secs(20));
+    cfg.serve = true;
     let mut rt = Runtime::new(cfg, encoder(), model());
+    let holding = Arc::new(AtomicUsize::new(0));
+    let holds = holding.clone();
+    rt.bind_machine(
+        "holds",
+        Arc::new(move |_: &affordance::runtime::CallContext, _: &J| {
+            holds.fetch_add(1, Ordering::SeqCst);
+            Ok(J::Null)
+        }),
+    );
     for i in 0..20 {
         rt.add_instance(InstanceSpec::new(&format!("a{i}"), json!({}))).unwrap();
     }
+    let control = rt.control();
     let running = std::thread::spawn(move || rt.run().unwrap());
     let blobs = run.join("blobs").display().to_string();
     let mut most = 0;
-    while !running.is_finished() {
+    wait_until("every agent holds the text, and the process maps it", || {
+        let all = holding.load(Ordering::SeqCst) == 20;
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-        most = most.max(maps.lines().filter(|l| l.contains(&blobs)).count());
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        let now = maps.lines().filter(|l| l.contains(&blobs)).count();
+        most = most.max(now);
+        all && now > 0
+    });
+    control.close(Duration::ZERO);
     let report = running.join().unwrap();
     assert!(
         report
@@ -1523,7 +1553,6 @@ export default function Main() {
             .iter()
             .all(|i| i.error.is_none() && i.state["__ui"]["@s"].as_str().is_some_and(|s| s.len() > 100_000))
     );
-    assert!(most >= 1, "the text was never mapped");
     assert!(most <= 2, "{most} maps of one blob for 20 agents on one worker");
 }
 

@@ -27,33 +27,28 @@ affordance-vm = { version = "=0.2.0", path = "crates/vm" }
 affordance-test-support = { path = "crates/test-support" }
 bytes = "1"
 chrono = "0.4.45"
-http-body-util = { version = "0.1.5", features = ["channel"] }
-hyper = { version = "1", default-features = false, features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+# HTTP/1.1 is read and written by hyper. The rest of a client is crates/runtime/src/runtime/http/: connections
+# to a server or a proxy, TLS (rustls with ring) and the pool.
+hyper = { version = "1.13.1", default-features = false, features = ["client", "server", "http1"] }
 indexmap = "2.14.2"
 itoa = "1"
 libm = "0.2"
 memchr = "2"
-memmap2 = "0.9"
 # Reading and writing a picture, to send it at the size layout gave it (crates/vm/src/media.rs).
 png = "0.18"
 zune-jpeg = "0.5"
 pprof = { version = "0.15", features = ["flamegraph"] }
 # All of its engines but the search for plain strings (`perf-literal`), which needs aho-corasick.
 regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-cache", "perf-dfa", "perf-onepass"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde-saphyr = "2.1.1"
 serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 stacker = "0.1.25"
-# The name by which the test programs know the tokenizer crate.
-tokenizers = { package = "affordance-tok", version = "=0.2.0", path = "crates/tok" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
-# For the tests only: nothing a user builds includes it. Loading a tokenizer is hundreds of
-# thousands of small allocations, and the test programs load many on many threads: with the
-# system allocator 64 loads at once took 1,673 ms each, with mimalloc 453 ms.
-mimalloc = { version = "0.1", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.10"
 
 [workspace.lints.rust]
 # Kani proof harnesses (crates/vm/src/emit_proofs.rs) build only under `cargo kani`; the Verus
@@ -84,24 +79,20 @@ affordance-runtime.workspace = true
 affordance-vm.workspace = true
 bytes = { workspace = true, optional = true }
 chrono.workspace = true
-http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
 serde.workspace = true
-serde-saphyr.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 affordance-test-support.workspace = true
-mimalloc.workspace = true
+affordance-tok.workspace = true
 regex.workspace = true
-tokenizers.workspace = true
 
 [features]
 # Generic HTTP host adapter. Renderer-only embedders can use --no-default-features.
 default = ["http"]
-http = ["affordance-runtime/default", "dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]
+http = ["affordance-runtime/default", "dep:bytes", "dep:hyper", "dep:tokio"]
 # A sampling profile (SIGPROF, no perf events) of the benchmarks: AFFORDANCE_FLAMEGRAPH=out.svg turn_bench ..
 profile = ["affordance-vm/profile"]
 # Tests that load a few publishers' tokenizers, from the archive tools/fetch-test-tokenizers.sh

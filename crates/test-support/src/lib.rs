@@ -1,10 +1,12 @@
 //! What the unit and integration tests of every crate share: a small deterministic byte tokenizer
-//! that needs no download, and where the repository is.
+//! that needs no download, where the repository is, and property tests ([`tape`]).
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
 };
+
+pub mod tape;
 
 /// The repository's root: `views/`, `spec/`, `ref/` and `tests/fixtures/` are under it.
 pub fn repository() -> &'static Path {
@@ -21,7 +23,7 @@ pub fn repository() -> &'static Path {
 pub fn tokenizer() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet().into_iter().collect();
+        let mut alphabet: Vec<_> = (0..=255).map(affordance_tok::byte_char).collect();
         alphabet.sort_unstable();
         let vocab: serde_json::Map<String,serde_json::Value> = alphabet.into_iter().enumerate().map(|(i,c)|(c.to_string(),json!(i))).collect();
         let special=["[gMASK]","<sop>","<|system|>","<|user|>","<|assistant|>","<|observation|>","<|endoftext|>",

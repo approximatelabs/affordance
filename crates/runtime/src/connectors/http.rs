@@ -1,8 +1,9 @@
 //! Bound HTTP requests, independent of any application protocol.
 use crate::runtime::http::{Failure, HttpError, Request as Wire, Timing, exchange};
 use crate::runtime::{CallContext, Executor};
-use reqwest::{
-    Method, Url,
+use crate::url::{BadUrl, Url};
+use hyper::{
+    Method, StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::Deserialize;
@@ -112,14 +113,14 @@ fn header_value(value: &str) -> Result<HeaderValue, String> {
 impl Http {
     /// An HTTP executor for the origin and limits in `config`.
     pub fn new(config: HttpConfig) -> Result<Self, String> {
-        let url = Url::parse(&config.url).map_err(|_| "http: invalid deployment URL")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("http: URL must be http(s), without credentials or a fragment".into());
+        let elsewhere = "http: URL must be http(s), without credentials or a fragment";
+        let url = Url::parse(&config.url).map_err(|e| match e {
+            BadUrl::Syntax => "http: invalid deployment URL",
+            BadUrl::Scheme => elsewhere,
+            BadUrl::Unicode => "http: the host of the URL is written in ASCII, in its xn-- form",
+        })?;
+        if url.login().is_some() || url.has_fragment() {
+            return Err(elsewhere.into());
         }
         if config.timeout_ms == 0 || config.max_request_bytes == 0 || config.max_response_bytes == 0 {
             return Err("http: timeout and byte limits must be positive".into());
@@ -139,16 +140,16 @@ impl Http {
     }
 
     fn prepare(&self, ctx: &CallContext, request: Request) -> Result<Prepared, String> {
+        let elsewhere = "http: request path must stay on the bound origin, without credentials or a fragment";
         let url = match &request.path {
-            Some(path) => self.url.join(path).map_err(|_| "http: invalid request path")?,
+            Some(path) => self.url.join(path).map_err(|e| match e {
+                BadUrl::Syntax => "http: invalid request path",
+                BadUrl::Scheme | BadUrl::Unicode => elsewhere,
+            })?,
             None => self.url.clone(),
         };
-        if url.origin() != self.url.origin()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("http: request path must stay on the bound origin, without credentials or a fragment".into());
+        if !url.same_origin(&self.url) || url.login().is_some() || url.has_fragment() {
+            return Err(elsewhere.into());
         }
         let method = Method::from_bytes(request.method.as_deref().unwrap_or("GET").as_bytes())
             .map_err(|_| "http: invalid method")?;
@@ -235,7 +236,7 @@ impl Http {
         let mut response = exchange(wire, Timing::deadline(request.timeout), &ctx.cancel).map_err(failed)?;
         let status = response.status;
         let status_text = response.reason.clone().unwrap_or_else(|| {
-            reqwest::StatusCode::from_u16(status)
+            StatusCode::from_u16(status)
                 .ok()
                 .and_then(|s| s.canonical_reason())
                 .unwrap_or("")

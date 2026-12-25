@@ -35,3 +35,4 @@ pub use model::{
 
 mod checkpoint;
 mod jsonl;
+mod pool;

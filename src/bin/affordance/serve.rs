@@ -10,15 +10,19 @@
 //! of them. Requests from the network are the riskiest input there is to parse by hand. HTTP/1.1,
 //! no TLS (put a proxy in front).
 use affordance::runtime::{CallContext, Control, Executor, Runtime};
+use affordance_runtime::hyper_io::{Clock, Stream};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
-use hyper::{Request, Response, StatusCode, body::Incoming};
+use hyper::body::{Body as _, Frame, Incoming, SizeHint};
+use hyper::{Request, Response, StatusCode};
 use serde_json::{Map, Value as J, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// All of a request's head: its line and its headers.
 const HEAD_MAX: usize = 64 << 10;
@@ -47,14 +51,62 @@ impl Settings {
     }
 }
 
-type Body = BoxBody<Bytes, Infallible>;
+/// A response's body.
+enum Body {
+    /// All of it. None is an empty one.
+    Whole(Option<Bytes>),
+    /// Its pieces as the app sends them, until it drops the sender.
+    Pieces(mpsc::Receiver<Bytes>),
+}
+
+impl From<Bytes> for Body {
+    fn from(bytes: Bytes) -> Body {
+        Body::Whole(Some(bytes).filter(|b| !b.is_empty()))
+    }
+}
+
+impl hyper::body::Body for Body {
+    type Data = Bytes;
+    type Error = Infallible;
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let next = match &mut *self {
+            Body::Whole(bytes) => Poll::Ready(bytes.take()),
+            Body::Pieces(pieces) => pieces.poll_recv(cx),
+        };
+        next.map(|bytes| bytes.map(|bytes| Ok(Frame::data(bytes))))
+    }
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Body::Whole(None))
+    }
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Body::Whole(bytes) => SizeHint::with_exact(bytes.as_ref().map_or(0, |b| b.len() as u64)),
+            Body::Pieces(_) => SizeHint::default(),
+        }
+    }
+}
+
+/// All of a request's body, or None if it is over `max` bytes.
+async fn received(mut body: Incoming, max: usize) -> Result<Option<Vec<u8>>, hyper::Error> {
+    let mut all = vec![];
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        // The other kind of frame is the trailers.
+        if let Ok(data) = frame?.into_data() {
+            if data.len() > max - all.len() {
+                return Ok(None);
+            }
+            all.extend_from_slice(&data);
+        }
+    }
+    Ok(Some(all))
+}
 
 /// A request waiting for its response: where its head goes, then (streamed) its body.
 enum Pending {
     Waiting(oneshot::Sender<Response<Body>>),
-    /// Shared, so two handlers writing to one response (an event stream with several sources)
-    /// take turns, and neither finds the response missing while the other sends.
-    Streaming(Arc<tokio::sync::Mutex<http_body_util::channel::Sender<Bytes>>>),
+    /// Two handlers that write to one response (an event stream with several sources) wait for
+    /// room in turn.
+    Streaming(mpsc::Sender<Bytes>),
 }
 
 /// A request being served: where its response goes, and until when. This table is the whole of
@@ -140,18 +192,16 @@ impl Executor for Client {
                     // A client that has stopped reading does not hold this thread: after
                     // CHUNK_WAIT with no room, the response is closed as if the client had left.
                     let sent = self.io.block_on(async {
-                        tokio::time::timeout(CHUNK_WAIT, async { tx.lock().await.send_data(bytes).await })
+                        tokio::time::timeout(CHUNK_WAIT, tx.send(bytes))
                             .await
-                            .map_err(|_| ())
-                            .and_then(|sent| sent.map_err(|_| ()))
+                            .is_ok_and(|sent| sent.is_ok())
                     });
                     waiting = self.waiting.lock().unwrap();
-                    match sent {
-                        Ok(()) => Ok(()),
-                        Err(_) => {
-                            waiting.remove(id);
-                            Err("the client went away".to_string())
-                        }
+                    if sent {
+                        Ok(())
+                    } else {
+                        waiting.remove(id);
+                        Err("the client went away".to_string())
                     }
                 } else {
                     waiting.insert(
@@ -180,15 +230,15 @@ impl Executor for Client {
                     );
                     Err("a chunk needs a streamed response: {respond, stream: true} first".to_string())
                 } else if args["stream"].as_bool() == Some(true) {
-                    let (tx, body) = http_body_util::channel::Channel::new(16);
-                    match response(args, body.boxed()) {
+                    let (tx, pieces) = mpsc::channel(16);
+                    match response(args, Body::Pieces(pieces)) {
                         Ok(response) => {
                             let sent = head.send(response).map_err(|_| "the client went away".to_string());
                             if sent.is_ok() {
                                 waiting.insert(
                                     id.to_string(),
                                     Served {
-                                        pending: Pending::Streaming(Arc::new(tokio::sync::Mutex::new(tx))),
+                                        pending: Pending::Streaming(tx),
                                         until,
                                     },
                                 );
@@ -244,7 +294,7 @@ impl Executor for Client {
                         }
                         None => Bytes::from(args.get("body").map(text).unwrap_or_default()),
                     };
-                    match response(args, Full::new(body_bytes).boxed()) {
+                    match response(args, body_bytes.into()) {
                         Ok(response) => head.send(response).map_err(|_| "the client went away".to_string()),
                         Err(e) => {
                             waiting.insert(
@@ -311,7 +361,7 @@ fn error(status: u16, message: impl Into<String>) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)).boxed())
+        .body(Bytes::from(body).into())
         .unwrap()
 }
 
@@ -381,10 +431,10 @@ pub fn start(rt: &mut Runtime, settings: Settings, target: String) -> Result<(),
                         async move { Ok::<_, Infallible>(shared.handle(req).await) }
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
-                        .timer(hyper_util::rt::TokioTimer::new())
+                        .timer(Clock)
                         .header_read_timeout(HEAD_TIMEOUT)
                         .max_buf_size(HEAD_MAX)
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .serve_connection(Stream(stream), service)
                         .await;
                 });
             }
@@ -408,14 +458,12 @@ impl Shared {
         let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let id = format!("{}-{n}", self.run);
         let (parts, body) = req.into_parts();
-        let body = match Limited::new(body, self.settings.max_body).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(e) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => {
-                return error(413, format!("body over {} bytes", self.settings.max_body));
-            }
+        let body = match received(body, self.settings.max_body).await {
+            Ok(Some(body)) => body,
+            Ok(None) => return error(413, format!("body over {} bytes", self.settings.max_body)),
             Err(e) => return error(400, format!("body: {e}")),
         };
-        let (body, body_base64) = match String::from_utf8(body.to_vec()) {
+        let (body, body_base64) = match String::from_utf8(body) {
             Ok(text) => (text, None),
             Err(e) => (String::new(), Some(affordance::media::base64_encode(e.as_bytes()))),
         };
@@ -428,7 +476,7 @@ impl Shared {
             };
             headers.insert(k.as_str().to_string(), J::String(value));
         }
-        let (head, answered) = oneshot::channel();
+        let (head, mut answered) = oneshot::channel();
         let until = tokio::time::Instant::now() + self.settings.timeout;
         self.waiting.lock().unwrap().insert(
             id.clone(),
@@ -442,7 +490,6 @@ impl Shared {
         if let Some(b64) = body_base64 {
             request["body_base64"] = J::String(b64);
         }
-        // Not delivered (the run is closing): 503, and the client may try again.
         let delivery = self.control.post(&self.target, "request", request, None);
         let mut delivered = Some(tokio::task::spawn_blocking(move || delivery.wait()));
         // A client that disconnects drops this future: its request then stops waiting too.
@@ -455,24 +502,23 @@ impl Shared {
             }
         }
         let mut unlist = Unlist(self.waiting.clone(), id.clone(), true);
-        // Answered, or unlisted with no answer: its time was up (`reap`).
-        tokio::pin!(answered);
-        loop {
-            tokio::select! {
-                response = &mut answered => break match response {
-                    Ok(response) => {
-                        unlist.2 = false;
-                        response
-                    }
-                    Err(_) => error(504, "the app did not answer in time"),
-                },
-                posted = async { delivered.as_mut().unwrap().await }, if delivered.is_some() => {
-                    delivered = None;
-                    if let Ok(Err(e)) = posted {
-                        return error(503, e);
-                    }
+        poll_fn(|cx| {
+            // Answered, or unlisted with no answer: its time was up (`reap`).
+            if let Poll::Ready(answer) = Pin::new(&mut answered).poll(cx) {
+                unlist.2 = answer.is_err();
+                return Poll::Ready(answer.unwrap_or_else(|_| error(504, "the app did not answer in time")));
+            }
+            // Not delivered (the run is closing): 503, and the client may try again.
+            if let Some(delivery) = &mut delivered
+                && let Poll::Ready(posted) = Pin::new(delivery).poll(cx)
+            {
+                delivered = None;
+                if let Ok(Err(e)) = posted {
+                    return Poll::Ready(error(503, e));
                 }
             }
-        }
+            Poll::Pending
+        })
+        .await
     }
 }

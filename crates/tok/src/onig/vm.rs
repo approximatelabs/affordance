@@ -449,10 +449,10 @@ impl Prog {
                 continue;
             }
             // Back to the last entry that still offers a way.
-            tries += 1;
-            if tries > s.limit {
+            if tries >= s.limit {
                 return Err(self.give_up(s.limit));
             }
+            tries += 1;
             loop {
                 let Some(frame) = s.stack.pop() else { return Ok(None) };
                 match frame {
