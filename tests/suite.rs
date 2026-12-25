@@ -86,6 +86,7 @@ mod sglang_sessions;
 mod spill;
 mod template_sweep;
 mod third_party;
+mod tokenization;
 mod tool_traces;
 mod tools;
 mod ts_syntax;
