@@ -330,13 +330,39 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// The journal's bytes. A restore that refuses a journal may move a line that ends too early to a
-/// file beside it, named for where the line began.
-fn journal_bytes(journal: &Path) -> Vec<u8> {
-    let mut bytes = std::fs::read(journal).unwrap();
-    let moved = journal.with_file_name(format!("torn-journal-{}.bin", bytes.len()));
-    bytes.extend(std::fs::read(moved).unwrap_or_default());
-    bytes
+/// A restore that refuses a journal for what it lost leaves the journal as it is and moves nothing
+/// out of it, so the next restore refuses it in the same words, with the same size.
+fn refuses_a_short_journal(app: &Path, dir: &Path, journal: &Path, bytes: &[u8]) {
+    let error = run(app, dir, true).unwrap_err();
+    let size = format!("is {} bytes, shorter than its last commit", bytes.len());
+    assert!(error.contains(&size), "{error}");
+    assert_eq!(std::fs::read(journal).unwrap(), bytes);
+    let beside = std::fs::read_dir(journal.parent().unwrap()).unwrap().flatten();
+    let moved: Vec<_> = beside
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("torn-journal-"))
+        .collect();
+    assert_eq!(moved, Vec::<String>::new());
+}
+
+/// A journal that ends inside a line, or without the end of its last line, has lost committed
+/// bytes. Every restore says so.
+#[test]
+fn a_journal_that_lost_committed_bytes_is_refused_the_same_way_every_time() {
+    let dir = Scratch::new("short");
+    let app = dir.0.join("app.tsx");
+    std::fs::write(&app, CALLS).unwrap();
+    let whole = dir.0.join("whole");
+    run(&app, &whole, false).unwrap();
+    let journal = crate::shared::inst(&whole, "a/journal.jsonl");
+    let committed = std::fs::read(&journal).unwrap();
+    let last_line = committed.trim_ascii_end().iter().rposition(|&b| b == b'\n').unwrap() + 1;
+    for keep in [0, 5, last_line, last_line + 9, committed.len() - 2, committed.len() - 1] {
+        std::fs::write(&journal, &committed[..keep]).unwrap();
+        for _ in 0..3 {
+            refuses_a_short_journal(&app, &whole, &journal, &committed[..keep]);
+        }
+    }
 }
 
 /// A run stopped by a crash is its last commit and whatever was written after it: restored from
@@ -395,7 +421,11 @@ fn a_run_cut_at_any_byte_ends_as_if_it_had_not_been_and_a_damaged_one_is_kept() 
             }
         }
         std::fs::write(&journal, &bytes).unwrap();
-        for time in 0..1 + t.pick(2) {
+        for _ in 0..1 + t.pick(2) {
+            if bytes.len() < keep {
+                refuses_a_short_journal(&app, &dir, &journal, &bytes);
+                continue;
+            }
             let ended = run(&app, &dir, true);
             if !damaged {
                 assert_eq!(
@@ -404,16 +434,9 @@ fn a_run_cut_at_any_byte_ends_as_if_it_had_not_been_and_a_damaged_one_is_kept() 
                     "commit {last}, {} bytes of {keep}",
                     bytes.len()
                 );
-            } else if bytes.len() + 1 == keep && time > 0 {
-                // A last line is given the end it lacks, so a journal that lost only that is whole now.
-                assert_eq!(ended.as_ref(), Ok(&want));
-            } else if bytes.len() < keep {
-                let error = ended.unwrap_err();
-                assert!(error.contains("shorter than its last commit"), "{error}");
-                assert!(journal_bytes(&journal).starts_with(&bytes));
             } else if ended.is_err() {
                 // What follows the last commit is cut off; what was committed stays as it was.
-                assert!(journal_bytes(&journal).starts_with(&bytes[..keep]));
+                assert!(std::fs::read(&journal).unwrap().starts_with(&bytes[..keep]));
             }
         }
     });

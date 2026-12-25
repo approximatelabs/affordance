@@ -111,6 +111,20 @@ pub(super) fn journal_last_clock(file: &std::path::Path) -> Result<Option<i64>, 
     Ok(last_clock)
 }
 
+/// The clock of the last whole record of a journal that is not restored. Unlike
+/// [`journal_last_clock`], this leaves the file as it is: a restore that refuses a journal has to
+/// find the same journal the next time.
+pub(super) fn refused_journal_clock(file: &std::path::Path) -> Option<i64> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(file).ok()?);
+    let (mut line, mut last) = (vec![], None);
+    while reader.read_until(b'\n', &mut line).ok()? > 0 {
+        last = line_clock(line.strip_suffix(b"\n").unwrap_or(&line)).or(last);
+        line.clear();
+    }
+    last
+}
+
 /// The clock of the last record of a journal that ends with a newline, or None.
 pub(super) fn tail_clock(file: &std::path::Path) -> Option<i64> {
     use std::io::{Read, Seek, SeekFrom};
@@ -212,6 +226,28 @@ mod journal_clock_tests {
         std::fs::write(&file, "").unwrap();
         assert_eq!(journal_last_clock(&file).unwrap(), None);
         assert_eq!(journal_last_clock(&d.join("missing.jsonl")).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The clock of a journal that is refused is read past damage, and nothing is written.
+    #[test]
+    pub(super) fn a_refused_journal_gives_its_clock_and_stays_as_it_is() {
+        let d = dir("refused");
+        let file = d.join("journal.jsonl");
+        let whole = format!("{}{}", tick(5), tick(9));
+        for (text, clock) in [
+            (format!("{whole}{{\"input\":\"tick\",\"clo"), Some(9)),
+            (whole.trim_end().to_string(), Some(9)),
+            (format!("{whole}not a record\n"), Some(9)),
+            ("{\"input\"".to_string(), None),
+            (String::new(), None),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            assert_eq!(refused_journal_clock(&file), clock, "{text}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "{text}");
+        }
+        assert_eq!(refused_journal_clock(&d.join("missing.jsonl")), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -932,14 +932,26 @@ impl Runtime {
                 .and_then(|c| c.journals.get(&spec.id))
                 .map_or(0, |&(_, g, _)| g);
             let journal_path = path.join(durable::journal_filename(active_gen));
+            let registered = rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id));
+            // The recovering reader moves a last line that ends too early out of the journal. A
+            // journal that is not restored is only looked at, so that the next restore finds it the
+            // same and refuses it in the same words.
+            let refused = !registered || rt.cut.as_ref().is_some_and(|c| c.damaged.contains_key(&spec.id));
+            let journal_clock = if refused {
+                Ok(refused_journal_clock(&journal_path))
+            } else {
+                journal_last_clock(&journal_path)
+            };
             // Every committed agent's start and last clock bound the logical clock from below.
-            if rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id)) {
+            if registered {
                 let start = std::fs::read(path.join("instance.json"))
                     .ok()
                     .and_then(|b| serde_json::from_slice::<J>(&b).ok())
                     .and_then(|v| v["start_ms"].as_i64());
-                let last = journal_last_clock(&journal_path)
+                let last = journal_clock
+                    .as_ref()
                     .ok()
+                    .copied()
                     .flatten()
                     .or_else(|| super::checkpoint::read_clock_ms(&path, active_gen));
                 // Its journal's last clock, or with none yet its start: an input comes after the
@@ -960,7 +972,7 @@ impl Runtime {
                     spec.id
                 ));
             }
-            let last_clock = journal_last_clock(&journal_path)
+            let last_clock = journal_clock
                 .unwrap_or_else(|e| {
                     eprintln!("{}: journal clock unreadable: {e}", spec.id);
                     None
@@ -970,7 +982,7 @@ impl Runtime {
             // damage, which fails its restore). Otherwise nothing it did left the process and
             // its record may not be what it was started with: it is not restored, and a
             // deployment that names it starts it anew (`affordance run` adds missing roots).
-            if !rt.cut.as_ref().is_some_and(|c| c.registered.contains(&spec.id)) {
+            if !registered {
                 eprintln!("{}: its start was never committed; not restored", spec.id);
                 continue;
             }
