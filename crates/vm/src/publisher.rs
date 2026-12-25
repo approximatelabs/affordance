@@ -1627,6 +1627,10 @@ pub(crate) fn check(
     Ok(found)
 }
 
+#[cfg(kani)]
+#[path = "publisher_proofs.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
