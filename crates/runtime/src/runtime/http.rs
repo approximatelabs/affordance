@@ -711,6 +711,14 @@ mod net {
             if self.done {
                 return Ok(None);
             }
+            // A caller that was cancelled, or has no time left, gets nothing more, also of what has
+            // already arrived.
+            if cancel.is_cancelled() {
+                return Err(cancelled(cancel));
+            }
+            if wait.is_zero() {
+                return Err(late());
+            }
             match self.pieces.recv_timeout(wait) {
                 Ok(Piece::Data(b)) => {
                     self.queued.0.fetch_sub(b.len(), Ordering::SeqCst);
