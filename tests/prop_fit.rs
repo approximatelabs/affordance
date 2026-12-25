@@ -12,15 +12,16 @@ use serde_json::json;
 #[path = "../crates/vm/src/fit.rs"]
 mod fit;
 
-// The tape's own tests run with this program: the crate they are in is a helper that builds none.
-#[allow(dead_code)]
-#[path = "../crates/test-support/src/tape.rs"]
-mod tape;
-
 use fit::{Clip, Drop};
 
 const DROPS: [Drop; 3] = [Drop::Start, Drop::End, Drop::Children];
 const CLIPS: [Clip; 4] = [Clip::End, Clip::Start, Clip::Middle, Clip::Elide];
+
+/// What every property here is tried with.
+#[test]
+fn a_tape_makes_the_same_values_again_and_a_failure_is_made_small() {
+    affordance_test_support::tape::run_self_tests();
+}
 
 /// Mostly small numbers, some at the ends of what a number can be.
 fn size(t: &mut Tape, most: usize) -> usize {
