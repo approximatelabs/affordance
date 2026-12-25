@@ -1709,6 +1709,32 @@ fn a_configured_context_only_lowers_the_servers_window() {
     );
 }
 
+/// A gateway's page can answer the window query, with the key it was sent in it. The error quotes the page and not
+/// the key, also where the quote is cut inside it.
+#[test]
+fn a_page_that_answers_the_window_query_is_quoted_without_the_key() {
+    let (files, enc) = (Scratch::new(), Arc::new(tokenizer::encoder()));
+    let peer = Peer::new(|w, s| {
+        let key = w
+            .headers
+            .lines()
+            .find_map(|l| l.strip_prefix("authorization: "))
+            .unwrap();
+        let before = if w.path == "/v1/models" { 0 } else { 275 };
+        let page = format!("<p>{}{key}</p>", "x".repeat(before));
+        write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        )
+        .unwrap();
+    });
+    let binding = json!({"kind":"sglang","url":peer.url,"key_file":files.credentials("window"),"key_name":"KEY"});
+    let error = from_config(&binding, enc).unwrap().validate().unwrap_err().message;
+    assert_eq!(error.matches("<p>").count(), 2, "{error}");
+    assert!(error.contains("[redacted]") && !error.contains("fixture"), "{error}");
+}
+
 /// No window by omission: a native server that reports none, or a hosted binding (hosted APIs
 /// do not report one) without `context`, fails validation naming what was tried and the ways out.
 #[test]

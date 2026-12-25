@@ -50,8 +50,8 @@ deployment is valid YAML too); unknown keys are errors.
 - **`affordance config`** prints the resolved deployment (same arguments as `run`), with the
   values of `secrets` hidden. It refuses unknown fields and numbers out of range as `run` does, and
   leaves a model binding's own fields to `run`. An error about an argument or a field says which one it
-  is and what it takes, and leaves out what was given. An error in the YAML of a file shows the lines
-  around it.
+  is and what it takes, and leaves out what was given. An error in the YAML of a file gives the line and
+  the column, and leaves out the text there, which may hold a secret.
 
 ## Writing an app
 

@@ -285,7 +285,10 @@ impl Parser<'_> {
 
     fn alias(&mut self, name: &str, at: Mark) -> Result<Node, Bad> {
         let Some(&id) = self.anchors.get(name) else {
-            return Err(bad(format!("nothing before this alias has the anchor `{name}`"), at));
+            return Err(bad(
+                "nothing before this alias has its anchor; quote it if it is text",
+                at,
+            ));
         };
         let data = match &self.named[id] {
             Some(data) => data.clone(),
@@ -318,7 +321,10 @@ impl Parser<'_> {
             Some(prefix) => prefix,
             None if handle == "!!" => CORE,
             None if handle.len() > 1 => {
-                return Err(bad(format!("no %TAG directive gives the handle `{handle}`"), at));
+                return Err(bad(
+                    "no %TAG directive gives the handle of this tag; quote it if it is text",
+                    at,
+                ));
             }
             None => handle,
         };

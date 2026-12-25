@@ -32,6 +32,7 @@ mod cli_app;
 mod cli_run;
 mod conformance;
 mod conformance_inventory;
+mod contract_secret_redaction;
 mod contract_tokenizer_seams;
 mod control;
 mod courier;

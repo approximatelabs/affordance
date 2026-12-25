@@ -147,7 +147,11 @@
 - A model binding has at most 65,536 `ranks`.
 - An error about a command-line argument or a deployment's field says which one it is and what it takes,
   and leaves out what was given. Before, a typing error in `--set env.TOKEN=...` could print the token.
-  An error in the YAML of a file still shows the lines around it.
+  An error in the YAML of a file gives the line and the column. Before, it printed the lines around the
+  place, with any secret in them.
+- A server's answer that an error quotes has the binding's key taken out before it is cut to length.
+  Before, the start of a key could stay at the cut, and the error of a server that reports no context
+  length could quote a page with the whole key.
 - In a deployment's YAML, `1` and `"1"` are the same key. A key that `<<` brings in no longer replaces
   one that the mapping has under either spelling, and a mapping that writes both is an error.
 - A cancelled HTTP request, or one past its deadline, gives its caller nothing more. Before, the caller
