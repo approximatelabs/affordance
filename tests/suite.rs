@@ -48,6 +48,7 @@ mod hardening;
 mod harness_consumer;
 mod host;
 mod hosted_client;
+mod hostile_limits;
 mod http_connector;
 mod images;
 mod inspect;
