@@ -417,6 +417,7 @@ impl Patterns {
 
 impl Controls {
     /// The text of control token `id`, if it is one.
+    #[inline]
     pub(crate) fn get(&self, id: &u32) -> Option<&String> {
         self.names.get(id)
     }

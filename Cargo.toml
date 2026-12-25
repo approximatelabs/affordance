@@ -131,14 +131,43 @@ path = "tests/suite.rs"
 name = "closures_freed"
 path = "tests/closures_freed.rs"
 
-# The test build in CI: Affordance's own code optimized lightly and built incrementally, so the
+# What an edit costs in each profile, and why: docs/DEVELOPING.md, "Rebuild times".
+
+# The optimized program. The workspace's crates are built incrementally: after an edit the compiler
+# optimizes again only the units the edit reaches. Cargo does that for path dependencies alone, so
+# `cargo install affordance` still builds each crate whole. A program that depends on this crate
+# uses its own profiles.
+#
+# `lto = "off"` belongs with `incremental = true`, here and in `ci`. By default the compiler optimizes
+# the units of a crate a second time, with small functions copied between them. A build stopped in that
+# step (Ctrl-C) makes the next one keep old copies: it reports success, and the program still holds
+# the code from before the edit. Rust 1.89 to 1.99 do this.
+[profile.release]
+incremental = true
+lto = "off"
+
+# A dependency is compiled once, so it is optimized as one unit.
+[profile.release.package."*"]
+codegen-units = 1
+
+# What ships (.github/workflows/release.yml), and what to measure a speed with: the crates and their
+# dependencies optimized as one. It takes minutes to build.
+[profile.dist]
+inherits = "release"
+incremental = false
+codegen-units = 1
+lto = "fat"
+
+# The tests, here and in CI: Affordance's own code optimized lightly and built incrementally, so the
 # compiler's saved work (kept in CI's cache from main) is redone only where a change reaches; its
-# dependencies optimized fully (built once and cached). Release builds are unchanged.
+# dependencies optimized fully (built once and cached).
 [profile.ci]
 inherits = "dev"
 opt-level = 1
 debug = false
 incremental = true
+lto = "off"
 
 [profile.ci.package."*"]
 opt-level = 3
+codegen-units = 1
