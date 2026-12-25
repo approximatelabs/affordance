@@ -441,6 +441,18 @@ pub(crate) fn validate_url(url: &str, chat: bool) -> Result<(), ModelError> {
     }
     Ok(())
 }
+/// The most data-parallel ranks a binding may state. The queue of model calls keeps a lane for each.
+const MAX_RANKS: usize = 65_536;
+
+pub(crate) fn check_ranks(ranks: usize) -> Result<(), ModelError> {
+    if ranks > MAX_RANKS {
+        return Err(ModelError::fatal(format!(
+            "ranks is {ranks}, over the limit of {MAX_RANKS}: give the model server's data-parallel size"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_native(
     url: &str,
     ranks: usize,
@@ -454,6 +466,7 @@ pub(crate) fn validate_native(
             "ranks, request_timeout_s and stall_s must be positive",
         ));
     }
+    check_ranks(ranks)?;
     if let Some(a) = auth {
         a.read()?;
     }

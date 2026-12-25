@@ -320,3 +320,14 @@ fn a_command_without_input_reads_the_end_at_once() {
     assert_eq!(String::from_utf8(printed).unwrap(), "read\n");
     assert!(ended.status.unwrap().success() && !ended.timed_out);
 }
+
+/// A machine with a limit that ends after the last moment a clock can hold runs its command.
+#[test]
+fn a_machine_with_a_limit_without_end_runs_its_command() {
+    let machine = Exec {
+        default_timeout_s: u64::MAX,
+        ..Exec::local()
+    };
+    let r = machine.call(&context(&[]), &json!({"cmd": "echo ran"})).unwrap();
+    assert_eq!((&r["output"], &r["exit"]), (&json!("ran\n"), &json!(0)));
+}

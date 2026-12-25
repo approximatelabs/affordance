@@ -440,7 +440,7 @@ pub fn exchange(request: Request<'_>, timing: Timing, cancel: &CancelToken) -> R
     if cancel.is_cancelled() {
         return Err(cancelled(cancel));
     }
-    let deadline = timing.whole.then(|| Instant::now() + timing.timeout);
+    let deadline = timing.whole.then(|| super::host::after(timing.timeout));
     #[cfg(feature = "http")]
     {
         let net::Head {

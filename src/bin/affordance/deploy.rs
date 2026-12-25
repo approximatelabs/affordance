@@ -165,11 +165,21 @@ pub fn merge(into: &mut J, layer: J) {
     }
 }
 
+/// The most names a KEY of `--set` may have, which is also how deep a YAML file may nest. Layers are
+/// merged one call a level.
+const MAX_KEYS: usize = 64;
+
 /// `KEY=VALUE` as a layer: KEY a dotted path (`[N]` indexes a list), VALUE parsed as YAML.
 fn assignment(set: &str) -> Result<J, String> {
     let (key, raw) = set
         .split_once('=')
         .ok_or_else(|| format!("--set {set}: expected KEY=VALUE"))?;
+    let names = key.split('.').count();
+    if names > MAX_KEYS {
+        return Err(format!(
+            "--set: a KEY has at most {MAX_KEYS} names with dots between them, and this one has {names}"
+        ));
+    }
     let value = if raw.trim().is_empty() {
         J::String(String::new())
     } else {
@@ -190,6 +200,11 @@ fn assignment(set: &str) -> Result<J, String> {
             }
             None => (part, None),
         };
+        if name.is_empty() {
+            return Err(format!(
+                "--set {set}: {part:?} names no list (an element is KEY[N], as in instances[0].id)"
+            ));
+        }
         if let Some(n) = index {
             // A list element: the other elements are kept by merging into the existing list.
             layer = J::Object(Map::from_iter([(format!("[{n}]"), layer)]));

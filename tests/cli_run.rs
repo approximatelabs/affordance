@@ -772,3 +772,180 @@ fn an_output_file_may_be_a_bare_name_or_in_a_new_directory() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A deployment whose one agent runs a command on the machine `home` and stops with its output.
+fn runs_a_command(dir: &Path) {
+    std::fs::write(
+        dir.join("app.tsx"),
+        "export default function Main() { useEffect(() => { const go = async () => { \
+         const r = await harness.machine.get('home').call({cmd: 'echo ran'}); \
+         harness.stop({output: r.output}); }; go(); }, []); return 'x'; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("affordance.yaml"),
+        "instances: [{id: root, app: app.tsx}]\nmodel: {kind: chat, url: \"http://127.0.0.1:9/v1\", model: x, context: 1000}\nmachines: {home: {kind: local}}\n",
+    )
+    .unwrap();
+}
+
+/// A number that no run can work with is refused when the deployment is read, by `config` and by
+/// `run`, with the field, the range it takes and what it was given.
+#[test]
+fn a_limit_or_count_out_of_range_is_refused_with_the_range_it_takes() {
+    let dir = temp("ranges");
+    runs_a_command(&dir);
+    let limit = "must be a whole number from 1 to 1000000000";
+    let copies = "must be a whole number from 0 to 1000000";
+    for (set, field, range) in [
+        ("workers=0", "workers", "must be a whole number from 1 to 1024"),
+        ("workers=1025", "workers", "from 1 to 1024"),
+        ("workers=18446744073709551615", "workers", "from 1 to 1024"),
+        ("workers=two", "workers", "from 1 to 1024"),
+        ("call_timeout_s=0", "call_timeout_s", limit),
+        ("call_timeout_s=-1", "call_timeout_s", limit),
+        ("call_timeout_s=9223372036854775807", "call_timeout_s", limit),
+        ("max_wall_s=-0.5", "max_wall_s", "must be a number from 0 to 1000000000"),
+        ("max_wall_s=1e300", "max_wall_s", "from 0 to 1000000000"),
+        ("machines.home.timeout_s=0", "machine home: timeout_s", limit),
+        ("machines.home.timeout_s=1.5", "machine home: timeout_s", limit),
+        ("machines.home.timeout_s=1e300", "machine home: timeout_s", limit),
+        (
+            "machines.home.timeout_s=18446744073709551615",
+            "machine home: timeout_s",
+            limit,
+        ),
+        ("machines.home.count=4294967296", "machine home: count", copies),
+        ("machines.home.count=many", "machine home: count", copies),
+        ("instances[0].count=4294967296", "instance 0: count", copies),
+        ("instances[0].count=-1", "instance 0: count", copies),
+        ("serve.timeout_s=18446744073709551615", "serve.timeout_s", limit),
+        ("serve.timeout_s=soon", "serve.timeout_s", limit),
+        (
+            "serve.max_body_bytes=8MB",
+            "serve.max_body_bytes",
+            "must be a whole number",
+        ),
+    ] {
+        for command in ["config", "run"] {
+            let said = stderr(&affordance(&dir, &[command, "--set", set]));
+            assert!(
+                said.starts_with(&format!("affordance: {field}")) && said.contains(range),
+                "{command} --set {set}: {said}"
+            );
+        }
+    }
+    // Not numbers of JSON, which a deployment is.
+    for set in ["call_timeout_s=.nan", "machines.home.timeout_s=.inf"] {
+        let said = stderr(&affordance(&dir, &["run", "--set", set]));
+        assert!(said.contains("JSON has no number for"), "{said}");
+    }
+    // Together, over the limit that each entry is within.
+    std::fs::write(
+        dir.join("many.yaml"),
+        "instances: [{id: a, count: 600000}, {id: b, count: 600000}]\n",
+    )
+    .unwrap();
+    let said = stderr(&affordance(&dir, &["config", "-f", "many.yaml"]));
+    assert!(said.contains("at most 1000000"), "{said}");
+    // Nothing ran.
+    assert!(!dir.join(".affordance").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The longest limits a deployment takes are limits like any other: the command runs.
+#[test]
+fn a_run_with_the_longest_limits_and_most_workers_works() {
+    let dir = temp("longest");
+    runs_a_command(&dir);
+    let mut args = vec!["run"];
+    for set in [
+        "workers=1024",
+        "call_timeout_s=1000000000",
+        "max_wall_s=1000000000",
+        "machines.home.timeout_s=1000000000",
+    ] {
+        args.extend(["--set", set]);
+    }
+    let report: serde_json::Value = serde_json::from_str(&stdout(&affordance(&dir, &args))).unwrap();
+    assert_eq!(
+        report["per_instance"][0]["stopped"],
+        json!({"output": "ran\n"}),
+        "{report}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model binding's time limits are any positive seconds (spec/HARNESS.md), also ones that end
+/// after the last moment a clock can hold. Its `ranks` are at most 65,536.
+#[test]
+fn a_model_binding_takes_a_time_limit_without_end_and_refuses_ranks_no_server_has() {
+    let dir = temp("binding");
+    stdout(&affordance(&dir, &["init", "agent"]));
+    let answer = json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "c1", "type": "function",
+        "function": {"name": "answer", "arguments": "{\"text\": \"done\"}"}}]}, "finish_reason": "tool_calls"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5}});
+    let url = format!("model.url={}", server(vec![answer]));
+    let long = ["--set", "model.request_timeout_s=1e19", "--set", "model.stall_s=1e19"];
+    let agent = dir.join("agent");
+    let out = affordance(&agent, &[&["run", "--set", &url][..], &long].concat());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        report["per_instance"][0]["stopped"],
+        json!({"answer": "done"}),
+        "{report}"
+    );
+    let tokenizer = crate::tokenizer::path();
+    let tokenizer = Path::new(&tokenizer).canonicalize().unwrap();
+    for kind in ["sglang", "completions"] {
+        for ranks in ["65537", "4294967295", "18446744073709551615"] {
+            let model = format!(
+                "model={{kind: {kind}, url: \"http://127.0.0.1:9\", ranks: {ranks}, tokenizer: \"{}\"}}",
+                tokenizer.display()
+            );
+            let said = stderr(&affordance(
+                &agent,
+                &["run", "--fresh", "--set", "model=null", "--set", &model],
+            ));
+            assert!(
+                said.contains(&format!("ranks is {ranks}, over the limit of 65536")),
+                "{said}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A KEY of `--set` has at most 64 names, however many are written: more is an error, never a
+/// program that runs out of stack.
+#[test]
+fn a_set_key_that_names_nothing_or_goes_too_deep_is_an_error() {
+    let dir = temp("set-keys");
+    std::fs::write(dir.join("affordance.yaml"), "app: {view: x.tsx}\n").unwrap();
+    let nested = |names: usize| format!("env.{}=1", vec!["a"; names - 1].join("."));
+    stdout(&affordance(&dir, &["config", "--set", &nested(64)]));
+    for names in [65, 32_768] {
+        let said = stderr(&affordance(&dir, &["config", "--set", &nested(names)]));
+        assert!(
+            said.contains("at most 64 names") && said.contains(&names.to_string()) && said.len() < 200,
+            "{said}"
+        );
+    }
+    for (set, why) in [
+        ("workers", "expected KEY=VALUE"),
+        ("=1", "empty key"),
+        ("env..A=1", "empty key"),
+        ("[0]=1", "names no list"),
+        ("instances[x].id=a", "bad index"),
+        ("instances[-1].id=a", "bad index"),
+        ("instances[99999999999999999999].id=a", "bad index"),
+        ("instances[0=a", "bad index"),
+    ] {
+        let said = stderr(&affordance(&dir, &["config", "--set", set]));
+        assert!(
+            said.contains(&format!("--set {set}: ")) && said.contains(why),
+            "{set}: {said}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

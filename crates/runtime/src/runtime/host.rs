@@ -1007,6 +1007,7 @@ impl Runtime {
         }
         for (name, (_, model)) in &self.models {
             model.validate().map_err(|e| format!("model binding {name:?}: {e}"))?;
+            super::model_config::check_ranks(model.ranks()).map_err(|e| format!("model binding {name:?}: {e}"))?;
         }
         let mut resolved_quota_groups = BTreeMap::new();
         for (name, (_, model)) in &self.models {
@@ -1309,7 +1310,7 @@ impl Runtime {
         // that moment forward, never put it back.
         let mut closing: Option<(Instant, Ended)> = None;
         let close = |closing: &mut Option<(Instant, Ended)>, timeout: Duration, why: Ended| {
-            let deadline = Instant::now() + timeout;
+            let deadline = after(timeout);
             match closing {
                 Some((at, _)) => *at = (*at).min(deadline),
                 None => {
@@ -1757,6 +1758,14 @@ pub(crate) fn restore_timing() -> String {
         .map(|(n, p)| format!("{n}={:.1}s", p.load(Ordering::Relaxed) as f64 / 1e6))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The moment `limit` from now. A limit past what an [`Instant`] can hold ends in 30 years, which no
+/// call outlives.
+pub(super) fn after(limit: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+    let now = Instant::now();
+    now.checked_add(limit).unwrap_or(now + FAR)
 }
 
 /// Lock a host mutex or rwlock, recovering the inner value and clearing poison if a contained

@@ -692,7 +692,7 @@ impl RetryPolicy {
             FailureKind::Refused => (failures <= self.refused).then_some(wait),
             kind if self.on.contains(&kind) => self
                 .for_ms
-                .is_none_or(|limit| (now_ms - since_ms).max(0) as u64 + wait <= limit)
+                .is_none_or(|limit| ((now_ms - since_ms).max(0) as u64).saturating_add(wait) <= limit)
                 .then_some(wait),
             _ => None,
         }

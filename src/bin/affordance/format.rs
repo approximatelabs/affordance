@@ -122,6 +122,64 @@ pub fn machine(kind: &str) -> Option<&'static [Field]> {
     })
 }
 
+/// The longest time limit a deployment may state, in seconds (about 30 years). A clock cannot hold
+/// the end of a much longer one.
+const LONGEST_S: u64 = 1_000_000_000;
+/// The most render workers. Each is a thread, and one for each processor is as many as can run.
+const MOST_WORKERS: u64 = 1024;
+/// The most instances, and the most machines of one pool.
+const MOST_COPIES: u64 = 1_000_000;
+
+/// `value` is absent, or a whole number from `least` to `most`. Gives the number.
+fn whole(value: &J, least: u64, most: u64, what: &str) -> Result<Option<u64>, String> {
+    match value.as_u64().filter(|n| (least..=most).contains(n)) {
+        None if !value.is_null() => Err(format!(
+            "{what} must be a whole number from {least} to {most}, not {value}"
+        )),
+        number => Ok(number),
+    }
+}
+
+/// `value` is absent, or a time limit in seconds.
+fn seconds(value: &J, what: &str) -> Result<(), String> {
+    whole(value, 1, LONGEST_S, &format!("{what} (seconds)")).map(drop)
+}
+
+/// The numbers that start threads, make copies or end a wait are ones a run can work with.
+fn check_numbers(config: &J) -> Result<(), String> {
+    whole(&config["workers"], 1, MOST_WORKERS, "workers")?;
+    seconds(&config["call_timeout_s"], "call_timeout_s")?;
+    let wall = &config["max_wall_s"];
+    if !wall.is_null() && !wall.as_f64().is_some_and(|s| (0.0..=LONGEST_S as f64).contains(&s)) {
+        return Err(format!(
+            "max_wall_s (seconds) must be a number from 0 to {LONGEST_S}, not {wall}"
+        ));
+    }
+    seconds(&config["serve"]["timeout_s"], "serve.timeout_s")?;
+    whole(&config["serve"]["max_body_bytes"], 0, u64::MAX, "serve.max_body_bytes")?;
+    let mut instances = 0u64;
+    for (n, instance) in config["instances"].as_array().into_iter().flatten().enumerate() {
+        let copies = whole(&instance["count"], 0, MOST_COPIES, &format!("instance {n}: count"))?;
+        instances += copies.unwrap_or(1);
+        if instances > MOST_COPIES {
+            return Err(format!(
+                "instances: with its copies (`count`), a deployment has at most {MOST_COPIES}"
+            ));
+        }
+    }
+    for (role, spec) in config["machines"].as_object().into_iter().flatten() {
+        whole(&spec["count"], 0, MOST_COPIES, &format!("machine {role}: count"))?;
+        seconds(&spec["timeout_s"], &format!("machine {role}: timeout_s"))?;
+        whole(
+            &spec["max_reply_bytes"],
+            1,
+            u64::MAX,
+            &format!("machine {role}: max_reply_bytes"),
+        )?;
+    }
+    Ok(())
+}
+
 /// `value` is an object whose every key is one of `fields` (or of `also`).
 pub fn check(value: &J, fields: &[Field], also: &[&str], what: &str) -> Result<(), String> {
     let object = value.as_object().ok_or_else(|| format!("{what} must be an object"))?;
@@ -134,7 +192,8 @@ pub fn check(value: &J, fields: &[Field], also: &[&str], what: &str) -> Result<(
     }
 }
 
-/// Every level of a deployment names only fields that exist. Run by `config` and by `run`.
+/// Every level of a deployment names only fields that exist, and its limits and counts are in
+/// range. Run by `config` and by `run`.
 pub fn validate(config: &J) -> Result<(), String> {
     check(config, TOP, &[], "deployment")?;
     if !config["compact"].is_null() {
@@ -165,7 +224,7 @@ pub fn validate(config: &J) -> Result<(), String> {
     if !config["serve"].is_null() {
         check(&config["serve"], SERVE, &[], "serve")?;
     }
-    Ok(())
+    check_numbers(config)
 }
 
 /// The values of `object`'s path fields, for making them absolute.

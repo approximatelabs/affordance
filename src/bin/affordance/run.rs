@@ -233,44 +233,39 @@ fn machine(
             }
             return Ok(Arc::new(m));
         }
-        Some(kind @ ("local" | "ssh" | "docker" | "bwrap")) => {
-            if !spec["timeout_s"].is_null() && spec["timeout_s"].as_u64().is_none() {
-                return Err(format!("machine {role}: timeout_s must be a whole number of seconds"));
-            }
-            match kind {
-                "local" => Target::Local {
-                    home: s("home"),
-                    per_instance: spec["per_instance"].as_bool().unwrap_or(false),
+        Some(kind @ ("local" | "ssh" | "docker" | "bwrap")) => match kind {
+            "local" => Target::Local {
+                home: s("home"),
+                per_instance: spec["per_instance"].as_bool().unwrap_or(false),
+            },
+            "ssh" => Target::Ssh {
+                target: s("target").ok_or("an ssh machine needs target")?,
+                key: s("key"),
+                control_dir: match s("control_dir") {
+                    Some(dir) => dir,
+                    None => private_ssh_dir()?,
                 },
-                "ssh" => Target::Ssh {
-                    target: s("target").ok_or("an ssh machine needs target")?,
-                    key: s("key"),
-                    control_dir: match s("control_dir") {
-                        Some(dir) => dir,
-                        None => private_ssh_dir()?,
-                    },
-                    known_hosts: match s("known_hosts") {
-                        Some(file) => file,
-                        None => format!("{}/known_hosts", private_ssh_dir()?),
-                    },
+                known_hosts: match s("known_hosts") {
+                    Some(file) => file,
+                    None => format!("{}/known_hosts", private_ssh_dir()?),
                 },
-                "docker" => Target::Docker {
-                    image: s("image").ok_or("a docker machine needs image")?,
-                    name: s("name").unwrap_or_else(|| "aff".into()),
-                },
-                _ => Target::Bwrap {
-                    home: s("home").ok_or("a bwrap machine needs home")?,
-                    per_instance: spec["per_instance"].as_bool().unwrap_or(false),
-                    network: spec["network"].as_bool().unwrap_or(false),
-                    read: spec["read"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|p| p.as_str().map(String::from))
-                        .collect(),
-                },
-            }
-        }
+            },
+            "docker" => Target::Docker {
+                image: s("image").ok_or("a docker machine needs image")?,
+                name: s("name").unwrap_or_else(|| "aff".into()),
+            },
+            _ => Target::Bwrap {
+                home: s("home").ok_or("a bwrap machine needs home")?,
+                per_instance: spec["per_instance"].as_bool().unwrap_or(false),
+                network: spec["network"].as_bool().unwrap_or(false),
+                read: spec["read"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.as_str().map(String::from))
+                    .collect(),
+            },
+        },
         other => {
             return Err(format!(
                 "machine {role}: unknown kind {other:?} (local, ssh, docker, bwrap, command, http)"
@@ -311,11 +306,6 @@ fn model_client(m: &J, enc: &Arc<Encoder>) -> Result<Arc<dyn Model>, String> {
 const WORKERS: u64 = 4;
 const MAX_NEW: u64 = 4096;
 
-fn duration(value: &J, name: &str) -> Result<Duration, String> {
-    let seconds = value.as_f64().ok_or_else(|| format!("{name} must be a number"))?;
-    Duration::try_from_secs_f64(seconds).map_err(|_| format!("{name} must be finite and nonnegative"))
-}
-
 /// Run a loaded deployment (`deploy::load`): fresh, or `restore` from its journals. `prepare` sees
 /// the runtime before it starts (`serve` binds its `client` machine and takes its control there).
 /// The summary at the end goes to stdout, or to stderr when stdout is a protocol's (`host`).
@@ -335,7 +325,6 @@ pub fn run(
         return Err("replay must be strict or warn".into());
     }
     for key in [
-        "workers",
         "input_batch",
         "long_input_ms",
         "model_threads",
@@ -344,7 +333,6 @@ pub fn run(
         "restore_concurrency",
         "spill_bytes",
         "max_trace_bytes",
-        "call_timeout_s",
     ] {
         if cfg.get(key).is_some_and(|v| !v.is_u64()) {
             return Err(format!("{key} must be a nonnegative integer"));
@@ -444,7 +432,7 @@ pub fn run(
     }
     rc.strict_replay = cfg["replay"].as_str() == Some("strict");
     rc.call_timeout = Duration::from_secs(cfg["call_timeout_s"].as_u64().unwrap_or(3600));
-    rc.max_wall = cfg.get("max_wall_s").map(|v| duration(v, "max_wall_s")).transpose()?;
+    rc.max_wall = cfg["max_wall_s"].as_f64().map(Duration::from_secs_f64);
     // Keep running (stay up while instances are idle), or run the batch until nothing is left to do.
     // The summary printed at the end reads no state (each agent's snapshot.json has it).
     rc.report_state = false;
@@ -486,10 +474,9 @@ pub fn run(
         let id = entry["id"]
             .as_str()
             .ok_or_else(|| format!("instance {n}: id missing"))?;
-        let copies: Vec<String> = match &entry["count"] {
-            J::Null => vec![id.to_string()],
-            J::Number(c) if c.as_u64().is_some() => (0..c.as_u64().unwrap()).map(|i| format!("{id}-{i}")).collect(),
-            other => return Err(format!("instance {id}: count must be a whole number, not {other}")),
+        let copies: Vec<String> = match entry["count"].as_u64() {
+            None => vec![id.to_string()],
+            Some(count) => (0..count).map(|i| format!("{id}-{i}")).collect(),
         };
         for name in copies {
             let mut base = json!({"max_new": MAX_NEW, "props": {}, "seed": specs.len() + 1});
