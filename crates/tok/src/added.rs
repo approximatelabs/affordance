@@ -325,11 +325,11 @@ impl Finder {
 
 /// The whole search for a tokenizer's added tokens, in two passes: those that are looked for in a text as it is,
 /// and then the others in each stretch between two of the first, normalized. What reads added tokens in a text
-/// without encoding it finds with this the ones that encoding it does.
+/// without encoding it finds with this the ones that encoding it does. A clone shares its tables.
 #[derive(Clone, Debug)]
 pub struct AddedSearch {
-    pub(crate) raw: Finder,
-    pub(crate) normalized: Finder,
+    pub(crate) raw: Arc<Finder>,
+    pub(crate) normalized: Arc<Finder>,
     normalizer: Option<Arc<Normalizer>>,
 }
 
@@ -513,10 +513,10 @@ impl Table {
 
         let finder = |normalized: bool| {
             let tokens = listed.iter().filter(|t| t.normalized == normalized);
-            Finder::new(tokens.map(|t| {
+            Arc::new(Finder::new(tokens.map(|t| {
                 let form = forms.get(&t.id).unwrap_or(&t.content);
                 (t, form.as_str(), special.contains(&t.content))
-            }))
+            })))
         };
         let search = AddedSearch {
             raw: finder(false),
@@ -569,6 +569,7 @@ impl Table {
     pub fn set_controls(&mut self, ids: &[u32]) {
         let ids: HashSet<u32> = ids.iter().copied().collect();
         let AddedSearch { raw, normalized, .. } = &mut self.search;
+        let (raw, normalized) = (Arc::make_mut(raw), Arc::make_mut(normalized));
         for rule in raw.rules.iter_mut().chain(&mut normalized.rules) {
             rule.control |= ids.contains(&rule.id);
         }
@@ -581,7 +582,9 @@ impl Table {
             let controls: HashSet<u32> = self.controls().into_iter().collect();
             let listed = self.tokens.iter().filter(|t| !t.normalized);
             let listed = listed.map(|t| (t, t.content.as_str(), controls.contains(&t.id)));
-            search.raw = Finder::new(listed.chain(more.iter().map(|t| (t, t.content.as_str(), true))));
+            search.raw = Arc::new(Finder::new(
+                listed.chain(more.iter().map(|t| (t, t.content.as_str(), true))),
+            ));
         }
         search
     }
