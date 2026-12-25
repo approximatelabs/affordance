@@ -13,6 +13,8 @@ pub mod scenario;
 pub mod hyper_io;
 #[cfg(feature = "http")]
 mod url;
+#[doc(hidden)]
+pub mod yaml;
 
 // The engine's modules under the names the runtime's own files use (`crate::value`, ..).
 use affordance_vm::internal::{heap, interp, jsvalue, microtasks, observe};

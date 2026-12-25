@@ -4,6 +4,7 @@
 //! replace; `null` removes a key. In files, `${VAR}` and `${VAR:-default}` are filled from the
 //! environment, and every path is relative to the file that names it; paths given on the command
 //! line are relative to the current directory. See docs/RUNTIME.md.
+use affordance_runtime::yaml;
 use serde_json::{Map, Value as J};
 use std::path::{Path, PathBuf};
 
@@ -105,9 +106,7 @@ pub fn load(base: &Path, overrides: &Overrides) -> Result<Deployment, String> {
 /// One file: parsed (YAML; JSON is YAML too), its `${VAR}`s filled, its paths made absolute.
 fn read(file: &Path) -> Result<J, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let options = serde_saphyr::options! { strict_booleans: true };
-    let mut value: J =
-        serde_saphyr::from_str_with_options(&text, options).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut value = yaml::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     if value.is_null() {
         value = J::Object(Map::new());
     }
@@ -171,11 +170,10 @@ fn assignment(set: &str) -> Result<J, String> {
     let (key, raw) = set
         .split_once('=')
         .ok_or_else(|| format!("--set {set}: expected KEY=VALUE"))?;
-    let options = serde_saphyr::options! { strict_booleans: true };
-    let value: J = if raw.trim().is_empty() {
+    let value = if raw.trim().is_empty() {
         J::String(String::new())
     } else {
-        serde_saphyr::from_str_with_options(raw, options).map_err(|e| format!("--set {set}: {e}"))?
+        yaml::from_str(raw).map_err(|e| format!("--set {set}: {e}"))?
     };
     let mut layer = value;
     for part in key.split('.').rev() {
