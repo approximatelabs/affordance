@@ -28,7 +28,7 @@ and a compiler 64.
 
 Needs `blood` in PATH or ~/.blood/bin for the Blood tree (left out if the branch or the compiler is missing), and
 the reference data under ref/ for `speed` and `conformance` (docs/DEVELOPING.md)."""
-import argparse, functools, hashlib, json, os, re, resource, shutil, signal, statistics, subprocess, sys, time
+import argparse, atexit, functools, hashlib, json, os, re, resource, shutil, signal, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -104,9 +104,13 @@ def run(command, cwd, memory_gb, env=None, check=True):
 def base_env():
     """The caller's environment without what would change how a tree is built."""
     env = {k: v for k, v in os.environ.items() if not re.match(r"CARGO_(PROFILE|TARGET|BUILD|INCREMENTAL|ENCODED)|RUSTFLAGS|RUSTC_|BLOOD_|AFFORDANCE_", k)}
-    tmp = args.work / "tmp"
+    # Temporary files stay in DIR, but tests put Unix sockets among them, whose paths may have only 107 characters. So
+    # the programs get that directory by a short link.
+    tmp, short = args.work / "tmp", Path(tempfile.mkdtemp(prefix="compare-", dir="/tmp"))
+    atexit.register(shutil.rmtree, short)
     tmp.mkdir(exist_ok=True)
-    env |= {"CARGO_BUILD_JOBS": str(args.jobs), "BLOOD_JOBS": str(args.jobs), "TMPDIR": str(tmp),
+    (short / "t").symlink_to(tmp)
+    env |= {"CARGO_BUILD_JOBS": str(args.jobs), "BLOOD_JOBS": str(args.jobs), "TMPDIR": str(short / "t"),
             "BLOOD_CACHE_DIR": str(args.work / "blood-cache"), "PATH": f"{env['PATH']}:{Path.home() / '.blood/bin'}"}
     return env
 
