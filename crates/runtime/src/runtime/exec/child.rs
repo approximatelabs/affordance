@@ -121,6 +121,10 @@ impl Running {
         mut seen: impl FnMut(&[u8]),
     ) -> std::io::Result<Ended> {
         let mut buf = [0u8; 64 << 10];
+        // Without input, the command's standard input is at its end from the start.
+        if input.is_empty() {
+            self.stdin = None;
+        }
         let (mut stopped, mut timed_out): (Option<Instant>, bool) = (None, false);
         let mut exited: Option<(Option<ExitStatus>, Instant)> = None;
         // Its output ends a moment before it can be waited for.
@@ -306,7 +310,8 @@ fn ready(output: Option<RawFd>, input: Option<RawFd>, limit: Duration) -> (bool,
         revents: 0,
     };
     let mut fds = [entry(output, POLLIN), entry(input, POLLOUT)];
+    let timeout_ms = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
     // SAFETY: `fds` is an array of two `struct pollfd` that outlives the call.
-    let n = unsafe { poll(fds.as_mut_ptr(), fds.len() as Count, limit.as_millis() as i32) };
+    let n = unsafe { poll(fds.as_mut_ptr(), fds.len() as Count, timeout_ms) };
     (n > 0 && fds[0].revents != 0, n > 0 && fds[1].revents != 0)
 }

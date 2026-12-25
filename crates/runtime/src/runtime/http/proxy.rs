@@ -97,6 +97,11 @@ fn proxy(value: &str) -> Option<Result<Proxy, String>> {
 fn direct(entry: &str) -> Option<Direct> {
     let entry = entry.trim();
     let (address, bits) = entry.split_once('/').unwrap_or((entry, "128"));
+    // An IPv6 address may be written in brackets, as a URL has it.
+    let address = address
+        .strip_prefix('[')
+        .and_then(|a| a.strip_suffix(']'))
+        .unwrap_or(address);
     match (address.parse::<IpAddr>(), bits.parse::<u8>()) {
         (Ok(address), Ok(bits)) => Some(Direct::Network(address, bits)),
         _ if entry == "*" => Some(Direct::Everything),
@@ -217,6 +222,13 @@ mod tests {
             "10.example",
         ] {
             assert_eq!(host(&some, true, proxied).as_deref(), Some("p"), "{proxied}");
+        }
+        let bracketed = proxies(&[("ALL_PROXY", "p"), ("NO_PROXY", "[fd00::]/8, [2001:db8::7]")]);
+        for direct in ["fd12::1", "2001:db8::7"] {
+            assert_eq!(host(&bracketed, true, direct), None, "{direct}");
+        }
+        for proxied in ["fe80::1", "2001:db8::6"] {
+            assert_eq!(host(&bracketed, true, proxied).as_deref(), Some("p"), "{proxied}");
         }
         let none = proxies(&[("ALL_PROXY", "p"), ("NO_PROXY", "*")]);
         assert_eq!((host(&none, false, "h"), host(&none, true, "8.8.8.8")), (None, None));

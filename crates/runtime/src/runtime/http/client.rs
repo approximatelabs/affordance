@@ -295,16 +295,20 @@ async fn tunnel(stream: &mut Box<dyn Duplex>, server: &Server, proxy: &Proxy) ->
     if !head.starts_with(b"HTTP/1.") {
         return Err("the proxy's answer is not HTTP".into());
     }
-    let status = head
-        .split(u8::is_ascii_whitespace)
-        .nth(1)
-        .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u16>().ok());
-    match status {
+    match tunnel_status(&head) {
         Some(200..=299) => Ok(()),
         Some(407) => Err("the proxy wants a login: its URL takes one, as in http://name:password@proxy".into()),
         Some(status) => Err(format!("the proxy refused the connection (status {status})").into()),
         None => Err("the proxy's answer has no status".into()),
     }
+}
+
+/// The status in the first line of a proxy's answer. A line without one has none, whatever the
+/// lines after it say.
+fn tunnel_status(head: &[u8]) -> Option<u16> {
+    let line = head.split(|b| *b == b'\n').next()?;
+    let status = line.split(u8::is_ascii_whitespace).nth(1)?;
+    std::str::from_utf8(status).ok()?.parse().ok()
 }
 
 /// A connection to `host`, of whichever kind of its addresses answers.
@@ -352,6 +356,8 @@ async fn either<T, E>(
     let (mut first, mut second) = (pin!(first), pin!(second));
     let mut head_start = pin!(tokio::time::sleep(HEAD_START));
     let (mut first_runs, mut second_runs) = (true, true);
+    // `second` runs. The head start is a future too, and is not polled again once it is over.
+    let mut started = false;
     poll_fn(|cx| {
         if first_runs && let Poll::Ready(made) = first.as_mut().poll(cx) {
             first_runs = false;
@@ -359,7 +365,7 @@ async fn either<T, E>(
                 return Poll::Ready(made);
             }
         }
-        let started = !first_runs || head_start.as_mut().poll(cx).is_ready();
+        started = started || !first_runs || head_start.as_mut().poll(cx).is_ready();
         if second_runs
             && started
             && let Poll::Ready(made) = second.as_mut().poll(cx)
@@ -589,6 +595,7 @@ mod tests {
                 "SSH-2.0 200 OK\r\n\r\n",
                 "HTTP/2 200 OK\r\n\r\n",
                 "HTTP/1.1 fine\r\n\r\n",
+                "HTTP/1.1\n200 OK\n\n",
                 "",
                 "HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 400 This is no TLS\r\n\r\n",
                 "HTTP/1.1 200\r\n\r\nHTTP/1.1 400 This is no TLS\r\n\r\n",
@@ -603,6 +610,7 @@ mod tests {
                 "connect: the proxy's answer is not HTTP",
                 "connect: the proxy's answer is not HTTP",
                 "connect: the proxy's answer is not HTTP",
+                "connect: the proxy's answer has no status",
                 "connect: the proxy's answer has no status",
                 "connect: the proxy gave no answer",
                 "connect: received corrupt message",
@@ -656,6 +664,14 @@ mod tests {
             let hangs = std::future::pending::<Result<&str, &str>>;
             assert_eq!(either(hangs(), async { Ok("second") }).await, Ok("second"));
             assert!(start.elapsed() >= HEAD_START);
+            // The second is polled many times after the head start is over.
+            let slowly = async {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok("second")
+            };
+            assert_eq!(either(hangs(), slowly).await, Ok("second"));
             assert_eq!(either(async { Ok("first") }, hangs()).await, Ok("first"));
             assert_eq!(either(fails("first", 0), async { Ok("second") }).await, Ok("second"));
             assert_eq!(either(fails("first", 0), fails("second", 0)).await, Err("second"));
