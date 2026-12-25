@@ -39,22 +39,17 @@ pub fn layout(params: &serde_json::Value, width: u32, height: u32) -> Result<Vec
         return Err("cohere2: `tile` and `max_tiles` must be at least 1".to_string());
     }
 
-    // Columns first, then a stable sort by tile count, as the processor lists them.
-    let mut grids: Vec<(u64, u64)> = Vec::new();
-    for cols in 1..=max_tiles {
-        for rows in 1..=max_tiles {
-            if cols * rows <= max_tiles {
-                grids.push((cols, rows));
-            }
-        }
-    }
-    grids.sort_by_key(|&(c, r)| c * r);
+    // As the processor lists them: by tile count, and those of one count by their columns.
+    let mut grids: Vec<(u64, u64)> = (1..=max_tiles)
+        .flat_map(|cols| (1..=max_tiles / cols).map(move |rows| (cols, rows)))
+        .collect();
+    grids.sort_unstable_by_key(|&(c, r)| (c * r, c));
 
     let scales: Vec<f64> = grids
         .iter()
         .map(|&(c, r)| {
-            let sx = (c * tile) as f64 / width as f64;
-            let sy = (r * tile) as f64 / height as f64;
+            let sx = c.saturating_mul(tile) as f64 / width as f64;
+            let sy = r.saturating_mul(tile) as f64 / height as f64;
             sx.min(sy)
         })
         .collect();

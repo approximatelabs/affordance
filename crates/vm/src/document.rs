@@ -930,7 +930,10 @@ impl<'p> Interp<'p> {
                 // for its max-tokens) fails the render: alt text would hide it.
                 let mut broken: Option<String> = None;
                 let placed: Result<usize, String> = if let Some(n) = style.tok_size {
-                    Ok(n)
+                    let most = crate::media::MAX_LAYOUT_TOKENS;
+                    (n <= most)
+                        .then_some(n)
+                        .ok_or_else(|| format!("its tok-size is over {most} tokens"))
                 } else {
                     let rule = match get("metrics").filter(|m| !matches!(m, Value::Undef | Value::None)) {
                         Some(given) => Some(crate::media::Metrics::parse(&given.to_json())?),

@@ -88,6 +88,28 @@ fn a_picture_of_any_claimed_size_is_laid_out_or_stands_as_its_alt_text() {
     ] {
         assert_eq!(picture(u32::MAX, u32::MAX, &rule).unwrap(), "a strip", "{rule}");
     }
+    // Every grid of the most tiles a rule may ask for is tried.
+    for rule in [
+        json!({"kind": "cohere2", "tile": most, "max_tiles": 100_000, "per_tile": most}),
+        json!({"kind": "overlap_crops", "crop": u32::MAX, "patch": 1 << 16, "max_crops": 100_000, "pool": 1}),
+    ] {
+        assert_eq!(picture(1_000_000, 1_000_000, &rule).unwrap(), "a strip", "{rule}");
+    }
+}
+
+/// A size that the app states is the layout's, and is no more than a layout may have.
+#[test]
+fn a_stated_size_that_no_layout_may_have_is_not_made() {
+    let source = |element: &str| format!("export default function Main() {{ return <>{element}</>; }}");
+    for tag in ["img", "audio", "video"] {
+        for size in [268_435_457u64, 1 << 40, (1 << 53) - 1] {
+            let element = format!("<{tag} tok_size={{{size}}} t=\"<|user|>\" alt=\"a strip\"/>");
+            assert_eq!(render("stated", &source(&element)).unwrap(), "a strip", "{tag} {size}");
+        }
+    }
+    let padded = "<box tok_size={9007199254740991} pad=\"<|user|>\">text</box>";
+    let error = render("stated", &source(padded)).unwrap_err();
+    assert!(error.contains("RangeError: Invalid content size"), "{error}");
 }
 
 #[test]
@@ -125,7 +147,24 @@ fn a_size_rule_that_would_divide_by_nothing_or_cut_too_many_tiles_is_an_error() 
             assert!(error.contains(&wanted), "{kind} {key} {value}: {error}");
         }
     }
-    for kind in ["canvas", "dyntiles", "tiles", "cohere2"] {
+    for (rule, wanted) in [
+        (
+            json!({"kind": "marked_grid", "cell": past, "min": 1, "max": 65536, "start": "", "end": ""}),
+            "`cell` must be above zero and at most 4294967295",
+        ),
+        (
+            json!({"kind": "overlap_crops", "crop": past + 378}),
+            "crop must be a whole number of at most 4294967295",
+        ),
+        (
+            json!({"kind": "overlap_crops", "crop": u32::MAX, "patch": 1, "pool": 1}),
+            "rows of patches, over 100000",
+        ),
+    ] {
+        let error = picture(640, 480, &rule).unwrap_err();
+        assert!(error.contains(wanted), "{rule}: {error}");
+    }
+    for kind in ["canvas", "dyntiles", "tiles", "cohere2", "overlap_crops"] {
         for value in [100_001, past, (1 << 53) - 1] {
             let error = picture(640, 480, &rule(kind, "max_tiles", value)).unwrap_err();
             assert!(
