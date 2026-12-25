@@ -70,17 +70,6 @@ impl Format {
         format!("{}{}{}", self.head, written.join(&self.between), self.tail)
     }
 
-    /// Whether what follows a value starts alike, up to white space, before another pair and at the
-    /// call's end (`</parameter>\n<parameter=` and `</parameter>\n</function>`). A call of two pairs
-    /// is refused in such a format, so the properties here leave those out.
-    fn ends_a_call_as_a_pair(&self) -> bool {
-        let Args::Pairs { after, between, .. } = &self.args else {
-            return false;
-        };
-        let first = |next: &str| format!("{after}{next}").split_whitespace().next().map(str::to_string);
-        first(between) == first(&self.close)
-    }
-
     /// What a template app measures of the format (`callProbe` in `views/template_apps/chat.tsx`).
     fn probe(&self) -> J {
         let mark = |kind: char, i: usize| format!("{kind}{i}");
@@ -111,7 +100,7 @@ impl Format {
 /// between calls, tail; and for one that writes pairs, what is before a key, between it and its
 /// value, around a string, after it, and between pairs.
 type Row = ([&'static str; 6], Option<[&'static str; 5]>);
-const FORMATS: [Row; 11] = [
+const FORMATS: [Row; 12] = [
     (
         [
             "",
@@ -174,6 +163,10 @@ const FORMATS: [Row; 11] = [
     (
         ["呼", "び:", "《", "》", "、", "終"],
         Some(["〈", "＝", "", "〉", "・"]),
+    ),
+    (
+        ["", "<call name=\"", "\" ", "/>", "\n", ""],
+        Some(["", "=", "\"", "", " "]),
     ),
 ];
 
@@ -250,6 +243,7 @@ fn call(t: &mut Tape, format: &Format, at: usize) -> Call {
         Args::Pairs { .. } => {
             let keys = ["city", "k", "名"];
             let count = 1 + t.pick(3);
+            let count = if t.one_in(5) { 0 } else { count };
             keys[..count]
                 .iter()
                 .map(|k| (k.to_string(), json!(plain(t, 4))))
@@ -278,7 +272,6 @@ fn a_reply_written_as_the_format_writes_one_is_read_as_what_it_says() {
         if calls.is_empty() {
             calls.push(call(t, &format, 0));
         }
-        t.assume(calls.iter().all(|call| call.args.len() < 2) || !format.ends_a_call_as_a_pair());
         let thought = format.think.is_some().then(|| plain(t, 4));
         // (A format whose calls begin with a name, `[go(..)]`, has nothing to tell them from text by.)
         let prose = if format.head.len() + format.open.len() > 1 {
@@ -336,7 +329,6 @@ fn a_cut_or_damaged_reply_is_read_as_calls_it_has_or_as_an_error() {
         let format = format(t);
         let pattern = Pattern::derive(&format.probe()).unwrap();
         let calls = [call(t, &format, 0), call(t, &format, 1)];
-        t.assume(calls.iter().all(|call| call.args.len() < 2) || !format.ends_a_call_as_a_pair());
         let reply = format.write(&calls);
         let mut chars: Vec<char> = reply.chars().collect();
         let cut: String = chars[..t.usize_range(0, chars.len())].iter().collect();
@@ -402,23 +394,6 @@ const PIECES: [&str; 40] = [
     "\0",
 ];
 
-/// Whether a text of two calls has the second before the first, which stops `Pattern::derive` with a
-/// subtraction below zero: such formats are left out.
-fn second_call_first(two: &str) -> bool {
-    let two = two.replace("\\ue010", "\u{e010}");
-    [
-        ["\u{e010}1", "\u{e010}2"],
-        ["\u{e040}0", "\u{e040}1"],
-        ["\u{e020}1", "\u{e020}2"],
-    ]
-    .iter()
-    .any(|[first, second]| {
-        two.find(second)
-            .zip(two.find(first))
-            .is_some_and(|(second, first)| second < first)
-    })
-}
-
 /// A template can write anything, and so can a model that reads one. A format is refused with what
 /// is wrong with it, or read; no text in it stops the reader or keeps it going.
 #[test]
@@ -448,7 +423,6 @@ fn any_text_measured_as_a_format_is_refused_or_reads_any_reply() {
                 probe[key] = [json!([text(t, 2), text(t, 2)]), json!([text(t, 2)]), json!("x")][t.pick(3)].clone();
             }
         }
-        t.assume(!second_call_first(probe["two"].as_str().unwrap_or_default()));
         let pattern = match Pattern::derive(&probe) {
             Ok(pattern) => pattern,
             Err(error) => return assert!(!error.is_empty(), "{probe}"),
