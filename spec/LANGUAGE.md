@@ -773,13 +773,19 @@ with Node in `tests/promise_corpus.js` and checked through live execution and jo
   fdlibm bit for bit).
 - **`localeCompare`** follows the root collation for ASCII text; other text compares by code
   points.
-- **Sizes are bounded per step** (fuel counts steps, not bytes): a string longer than V8's
-  536,870,888 code points is V8's `RangeError: Invalid string length`, however it is built (`+`,
-  templates, `join`, `concat`, `repeat`, `pad*`, `replace`, `JSON.stringify`). A step that makes
-  or grows an array by many items at once (`Array(n).fill`, spreads, `concat`, `push(...xs)`,
+- **Sizes are bounded per step** (fuel counts steps, not bytes). A loop iteration or a call is one
+  step, and a component element is five. A string longer than V8's 536,870,888 code points is V8's
+  `RangeError: Invalid string length`, however it is built (`+`, templates, `join`, `concat`,
+  `repeat`, `pad*`, `replace`, `JSON.stringify`). A step that makes or grows an array by many items at once (`Array(n).fill`, spreads, `concat`, `push(...xs)`,
   `split`, `match` with `g`, `Array.from`) throws `RangeError: Invalid array length` past
-  10,000,000 items, where V8 allows about 134 million. Child lists nest at most 400 levels; a
-  child list inside itself is a TypeError (React overflows the stack).
+  10,000,000 items, where V8 allows about 134 million. The text and token ids of one fragment, or
+  of one prompt, take at most 536,870,888 bytes, and more is `RangeError: Invalid content size`. A
+  value that is gone through as a tree (`JSON.stringify`, the text of a list, child lists,
+  attributes, state, what a handler sends) comes to at most 10,000,000 values, and more is
+  `RangeError: Invalid value size`. A list or an object that is shared counts wherever it stands:
+  after `a = [a, a]` forty times, `a` takes little memory and is still too large to write out.
+  Child lists nest at most 400 levels; a child list inside itself is a TypeError (React overflows
+  the stack).
 
 ### 7.4 Not supported
 

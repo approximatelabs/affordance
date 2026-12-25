@@ -129,6 +129,7 @@ impl Tape {
 
     /// A number under `count`.
     pub fn pick(&mut self, count: usize) -> usize {
+        assert!(count > 0, "nothing to pick from");
         self.usize_range(0, count - 1)
     }
 
@@ -338,6 +339,8 @@ fn outcome(mut tape: Tape, property: &dyn Fn(&mut Tape)) -> Outcome {
         }));
     });
     let before = TRYING.replace(true);
+    // (A panic that an earlier property caught itself was said here too.)
+    SAID.set(None);
     let result = catch_unwind(AssertUnwindSafe(|| property(&mut tape)));
     TRYING.set(before);
     match result {
@@ -427,11 +430,15 @@ fn shrink(tape: Vec<u8>, cause: String, steps: usize, property: &dyn Fn(&mut Tap
             while best.get(at).is_some_and(|byte| *byte > 0) {
                 let mut next = best.clone();
                 next[at] -= 1;
-                let mut borrowed = next.clone();
-                if let Some(low) = borrowed.get_mut(at + 1) {
-                    *low = 255;
+                if take(&mut best, next.clone()) {
+                    continue;
                 }
-                if !take(&mut best, next) && !take(&mut best, borrowed) {
+                // (With no lower part, or one that is 255, that was the same tape.)
+                match next.get_mut(at + 1) {
+                    Some(low) if *low < 255 => *low = 255,
+                    _ => break,
+                }
+                if !take(&mut best, next) {
                     break;
                 }
             }
@@ -464,8 +471,18 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
+/// The tape's own tests, for a test program to run: this crate is a helper that builds none.
+#[doc(hidden)]
+pub fn run_self_tests() {
+    self_tests::a_failure_is_made_as_small_as_it_can_be();
+    self_tests::a_failures_tape_makes_the_same_values_again();
+    self_tests::a_failure_says_what_its_own_panic_said();
+    self_tests::a_draw_of_zeros_is_the_simplest_value_and_every_draw_is_in_its_range();
+    self_tests::values_a_property_does_not_speak_of_are_passed_over();
+    self_tests::a_search_for_a_smaller_tape_ends_after_its_steps();
+}
+
+mod self_tests {
     use super::*;
 
     fn plan(runs: u64) -> Plan {
@@ -482,8 +499,7 @@ mod tests {
         draw(&mut Tape::replay(&failure.tape))
     }
 
-    #[test]
-    fn a_failure_is_made_as_small_as_it_can_be() {
+    pub fn a_failure_is_made_as_small_as_it_can_be() {
         assert_eq!(smallest(Tape::u32, |n| *n < 1000), 1000);
         assert_eq!(smallest(Tape::u16, |n| *n < 256), 256);
         assert_eq!(smallest(|t| t.usize_range(5, 5000), |n| *n < 77), 77);
@@ -499,8 +515,7 @@ mod tests {
         assert_eq!(smallest(|t| t.utf8_string(12), |s| s.is_ascii()), "é");
     }
 
-    #[test]
-    fn a_failures_tape_makes_the_same_values_again() {
+    pub fn a_failures_tape_makes_the_same_values_again() {
         let draw = |t: &mut Tape| {
             (
                 t.utf8_string(9),
@@ -536,8 +551,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_draw_of_zeros_is_the_simplest_value_and_every_draw_is_in_its_range() {
+    /// A panic that a property caught itself is not what a later one failed with.
+    pub fn a_failure_says_what_its_own_panic_said() {
+        let fails = |t: &mut Tape| match t.u8() {
+            // (The hook hears this one, and not the one that is resumed.)
+            0 => drop(catch_unwind(|| panic!("caught"))),
+            _ => resume_unwind(Box::new("its own")),
+        };
+        assert!(matches!(outcome(Tape::replay(&[0]), &fails), Outcome::Held));
+        let Outcome::Failed(tape, cause) = outcome(Tape::replay(&[1]), &fails) else {
+            panic!("it does not fail")
+        };
+        assert_eq!((tape.as_slice(), cause.as_str()), ([1].as_slice(), "its own"));
+    }
+
+    pub fn a_draw_of_zeros_is_the_simplest_value_and_every_draw_is_in_its_range() {
         let mut zeros = Tape::replay(&[]);
         assert_eq!(
             (zeros.u64(), zeros.bool(), zeros.one_in(1), zeros.len_biased(9)),
@@ -564,8 +592,7 @@ mod tests {
         while t.u8() != 0 || t.u64() != 0 {}
     }
 
-    #[test]
-    fn values_a_property_does_not_speak_of_are_passed_over() {
+    pub fn values_a_property_does_not_speak_of_are_passed_over() {
         let even = |t: &mut Tape| {
             let n = t.u32();
             t.assume(n.is_multiple_of(2));
@@ -579,8 +606,7 @@ mod tests {
         assert!(said(&*none.err().unwrap()).starts_with("101 of 101 tapes"));
     }
 
-    #[test]
-    fn a_search_for_a_smaller_tape_ends_after_its_steps() {
+    pub fn a_search_for_a_smaller_tape_ends_after_its_steps() {
         let tried = Cell::new(0);
         let fails = |t: &mut Tape| {
             tried.set(tried.get() + 1);

@@ -231,6 +231,7 @@ fn stringify(v: &Value, separator: Option<&str>) -> Result<String, String> {
         ErrorName(usize, Value),
         ErrorMessage(usize, String),
     }
+    crate::value::check_text_size(v)?;
     let mut work = vec![Work::Value(v.clone(), separator.map(str::to_string))];
     let mut path = std::collections::HashSet::new();
     let mut out = StrBuf::default();

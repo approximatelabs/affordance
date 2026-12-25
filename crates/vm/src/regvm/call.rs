@@ -274,9 +274,13 @@ impl Drop for Interp<'_> {
         if std::thread::panicking() {
             return;
         }
-        let is_clear = |registers: &[Value]| registers.iter().all(|v| matches!(v, Value::Undef));
-        debug_assert!(is_clear(&self.reg_stack), "a finished run left a value in a register");
         if self.reg_stack.capacity() > KEPT_REGISTERS {
+            return;
+        }
+        // Whoever runs next must not find another run's value: registers that hold one are dropped.
+        let is_clear = self.reg_stack.iter().all(|v| matches!(v, Value::Undef));
+        debug_assert!(is_clear, "a finished run left a value in a register");
+        if !is_clear {
             return;
         }
         let room = (

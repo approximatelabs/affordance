@@ -443,6 +443,7 @@ impl View {
         for (handler, args) in handlers {
             let mut action_it = it.fork_for_action();
             let patch = action_it.call_handler(&handler, vec![Value::from_json(args)])?;
+            value::check_size(&patch)?;
             let mut next = (*state).clone();
             if let Value::Map(p) = &patch {
                 for (k, v) in p.read().iter() {
@@ -969,6 +970,8 @@ impl PreparedHandler<'_> {
             Some(effects::Settle::Err(e)) => return Err(e.text),
             _ => (false, Value::None),
         };
+        // (What it wrote to its state was checked as it was written.)
+        value::check_size(&patch)?;
         let value = if done { patch.to_wire() } else { serde_json::Value::Null };
         let mut writes = match &patch {
             Value::Map(m) => m.read().clone(),

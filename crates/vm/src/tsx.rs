@@ -14,7 +14,7 @@
 
 use crate::ast::*;
 use crate::parser::{
-    BUILTIN_TAGS, Import, Module, PResult, Parser, is_ident, is_ident_start, split_specials, to_target,
+    BUILTIN_TAGS, Guess, Import, Module, PResult, Parser, is_ident, is_ident_start, split_specials, to_target,
 };
 use crate::value::Value;
 use std::rc::Rc;
@@ -388,19 +388,16 @@ impl<'a> Parser<'a> {
         if self.peek() != b'<' {
             return;
         }
-        let save = self.pos;
-        self.pos += 1;
-        let ok = (|| -> PResult<()> {
+        self.guess(Guess::TypeArguments, |p| {
+            p.pos += 1;
             loop {
-                self.ts_type()?;
-                if !self.eat(",") {
-                    return self.expect(">");
+                p.ts_type().ok()?;
+                if !p.eat(",") {
+                    break;
                 }
             }
-        })();
-        if ok.is_err() || self.peek() != b'(' {
-            self.pos = save;
-        }
+            (p.eat(">") && p.peek() == b'(').then_some(())
+        });
     }
 
     /// A type. Parsing one never changes which props type the enclosing function has: a function
@@ -479,12 +476,14 @@ impl<'a> Parser<'a> {
         let c = self.peek_after_ws();
         if c == b'(' {
             // A function type `(a: T) => U`, or a parenthesized type.
-            let save = self.pos;
-            if self.tsx_params().is_ok() && self.eat("=>") {
+            let function = self.guess(Guess::FunctionType, |p| {
+                (p.tsx_params().is_ok() && p.eat("=>")).then_some(())
+            });
+            if function.is_some() {
                 self.ts_type()?;
                 return Ok(TsType::Func);
             }
-            self.pos = save + 1;
+            self.pos += 1;
             let t = self.ts_type()?;
             self.expect(")")?;
             return Ok(t);
@@ -633,39 +632,43 @@ impl<'a> Parser<'a> {
     /// the top of the body (the third result).
     pub(crate) fn tsx_params(&mut self) -> PResult<(Vec<Param>, Option<Vec<Param>>, Vec<(Sym, Pattern)>)> {
         self.expect("(")?;
-        // `({a, b = 1})`: a component's props object.
         self.props_type = None;
-        if self.peek_after_ws() == b'{' {
-            let save = self.pos;
-            if let Ok(pp) = self.props_pattern() {
-                let typed = self.peek_after_ws() == b':';
-                if typed {
-                    self.pos += 1;
-                    self.props_type = Some(self.ts_type()?);
-                }
-                if self.eat(")") {
-                    return Ok((vec![], Some(pp), vec![]));
-                }
-            }
-            self.pos = save;
-        }
         let mut ps = vec![];
         let mut patterns = vec![];
         if self.eat(")") {
             return Ok((ps, None, patterns));
         }
         loop {
+            let mut typed = false;
             let rest = self.eat("...");
             let name = if matches!(self.peek_after_ws(), b'[' | b'{') {
-                let p = self.binding_pattern()?;
+                let p = if ps.is_empty() && !rest && self.peek() == b'{' {
+                    let (fields, others) = self.object_pattern()?;
+                    if others.is_none() && fields.iter().all(|f| f.shorthand) {
+                        typed = self.peek_after_ws() == b':';
+                        if typed {
+                            self.pos += 1;
+                            self.props_type = Some(self.ts_type()?);
+                        }
+                        // `({a, b = 1})`: a component's props object.
+                        if self.eat(")") {
+                            return Ok((vec![], Some(fields.into_iter().map(Field::param).collect()), vec![]));
+                        }
+                    }
+                    object(fields, others)
+                } else {
+                    self.binding_pattern()?
+                };
                 let tmp: Sym = Rc::from(format!("__arg{}", ps.len()));
                 patterns.push((tmp.clone(), p));
                 tmp
             } else {
                 self.ident()?
             };
-            self.eat("?"); // TypeScript optional parameter
-            self.skip_type_annotation()?;
+            if !typed {
+                self.eat("?"); // TypeScript optional parameter
+                self.skip_type_annotation()?;
+            }
             let default = if self.eat("=") { Some(self.expr()?) } else { None };
             ps.push(Param { name, default, rest });
             if self.eat(")") {
@@ -680,29 +683,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok((ps, None, patterns))
-    }
-
-    /// `{a, b = 1}` with plain names and defaults only (a props object).
-    fn props_pattern(&mut self) -> PResult<Vec<Param>> {
-        self.expect("{")?;
-        let mut pp = vec![];
-        loop {
-            if self.eat("}") {
-                break;
-            }
-            let name = self.ident()?;
-            let default = if self.eat("=") { Some(self.expr()?) } else { None };
-            pp.push(Param {
-                name,
-                default,
-                rest: false,
-            });
-            if !self.eat(",") {
-                self.expect("}")?;
-                break;
-            }
-        }
-        Ok(pp)
     }
 
     /// A binding pattern: a name, `[a, , b = 1, ...rest]` or `{a, b: c, [k]: d = 1, ...rest}`.
@@ -741,53 +721,62 @@ impl<'a> Parser<'a> {
                 Ok(Pattern::Array(items, rest))
             }
             b'{' => {
-                self.pos += 1;
-                let mut items = vec![];
-                let mut rest = None;
-                loop {
-                    if self.eat("}") {
-                        break;
-                    }
-                    if self.eat("...") {
-                        rest = Some(self.ident()?);
-                        self.eat(",");
-                        self.expect("}")?;
-                        break;
-                    }
-                    self.ws();
-                    let (key, shorthand) = if self.peek() == b'[' {
-                        self.pos += 1;
-                        let k = self.expr()?;
-                        self.expect("]")?;
-                        (k, None)
-                    } else if self.peek() == b'"' || self.peek() == b'\'' {
-                        (Expr::Lit(Value::string(self.string_lit()?)), None)
-                    } else if self.peek().is_ascii_digit() {
-                        let Expr::Lit(v) = self.primary()? else { unreachable!() };
-                        (Expr::Lit(Value::string(crate::jsvalue::to_string(&v))), None)
-                    } else {
-                        let n = self.ident()?;
-                        (Expr::Lit(Value::Str(n.clone().into())), Some(n))
-                    };
-                    let p = if self.eat(":") {
-                        self.binding_pattern()?
-                    } else {
-                        match shorthand {
-                            Some(n) => Pattern::Name(n),
-                            None => return self.err("expected `:` after a computed or quoted key in a pattern"),
-                        }
-                    };
-                    let d = if self.eat("=") { Some(self.expr()?) } else { None };
-                    items.push((key, p, d));
-                    if !self.eat(",") {
-                        self.expect("}")?;
-                        break;
-                    }
-                }
-                Ok(Pattern::Object(items, rest))
+                let (fields, rest) = self.object_pattern()?;
+                Ok(object(fields, rest))
             }
             _ => Ok(Pattern::Name(self.ident()?)),
         }
+    }
+
+    /// At a `{`: a pattern's fields, and the name its other fields go to.
+    fn object_pattern(&mut self) -> PResult<(Vec<Field>, Option<Sym>)> {
+        self.pos += 1;
+        let mut fields = vec![];
+        let mut rest = None;
+        loop {
+            if self.eat("}") {
+                break;
+            }
+            if self.eat("...") {
+                rest = Some(self.ident()?);
+                self.eat(",");
+                self.expect("}")?;
+                break;
+            }
+            self.ws();
+            let (key, name) = if self.peek() == b'[' {
+                self.pos += 1;
+                let k = self.expr()?;
+                self.expect("]")?;
+                (k, None)
+            } else if self.peek() == b'"' || self.peek() == b'\'' {
+                (Expr::Lit(Value::string(self.string_lit()?)), None)
+            } else if self.peek().is_ascii_digit() {
+                let Expr::Lit(v) = self.primary()? else { unreachable!() };
+                (Expr::Lit(Value::string(crate::jsvalue::to_string(&v))), None)
+            } else {
+                let n = self.ident()?;
+                (Expr::Lit(Value::Str(n.clone().into())), Some(n))
+            };
+            let shorthand = !self.eat(":");
+            let pattern = match name {
+                _ if !shorthand => self.binding_pattern()?,
+                Some(n) => Pattern::Name(n),
+                None => return self.err("expected `:` after a computed or quoted key in a pattern"),
+            };
+            let default = if self.eat("=") { Some(self.expr()?) } else { None };
+            fields.push(Field {
+                key,
+                pattern,
+                default,
+                shorthand,
+            });
+            if !self.eat(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        Ok((fields, rest))
     }
 
     /// A function's body block, with its destructured parameters bound first and its `var`s
@@ -859,54 +848,48 @@ impl<'a> Parser<'a> {
         let save = self.pos;
         self.props_type = None;
         self.ws();
-        // `<T,>(x: T) => ..`: a generic arrow (TSX writes `<T,>` so it is not an element).
-        if self.peek() == b'<' && (self.skip_type_params().is_err() || self.peek_after_ws() != b'(') {
-            self.pos = save;
-            return Ok(None);
-        }
-        // A parenthesis is a parameter list only if `=>` (or a return type) follows its close.
-        // Checked by scanning, before parsing it as one: parsing first and backing out parsed
-        // every nested parenthesis twice, which doubled the time for each level of `(a = (a = ..))`.
-        if self.peek() == b'(' && !self.arrow_follows_parenthesis() {
-            self.pos = save;
-            return Ok(None);
-        }
-        let parenthesized = self.peek() == b'(';
-        let (params, props, patterns) = if self.peek() == b'(' {
-            match self.tsx_params() {
-                Ok(p) => p,
-                Err(_) => {
+        let (params, props, patterns) = if matches!(self.peek(), b'(' | b'<') {
+            let read = self.guess(Guess::Arrow, |p| {
+                // `<T,>(x: T) => ..`: a generic arrow (TSX writes `<T,>` so it is not an element).
+                if p.skip_type_params().is_err() || p.peek_after_ws() != b'(' {
+                    return None;
+                }
+                // A parenthesis is a parameter list only if `=>` (or a return type) follows its
+                // close: checked by scanning, before parsing it as one.
+                if !p.arrow_follows_parenthesis() {
+                    return None;
+                }
+                let params = p.tsx_params().ok()?;
+                let props_type = p.props_type.take();
+                p.skip_type_annotation().ok()?;
+                p.props_type = props_type;
+                p.eat("=>").then_some(params)
+            });
+            match read {
+                Some(params) => params,
+                None => {
                     self.pos = save;
                     return Ok(None);
                 }
             }
         } else if is_ident_start(self.peek()) {
-            (
-                vec![Param {
-                    name: self.ident()?,
-                    default: None,
-                    rest: false,
-                }],
-                None,
-                vec![],
-            )
+            // (No return type: after a bare `x`, a `:` belongs to what encloses it, as in
+            // `flag ? id : x => x * 2`.)
+            let name = self.ident()?;
+            if !self.eat("=>") {
+                self.pos = save;
+                return Ok(None);
+            }
+            let param = Param {
+                name,
+                default: None,
+                rest: false,
+            };
+            (vec![param], None, vec![])
         } else {
             return Ok(None);
         };
         let props_type = self.props_type.take();
-        // A return type follows a parameter list only: after a bare `x`, a `:` belongs to what
-        // encloses it (`flag ? id : x => x * 2`).
-        let typed = if parenthesized {
-            self.skip_type_annotation()
-        } else {
-            Ok(())
-        };
-        self.ws();
-        if typed.is_err() || !self.starts("=>") {
-            self.pos = save;
-            return Ok(None);
-        }
-        self.pos += 2;
         let body = if self.peek_after_ws() == b'{' {
             LambdaBody::Block(self.tsx_function_body(&params, &props, patterns, is_async)?)
         } else {
@@ -1267,13 +1250,20 @@ impl<'a> Parser<'a> {
         nl
     }
 
-    /// `const`/`let`/`var` declarators after the keyword (no terminator).
-    fn declarations(&mut self, kind: &str) -> PResult<Vec<Stmt>> {
+    /// `const`/`let`/`var` declarators after the keyword (no terminator). `first`: what the first one
+    /// declares, when it (and its type) has been read.
+    fn declarations(&mut self, kind: &str, mut first: Option<Pattern>) -> PResult<Vec<Stmt>> {
         let mut out = vec![];
         let var = kind == "var" && !self.var_scopes.is_empty();
         loop {
-            let p = self.binding_pattern()?;
-            self.skip_type_annotation()?;
+            let p = match first.take() {
+                Some(p) => p,
+                None => {
+                    let p = self.binding_pattern()?;
+                    self.skip_type_annotation()?;
+                    p
+                }
+            };
             let e = if self.eat("=") { Some(self.expr()?) } else { None };
             let mut names = vec![];
             p.names(&mut names);
@@ -1350,7 +1340,7 @@ impl<'a> Parser<'a> {
         }
         for kind in ["const", "let", "var"] {
             if self.eat(kind) {
-                let mut out = self.declarations(kind)?;
+                let mut out = self.declarations(kind, None)?;
                 self.end_stmt()?;
                 // `const name = (..) => ..`: the function is named for its binding, and takes the doc.
                 if let [Stmt::Let(n, Expr::Lambda(l))] = out.as_mut_slice()
@@ -1507,34 +1497,28 @@ impl<'a> Parser<'a> {
         }
         if self.peek_after_ws() == b'[' {
             // `[a, b] = e;` destructuring assignment
-            let save = self.pos;
-            self.pos += 1;
-            let mut targets = vec![];
-            let ok = loop {
-                let e = match self.postfix() {
-                    Ok(e) => e,
-                    Err(_) => break false,
-                };
-                match to_target(e) {
-                    Ok(t) => targets.push(t),
-                    Err(_) => break false,
+            let targets = self.guess(Guess::Targets, |p| {
+                p.pos += 1;
+                let mut targets = vec![];
+                loop {
+                    targets.push(to_target(p.postfix().ok()?).ok()?);
+                    if p.eat("]") {
+                        break;
+                    }
+                    if !p.eat(",") {
+                        return None;
+                    }
                 }
-                if self.eat("]") {
-                    break self.peek_after_ws() == b'=' && self.peek_at(1) != b'=' && {
-                        self.pos += 1;
-                        true
-                    };
-                }
-                if !self.eat(",") {
-                    break false;
-                }
-            };
-            if ok {
+                (p.peek_after_ws() == b'=' && p.peek_at(1) != b'=').then(|| {
+                    p.pos += 1;
+                    targets
+                })
+            });
+            if let Some(targets) = targets {
                 let e = self.expr()?;
                 self.end_stmt()?;
                 return Ok(vec![Stmt::AssignPattern(targets, e)]);
             }
-            self.pos = save;
         }
         let e = self.expr()?;
         self.end_stmt()?;
@@ -1551,13 +1535,13 @@ impl<'a> Parser<'a> {
 
     fn for_stmt_inner(&mut self) -> PResult<Vec<Stmt>> {
         self.expect("(")?;
-        let save = self.pos;
-        let is_const = self.starts_ws("const");
-        if self.eat("const") || self.eat("let") || self.eat("var") {
+        let init = if self.peek_after_ws() == b';' {
+            vec![]
+        } else if let Some(kind) = ["const", "let", "var"].into_iter().find(|k| self.eat(k)) {
             let p = self.binding_pattern()?;
             let mut names = vec![];
             p.names(&mut names);
-            self.declare(names, is_const);
+            self.declare(names, kind == "const");
             self.skip_type_annotation()?;
             let keys = self.eat("in");
             if keys || self.eat("of") {
@@ -1566,12 +1550,7 @@ impl<'a> Parser<'a> {
                 let it = if keys { Expr::Keys(Box::new(it)) } else { it };
                 return Ok(vec![Stmt::For(p, it, self.tsx_body()?)]);
             }
-            self.pos = save;
-        }
-        let init = if self.peek_after_ws() == b';' {
-            vec![]
-        } else if let Some(kind) = ["const", "let", "var"].into_iter().find(|k| self.eat(k)) {
-            self.declarations(kind)?
+            self.declarations(kind, Some(p))?
         } else {
             vec![expr_stmt(self.expr()?)]
         };
@@ -1862,6 +1841,33 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
+}
+
+/// A field of an object pattern: `key: pattern = default`, or `name = default` alone (`shorthand`).
+struct Field {
+    key: Expr,
+    pattern: Pattern,
+    default: Option<Expr>,
+    shorthand: bool,
+}
+
+impl Field {
+    /// A shorthand field as a component's prop.
+    fn param(self) -> Param {
+        let Pattern::Name(name) = self.pattern else {
+            unreachable!("a shorthand field is a name")
+        };
+        Param {
+            name,
+            default: self.default,
+            rest: false,
+        }
+    }
+}
+
+fn object(fields: Vec<Field>, rest: Option<Sym>) -> Pattern {
+    let fields = fields.into_iter().map(|f| (f.key, f.pattern, f.default));
+    Pattern::Object(fields.collect(), rest)
 }
 
 /// The names a function's parameters bind (none of them `const`).

@@ -82,9 +82,15 @@ enum Call {
     Body(Option<Rc<crate::effects::Promise>>),
 }
 
-/// Steps (loop iterations and function calls) one render or handler run may take: a runaway
-/// view is an error, never a hung worker that hosts other instances.
+/// The steps one render or handler run may take: a runaway view is an error, never a hung worker
+/// that hosts other instances. A loop iteration or a function call is one step, and a component
+/// element is five: its call and `COMPONENT_STEPS`. What a value or a fragment comes to is bounded
+/// apart from the steps that made it (`value::MAX_TREE_VALUES`, `emit::MAX_CONTENT`).
 pub const FUEL: u64 = 10_000_000;
+
+/// The steps a component element takes besides the call it makes: its styles, its place among its
+/// siblings and what it lays out take about as long as this many calls.
+pub(crate) const COMPONENT_STEPS: u64 = 4;
 
 thread_local! {
     static COLLECT_AT_INPUT_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -424,17 +430,17 @@ fn tdz_error<T>(name: &str) -> RResult<T> {
 impl Interp<'_> {
     /// The string a fragment stands for: text as is, tokens as their token text.
     fn frag_text(&self, f: &[Item]) -> RResult<String> {
-        let mut out = String::new();
+        let mut out = crate::jsvalue::StrBuf::default();
         for it in f {
             match it {
-                Item::Text(t) => out.push_str(t),
+                Item::Text(t) => out.append(t)?,
                 Item::Tok(id) => {
                     if let Some((k, _)) = self
                         .specials
                         .iter()
                         .find(|(_, v)| matches!(v, Value::Int(i) if *i == *id as i64))
                     {
-                        out.push_str(k);
+                        out.append(k)?;
                     }
                 }
                 Item::Tokens(..) => {
@@ -446,7 +452,7 @@ impl Interp<'_> {
                 _ => {}
             }
         }
-        Ok(out)
+        Ok(out.into_string())
     }
 }
 
@@ -706,6 +712,7 @@ impl<'p> Interp<'p> {
         // The props object the app sees: the runtime's state, frozen (the runtime keeps it).
         let props = Value::Map(Rc::new(crate::value::Obj::frozen((*self.globals).clone())));
         let v = self.invoke(&f, vec![props])?;
+        check_children(&v)?;
         let mut tail = vec![];
         // `useEvent` listeners: zero-token spans, as `<aff event=name onCallback>` lays out.
         for (event, f) in std::mem::take(&mut self.event_decls) {
@@ -1060,7 +1067,8 @@ impl<'p> Interp<'p> {
         if self.steps > FUEL {
             self.out_of_fuel = true;
             return err(format!(
-                "out of fuel: more than {FUEL} steps (loop iterations and calls) in one render or handler"
+                "out of fuel: more than {FUEL} steps in one render or handler (a loop iteration or a call is one step, a component element is {})",
+                1 + COMPONENT_STEPS
             ));
         }
         Ok(())
@@ -1131,6 +1139,7 @@ impl<'p> Interp<'p> {
                 changed: false,
             })
         }
+        crate::value::check_text_size(list)?;
         let Some(first) = frame(list) else { return Ok(None) };
         let mut open = std::collections::HashSet::from([first.at]);
         let mut stack = vec![first];
@@ -1289,9 +1298,11 @@ impl<'p> Interp<'p> {
 
     /// `memoScan(items, init, step, deps)`: see `memo.rs`.
     pub(crate) fn memo_scan(&mut self, site: usize, a: Vec<Value>) -> RResult<Value> {
-        let Some(Value::List(items)) = a.first().cloned() else {
+        let Some(Value::List(items)) = a.first() else {
             return err("memoScan(items, init, step, deps): items must be a list");
         };
+        // (The items as they are now: a step may write to the list.)
+        let items = items.read().clone();
         let init = a.get(1).cloned().unwrap_or(Value::Undef);
         let Some(step) = a.get(2) else {
             return err("memoScan(items, init, step, deps): no step");
@@ -1303,19 +1314,16 @@ impl<'p> Interp<'p> {
             *c += 1;
             (site, path, *c - 1)
         };
-        // What the store keeps never changes: its init, deps, items, and each step's state and out
-        // are frozen.
+        // What a scan keeps never changes: its init, deps, items, and each step's state and out are
+        // frozen. With no store to keep them in they are frozen all the same, so that a program that
+        // writes to one of them fails in every render and not only in an agent's.
         let kept = self.memo.is_some();
-        if kept {
-            crate::value::freeze(&init);
-            crate::value::freeze(&deps);
-            for x in items.read().iter() {
-                crate::value::freeze(x)
-            }
-        }
+        crate::value::freeze(&init);
+        crate::value::freeze(&deps);
+        items.iter().for_each(crate::value::freeze);
         // The kept prefix: items equal to a kept variant's.
         let (start, mut states, mut outs) = match &self.memo {
-            Some(m) => m.borrow_mut().resume(&key, &deps, &init, &items.read()),
+            Some(m) => m.borrow_mut().resume(&key, &deps, &init, &items),
             None => (0, vec![], vec![]),
         };
         let mut state = if start == 0 {
@@ -1329,16 +1337,12 @@ impl<'p> Interp<'p> {
                      states: &mut Vec<Value>,
                      outs: &mut Vec<Value>|
          -> RResult<Value> {
-            let len = items.read().len();
-            if from == len {
+            if from == items.len() {
                 return Ok(state);
             }
             it.calling(step, Value::Undef, |it, step| {
-                for i in from..len {
-                    let Some(item) = items.read().get(i).cloned() else {
-                        break;
-                    };
-                    let r = it.call_back(step, [state, item, Value::Int(i as i64)])?;
+                for (i, item) in items.iter().enumerate().skip(from) {
+                    let r = it.call_back(step, [state, item.clone(), Value::Int(i as i64)])?;
                     let Value::List(pair) = r else {
                         return err("memoScan: step must return [state, out]");
                     };
@@ -1348,10 +1352,12 @@ impl<'p> Interp<'p> {
                     };
                     // What a step made is the cache's: a recovery image may not hold it, since a
                     // cold cache would make a new object where the original reuses this one.
-                    if kept {
-                        crate::value::freeze_derived(&s);
-                        crate::value::freeze_derived(&o);
-                    }
+                    let freeze = match kept {
+                        true => crate::value::freeze_derived,
+                        false => crate::value::freeze,
+                    };
+                    freeze(&s);
+                    freeze(&o);
                     states.push(s.clone());
                     outs.push(o);
                     state = s;
@@ -1367,7 +1373,7 @@ impl<'p> Interp<'p> {
                 if let Some(m) = &self.memo
                     && !states.is_empty()
                 {
-                    let prefix = items.read()[..states.len()].to_vec();
+                    let prefix = items[..states.len()].to_vec();
                     m.borrow_mut().put(
                         key,
                         crate::memo::Entry {
@@ -1387,7 +1393,7 @@ impl<'p> Interp<'p> {
             {
                 let mut m = m.borrow_mut();
                 m.reused += start;
-                m.computed += items.read().len() - start;
+                m.computed += items.len() - start;
             }
             if m.borrow().verify && start > 0 {
                 let (mut s2, mut o2) = (vec![], vec![]);
@@ -1407,7 +1413,7 @@ impl<'p> Interp<'p> {
                     _module: self.scope.clone(),
                     deps,
                     init,
-                    items: items.read().to_vec(),
+                    items,
                     states,
                     outs: outs.clone(),
                 },
@@ -1812,7 +1818,7 @@ impl<'p> Interp<'p> {
                     Value::List(_) => {
                         let mut cap = crate::emit::Capture::default();
                         emit_child(&a0, &mut cap)?;
-                        Value::Frag(Rc::new(cap.into_items()))
+                        Value::Frag(Rc::new(cap.into_items()?))
                     }
                     v => v.clone(),
                 };
@@ -1889,7 +1895,7 @@ impl<'p> Interp<'p> {
                     (Value::Str(Text::Heap(s)), Some((cache, true))) => cache.borrow_mut().count(enc, s),
                     (Value::Str(s), _) => enc.try_count_run(s),
                     (Value::Frag(f), _) => enc.try_count_run(&self.frag_text(f)?),
-                    (v, _) => enc.try_count_run(&crate::jsvalue::to_string(v)),
+                    (v, _) => enc.try_count_run(&crate::jsvalue::try_to_string(v)?),
                 }? as i64)
             }
             // textContent(content): the text laid-out content stands for, as the browser's
@@ -1947,6 +1953,7 @@ impl<'p> Interp<'p> {
                 if matches!(a0, Value::Frag(_)) {
                     a0
                 } else {
+                    crate::value::check_size(&a0)?;
                     Value::string(a0.to_py_str())
                 }
             }
@@ -2031,7 +2038,8 @@ impl<'p> Interp<'p> {
                         v => match crate::value::check_graph(v, crate::value::MAX_DATA_NESTING) {
                             Ok(()) => v.to_wire().to_string(),
                             Err(crate::value::GraphFault::Cycle) => "[Circular]".to_string(),
-                            Err(_) => "[nested too deeply to print]".to_string(),
+                            Err(crate::value::GraphFault::Deep) => "[nested too deeply to print]".to_string(),
+                            Err(crate::value::GraphFault::Large) => "[too large to print]".to_string(),
                         },
                     })
                     .collect::<Vec<_>>()
@@ -2387,75 +2395,65 @@ pub const MAX_CHILD_NESTING: usize = 400;
 /// React-style child rendering: strings as text, numbers as JavaScript prints them, arrays spliced,
 /// fragments replayed; true/false/null/undefined render nothing; objects are an error. A list
 /// inside itself is a TypeError, and lists nested past `MAX_CHILD_NESTING` a RangeError (where
-/// React's recursion would exhaust the stack).
+/// React's recursion would exhaust the stack), as are lists that share so much that they come to
+/// more children than there is time to go through.
 pub fn emit_child(v: &Value, out: &mut dyn Out) -> RResult<()> {
-    emit_nested(v, out, None)
+    check_children(v)?;
+    emit_checked(v, out)
 }
 
 /// `emit_child` of a value that is not needed again: what only it holds is moved.
 pub(crate) fn emit_owned(v: Value, out: &mut dyn Out) -> RResult<()> {
-    emit_last(v, out, None)
+    check_children(&v)?;
+    emit_last(v, out)
 }
 
-/// `emit_nested` of a value that is not needed again.
-fn emit_last(v: Value, out: &mut dyn Out, open: Option<&Open>) -> RResult<()> {
+/// `Err` for lists that cannot be gone through child by child.
+pub(crate) fn check_children(v: &Value) -> RResult<()> {
+    use crate::value::GraphFault;
+    if !matches!(v, Value::List(_)) {
+        return Ok(());
+    }
+    match crate::value::check_graph(v, MAX_CHILD_NESTING) {
+        Ok(()) => Ok(()),
+        Err(GraphFault::Cycle) => err("TypeError: a child list contains itself (a circular structure cannot render)"),
+        Err(GraphFault::Deep) => err(format!(
+            "RangeError: child lists nest more than {MAX_CHILD_NESTING} levels"
+        )),
+        Err(GraphFault::Large) => err(crate::value::too_large()),
+    }
+}
+
+/// `emit_checked` of a value that is not needed again.
+pub(crate) fn emit_last(v: Value, out: &mut dyn Out) -> RResult<()> {
     match v {
         Value::Frag(items) => match Rc::try_unwrap(items) {
             Ok(items) => out.take(items),
             Err(items) => out.replay(&items),
         },
-        // (A list that nothing else holds is not inside itself.)
-        Value::List(list) if open.is_none() && Rc::strong_count(&list) == 1 => {
-            let here = Open {
-                list: &list,
-                depth: 1,
-                up: None,
-            };
-            for x in list.take_items() {
-                emit_last(x, out, Some(&here))?;
-            }
-            Ok(())
-        }
-        v => emit_nested(&v, out, open),
+        Value::List(list) if Rc::strong_count(&list) == 1 => stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+            list.take_items().into_iter().try_for_each(|x| {
+                emit_last(x, out)?;
+                out.room()
+            })
+        }),
+        v => emit_checked(&v, out),
     }
 }
 
-/// The lists being spliced, innermost first.
-struct Open<'a> {
-    list: &'a Rc<crate::value::Arr>,
-    depth: usize,
-    up: Option<&'a Open<'a>>,
-}
-
-fn emit_nested(v: &Value, out: &mut dyn Out, open: Option<&Open>) -> RResult<()> {
+/// `emit_child` of a value that `check_children` has passed, or a child of one.
+pub(crate) fn emit_checked(v: &Value, out: &mut dyn Out) -> RResult<()> {
     match v {
         Value::Str(s) => out.text_rc(&s.to_rc()),
         // Numbers print as JavaScript does (`2.0` is `2`).
         Value::Int(_) | Value::BigInt(_) | Value::Float(_) => out.text(&crate::jsvalue::to_string(v)),
         Value::Bool(_) | Value::None | Value::Undef => {}
-        Value::List(l) => {
-            let mut up = open;
-            while let Some(o) = up {
-                if Rc::ptr_eq(o.list, l) {
-                    return err("TypeError: a child list contains itself (a circular structure cannot render)");
-                }
-                up = o.up;
-            }
-            let depth = open.map_or(1, |o| o.depth + 1);
-            if depth > MAX_CHILD_NESTING {
-                return err(format!(
-                    "RangeError: child lists nest more than {MAX_CHILD_NESTING} levels"
-                ));
-            }
-            let here = Open {
-                list: l,
-                depth,
-                up: open,
-            };
-            stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
-                l.read().iter().try_for_each(|x| emit_nested(x, out, Some(&here)))
-            })?;
-        }
+        Value::List(l) => stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+            l.read().iter().try_for_each(|x| {
+                emit_checked(x, out)?;
+                out.room()
+            })
+        })?,
         Value::Frag(f) => out.replay(f)?,
         Value::Token(id, _) => out.tok(*id),
         other => {
@@ -2627,8 +2625,15 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> RResult<Value> {
         // Tokens and text concatenate into a fragment (a token is never text). Other values are
         // not silently printed into a prompt: convert them first (`String(x)`, `JSON.stringify(x)`).
         BinOp::Add if matches!(a, Token(..) | Frag(_)) || matches!(b, Token(..) | Frag(_)) => {
-            let room = |v: &Value| if let Frag(f) = v { f.len() } else { 1 };
-            let mut items = Vec::with_capacity(room(a) + room(b));
+            // (Of both, before either is copied: a string made of parts is only now joined.)
+            let weight = |v: &Value| match v {
+                Frag(items) => crate::emit::weight_of(items),
+                Str(s) => crate::emit::ITEM.saturating_add(s.len()),
+                _ => crate::emit::ITEM,
+            };
+            crate::emit::room_for(weight(a).saturating_add(weight(b)))?;
+            let len = |v: &Value| if let Frag(items) = v { items.len() } else { 1 };
+            let mut items = Vec::with_capacity(len(a) + len(b));
             for v in [a, b] {
                 match v {
                     Token(id, _) => items.push(crate::emit::Item::Tok(*id)),
@@ -2779,7 +2784,8 @@ fn js_global(name: &str, a: &[Value]) -> RResult<Value> {
                 Err(crate::value::GraphFault::Cycle) => {
                     return err("TypeError: Converting circular structure to JSON");
                 }
-                Err(_) => return err("RangeError: JSON nesting exceeds 400 levels"),
+                Err(crate::value::GraphFault::Deep) => return err("RangeError: JSON nesting exceeds 400 levels"),
+                Err(crate::value::GraphFault::Large) => return err(crate::value::too_large()),
             }
             Value::string(format.text(&a0)?)
         }
@@ -2788,9 +2794,13 @@ fn js_global(name: &str, a: &[Value]) -> RResult<Value> {
         // passes through, keeping its tokens and spans.
         "formatPythonValue" => match a0 {
             Value::Frag(_) => a0,
-            _ => Value::string(a0.to_py_str()),
+            _ => {
+                crate::value::check_size(&a0)?;
+                Value::string(a0.to_py_str())
+            }
         },
         "formatPythonRepr" => {
+            crate::value::check_size(&a0)?;
             let mut s = String::new();
             a0.py_repr(&mut s);
             Value::string(s)
@@ -2876,6 +2886,7 @@ fn not_json(v: &Value) -> Option<String> {
             "nested more than {} levels deep",
             crate::value::MAX_DATA_NESTING
         )),
+        Err(crate::value::GraphFault::Large) => Some(format!("more than {} values", crate::value::MAX_TREE_VALUES)),
     }
 }
 

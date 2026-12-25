@@ -64,36 +64,24 @@ fn not_callable(v: &Value) -> String {
     )
 }
 
-/// `$$ $& $\` $'` in a replacement string (a string pattern has no groups: `$1` stays as is).
-fn substitute(with: &str, matched: &str, before: &str, after: &str) -> String {
-    let mut out = String::with_capacity(with.len());
-    let mut chars = with.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '$' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('$') => {
-                chars.next();
-                out.push('$');
-            }
-            Some('&') => {
-                chars.next();
-                out.push_str(matched);
-            }
-            Some('`') => {
-                chars.next();
-                out.push_str(before);
-            }
-            Some('\'') => {
-                chars.next();
-                out.push_str(after);
-            }
-            _ => out.push('$'),
-        }
+/// `$$ $& $\` $'` in a replacement string (a string pattern has no groups: `$1` stays as is), written
+/// after `out`.
+fn substitute(with: &str, matched: &str, before: &str, after: &str, out: &mut js::StrBuf) -> Result<(), String> {
+    let mut rest = with;
+    while let Some(at) = rest.find('$') {
+        out.append(&rest[..at])?;
+        rest = &rest[at + 1..];
+        let (piece, taken) = match rest.as_bytes().first() {
+            Some(b'$') => ("$", 1),
+            Some(b'&') => (matched, 1),
+            Some(b'`') => (before, 1),
+            Some(b'\'') => (after, 1),
+            _ => ("$", 0),
+        };
+        out.append(piece)?;
+        rest = &rest[taken..];
     }
-    out
+    out.append(rest)
 }
 
 /// ICU root-collation order for ASCII (`localeCompare`): punctuation and symbols, then digits,
@@ -2120,7 +2108,7 @@ impl<'p> Interp<'p> {
                 let mut last = 0;
                 for p in at {
                     out.push_str(&s[last..p]);
-                    let rep = if callable(&with) {
+                    if callable(&with) {
                         let r = self.call_value(
                             &with,
                             vec![
@@ -2129,11 +2117,11 @@ impl<'p> Interp<'p> {
                                 Value::Str(s.clone()),
                             ],
                         )?;
-                        js::to_string(&r)
+                        out.append(&js::to_string(&r))?;
                     } else {
-                        substitute(&js::to_string(&with), &pat, &s[..p], &s[p + pat.len()..])
-                    };
-                    out.append(&rep)?;
+                        let after = &s[p + pat.len()..];
+                        substitute(&js::to_string(&with), &pat, &s[..p], after, &mut out)?;
+                    }
                     last = p + pat.len();
                 }
                 out.append(&s[last..])?;
@@ -2198,6 +2186,10 @@ impl<'p> Interp<'p> {
             _ => None,
         };
         let replacer = if callable(&replacer) { Some(replacer) } else { None };
+        // (A replacer or a list of fields may leave most of it out.)
+        if replacer.is_none() && fields.is_none() {
+            crate::value::check_size(&v)?;
+        }
         let mut out = js::StrBuf::default();
         let mut wrapper = Map::default();
         wrapper.insert(Rc::from(""), v.clone());

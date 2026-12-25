@@ -216,9 +216,11 @@ pub struct Encoder {
     pub added: HashMap<String, u32>,
     /// How each added token strips the whitespace around it.
     pub(crate) flags: HashMap<u32, TokFlags>,
-    /// Set when a run that does not start the prompt gets other ids than one that does (Metaspace
-    /// `prepend_scheme: first`): a special token, which encodes with such a run after it as that
-    /// token and then the run's ids.
+    /// Whether a run that starts the prompt can get other ids than the same run after its start, as
+    /// with Metaspace `prepend_scheme: first`.
+    pub(crate) position_sensitive: bool,
+    /// A special token of a tokenizer that is `position_sensitive`, if it has one that takes no
+    /// space beside it: before a run it encodes as itself and then the run's ids after the start.
     pub nonfirst_prefix: Option<(String, u32)>,
     /// The added tokens' texts and ids.
     pub special_strings: Vec<(String, u32)>,
@@ -226,6 +228,9 @@ pub struct Encoder {
     pub identity: String,
     /// The search for `special_strings`: leftmost and then longest, like the tokenizer's own.
     pub special_ac: Option<Strings>,
+    /// The search for the other added tokens it looks for in the text as written: those found only
+    /// where no word character touches them (`single_word`).
+    single_words: Option<Strings>,
     /// Set when the tokenizer has a quick way through its pipeline, for ids only
     /// (`encode_direct`), as those of nearly all models do.
     pub direct: Option<Direct>,
@@ -285,11 +290,16 @@ impl Encoder {
         special_strings.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
         // Whether a run's position (first in the prompt or not) changes its ids.
         let probes = ["hello world", " hello", "\nhi", "Hi there", "[INST]", "▁x", "  two"];
-        let mut differs = false;
+        let mut position_sensitive = false;
         for probe in probes {
-            differs |= tok.encode(probe, true, false)? != tok.encode(probe, false, false)?;
+            position_sensitive |= tok.encode(probe, true, false)? != tok.encode(probe, false, false)?;
         }
         let special_ac = Strings::new(special_strings.iter().map(|(text, _)| text.as_str()));
+        let single_words = tok
+            .added()
+            .iter()
+            .filter(|t| t.single_word && !(t.normalized && tok.normalizes()));
+        let single_words = Strings::new(single_words.map(|t| t.content.as_str()));
         let direct = tok.is_quick().then_some(Direct(()));
         let tok = Arc::new(tok);
         Ok(Encoder {
@@ -298,8 +308,10 @@ impl Encoder {
             tok_safe: FastTokenizer::new(tok, true),
             added,
             flags,
-            nonfirst_prefix: prefix.filter(|_| differs),
+            position_sensitive,
+            nonfirst_prefix: prefix.filter(|_| position_sensitive),
             special_ac: (!special_ac.is_empty()).then_some(special_ac),
+            single_words: (!single_words.is_empty()).then_some(single_words),
             special_strings,
             identity: crate::sha256_hex(json.as_bytes()),
             direct,
@@ -335,7 +347,7 @@ impl Encoder {
     /// position, or the text holds an added token.
     pub fn encode_direct(&self, s: &str) -> Option<Vec<u32>> {
         let special = self.special_ac.as_ref().is_some_and(|all| all.is_match(s));
-        if special || self.direct.is_none() || self.nonfirst_prefix.is_some() {
+        if special || self.direct.is_none() || self.position_sensitive {
             return None;
         }
         self.try_encode_run(s, true, false).ok()
@@ -345,7 +357,7 @@ impl Encoder {
     /// not: no added token can be read in it, and safe text is read with the whole vocabulary.
     fn reads_alike(&self, s: &str) -> bool {
         let tok = self.tok.inner();
-        self.nonfirst_prefix.is_none()
+        !self.position_sensitive
             && !tok.is_restricted()
             && tok.added().len() == self.special_strings.len()
             && !self.special_ac.as_ref().is_some_and(|all| all.is_match(s))
@@ -477,6 +489,8 @@ fn text_only(tok: &mut Tokenizer) -> Result<(), String> {
 /// renders used (a window), not everything a long run ever rendered.
 #[derive(Default)]
 pub struct RunCache {
+    /// The tokenizer whose ids it holds (`Encoder::identity`), once it held any (`serve`).
+    tokenizer: String,
     /// [safe][first]
     maps: [[HashMap<Box<str>, Rc<[u32]>, crate::hash::RandomState>; 2]; 2],
     /// The previous generation: an entry found here moves to `maps`.
@@ -601,8 +615,25 @@ impl RunCache {
         self.due = true;
     }
 
-    /// The ids of a run it holds, for another cache to take.
-    fn peek(&self, safe: usize, first: usize, run: &str) -> Option<Rc<[u32]>> {
+    /// Hold the ids of this tokenizer from here on, and those of no other: the same text has other
+    /// ids with each. (The kept layout and the kept reads name the tokenizer they were made with.)
+    fn serve(&mut self, enc: &Encoder) {
+        if self.tokenizer == enc.identity {
+            return;
+        }
+        self.tokenizer.clone_from(&enc.identity);
+        self.maps = Default::default();
+        self.old = Default::default();
+        (self.bytes, self.settled) = (0, 0);
+        self.markers.clear();
+        self.counted = Counted::default();
+    }
+
+    /// The ids of a run it holds, for another cache of the same tokenizer to take.
+    fn peek(&self, enc: &Encoder, safe: usize, first: usize, run: &str) -> Option<Rc<[u32]>> {
+        if self.tokenizer != enc.identity {
+            return None;
+        }
         let held = |maps: &[[HashMap<_, Rc<[u32]>, _>; 2]; 2]| maps[safe][first].get(run).cloned();
         held(&self.maps)
             .or_else(|| held(&self.old))
@@ -612,6 +643,7 @@ impl RunCache {
     /// The tokens of `text` (`Encoder::try_count_run`). A layout that writes it takes its ids from
     /// here, when they are the same in every run (`Encoder::reads_alike`).
     pub(crate) fn count(&mut self, enc: &Encoder, text: &Rc<str>) -> Result<usize, String> {
+        self.serve(enc);
         if let Some(ids) = self.counted.get(text) {
             return Ok(ids.len());
         }
@@ -668,6 +700,10 @@ pub(crate) trait Out {
     fn close(&mut self) -> Result<(), String>;
     /// Mark an item boundary (used by boxes that drop whole items).
     fn segment(&mut self) {}
+    /// `Err` once it was given more than it can hold.
+    fn room(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn tokens(&mut self, _ids: &Rc<[u32]>, _spans: &Rc<[Span]>) -> Result<(), String> {
         Err("this output sink does not support laid-out subtrees".into())
     }
@@ -695,18 +731,60 @@ pub(crate) trait Out {
     }
 }
 
+/// The most bytes a fragment holds, and a prompt: as many as the longest string has characters.
+/// What is in a fragment several times is shared, so a small program can name far more than there
+/// is memory for, which reading the fragment would then take.
+const MAX_CONTENT: usize = crate::jsvalue::MAX_STRING_LENGTH;
+pub(crate) const ITEM: usize = std::mem::size_of::<Item>();
+
+/// What an item counts as in a fragment: itself, and its text or its ids.
+#[inline(always)]
+fn weight(item: &Item) -> usize {
+    ITEM + match item {
+        Item::Text(s) => s.len(),
+        Item::Tokens(ids, _) => 4 * ids.len(),
+        _ => 0,
+    }
+}
+
+/// What the items of a fragment count as together.
+pub(crate) fn weight_of(items: &[Item]) -> usize {
+    items.iter().map(weight).fold(0, usize::saturating_add)
+}
+
+/// `Err` when what weighs this much is more than one fragment holds.
+pub(crate) fn room_for(size: usize) -> Result<(), String> {
+    if size > MAX_CONTENT {
+        return Err(format!(
+            "RangeError: Invalid content size: its text and tokens take more than {MAX_CONTENT} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// What a fragment or a component's children hold. Texts that meet are one item.
 #[derive(Default)]
 pub(crate) struct Capture {
     items: Vec<Item>,
     /// The text at the end, once it is joined from several.
     joined: String,
+    /// The `weight` of all it was given. Past `MAX_CONTENT` it keeps nothing more.
+    size: usize,
 }
 
 impl Capture {
+    /// Count something of this weight; whether there is room for it.
+    #[inline(always)]
+    fn fits(&mut self, weight: usize) -> bool {
+        self.size = self.size.saturating_add(weight);
+        self.size <= MAX_CONTENT
+    }
     /// Add an item that is not text.
     #[inline(always)]
     fn push(&mut self, item: Item) {
+        if !self.fits(weight(&item)) {
+            return;
+        }
         if !self.joined.is_empty() {
             self.end_text();
         }
@@ -723,11 +801,12 @@ impl Capture {
         !self.joined.is_empty() || matches!(self.items.last(), Some(Item::Text(_)))
     }
     #[inline]
-    pub(crate) fn into_items(mut self) -> Vec<Item> {
+    pub(crate) fn into_items(mut self) -> Result<Vec<Item>, String> {
+        self.room()?;
         if !self.joined.is_empty() {
             self.end_text();
         }
-        self.items
+        Ok(self.items)
     }
 }
 
@@ -741,7 +820,7 @@ impl Out for Capture {
         Ok(())
     }
     fn text(&mut self, s: &str) {
-        if s.is_empty() {
+        if s.is_empty() || !self.fits(ITEM + s.len()) {
             return;
         }
         if self.joined.is_empty()
@@ -760,7 +839,7 @@ impl Out for Capture {
         }
         if self.ends_in_text() {
             self.text(s);
-        } else {
+        } else if self.fits(ITEM + s.len()) {
             self.items.push(Item::Text(s.clone()));
         }
     }
@@ -777,8 +856,12 @@ impl Out for Capture {
     fn segment(&mut self) {
         self.push(Item::Segment);
     }
+    fn room(&self) -> Result<(), String> {
+        room_for(self.size)
+    }
     /// As item by item: a conversation passes through one capture for each component around it.
     fn replay(&mut self, items: &[Item]) -> Result<(), String> {
+        self.room()?;
         self.items.reserve(items.len());
         for item in items {
             match item {
@@ -793,23 +876,30 @@ impl Out for Capture {
     }
     /// The items move here whole when their texts are joined as they would be here.
     fn take(&mut self, items: Vec<Item>) -> Result<(), String> {
-        let mut after_text = false;
-        let joined = items.iter().all(|item| match item {
-            Item::Text(s) => !std::mem::replace(&mut after_text, true) && !s.is_empty(),
-            _ => {
-                after_text = false;
-                true
+        let (mut after_text, mut size) = (false, 0_usize);
+        let joined = items.iter().all(|item| {
+            size = size.saturating_add(weight(item));
+            match item {
+                Item::Text(s) => !std::mem::replace(&mut after_text, true) && !s.is_empty(),
+                _ => {
+                    after_text = false;
+                    true
+                }
             }
         });
         if !joined {
             return self.replay(&items);
         }
         let mut items = items.into_iter();
-        if let Some(Item::Text(first)) = items.as_slice().first()
+        if let Some(first @ Item::Text(text)) = items.as_slice().first()
             && self.ends_in_text()
         {
-            self.text(first);
+            size -= weight(first);
+            self.text(text);
             items.next();
+        }
+        if !self.fits(size) {
+            return self.room();
         }
         if !self.joined.is_empty() && items.len() > 0 {
             self.end_text();
@@ -896,6 +986,7 @@ pub(crate) struct Live<'e> {
 
 impl<'e> Live<'e> {
     pub fn new(enc: &'e Encoder, cache: &'e mut RunCache) -> Self {
+        cache.serve(enc);
         Live {
             hidden_depth: 0,
             enc,
@@ -1005,7 +1096,7 @@ impl<'e> Live<'e> {
             } else {
                 self.cache.misses += 1;
                 let counted = self.cache.counted.get(&self.run).cloned();
-                let held = counted.or_else(|| self.also?.try_borrow().ok()?.peek(s, f, &self.run));
+                let held = counted.or_else(|| self.also?.try_borrow().ok()?.peek(self.enc, s, f, &self.run));
                 let v: Rc<[u32]> = match held {
                     Some(ids) => ids,
                     None => match self.enc.try_encode_run(&self.run, first, self.safe) {
@@ -1152,6 +1243,9 @@ impl<'e> Out for Live<'e> {
         }
         Ok(())
     }
+    fn room(&self) -> Result<(), String> {
+        room_for(self.run.len() + 4 * self.ids.len())
+    }
     fn segment(&mut self) {
         if self.recording(|| Item::Segment) {
             return;
@@ -1182,6 +1276,9 @@ impl<'e> Out for Live<'e> {
         if !self.safe
             && !self.piecewise
             && let Some(special) = &enc.special_ac
+            // (Such a token can hold another's text, and whether it is read is told by what is
+            // around it: the tokenizer finds them all in the run.)
+            && !enc.single_words.as_ref().is_some_and(|words| words.is_match(s))
         {
             while let Some(m) = special.find(s, last..s.len()) {
                 if m.start > last {
@@ -1416,6 +1513,10 @@ impl<'e> Out for Live<'e> {
                 } else {
                     vec![]
                 };
+                // A fixed size is filled with its pad, whatever size the app says.
+                if let (Some(size), Some(_)) = (tok_size, pad) {
+                    room_for(start.saturating_add(*size).saturating_mul(4))?;
+                }
                 // The box's tokens, and each kept range: (content start, content end, output offset).
                 let ranges = if fit.unchanged(*pad) {
                     vec![]
@@ -1759,9 +1860,9 @@ mod capture_tests {
                         moved.take(fragment.clone()).unwrap();
                         fragment.iter().for_each(|item| put(&mut single, item));
                     }
-                    let (whole, single) = (whole.into_items(), single.into_items());
+                    let (whole, single) = (whole.into_items().unwrap(), single.into_items().unwrap());
                     assert_eq!(format!("{whole:?}"), format!("{single:?}"), "{a} {b} {c}");
-                    let moved = moved.into_items();
+                    let moved = moved.into_items().unwrap();
                     assert_eq!(format!("{moved:?}"), format!("{single:?}"), "{a} {b} {c}, moved");
                     let texts_meet = |w: &[Item]| matches!(w, [Item::Text(_), Item::Text(_)]);
                     assert!(!whole.windows(2).any(texts_meet), "{a} {b} {c}: {whole:?}");
@@ -1953,7 +2054,7 @@ mod live_tests {
                 laid(&e, &view, &mut cache, &output, safe),
                 e.encode_run(&output, true, safe)
             );
-            let used = cache.peek(safe as usize, 1, &output).unwrap();
+            let used = cache.peek(&e, safe as usize, 1, &output).unwrap();
             assert!(Rc::ptr_eq(&used, &counted), "safe {safe}: encoded again");
         }
     }
@@ -1970,6 +2071,67 @@ mod live_tests {
         let as_tokens = e.encode_run(&output, true, false);
         assert!(as_tokens.len() < as_text.len());
         assert_eq!(laid(&e, &view, &mut RunCache::new(true), &output, false), as_tokens);
+    }
+
+    /// A tokenizer of single characters that writes a mark before a text at the start of a prompt
+    /// only, and that adds no token of its own.
+    fn marks_the_start(letters: &str) -> Encoder {
+        let vocab: serde_json::Map<_, _> = letters
+            .chars()
+            .chain(['▁'])
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), json!(id)))
+            .collect();
+        random::encoder_of(&json!({
+            "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": false},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        }))
+    }
+
+    #[test]
+    fn a_counted_text_has_the_ids_of_its_place_in_the_prompt() {
+        let e = marks_the_start("helo wrd");
+        assert!(e.position_sensitive && e.nonfirst_prefix.is_none());
+        let text: Rc<str> = "hello world ".repeat(20).into();
+        assert!(Counted::LENGTHS.contains(&text.len()));
+        let (at_the_start, after_it) = (e.encode_run(&text, true, true), e.encode_run(&text, false, true));
+        assert_eq!(at_the_start.len(), after_it.len() + 1);
+        let view = std::cell::RefCell::new(RunCache::new(true));
+        let mut cache = RunCache::new(true);
+        for _ in 0..2 {
+            assert_eq!(view.borrow_mut().count(&e, &text).unwrap(), at_the_start.len());
+            assert_eq!(cache.count(&e, &text).unwrap(), at_the_start.len());
+            for (in_prompt, ids) in [(false, &at_the_start), (true, &after_it)] {
+                for safe in [false, true] {
+                    let mut live = Live::new(&e, &mut cache);
+                    live.also = Some(&view);
+                    live.safe = safe;
+                    if in_prompt {
+                        live.start_in_prompt();
+                    }
+                    live.text(&text);
+                    assert_eq!(&live.finish().unwrap().0, ids, "in a prompt: {in_prompt}, safe: {safe}");
+                }
+            }
+        }
+        assert_eq!(e.encode_direct(&text), None);
+    }
+
+    #[test]
+    fn a_cache_gives_a_tokenizer_no_ids_of_another() {
+        let (one, other) = (marks_the_start("helo wrd"), marks_the_start("drw oleh"));
+        let text: Rc<str> = "hello world ".repeat(20).into();
+        let ids = |e: &Encoder| e.encode_run(&text, true, true);
+        assert_ne!(ids(&one), ids(&other));
+        let (view, mut cache) = (std::cell::RefCell::new(RunCache::new(true)), RunCache::new(true));
+        // The agent's cache and its view's each serve one after the other, and the two at once.
+        for (counts, lays_out) in [(&one, &one), (&one, &other), (&other, &one), (&other, &other)] {
+            assert_eq!(view.borrow_mut().count(counts, &text).unwrap(), ids(counts).len());
+            assert_eq!(cache.count(counts, &text).unwrap(), ids(counts).len());
+            for _ in 0..2 {
+                assert_eq!(laid(lays_out, &view, &mut cache, &text, true), ids(lays_out));
+            }
+        }
     }
 
     #[test]

@@ -420,16 +420,18 @@ pub fn replacer_args(re: &JsRegex, c: &regex::Captures, offset: i64, subject: &V
 }
 
 /// JS GetSubstitution: `$$`, `$&`, `` $` ``, `$'`, `$n`, `$nn`, `$<name>`.
-pub fn expand(re: &JsRegex, c: &regex::Captures, s: &str, tpl: &str, out: &mut String) {
+fn expand(
+    re: &JsRegex,
+    c: &regex::Captures,
+    s: &str,
+    tpl: &str,
+    out: &mut crate::jsvalue::StrBuf,
+) -> Result<(), String> {
     let m = c.get(0).unwrap();
     let n = c.len() - 1;
     let t: Vec<char> = tpl.chars().collect();
     let mut i = 0;
-    let group = |k: usize, out: &mut String| {
-        if let Some(g) = c.get(k) {
-            out.push_str(g.as_str());
-        }
-    };
+    let group = |k: usize| c.get(k).map_or("", |g| g.as_str());
     while i < t.len() {
         if t[i] != '$' || i + 1 == t.len() {
             out.push(t[i]);
@@ -443,22 +445,22 @@ pub fn expand(re: &JsRegex, c: &regex::Captures, s: &str, tpl: &str, out: &mut S
                 i += 2;
             }
             '&' => {
-                out.push_str(m.as_str());
+                out.append(m.as_str())?;
                 i += 2;
             }
             '`' => {
-                out.push_str(&s[..m.start()]);
+                out.append(&s[..m.start()])?;
                 i += 2;
             }
             '\'' => {
-                out.push_str(&s[m.end()..]);
+                out.append(&s[m.end()..])?;
                 i += 2;
             }
             '<' if re.names.iter().any(Option::is_some) => match t[i + 2..].iter().position(|&c| c == '>') {
                 Some(p) => {
                     let name: String = t[i + 2..i + 2 + p].iter().collect();
                     if let Some(k) = re.names.iter().position(|x| x.as_deref() == Some(name.as_str())) {
-                        group(k, out);
+                        out.append(group(k))?;
                     }
                     i += 3 + p;
                 }
@@ -469,11 +471,11 @@ pub fn expand(re: &JsRegex, c: &regex::Captures, s: &str, tpl: &str, out: &mut S
             },
             _ => match (d(i + 1), d(i + 2)) {
                 (Some(a), Some(b)) if (1..=n).contains(&(a * 10 + b)) => {
-                    group(a * 10 + b, out);
+                    out.append(group(a * 10 + b))?;
                     i += 3;
                 }
                 (Some(a), _) if (1..=n).contains(&a) => {
-                    group(a, out);
+                    out.append(group(a))?;
                     i += 2;
                 }
                 _ => {
@@ -483,6 +485,7 @@ pub fn expand(re: &JsRegex, c: &regex::Captures, s: &str, tpl: &str, out: &mut S
             },
         }
     }
+    out.check()
 }
 
 /// JS `split` with a regex separator (captures are spliced into the result).
@@ -598,8 +601,7 @@ impl crate::interp::Interp<'_> {
                             out.append(&crate::jsvalue::to_string(&r))?;
                         }
                         other => {
-                            expand(&re, c, s, &crate::jsvalue::to_string(other), &mut out);
-                            out.check()?;
+                            expand(&re, c, s, &crate::jsvalue::to_string(other), &mut out)?;
                         }
                     }
                     last = m.end();

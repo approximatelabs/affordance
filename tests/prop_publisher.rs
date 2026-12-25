@@ -310,13 +310,108 @@ fn a_check_that_goes_on_from_the_last_one_answers_what_it_would_from_the_start()
         let (agents, mut kept) = (view(enc, safe), RunCache::new(true));
         conversation(t, enc, &plain[which][usize::from(safe)], safe, |asked, _, want| {
             let said = answer(&agents, enc, &mut kept, asked);
-            // Left out: one text whose control tokens nothing lists, with a token that can overlap
-            // itself (`aa` in `aaa`). It is scanned on from 128 bytes before where the last prompt
-            // ended, which can be inside such a token.
-            let scanned_on = which == 1 && !safe && asked["controls"].is_null() && parts(asked).len() == 1;
-            assert!(scanned_on || said == *want, "{said} is not {want}: {asked}");
+            assert_eq!(said, *want, "{asked}");
         });
     });
+}
+
+/// One text that nothing lists the control tokens of is scanned on from the last prompt's. Its
+/// tokens are those a scan from its start finds, wherever each prompt ended: inside a token, before
+/// what makes one longer, or beside the character that decides whether one is a word of its own.
+#[test]
+fn a_text_that_grows_has_the_control_tokens_a_scan_from_its_start_finds() {
+    let long = format!("<|{}|>", "long".repeat(60));
+    // Text, whether it is special, a word of its own, and read after normalizing.
+    let tokens = [
+        ("aa", true, false, false),
+        ("aaaaa", true, false, false),
+        ("<|end|>", true, false, false),
+        (".<", false, false, false),
+        ("|>\n\n", false, false, false),
+        ("word", true, true, false),
+        ("d<x>", true, false, true),
+        ("<x>é", true, false, true),
+        (&long, true, false, false),
+        ("|>a", true, false, true),
+    ];
+    let mut file: J = serde_json::from_slice(&std::fs::read(tokenizer::path()).unwrap()).unwrap();
+    let added = file["added_tokens"].as_array_mut().unwrap();
+    for (id, (content, special, single_word, normalized)) in (275..).zip(tokens) {
+        added.push(
+            json!({"id": id, "content": content, "special": special, "single_word": single_word,
+            "normalized": normalized, "lstrip": false, "rstrip": false}),
+        );
+    }
+    let path = std::env::temp_dir().join(format!("aff-prop-publisher-grows-{}.json", std::process::id()));
+    std::fs::write(&path, file.to_string()).unwrap();
+    let enc = Encoder::from_file(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let plain = view(&enc, false);
+    check(|t| {
+        let (agent, mut kept) = (view(&enc, false), RunCache::new(true));
+        let mut text = String::new();
+        for _ in 0..1 + t.pick(8) {
+            for _ in 0..t.pick(5) {
+                // A token, or some of one.
+                let from = *t.choose(&[
+                    "a", "x ", "é", "word", "<|end|>", ".<", "|>\n\n", "d<x>", "<x>é", "|>a", &long,
+                ]);
+                let chars: Vec<char> = from.chars().collect();
+                let whole = t.bool();
+                let start = if whole { 0 } else { t.pick(chars.len()) };
+                let end = if whole {
+                    chars.len()
+                } else {
+                    t.usize_range(start, chars.len())
+                };
+                text.extend(&chars[start..end]);
+            }
+            let asked = json!({"parts": [text], "controls": null, "replies": [], "splice": false});
+            let want = answer(&plain, &enc, &mut RunCache::new(false), &asked);
+            assert_eq!(answer(&agent, &enc, &mut kept, &asked), want, "{text:?}");
+        }
+    });
+}
+
+/// A held part may be written to after a check: the next check reads it as it is then.
+#[test]
+fn a_held_part_that_changes_between_two_checks_is_read_again() {
+    let enc = tokenizer::encoder();
+    let dir = std::env::temp_dir().join(format!("aff-prop-publisher-held-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let said = |name: &str, body: &str, cache: &mut RunCache| {
+        let app = dir.join(name);
+        let source = format!(
+            "export default function Main() {{ const said = []; const check = part => said.push(publisherCheck(['x', part, 'y'], [], [], false).digest); {body} return <span label=\"said\" said={{said}}>.</span>; }}"
+        );
+        std::fs::write(&app, source).unwrap();
+        let view = View::load(&app, "Main", &enc).unwrap();
+        answer(&view, &enc, cache, &json!({}))
+    };
+    for (n, (part, change)) in [
+        ("{media: 'image', src: 'a.png'}", "held.src = 'b.png'"),
+        ("{held: 'a screen', raw: 1}", "held.held = 'another'"),
+        ("{held: {text: 'a screen'}}", "held.held.text = 'another'"),
+        ("[{type: 'text', text: 'a'}]", "held[0].text = 'b'"),
+        ("[{type: 'text', text: 'a'}]", "held.push({type: 'text', text: 'b'})"),
+        ("[{type: 'text', text: 'a'}]", "held[0].text = 'b'; Object.freeze(held)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The part itself, a copy that read as it did and one that reads as it does now.
+        let body = format!(
+            "const held = {part}, was = {part}; check(held); {change}; check(held); check(was); check(held); check(structuredClone(held));"
+        );
+        let anew = said(&format!("anew-{n}.tsx"), &body, &mut RunCache::new(false));
+        let kept = said(&format!("kept-{n}.tsx"), &body, &mut RunCache::new(true));
+        assert_eq!(kept, anew, "{part}: {change}");
+        assert!(
+            anew[0] != anew[1] && anew[2] == anew[0] && anew[4] == anew[1],
+            "{part}: {anew}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// What an answer says of the prompt it is given: its length, a digest no other prompt has, the

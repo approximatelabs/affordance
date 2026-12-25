@@ -510,22 +510,25 @@ impl<'p> Interp<'p> {
     }
 
     pub(crate) fn emit_child_val(v: Value, out: &mut dyn Out) -> RResult<()> {
+        crate::interp::check_children(&v)?;
         match v {
             Value::List(l) if Rc::strong_count(&l) == 1 => {
                 for x in l.take_items() {
                     out.segment();
-                    emit_owned(x, out)?;
+                    crate::interp::emit_last(x, out)?;
+                    out.room()?;
                 }
                 Ok(())
             }
             Value::List(l) => {
                 for x in l.read().iter() {
                     out.segment();
-                    emit_child(x, out)?;
+                    crate::interp::emit_checked(x, out)?;
+                    out.room()?;
                 }
                 Ok(())
             }
-            v => emit_owned(v, out),
+            v => crate::interp::emit_last(v, out),
         }
     }
 
@@ -573,6 +576,7 @@ impl<'p> Interp<'p> {
         out: &mut dyn Out,
         mark: DocumentMark,
     ) -> RResult<Option<Element>> {
+        self.spend_n(COMPONENT_STEPS)?;
         let style = crate::style::compute(&self.prog.styles, name, &attrs, false, &self.ancestry)?;
         self.enter_element(name, &attrs)?;
         if style.hidden {
@@ -629,6 +633,8 @@ impl<'p> Interp<'p> {
         {
             return err("interactive JSX belongs in component functions, not module initializers");
         }
+        // (The model and the machines it names are written as JSON.)
+        attrs.iter().try_for_each(|(_, v)| crate::value::check_size(v))?;
         let style = crate::style::compute(&self.prog.styles, &tag, &attrs, true, &self.ancestry)?;
         self.enter_element(&tag, &attrs)?;
         if style.hidden {
@@ -792,6 +798,8 @@ impl<'p> Interp<'p> {
         {
             return err("interactive JSX belongs in component functions, not module initializers");
         }
+        // (They are written as JSON in its span.)
+        attrs.iter().try_for_each(|(_, v)| crate::value::check_size(v))?;
         let style = crate::style::compute(&self.prog.styles, tag, &attrs, true, &self.ancestry)?;
         self.enter_element(tag, &attrs)?;
         if style.hidden {
@@ -927,7 +935,10 @@ impl<'p> Interp<'p> {
                 // for its max-tokens) fails the render: alt text would hide it.
                 let mut broken: Option<String> = None;
                 let placed: Result<usize, String> = if let Some(n) = style.tok_size {
-                    Ok(n)
+                    let most = crate::media::MAX_LAYOUT_TOKENS;
+                    (n <= most)
+                        .then_some(n)
+                        .ok_or_else(|| format!("its tok-size is over {most} tokens"))
                 } else {
                     let rule = match get("metrics").filter(|m| !matches!(m, Value::Undef | Value::None)) {
                         Some(given) => Some(crate::media::Metrics::parse(&given.to_json())?),
@@ -1274,6 +1285,7 @@ impl<'p> Interp<'p> {
             let missing: Vec<_> = if actions.is_empty() {
                 vec![]
             } else {
+                crate::interp::check_children(&value)?;
                 let mut carried = crate::hash::HashSet::default();
                 crate::turns::handlers_in(&value, &mut carried);
                 actions

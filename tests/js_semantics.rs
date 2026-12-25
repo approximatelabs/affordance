@@ -585,3 +585,43 @@ export default function Main() {
         "undefined,undefined,undefined|undefined,undefined,undefined"
     );
 }
+
+/// What `memoScan` keeps (its items, deps, init, and each step's state and out) is frozen in a render
+/// that keeps nothing too, so a program that writes to it says so in its first render.
+#[test]
+fn what_a_scan_keeps_is_frozen_whether_or_not_a_render_keeps_it() {
+    let enc = crate::tokenizer::encoder();
+    let src = r#"
+export default function Main() {
+    const item = {n: 1}, init = {n: 0}, deps = [{n: 2}], list = [item];
+    const scan = memoScan(list, init, (state, x) => [{n: state.n + x.n}, {n: x.n}], deps);
+    const writes = {
+        item: () => { item.n = 5; },
+        init: () => { init.n = 5; },
+        deps: () => { deps[0].n = 5; },
+        state: () => { scan.state.n = 5; },
+        out: () => { scan.outs[0].n = 5; },
+        // (The list and the result are the program's own.)
+        list: () => { list.push(1); },
+        scan: () => { scan.outs.push(1); scan.state = 1; },
+    };
+    return Object.keys(writes).filter(name => {
+        try { writes[name](); return false; } catch (e) { return String(e).includes("is frozen"); }
+    }).join();
+}
+"#;
+    assert_eq!(run(&enc, "scan_frozen", src).unwrap(), "item,init,deps,state,out");
+}
+
+/// A step that writes to the list it is stepping over does not change what is stepped over.
+#[test]
+fn a_scan_steps_over_the_items_it_was_given() {
+    let enc = crate::tokenizer::encoder();
+    let src = r#"
+export default function Main() {
+    const list = [1, 2, 3], scan = memoScan(list, 0, (sum, x) => { list.length = 0; return [sum + x, x]; });
+    return [scan.state, scan.outs.length, list.length].join();
+}
+"#;
+    assert_eq!(run(&enc, "scan_items", src).unwrap(), "6,3,0");
+}

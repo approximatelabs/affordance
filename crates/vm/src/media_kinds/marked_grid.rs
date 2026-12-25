@@ -23,8 +23,12 @@ pub fn layout(params: &serde_json::Value, width: u32, height: u32) -> Result<Vec
     if width == 0 || height == 0 {
         return Err("marked_grid: a picture needs pixels".into());
     }
+    let cell = u32::try_from(number("cell")?)
+        .ok()
+        .filter(|cell| *cell > 0)
+        .ok_or_else(|| format!("marked_grid: `cell` must be above zero and at most {}", u32::MAX))?;
     let grid = Metrics::Grid {
-        cell: number("cell")? as u32,
+        cell,
         min: number("min")?,
         max: number("max")?,
     };
@@ -64,6 +68,16 @@ mod tests {
             ((1000, 1000), 576),
         ] {
             assert_eq!(total(w, h), n + 2, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_cell_that_is_nothing_or_does_not_fit_32_bits_is_an_error() {
+        // (2^32 + 28 cut to 32 bits would be 28.)
+        for cell in [0, 1 << 32, (1 << 32) + 28, u64::MAX] {
+            let rule = serde_json::json!({"cell": cell, "min": 3136, "max": 451584, "start": "a", "end": "b"});
+            let error = super::layout(&rule, 640, 480).unwrap_err();
+            assert_eq!(error, "marked_grid: `cell` must be above zero and at most 4294967295");
         }
     }
 }

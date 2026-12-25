@@ -141,10 +141,9 @@ const METHODS: [&str; 62] = [
     "then(f, f)",
     "toString()",
 ];
-/// Functions of the language and the platform, with what each is given. (`memoScan` is not one: what it
-/// keeps for the next render it freezes, so a program that goes on to change that renders otherwise
-/// when nothing is kept.)
-const CALLS: [&str; 45] = [
+/// Functions of the language and the platform, with what each is given. (What `memoScan` steps with
+/// depends on nothing but what it is given, as its contract says.)
+const CALLS: [&str; 46] = [
     "String(v)",
     "Number(v)",
     "Boolean(v)",
@@ -190,6 +189,7 @@ const CALLS: [&str; 45] = [
     "textOrToken(s)",
     "formatNow(s)",
     "schemaOf(C)",
+    "memoScan(v, v, (x, y) => [y, x], v)",
 ];
 
 /// A program's source, as its parts are drawn. `depth` is how deep what is drawn may nest.

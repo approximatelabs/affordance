@@ -1099,7 +1099,7 @@ impl Interp<'_> {
             RegOp::FragPushTokId(slot, v) => self.exec_frag_push_tok_id(frames, fi, base, slot, v)?,
             RegOp::FragFinish(dst, slot) => {
                 let frag = frames[fi].extra.as_mut().unwrap().frags[slot as usize].take().unwrap();
-                set_reg(&mut reg!(dst), Value::Frag(Rc::new(frag.cap.into_items())));
+                set_reg(&mut reg!(dst), Value::Frag(Rc::new(frag.cap.into_items()?)));
             }
             RegOp::ResolveComponent(dst, name, from, ic) => {
                 self.exec_resolve_component(frames, fi, base, dst, name, from, ic)?

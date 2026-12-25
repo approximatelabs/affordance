@@ -8,12 +8,18 @@
 /// template's `<|image|>`. The reference counts come from the repository's code run in Docker
 /// (14 sizes) and a rule that matched it token for token on 91 more.
 pub fn layout(params: &serde_json::Value, width: u32, height: u32) -> Result<Vec<(Option<String>, usize)>, String> {
-    let count = |key: &str, default: u64| -> Result<u64, String> {
+    // (In 32 bits, so that no product of two of them passes 64.)
+    let count = |key: &str, default: u32| -> Result<i64, String> {
         match params.get(key) {
-            None => Ok(default),
-            Some(v) => v
-                .as_u64()
-                .ok_or_else(|| format!("overlap_crops: parameter {key} must be a whole number")),
+            None => Ok(default.into()),
+            Some(v) => (v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .map(i64::from)
+                .ok_or_else(|| {
+                    format!(
+                        "overlap_crops: parameter {key} must be a whole number of at most {}",
+                        u32::MAX
+                    )
+                }),
         }
     };
     let name = |key: &str, default: &str| -> Result<String, String> {
@@ -25,12 +31,12 @@ pub fn layout(params: &serde_json::Value, width: u32, height: u32) -> Result<Vec
                 .ok_or_else(|| format!("overlap_crops: parameter {key} must be a token name")),
         }
     };
-    let crop = count("crop", 378)? as i64;
-    let patch = count("patch", 14)? as i64;
-    let margin_left = count("margin_left", 4)? as i64;
-    let margin_right = count("margin_right", 4)? as i64;
-    let max_crops = count("max_crops", 8)? as i64;
-    let pool = count("pool", 2)? as i64;
+    let crop = count("crop", 378)?;
+    let patch = count("patch", 14)?;
+    let margin_left = count("margin_left", 4)?;
+    let margin_right = count("margin_right", 4)?;
+    let max_crops = count("max_crops", 8)?;
+    let pool = count("pool", 2)?;
     let low_res_start = name("low_res_start", "<low_res_im_start>")?;
     let im_start = name("im_start", "<im_start>")?;
     let im_end = name("im_end", "<im_end>")?;
@@ -56,15 +62,10 @@ pub fn layout(params: &serde_json::Value, width: u32, height: u32) -> Result<Vec
     // inf and x / a negative side is negative, as numpy gives them.
     let h = (i64::from(height) - margin_px) as f32;
     let w = (i64::from(width) - margin_px) as f32;
-    let mut tilings = Vec::new();
-    for i in 1..=max_crops {
-        for j in 1..=max_crops {
-            if i * j <= max_crops {
-                tilings.push((i, j));
-            }
-        }
-    }
-    tilings.sort_by_key(|&(i, j)| (i * j, i));
+    let mut tilings: Vec<(i64, i64)> = (1..=max_crops)
+        .flat_map(|i| (1..=max_crops / i).map(move |j| (i, j)))
+        .collect();
+    tilings.sort_unstable_by_key(|&(i, j)| (i * j, i));
     let scales: Vec<f32> = tilings
         .iter()
         .map(|&(i, j)| ((i * window) as f32 / h).min((j * window) as f32 / w))
@@ -92,10 +93,16 @@ pub fn layout(params: &serde_json::Value, width: u32, height: u32) -> Result<Vec
     let th = ceil(rows * window_patches + margin);
     let tw = ceil(cols * window_patches + margin);
     let g = ceil(crop_patches);
+    if th > crate::media::MAX_PARTS as usize {
+        return Err(format!(
+            "overlap_crops: the crops are {th} rows of patches, over {}: raise `patch` or `pool`",
+            crate::media::MAX_PARTS
+        ));
+    }
 
     let mut runs = vec![
         (Some(low_res_start), 1),
-        (Some(im_patch.clone()), g * g),
+        (Some(im_patch.clone()), g.saturating_mul(g)),
         (Some(im_end.clone()), 1),
         (Some(im_start), 1),
     ];

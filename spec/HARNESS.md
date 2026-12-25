@@ -646,7 +646,9 @@ waits.
 | `max_new` | 4096 | Tokens per model turn. |
 | `max_turns` | none | The instance stops (`max_turns`). Children inherit it. |
 | `max_prompt` | none | A prompt over it is never sent; the instance stops (`prompt_over_limit`). Children inherit it. |
-| Fuel | 10M steps | Loop iterations and calls per render or handler run. Running out is an error, never a hung worker. |
+| Fuel | 10M steps | Per render or handler run. A loop iteration or a call is one step. A component element is five: its call, and four for its styles, its place and its layout. Running out is an error, never a hung worker. |
+| Value size | 10M values | `RangeError: Invalid value size` where a value is gone through as a tree: kept in state, handed to the host, laid out as a child list or an attribute, or written as JSON or text. A list or an object that is shared counts wherever it stands. A text, a fragment and a run of token ids are one value each. |
+| Content size | 536,870,888 bytes | `RangeError: Invalid content size` when the text and token ids of one fragment or one prompt take more. A token id takes four bytes. |
 | Recursion | depth 400 | Catchable `RangeError`, including on runtime workers. |
 | Source nesting / expression chain | 256 recursive grammar levels / 256 links | Load error. |
 | State / inspection / `<Mount>` prop nesting | 128 container levels | Explicit error; circular serializable graphs are refused. |

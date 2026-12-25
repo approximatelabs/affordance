@@ -26,8 +26,9 @@ pub(crate) fn map_with_room(n: usize) -> Map {
 /// contents).
 pub struct Obj<T: Contents> {
     flags: std::cell::Cell<u8>,
-    /// With `CHECKED`: the nesting height of this (deeply frozen) subtree.
+    /// With `CHECKED`: the nesting height of this (deeply frozen) subtree, and the values it comes to.
     height: std::cell::Cell<u8>,
+    values: std::cell::Cell<u32>,
     data: std::cell::RefCell<T>,
     /// A class instance's class, its private members and its own non-enumerable properties (an
     /// error's `message`); none for a plain object or array.
@@ -174,6 +175,7 @@ impl<T: Contents> Obj<T> {
         Obj {
             flags: std::cell::Cell::new(0),
             height: std::cell::Cell::new(0),
+            values: std::cell::Cell::new(0),
             data: std::cell::RefCell::new(data),
             ext: Default::default(),
         }
@@ -183,6 +185,7 @@ impl<T: Contents> Obj<T> {
         Obj {
             flags: std::cell::Cell::new(FROZEN | DEEP),
             height: std::cell::Cell::new(0),
+            values: std::cell::Cell::new(0),
             data: std::cell::RefCell::new(data),
             ext: Default::default(),
         }
@@ -251,17 +254,24 @@ impl<T: Contents> Obj<T> {
     pub fn is_derived(&self) -> bool {
         self.flags.get() & DERIVED != 0
     }
-    /// The height of a checked, deeply frozen subtree.
     /// Plain frozen data the state check has passed: it cannot reach a function or a mutable object.
     pub(crate) fn is_checked(&self) -> bool {
         self.flags.get() & (CHECKED | DEEP) == CHECKED | DEEP
     }
-    pub(crate) fn checked_height(&self) -> Option<usize> {
-        (self.flags.get() & (CHECKED | DEEP) == CHECKED | DEEP).then(|| self.height.get() as usize)
+    fn checked_extent(&self) -> Option<Extent> {
+        self.is_checked().then(|| Extent {
+            height: self.height.get() as usize,
+            values: self.values.get() as usize,
+        })
     }
-    fn mark_checked(&self, height: usize) {
-        if self.is_deep() && height <= u8::MAX as usize {
-            self.height.set(height as u8);
+    fn mark_checked(&self, extent: Extent) {
+        if let (true, Ok(height), Ok(values)) = (
+            self.is_deep(),
+            u8::try_from(extent.height),
+            u32::try_from(extent.values),
+        ) {
+            self.height.set(height);
+            self.values.set(values);
             self.flags.set(self.flags.get() | CHECKED);
         }
     }
@@ -584,7 +594,7 @@ fn graph_children(v: &Value) -> Vec<Value> {
 /// Whether the serializable graph contains a cycle. The iterative postorder traversal visits
 /// each container once, including shared subtrees; heights also bound state nesting.
 pub fn cyclic(v: &Value) -> bool {
-    check_graph(v, usize::MAX).is_err()
+    check_graph(v, usize::MAX) == Err(GraphFault::Cycle)
 }
 
 /// What keeps a serializable graph from crossing a boundary as JSON.
@@ -594,16 +604,70 @@ pub enum GraphFault {
     Cycle,
     /// It nests deeper than the limit.
     Deep,
+    /// It comes to more than `MAX_TREE_VALUES`.
+    Large,
+}
+
+/// The most values that a value comes to when it is gone through as a tree, as its JSON is written
+/// and its children are laid out: one that is shared counts wherever it stands. Forty lists that each
+/// hold the one before twice take no memory and come to a million million. (As many as the longest
+/// array a single step makes. A text, a fragment and a run of token ids are each one value.)
+pub const MAX_TREE_VALUES: usize = crate::jsvalue::MAX_BULK_ARRAY;
+
+/// `RangeError` for a value that comes to more.
+pub(crate) fn too_large() -> String {
+    format!(
+        "RangeError: Invalid value size: it comes to more than {MAX_TREE_VALUES} values, one that is shared counted wherever it stands"
+    )
+}
+
+/// `Err` for a value that comes to more, before it is written out where nothing else is asked of it
+/// (one that contains itself is written with `null` where it does).
+pub(crate) fn check_size(v: &Value) -> Result<(), String> {
+    match check_graph(v, usize::MAX) {
+        Err(GraphFault::Large) => Err(too_large()),
+        _ => Ok(()),
+    }
+}
+
+/// `check_size` of a value about to be read as text, as which the lists in a list are written out
+/// too. (An object's text says nothing of what is in it.)
+pub(crate) fn check_text_size(v: &Value) -> Result<(), String> {
+    match v {
+        Value::List(list) if list.read().iter().any(|item| matches!(item, Value::List(_))) => check_size(v),
+        _ => Ok(()),
+    }
+}
+
+/// How far a container goes: the levels of containers in it, itself one, and the values it comes to
+/// as a tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Extent {
+    height: usize,
+    values: usize,
+}
+
+impl Extent {
+    /// With a container that stands in it.
+    fn hold(&mut self, child: Extent) {
+        self.height = self.height.max(1 + child.height);
+        self.values = self.values.saturating_add(child.values);
+    }
 }
 
 /// How deeply state and other data crossing a boundary as JSON (`<Mount>` props) nest: the
 /// depth the host's JSON reader (serde_json) reads back.
 pub const MAX_DATA_NESTING: usize = 128;
 
-/// Whether `v` can cross as JSON: it contains no cycle and nests at most `max_depth` levels.
+/// Whether `v` can cross as JSON: it contains no cycle, nests at most `max_depth` levels and comes to
+/// at most `MAX_TREE_VALUES`. The time it takes depends on the containers there are, not on how often
+/// they are shared.
 pub fn check_graph(v: &Value, max_depth: usize) -> Result<(), GraphFault> {
     // A plain walk settles most values without remembering where it has been.
-    if walk_ends(v, max_depth.min(WALK_LEVELS), &mut { WALK_VALUES }) {
+    let mut checked = 0;
+    if walk_ends(v, max_depth.min(WALK_LEVELS), &mut { WALK_VALUES }, &mut checked)
+        && checked < MAX_TREE_VALUES - WALK_VALUES
+    {
         return Ok(());
     }
     check_graph_marking(v, max_depth, None)
@@ -614,74 +678,75 @@ const WALK_LEVELS: usize = 64;
 const WALK_VALUES: usize = 1 << 16;
 
 /// Whether a walk through every container of `v`, a shared one as often as it is reached, ends
-/// within `levels` levels and `left` values. Such a value has no cycle, whose walk has no end.
-fn walk_ends(v: &Value, levels: usize, left: &mut usize) -> bool {
+/// within `levels` levels and `left` values. Such a value has no cycle, whose walk has no end. It
+/// does not enter what a state check has passed: `checked` counts the values that comes to.
+fn walk_ends(v: &Value, levels: usize, left: &mut usize, checked: &mut usize) -> bool {
+    if let Some(extent) = checked_extent(v).filter(|extent| extent.height <= levels) {
+        *checked = checked.saturating_add(extent.values);
+        return true;
+    }
     let mut enter = |len: usize| {
         *left = left.saturating_sub(len);
         levels > 0 && *left > 0
     };
     match v {
-        Value::List(_) | Value::Map(_) | Value::Coll(_) if checked_height(v).is_some_and(|h| h <= levels) => true,
         Value::List(l) => {
             let items = l.read();
-            enter(items.len()) && items.iter().all(|x| walk_ends(x, levels - 1, left))
+            enter(items.len()) && items.iter().all(|x| walk_ends(x, levels - 1, left, checked))
         }
         Value::Map(m) => {
             let m = m.read();
-            enter(m.len()) && m.values().all(|x| walk_ends(x, levels - 1, left))
+            enter(m.len()) && m.values().all(|x| walk_ends(x, levels - 1, left, checked))
         }
         Value::Coll(c) => {
             let c = c.read();
             enter(c.entries.len())
                 && c.iter()
-                    .all(|(k, x)| walk_ends(k, levels - 1, left) && walk_ends(x, levels - 1, left))
+                    .all(|(k, x)| walk_ends(k, levels - 1, left, checked) && walk_ends(x, levels - 1, left, checked))
         }
         _ => true,
     }
 }
 
-/// The checked height of a deeply frozen container, if a state check has passed it.
-fn checked_height(v: &Value) -> Option<usize> {
+/// How far a deeply frozen container goes, if a state check has passed it.
+fn checked_extent(v: &Value) -> Option<Extent> {
     match v {
-        Value::List(l) => l.checked_height(),
-        Value::Map(m) => m.checked_height(),
-        Value::Coll(c) => c.checked_height(),
+        Value::List(l) => l.checked_extent(),
+        Value::Map(m) => m.checked_extent(),
+        Value::Coll(c) => c.checked_extent(),
         _ => None,
     }
 }
 
-/// `check_graph`, collecting the containers it visited with their heights (`visited`), so the
+/// `check_graph`, collecting the containers it visited with how far each goes (`visited`), so the
 /// caller can mark them once they are frozen. A checked subtree is not entered: it is frozen, so
-/// it cannot reach the new containers on the path, and its height is known.
+/// it cannot reach the new containers on the path, and how far it goes is known.
 fn check_graph_marking(
     v: &Value,
     max_depth: usize,
-    mut visited: Option<&mut Vec<(Value, usize)>>,
+    mut visited: Option<&mut Vec<(Value, Extent)>>,
 ) -> Result<(), GraphFault> {
+    let root = graph_id(v);
     let mut path = crate::hash::HashSet::default();
-    let mut heights = crate::hash::HashMap::default();
-    // (value or exit marker, id, unchecked child ids, own purity, height of checked children)
-    let mut work = vec![(Some(v.clone()), 0, Vec::new(), true, 0usize)];
+    let mut extents = crate::hash::HashMap::<usize, Extent>::default();
+    // (value or exit marker, id, unchecked child ids, own purity, how far it goes but for those)
+    let mut work = vec![(Some(v.clone()), 0, Vec::new(), true, Extent::default())];
     let mut values = crate::hash::HashMap::default();
     // Plain data (no functions anywhere below): only those subtrees are marked checked.
     let mut pure = crate::hash::HashMap::default();
-    while let Some((v, exit, children, own_pure, checked_max)) = work.pop() {
+    while let Some((v, exit, children, own_pure, mut extent)) = work.pop() {
         let Some(v) = v else {
-            let height = 1 + children
-                .iter()
-                .filter_map(|id| heights.get(id))
-                .max()
-                .copied()
-                .unwrap_or(0)
-                .max(checked_max);
-            heights.insert(exit, height);
+            for child in children.iter().filter_map(|id| extents.get(id)) {
+                extent.hold(*child);
+            }
+            extents.insert(exit, extent);
             path.remove(&exit);
             let is_pure = own_pure && children.iter().all(|id| pure.get(id).copied().unwrap_or(false));
             pure.insert(exit, is_pure);
             if let (Some(out), Some(value)) = (visited.as_deref_mut(), values.remove(&exit))
                 && is_pure
             {
-                out.push((value, height));
+                out.push((value, extent));
             }
             continue;
         };
@@ -689,18 +754,18 @@ fn check_graph_marking(
         if path.contains(&id) {
             return Err(GraphFault::Cycle);
         }
-        if let Some(h) = checked_height(&v) {
-            if path.len() + h > max_depth {
+        if let Some(extent) = checked_extent(&v) {
+            if path.len() + extent.height > max_depth {
                 return Err(GraphFault::Deep);
             }
-            heights.insert(id, h);
+            extents.insert(id, extent);
             pure.insert(id, true);
             continue;
         }
-        if path.len() + heights.get(&id).copied().unwrap_or(1) > max_depth {
+        if path.len() + extents.get(&id).map_or(1, |extent| extent.height) > max_depth {
             return Err(GraphFault::Deep);
         }
-        if heights.contains_key(&id) {
+        if extents.contains_key(&id) {
             continue;
         }
         path.insert(id);
@@ -726,25 +791,32 @@ fn check_graph_marking(
                             | Value::Frag(_)
                     )
             });
-        // Checked children are already proven: their heights count, nothing is walked or hashed.
-        let checked_max = children.iter().filter_map(checked_height).max().unwrap_or(0);
-        if path.len() + checked_max > max_depth {
+        // Checked children are already proven: how far they go counts, nothing is walked or hashed.
+        let mut extent = Extent { height: 1, values: 1 };
+        let mut unchecked = vec![];
+        for child in children {
+            match checked_extent(&child) {
+                Some(checked) => extent.hold(checked),
+                None if graph_id(&child).is_some() => unchecked.push(child),
+                None => extent.values = extent.values.saturating_add(1),
+            }
+        }
+        if path.len() + extent.height - 1 > max_depth {
             return Err(GraphFault::Deep);
         }
-        let unchecked: Vec<Value> = children
-            .into_iter()
-            .filter(|c| graph_id(c).is_some() && checked_height(c).is_none())
-            .collect();
-        work.push((
-            None,
-            id,
-            unchecked.iter().filter_map(graph_id).collect(),
-            own_pure,
-            checked_max,
-        ));
-        work.extend(unchecked.into_iter().map(|v| (Some(v), 0, Vec::new(), true, 0)));
+        let ids = unchecked.iter().filter_map(graph_id).collect();
+        work.push((None, id, ids, own_pure, extent));
+        work.extend(
+            unchecked
+                .into_iter()
+                .map(|v| (Some(v), 0, Vec::new(), true, Extent::default())),
+        );
     }
-    Ok(())
+    // (A value that contains itself has no size, and is refused for that.)
+    match root.and_then(|id| extents.get(&id)) {
+        Some(extent) if extent.values > MAX_TREE_VALUES => Err(GraphFault::Large),
+        _ => Ok(()),
+    }
 }
 
 /// Values in state must have an acyclic serializable graph, even if a closure already froze
@@ -754,13 +826,14 @@ pub fn freeze_state(v: &Value) -> Result<(), String> {
     check_graph_marking(v, MAX_DATA_NESTING, Some(&mut visited)).map_err(|f| match f {
         GraphFault::Cycle => "TypeError: Converting circular structure to state: a value that contains itself cannot be kept in the app's state".to_string(),
         GraphFault::Deep => format!("RangeError: state nesting exceeds {MAX_DATA_NESTING} levels"),
+        GraphFault::Large => too_large(),
     })?;
     freeze(v);
-    for (value, height) in visited {
+    for (value, extent) in visited {
         match &value {
-            Value::List(l) => l.mark_checked(height),
-            Value::Map(m) => m.mark_checked(height),
-            Value::Coll(c) => c.mark_checked(height),
+            Value::List(l) => l.mark_checked(extent),
+            Value::Map(m) => m.mark_checked(extent),
+            Value::Coll(c) => c.mark_checked(extent),
             _ => {}
         }
     }
@@ -2027,19 +2100,64 @@ mod tests {
             let limit = [2, 3, 5, usize::MAX][round % 4];
             let marked = check_graph_marking(&kinds[0], limit, None);
             assert_eq!(check_graph(&kinds[0], limit), marked, "round {round}");
-            assert!(marked.is_ok() || !walk_ends(&kinds[0], limit.min(WALK_LEVELS), &mut { WALK_VALUES }));
+            assert!(marked.is_ok() || !walk_ends(&kinds[0], limit.min(WALK_LEVELS), &mut { WALK_VALUES }, &mut 0));
             found[match marked {
                 Ok(()) => 0,
                 Err(GraphFault::Cycle) => 1,
                 Err(GraphFault::Deep) => 2,
+                Err(GraphFault::Large) => unreachable!("round {round}: a few containers come to little"),
             }] += 1;
         }
         assert!(found.iter().all(|&n| n > 200), "{found:?}");
-        // A chain of pairs whose walk has 2^40 ends is left to the marked walk.
-        let pairs = (0..40).fold(Value::list(vec![]), |v, _| Value::list(vec![v.clone(), v]));
-        assert!(!walk_ends(&pairs, WALK_LEVELS, &mut { WALK_VALUES }));
-        assert_eq!(check_graph(&pairs, 41), Ok(()));
-        assert_eq!(check_graph(&pairs, 40), Err(GraphFault::Deep));
+    }
+
+    /// Lists that each hold the one before twice: 2^(n + 1) - 1 values, and n + 1 containers.
+    fn pairs(n: usize) -> Value {
+        (0..n).fold(Value::list(vec![]), |v, _| Value::list(vec![v.clone(), v]))
+    }
+
+    #[test]
+    fn a_value_that_comes_to_more_than_a_tree_may_is_refused_however_little_it_is() {
+        // The marked walk goes through each list once, and counts it wherever it stands.
+        assert!(!walk_ends(&pairs(40), WALK_LEVELS, &mut { WALK_VALUES }, &mut 0));
+        for (n, depth, found) in [
+            (22, 23, Ok(())),
+            (22, 22, Err(GraphFault::Deep)),
+            (23, 24, Err(GraphFault::Large)),
+            (40, 41, Err(GraphFault::Large)),
+            (40, 40, Err(GraphFault::Deep)),
+            // More than a count holds.
+            (300, 400, Err(GraphFault::Large)),
+        ] {
+            assert_eq!(
+                check_graph(&pairs(n), depth),
+                found,
+                "{n} levels of pairs, {depth} deep"
+            );
+        }
+        assert!(!cyclic(&pairs(40)));
+    }
+
+    #[test]
+    fn what_state_keeps_counts_in_the_state_that_holds_it() {
+        let mut kept = pairs(20);
+        freeze_state(&kept).unwrap();
+        // Checked: how far it goes is known, and it is not gone through again.
+        let extent = |v: &Value| checked_extent(v).map(|e| (e.height, e.values));
+        assert_eq!(extent(&kept), Some((21, (1 << 21) - 1)));
+        for n in [21, 22] {
+            kept = Value::list(vec![kept.clone(), kept]);
+            freeze_state(&kept).unwrap();
+            assert_eq!(extent(&kept), Some((n + 1, (1 << (n + 1)) - 1)));
+            assert_eq!(check_graph(&kept, MAX_DATA_NESTING), Ok(()));
+        }
+        for more in [
+            Value::list(vec![kept.clone(), kept.clone()]),
+            Value::list(vec![Value::list(vec![kept.clone()]), kept.clone()]),
+        ] {
+            assert_eq!(check_graph(&more, MAX_DATA_NESTING), Err(GraphFault::Large));
+            assert_eq!(freeze_state(&more), Err(too_large()));
+        }
     }
 }
 
