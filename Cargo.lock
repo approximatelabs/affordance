@@ -55,7 +55,6 @@ dependencies = [
  "chrono",
  "hyper",
  "itoa",
- "memmap2",
  "mimalloc",
  "rustls",
  "rustls-native-certs",

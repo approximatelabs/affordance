@@ -34,7 +34,6 @@ hyper = { version = "1.13.1", default-features = false, features = ["client", "s
 indexmap = "2.14.2"
 itoa = "1"
 libm = "0.2"
-memmap2 = "0.9"
 # Reading and writing a picture, to send it at the size layout gave it (crates/vm/src/media.rs).
 png = "0.18"
 zune-jpeg = "0.5"

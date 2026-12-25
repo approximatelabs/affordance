@@ -10,9 +10,11 @@
 //! ambiguous. Blobs are written before anything that refers to them is journaled. In a runtime
 //! they are synced by the journal commit that covers the first line referring to them
 //! (`Unsynced`); without one, at once.
+mod map;
+
 use crate::value::{HostResolver, HostText};
 use affordance_library::sha256::{self, Sha256};
-use memmap2::Mmap;
+use map::Map;
 use serde_json::Value as J;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -228,7 +230,7 @@ static TMP: AtomicU64 = AtomicU64::new(0);
 static STORES: AtomicU64 = AtomicU64::new(0);
 
 struct Mapped {
-    map: Mmap,
+    map: Map,
     json: String,
     chars: usize,
 }
@@ -539,7 +541,7 @@ impl Blobs {
             return true;
         }
         // Safety: blob files are immutable once renamed into place.
-        unsafe { Mmap::map(&file) }.is_ok_and(|map| map[..] == *bytes)
+        unsafe { Map::new(&file) }.is_ok_and(|map| map[..] == *bytes)
     }
 
     /// Strings at least this long are stored as blobs.
@@ -567,7 +569,7 @@ impl Blobs {
         let map = if len == 0 {
             None
         } else {
-            Some(unsafe { Mmap::map(&file) }.map_err(err)?)
+            Some(unsafe { Map::new(&file) }.map_err(err)?)
         };
         let bytes: &[u8] = map.as_deref().unwrap_or(b"");
         let Ok(text) = std::str::from_utf8(bytes) else {
@@ -761,7 +763,7 @@ impl Blobs {
         let path = self.dir.join(hash);
         let file = std::fs::File::open(&path).map_err(|e| format!("blob {}: {e}", path.display()))?;
         // Safety: blob files are immutable once renamed into place.
-        let map = unsafe { Mmap::map(&file) }.map_err(|e| format!("blob {}: {e}", path.display()))?;
+        let map = unsafe { Map::new(&file) }.map_err(|e| format!("blob {}: {e}", path.display()))?;
         if map.len() != bytes {
             return Err(format!(
                 "blob {}: {} bytes, reference says {bytes}",

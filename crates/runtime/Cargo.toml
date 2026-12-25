@@ -16,7 +16,6 @@ bytes = { workspace = true, optional = true }
 chrono.workspace = true
 hyper = { workspace = true, optional = true }
 itoa.workspace = true
-memmap2.workspace = true
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 serde.workspace = true
