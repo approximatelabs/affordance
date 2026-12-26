@@ -156,11 +156,14 @@ takes its choices from a `Tape`, a list of bytes (`crates/test-support/src/tape.
 always make the same input. Each property runs on a tape of zeros and on 96 tapes with fixed seeds,
 so a test gives the same result until the code changes. When a property fails, the test shortens the
 tape and lowers its bytes to find a small case. It then prints the command that runs that case alone.
-Three variables control the search:
+The files `tests/contract_*.rs` check rules that several crates have to keep together.
+`contract_tokenizer_seams.rs` checks on generated input that every reader of a text finds the same tokens
+in it. `contract_secret_redaction.rs` makes each part that handles a secret fail, and checks that no
+message and no file of a run has the secret in it. Three variables control the search:
 
 ```sh
 # 1,000 seeds for each property
-AFFORDANCE_PROP_RUNS=1000 cargo test --profile ci --test suite -- prop_
+AFFORDANCE_PROP_RUNS=1000 cargo test --profile ci --test suite -- contract_ prop_
 # one case, by the tape that a failure printed
 AFFORDANCE_PROP_SEED=tape:07ff cargo test --profile ci --test suite prop_fit::
 # up to 20,000 attempts to make a failing case smaller

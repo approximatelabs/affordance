@@ -13,8 +13,9 @@
 //!   2. Added tokens with `lstrip`/`rstrip` swallow neighbouring whitespace.
 
 use crate::fasttok::FastTokenizer;
-use affordance_tok::{EncodeError, Strings, Tokenizer};
+use affordance_tok::{AddedMatch, AddedSearch, EncodeError, Reading, Resume, Strings, Tokenizer, Upon};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -198,6 +199,8 @@ pub struct Span {
 pub(crate) struct TokFlags {
     pub lstrip: bool,
     pub rstrip: bool,
+    /// The pass over a text that finds it (`AddedSearch`): 0, or 1 for a `normalized` token.
+    pub pass: usize,
 }
 
 /// A loaded tokenizer. `Send + Sync`: load it once per process and share it (`Arc<Encoder>`)
@@ -228,9 +231,8 @@ pub struct Encoder {
     pub identity: String,
     /// The search for `special_strings`: leftmost and then longest, like the tokenizer's own.
     pub special_ac: Option<Strings>,
-    /// The search for the other added tokens it looks for in the text as written: those found only
-    /// where no word character touches them (`single_word`).
-    single_words: Option<Strings>,
+    /// The search the tokenizer finds its added tokens with, when it has any.
+    search: Option<AddedSearch>,
     /// Set when the tokenizer has a quick way through its pipeline, for ids only
     /// (`encode_direct`), as those of nearly all models do.
     pub direct: Option<Direct>,
@@ -274,6 +276,7 @@ impl Encoder {
                     TokFlags {
                         lstrip: t.lstrip,
                         rstrip: t.rstrip,
+                        pass: usize::from(t.normalized),
                     },
                 );
             }
@@ -288,18 +291,9 @@ impl Encoder {
             }
         }
         special_strings.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
-        // Whether a run's position (first in the prompt or not) changes its ids.
-        let probes = ["hello world", " hello", "\nhi", "Hi there", "[INST]", "▁x", "  two"];
-        let mut position_sensitive = false;
-        for probe in probes {
-            position_sensitive |= tok.encode(probe, true, false)? != tok.encode(probe, false, false)?;
-        }
+        let position_sensitive = tok.marks_start();
         let special_ac = Strings::new(special_strings.iter().map(|(text, _)| text.as_str()));
-        let single_words = tok
-            .added()
-            .iter()
-            .filter(|t| t.single_word && !(t.normalized && tok.normalizes()));
-        let single_words = Strings::new(single_words.map(|t| t.content.as_str()));
+        let search = (!tok.added().is_empty()).then(|| tok.added_search(&[]));
         let direct = tok.is_quick().then_some(Direct(()));
         let tok = Arc::new(tok);
         Ok(Encoder {
@@ -311,7 +305,7 @@ impl Encoder {
             position_sensitive,
             nonfirst_prefix: prefix.filter(|_| position_sensitive),
             special_ac: (!special_ac.is_empty()).then_some(special_ac),
-            single_words: (!single_words.is_empty()).then_some(single_words),
+            search,
             special_strings,
             identity: crate::sha256_hex(json.as_bytes()),
             direct,
@@ -387,6 +381,11 @@ impl Encoder {
         safe: bool,
     ) -> Result<affordance_tok::Offsets, String> {
         Ok(self.reads(safe).encode_offsets(s, first, safe)?)
+    }
+
+    /// The pass that finds an added token, when that token takes the white space after it.
+    fn strips_after(&self, id: u32) -> Option<usize> {
+        self.flags.get(&id).filter(|f| f.rstrip).map(|f| f.pass)
     }
 
     /// The id of the token whose text is exactly `s`, if there is one.
@@ -947,7 +946,11 @@ pub(crate) struct Live<'e> {
     cache: &'e mut RunCache,
     pub ids: Vec<u32>,
     run: String,
-    strip_next_ws: bool,
+    /// Set when what comes before the run is an added token that takes the white space after it: the pass
+    /// that finds such a token (`TokFlags::pass`).
+    strips: Option<usize>,
+    /// A run shorter than this is not looked through again for a token at its end (`end_run`).
+    look_from: usize,
     /// (byte position in run, mark id) for marks waiting on the run's encoding.
     pending_marks: Vec<(usize, usize)>,
     /// mark id -> (token index, straddle)
@@ -993,7 +996,8 @@ impl<'e> Live<'e> {
             cache,
             ids: vec![],
             run: String::new(),
-            strip_next_ws: false,
+            strips: None,
+            look_from: 0,
             pending_marks: vec![],
             marks: vec![],
             segs: vec![],
@@ -1037,57 +1041,180 @@ impl<'e> Live<'e> {
         self.in_prompt = true;
     }
 
+    /// Encode the run.
     fn flush(&mut self) {
+        self.flush_before(None);
+    }
+
+    /// Encode the run before a token. `stripped`: the pass that finds that token, when it takes the white
+    /// space before it.
+    fn flush_before(&mut self, stripped: Option<usize>) {
         if self.run.is_empty() {
             for (_, m) in self.pending_marks.drain(..) {
                 self.marks[m] = (self.ids.len(), false);
             }
             return;
         }
-        let first = !self.started;
-        self.started = true;
-        let base = self.ids.len();
-        // A mark inside the run needs the token offsets (an uncached encode); one at the run's
-        // start or end is exact without them (a turn's marks sit at special tokens or run ends).
-        if self
-            .pending_marks
-            .iter()
-            .any(|&(pos, _)| pos > 0 && pos < self.run.len())
-        {
-            let result = self.enc.try_encode_run_offsets(&self.run, first, self.safe);
-            let (ids, offs) = self.encoded(result);
-            // Tokens cover the run from its start on, so a mark's place is found by halving. (One
-            // that does not follow the token before it is looked for among all of them.)
-            let in_order = offs.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1);
-            for (pos, m) in self.pending_marks.drain(..) {
-                let (idx, straddle) = if in_order {
-                    let idx = offs.partition_point(|o| o.0 < pos);
-                    (idx, idx > 0 && offs[idx - 1].1 > pos)
-                } else {
-                    let idx = offs.iter().take_while(|o| o.0 < pos).count();
-                    (idx, offs.iter().any(|o| o.0 < pos && pos < o.1))
-                };
-                self.marks[m] = (base + idx, straddle);
+        let mut run = std::mem::take(&mut self.run);
+        let blanks = self.strips.is_some() && run.starts_with(char::is_whitespace)
+            || stripped.is_some() && run.ends_with(char::is_whitespace);
+        // Safe text is one run whatever tokens it spells. (White space that a token beside it takes can be
+        // that of an added token, which it does not take.)
+        let split = self.enc.search.as_ref();
+        let split = split.filter(|_| !self.piecewise && (blanks || !self.safe));
+        let look = |run: &str| {
+            split.map_or_else(Upon::default, |search| {
+                search.boundaries(run, self.place(run), self.reading())
+            })
+        };
+        let mut upon = look(&run);
+        let mut end = run.len();
+        if let Some(pass) = stripped {
+            let taken = |pass: &Vec<AddedMatch>| pass.iter().rfind(|m| m.read).map_or(0, |m| m.to);
+            end = run.trim_end().len().max(taken(&upon[0]));
+            if pass == 0 && taken(&upon[1]) > end {
+                // The first pass takes the white space before the second looks for a token in it.
+                upon = look(&run[..end]);
             }
-            self.ids.extend_from_slice(&ids);
-            self.run.clear();
-            return;
+            end = end.max(taken(&upon[1]));
         }
-        self.encode_run(first);
-        for (pos, m) in self.pending_marks.drain(..) {
-            self.marks[m] = (if pos == 0 { base } else { self.ids.len() }, false);
-        }
-        self.run.clear();
+        self.write(&run, end, &upon);
+        run.clear();
+        self.run = run;
+        self.look_from = 0;
     }
 
-    /// Encode the run (no marks inside it), through the run cache when it is enabled.
-    fn encode_run(&mut self, first: bool) {
+    /// Encode the run if it ends in an added token whatever text comes next: each message of a
+    /// conversation is then runs of its own, and a layout can go on after one.
+    fn end_run(&mut self) {
+        let enc = self.enc;
+        let Some(search) = &enc.search else { return };
+        if self.safe || self.piecewise || self.run.len() < self.look_from || !search.may_end(&self.run) {
+            return;
+        }
+        let mut run = std::mem::take(&mut self.run);
+        let upon = search.boundaries(&run, self.place(&run), self.reading());
+        if search.ends_at_boundary(&run, &upon) {
+            self.write(&run, run.len(), &upon);
+            run.clear();
+            self.look_from = 0;
+        } else {
+            // (Looked through each time it has twice the length, a run takes time by its length.)
+            self.look_from = 2 * run.len();
+        }
+        self.run = run;
+    }
+
+    fn reading(&self) -> Reading<'static> {
+        if self.safe { Reading::Safe } else { Reading::All }
+    }
+
+    /// Where the search for added tokens in the run starts: the token before it may have taken the white
+    /// space at its start.
+    fn place(&self, run: &str) -> Resume {
+        let mut place = Resume::default();
+        if let Some(pass) = self.strips {
+            place.taken[pass] = run.len() - run.trim_start().len();
+        }
+        place
+    }
+
+    /// Append the ids of the run up to `end`: of the added tokens that part it, and of the text between them.
+    fn write(&mut self, run: &str, end: usize, upon: &Upon) {
+        let first = !self.started;
+        self.started = true;
+        let pending = std::mem::take(&mut self.pending_marks);
+        let mut marks = &pending[..];
+        let of_pass = |pass: usize| upon[pass].iter().filter(|m| m.read).map(move |m| (pass, m));
+        let mut tokens: Vec<_> = of_pass(0).chain(of_pass(1)).collect();
+        tokens.sort_unstable_by_key(|(_, m)| m.start);
+        // A token at an end of a part that is not read, because of what is beside it, can be one in the part alone.
+        let hides = |part: &Range<usize>| {
+            upon.iter().any(|all| {
+                let first = all.partition_point(|m| m.end <= part.start);
+                let inside = &all[first..first.max(all.partition_point(|m| m.start < part.end))];
+                inside.first().is_some_and(|m| m.start <= part.start)
+                    || inside.last().is_some_and(|m| m.end >= part.end)
+            })
+        };
+        // Where the text since the last token starts.
+        let mut from = self.place(run).taken.into_iter().max().unwrap_or(0);
+        for &(pass, token) in &tokens {
+            let part = from..token.from;
+            if !part.is_empty() {
+                self.part(run, &part, first, hides(&part), &mut marks);
+            }
+            self.resolve(&mut marks, |at| at <= token.start, false);
+            self.ids.push(token.id);
+            self.resolve(&mut marks, |at| at < token.end, true);
+            from = token.to;
+            self.strips = token.rstrip.then_some(pass);
+        }
+        let part = from..end;
+        if !part.is_empty() {
+            self.part(run, &part, first, hides(&part), &mut marks);
+            self.strips = None;
+        }
+        self.resolve(&mut marks, |_| true, false);
+        self.pending_marks = pending;
+        self.pending_marks.clear();
+    }
+
+    /// The first of `marks`, as long as they are at places `up_to` somewhere, stand after the ids so far.
+    fn resolve(&mut self, marks: &mut &[(usize, usize)], up_to: impl Fn(usize) -> bool, straddle: bool) {
+        while let [(at, mark), rest @ ..] = marks
+            && up_to(*at)
+        {
+            self.marks[*mark] = (self.ids.len(), straddle);
+            *marks = rest;
+        }
+    }
+
+    /// Append the ids of a part of the run with no added token that parts it. `between`: they are not those
+    /// that it has alone (`Tokenizer::encode_between`).
+    fn part(&mut self, run: &str, part: &Range<usize>, first: bool, between: bool, marks: &mut &[(usize, usize)]) {
+        let (text, first) = (&run[part.clone()], first && part.start == 0);
+        self.resolve(marks, |at| at <= part.start, false);
+        let (inside, rest) = marks.split_at(marks.partition_point(|(at, _)| *at < part.end));
+        // A mark inside the part needs the token offsets (an uncached encode); one at its start or end is
+        // exact without them (a turn's marks sit at special tokens or run ends).
+        if inside.is_empty() && !between {
+            return self.encode_run(text, first);
+        }
+        let result = if between {
+            let tok = self.enc.reads(self.safe);
+            tok.encode_between(text, first, self.safe).map_err(String::from)
+        } else {
+            self.enc.try_encode_run_offsets(text, first, self.safe)
+        };
+        let base = self.ids.len();
+        let (ids, offs) = self.encoded(result);
+        // Tokens cover the part from its start on, so a mark's place is found by halving. (One
+        // that does not follow the token before it is looked for among all of them.)
+        let in_order = offs.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1);
+        for &(at, m) in inside {
+            let pos = at - part.start;
+            let (idx, straddle) = if in_order {
+                let idx = offs.partition_point(|o| o.0 < pos);
+                (idx, idx > 0 && offs[idx - 1].1 > pos)
+            } else {
+                let idx = offs.iter().take_while(|o| o.0 < pos).count();
+                (idx, offs.iter().any(|o| o.0 < pos && pos < o.1))
+            };
+            self.marks[m] = (base + idx, straddle);
+        }
+        self.ids.extend_from_slice(&ids);
+        *marks = rest;
+    }
+
+    /// Append the ids of a text alone, through the run cache when it is enabled.
+    fn encode_run(&mut self, run: &str, first: bool) {
         if self.cache.enabled {
             let (s, f) = (self.safe as usize, first as usize);
-            if let Some(v) = self.cache.maps[s][f].get(self.run.as_str()) {
+            if let Some(v) = self.cache.maps[s][f].get(run) {
                 self.cache.hits += 1;
                 self.ids.extend_from_slice(v);
-            } else if let Some((k, v)) = self.cache.old[s][f].remove_entry(self.run.as_str()) {
+            } else if let Some((k, v)) = self.cache.old[s][f].remove_entry(run) {
                 // A run from the last generation moves over with its key (no reallocation).
                 self.cache.hits += 1;
                 self.ids.extend_from_slice(&v);
@@ -1095,24 +1222,24 @@ impl<'e> Live<'e> {
                 self.cache.maps[s][f].insert(k, v);
             } else {
                 self.cache.misses += 1;
-                let counted = self.cache.counted.get(&self.run).cloned();
-                let held = counted.or_else(|| self.also?.try_borrow().ok()?.peek(self.enc, s, f, &self.run));
+                let counted = self.cache.counted.get(run).cloned();
+                let held = counted.or_else(|| self.also?.try_borrow().ok()?.peek(self.enc, s, f, run));
                 let v: Rc<[u32]> = match held {
                     Some(ids) => ids,
-                    None => match self.enc.try_encode_run(&self.run, first, self.safe) {
+                    None => match self.enc.try_encode_run(run, first, self.safe) {
                         Ok(ids) => ids.into(),
                         Err(e) => return self.encoded(Err(e)),
                     },
                 };
                 self.ids.extend_from_slice(&v);
-                self.cache.bytes += self.run.len() + 4 * v.len();
+                self.cache.bytes += run.len() + 4 * v.len();
                 if self.cache.bytes > RUN_CACHE_BYTES {
                     self.cache.rotate();
                 }
-                self.cache.maps[s][f].insert(Box::from(self.run.as_str()), v);
+                self.cache.maps[s][f].insert(Box::from(run), v);
             }
         } else {
-            let result = self.enc.try_encode_run(&self.run, first, self.safe);
+            let result = self.enc.try_encode_run(run, first, self.safe);
             let ids = self.encoded(result);
             self.ids.extend_from_slice(&ids);
         }
@@ -1156,24 +1283,6 @@ impl<'e> Live<'e> {
             sp.end = e;
             sp.straddle = s_str || e_str;
         }
-    }
-}
-
-impl<'e> Live<'e> {
-    fn text_plain(&mut self, s: &str) {
-        let s = if self.strip_next_ws {
-            let t = s.trim_start();
-            if !t.is_empty() {
-                self.strip_next_ws = false;
-            }
-            t
-        } else {
-            s
-        };
-        if self.piecewise && !self.run.is_empty() && !s.is_empty() {
-            self.flush();
-        }
-        self.run.push_str(s);
     }
 }
 
@@ -1236,10 +1345,7 @@ impl<'e> Out for Live<'e> {
         }
         if !ids.is_empty() {
             self.started = true;
-            self.strip_next_ws = ids
-                .last()
-                .and_then(|id| self.enc.flags.get(id))
-                .is_some_and(|f| f.rstrip);
+            self.strips = ids.last().and_then(|id| self.enc.strips_after(*id));
         }
         Ok(())
     }
@@ -1261,36 +1367,21 @@ impl<'e> Out for Live<'e> {
             self.segs.push(Seg { depth, mark, inflation });
         }
     }
-    /// Dynamic text that contains added-token strings is split here, exactly where the
-    /// tokenizer's added vocabulary would split it, so every message becomes its own cached run.
-    /// (Not in safe_text mode, where such strings stay text.)
+    /// Text joins the run. Where that holds added tokens it is split at them once it is encoded (`write`),
+    /// exactly where the tokenizer splits it, so every message becomes its own cached run. (Not in
+    /// safe_text mode, where such strings stay text.)
     fn text(&mut self, s: &str) {
         if self.recording(|| Item::Text(Rc::from(s))) {
             return;
         }
-        if self.hidden_depth > 0 {
+        if self.hidden_depth > 0 || s.is_empty() {
             return;
         }
-        let enc = self.enc;
-        let mut last = 0;
-        if !self.safe
-            && !self.piecewise
-            && let Some(special) = &enc.special_ac
-            // (Such a token can hold another's text, and whether it is read is told by what is
-            // around it: the tokenizer finds them all in the run.)
-            && !enc.single_words.as_ref().is_some_and(|words| words.is_match(s))
-        {
-            while let Some(m) = special.find(s, last..s.len()) {
-                if m.start > last {
-                    self.text_plain(&s[last..m.start]);
-                }
-                self.tok(enc.special_strings[m.number].1);
-                last = m.end;
-            }
+        if self.piecewise {
+            self.flush();
         }
-        if last == 0 || last < s.len() {
-            self.text_plain(&s[last..]);
-        }
+        self.run.push_str(s);
+        self.end_run();
     }
     fn tok(&mut self, id: u32) {
         if self.recording(|| Item::Tok(id)) {
@@ -1300,14 +1391,10 @@ impl<'e> Out for Live<'e> {
             return;
         }
         let f = self.enc.flags.get(&id).copied().unwrap_or_default();
-        if f.lstrip {
-            let l = self.run.trim_end().len();
-            self.run.truncate(l);
-        }
-        self.flush();
+        self.flush_before(f.lstrip.then_some(f.pass));
         self.ids.push(id);
         self.started = true;
-        self.strip_next_ws = f.rstrip;
+        self.strips = f.rstrip.then_some(f.pass);
     }
     fn open(&mut self, spec: Rc<SpanSpec>) {
         if let Some((items, depth)) = &mut self.capture {
@@ -1568,11 +1655,7 @@ impl<'e> Out for Live<'e> {
                 // Closing a box that wrote nothing does not put a layout that continues a prompt
                 // back at the start (its first text would get the tokenizer's start-of-text form).
                 self.started = self.in_prompt || !self.ids.is_empty();
-                self.strip_next_ws = self
-                    .ids
-                    .last()
-                    .and_then(|id| self.enc.flags.get(id))
-                    .is_some_and(|f| f.rstrip);
+                self.strips = self.ids.last().and_then(|id| self.enc.strips_after(*id));
                 let mut meta = o.spec.meta.clone();
                 if let serde_json::Value::Object(m) = &mut meta {
                     m.insert("content_tokens".into(), n.into());

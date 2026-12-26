@@ -143,7 +143,7 @@ pub fn run(
             counting,
             count: 0,
         };
-        t.added.raw.split(text, safe, |part| {
+        t.added.search.raw.split(text, safe, |part| {
             if part.id == NONE {
                 return run.segment(&text[part.start..part.end], first && part.start == 0);
             }
@@ -179,7 +179,7 @@ impl Run<'_> {
         let mut formed = std::mem::take(&mut self.w.formed);
         formed.clear();
         match &t.plan.way {
-            Way::Marks(m) if m.early && (t.plan.cuts > 0 || !t.added.normalized.is_empty()) => {
+            Way::Marks(m) if m.early && (t.plan.cuts > 0 || !t.added.search.normalized.is_empty()) => {
                 if m.lead == Lead::Always {
                     formed.push_str(&m.mark);
                 }
@@ -203,7 +203,7 @@ impl Run<'_> {
     /// mark before it.
     fn normalized(&mut self, text: &str, start: bool, lead: bool) -> Result<(), EncodeError> {
         let t = self.t;
-        t.added.normalized.split(text, self.safe, |part| {
+        t.added.search.normalized.split(text, self.safe, |part| {
             let piece = &text[part.start..part.end];
             match &t.plan.way {
                 _ if part.id != NONE => {

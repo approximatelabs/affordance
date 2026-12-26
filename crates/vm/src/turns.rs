@@ -5,7 +5,7 @@
 //! `messages` input. Content remains a runtime value and may hold native token IDs and spans.
 use crate::emit::{Capture, Item, Span, shared};
 use crate::interp::emit_child;
-use crate::publisher::Mark;
+use crate::publisher::{Mark, Scanned};
 use crate::value::{Map, Value, count_chars};
 use std::ops::Range;
 use std::rc::Rc;
@@ -763,8 +763,8 @@ pub(crate) struct LaidCache {
     safe: bool,
     window: Option<usize>,
     items: Rc<Vec<Item>>,
-    /// Where reading can go on: after each text outside a box.
-    checkpoints: Vec<Checkpoint>,
+    /// Where reading can go on, after each text outside a box, and what of the text there was read.
+    checkpoints: Vec<(Checkpoint, Option<TextRun>)>,
     out: Rc<str>,
     found: Vec<Mark>,
     /// The long runs of ids decoded into `out`, in order.
@@ -780,6 +780,14 @@ struct Checkpoint {
     bytes: usize,
     chars: usize,
     found: usize,
+}
+
+/// Text that a layout encodes as one run, though it comes in pieces: where it starts in the text read, and how
+/// far it was read for control tokens.
+#[derive(Clone, Copy)]
+struct TextRun {
+    bytes: usize,
+    scanned: Scanned,
 }
 
 /// A long run of ids in the text read, kept so that a run that goes on from it (a history laid
@@ -880,7 +888,7 @@ pub(crate) fn laid_text(
         .take()
         .filter(|l| l.enc_id == enc.identity && l.safe == safe && l.window == window);
     let mut out = TextOut::new(enc, safe, controls);
-    let mut checkpoints: Vec<Checkpoint> = Vec::new();
+    let mut checkpoints: Vec<(Checkpoint, Option<TextRun>)> = Vec::new();
     let mut start = Checkpoint {
         item: 0,
         bytes: 0,
@@ -893,9 +901,9 @@ pub(crate) fn laid_text(
             .zip(last.items.iter())
             .take_while(|(a, b)| item_same_for_laid(a, b))
             .count();
-        let places = last.checkpoints.partition_point(|c| c.item <= common);
+        let places = last.checkpoints.partition_point(|(c, _)| c.item <= common);
         if places > 0 {
-            start = last.checkpoints[places - 1];
+            (start, out.text_run) = last.checkpoints[places - 1];
             out.out.reserve(last.out.len() + 4096);
             out.out.push_str(&last.out[..start.bytes]);
             out.n = start.chars;
@@ -1061,6 +1069,8 @@ struct TextOut<'a> {
     controls: Option<&'a crate::publisher::Controls>,
     out: String,
     n: usize,
+    /// The text at the end of `out`, when it can go on in the next piece.
+    text_run: Option<TextRun>,
     run: Vec<u32>,
     found: Vec<Mark>,
     /// The last read, whose long runs this one may go on from.
@@ -1078,6 +1088,7 @@ impl<'a> TextOut<'a> {
             controls,
             out: String::new(),
             n: 0,
+            text_run: None,
             run: vec![],
             found: vec![],
             before: None,
@@ -1087,19 +1098,28 @@ impl<'a> TextOut<'a> {
     }
     fn text(&mut self, t: &str) -> Result<(), String> {
         self.flush()?;
+        self.out.push_str(t);
         if let Some(names) = self.controls {
             // Without safe text, text that holds a control token's text is that token.
             if !self.safe {
-                let at = self.n;
-                self.found
-                    .extend(names.in_text(t, None).into_iter().map(|(o, s)| (at + o, s)));
+                let start = || TextRun {
+                    bytes: self.out.len() - t.len(),
+                    scanned: Scanned::from(self.n),
+                };
+                let mut run = self.text_run.unwrap_or_else(start);
+                run.scanned = names.read_on(&self.out[run.bytes..], run.scanned, &mut self.found);
+                self.text_run = Some(run);
             }
             self.n += count_chars(t);
         }
-        self.out.push_str(t);
         Ok(())
     }
+    /// What comes next is no part of the text so far.
+    fn end_text(&mut self) {
+        self.text_run = None;
+    }
     fn ids(&mut self, ids: &[u32]) {
+        self.end_text();
         self.run.extend_from_slice(ids);
     }
     fn flush(&mut self) -> Result<(), String> {
@@ -1122,7 +1142,9 @@ impl<'a> TextOut<'a> {
                         at += count_chars(&crate::publisher::decode_after(self.enc, after, &run[from..k]));
                     }
                     self.found.push((at, name));
-                    at += count_chars(&self.enc.decode(&[*id])?);
+                    // (After another id it can be decoded to more than it is alone: a mark in it to a space.)
+                    let before = k.checked_sub(1).map(|before| run[before]);
+                    at += count_chars(&crate::publisher::decode_after(self.enc, before, &[*id]));
                     (from, after) = (k + 1, Some(*id));
                 }
             }
@@ -1245,9 +1267,21 @@ fn written_text(
     from: usize,
     out: &mut TextOut,
     boxes: &mut dyn FnMut(Range<usize>) -> Result<Rc<crate::Rendered>, String>,
-    mut checkpoints: Option<&mut Vec<Checkpoint>>,
+    mut checkpoints: Option<&mut Vec<(Checkpoint, Option<TextRun>)>>,
 ) -> Result<bool, String> {
     use crate::emit::{Item, SpanKind};
+    let is_action = |spec: &crate::emit::SpanSpec| matches!(spec.kind, SpanKind::Affordance);
+    // Whether each span open here is an action: one owns whole tokens, so no text goes on over its ends.
+    let mut open = vec![];
+    for item in &items[..from] {
+        match item {
+            Item::Open(spec) => open.push(is_action(spec)),
+            Item::Close => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
     let mut at = from;
     while at < items.len() {
         let item = &items[at];
@@ -1259,12 +1293,13 @@ fn written_text(
                 // `out.text` flushed `out.run`, and Box spans are handled atomically below, so
                 // every Text item boundary is a valid resume point even inside `<history>` / `<turn>`.
                 if let Some(cps) = checkpoints.as_deref_mut() {
-                    cps.push(Checkpoint {
+                    let read = Checkpoint {
                         item: at,
                         bytes: out.out.len(),
                         chars: out.n,
                         found: out.found.len(),
-                    });
+                    };
+                    cps.push((read, out.text_run));
                 }
             }
             Item::Tok(id) => out.ids(&[*id]),
@@ -1292,8 +1327,17 @@ fn written_text(
                 if !written_as_text(spec) {
                     return Ok(false);
                 }
+                open.push(is_action(spec));
+                if is_action(spec) {
+                    out.end_text();
+                }
             }
-            Item::Close | Item::Segment => {}
+            Item::Close => {
+                if open.pop() == Some(true) {
+                    out.end_text();
+                }
+            }
+            Item::Segment => {}
             Item::Tokens(laid, spans) => {
                 if spans.iter().any(|s| s.meta.get("img").is_some()) {
                     return Ok(false);

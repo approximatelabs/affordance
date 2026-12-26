@@ -386,8 +386,13 @@ pub fn start(rt: &mut Runtime, settings: Settings, target: String) -> Result<(),
         .map_err(|e| format!("serve: cannot start the server: {e}"))?;
     let listener = {
         let _entered = io.enter();
-        let std = std::net::TcpListener::bind(&settings.listen)
-            .map_err(|e| format!("serve: listen on {}: {e}", settings.listen))?;
+        // An address is shown. Any other text may be something else, put there by mistake.
+        let std = std::net::TcpListener::bind(&settings.listen).map_err(|e| {
+            match settings.listen.parse::<std::net::SocketAddr>() {
+                Ok(addr) => format!("serve: listen on {addr}: {e}"),
+                Err(_) => format!("serve: --listen (or serve.listen) takes HOST:PORT, an address of this machine: {e}"),
+            }
+        })?;
         std.set_nonblocking(true).map_err(|e| e.to_string())?;
         tokio::net::TcpListener::from_std(std).map_err(|e| e.to_string())?
     };

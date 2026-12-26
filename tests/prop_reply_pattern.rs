@@ -70,6 +70,53 @@ impl Format {
         format!("{}{}{}", self.head, written.join(&self.between), self.tail)
     }
 
+    /// The texts it writes around calls and arguments.
+    fn marks(&self) -> Vec<&str> {
+        let mut marks = vec![
+            &self.head,
+            &self.open,
+            &self.named,
+            &self.close,
+            &self.between,
+            &self.tail,
+        ];
+        if let Args::Pairs {
+            before,
+            value,
+            quote,
+            after,
+            between,
+        } = &self.args
+        {
+            marks.extend([before, value, quote, after, between]);
+        }
+        let marks = marks.into_iter().map(String::as_str);
+        marks.filter(|mark| !mark.trim().is_empty()).collect()
+    }
+
+    /// Where each call of a reply is over, in bytes: when all of it is written, and when the text that closes it
+    /// is but for the control token at its end. A model's server stops the reply at that token and leaves it out.
+    /// (Nothing in the format's text says that `。` after a call is not of the text between two: such a call is
+    /// closed where its JSON is.)
+    fn ends(&self, calls: &[Call]) -> Vec<(usize, usize)> {
+        let token = |close: &str| match close.chars().next_back() {
+            Some('>') => close.rfind('<'),
+            Some(']') => close.rfind('['),
+            _ => None,
+        };
+        let brackets = self.close.ends_with(['>', ']', '}', ')']);
+        let before_token = match self.args {
+            Args::Json if !brackets => 0,
+            _ => token(&self.close).unwrap_or(self.close.len()),
+        };
+        let end = |n: usize| {
+            let end = self.write(&calls[..n]).len() - self.tail.len();
+            let closed = end - self.close.len() + self.close[..before_token].trim_end().len();
+            (end, closed)
+        };
+        (1..=calls.len()).map(end).collect()
+    }
+
     /// A call's arguments as they are read: where strings are written bare, every value is its text.
     fn reads(&self, call: &Call) -> J {
         let bare = matches!(&self.args, Args::Pairs { quote, .. } if quote.is_empty());
@@ -231,15 +278,29 @@ fn plain(t: &mut Tape, most: usize) -> String {
     t.vec_of(most, word).join(" ")
 }
 
-fn value(t: &mut Tape, depth: usize) -> J {
+/// Text in JSON, which can say anything: also `marks`, what the format itself writes around it.
+fn quoted(t: &mut Tape, most: usize, marks: &[&str]) -> String {
+    if t.bool() {
+        return t.utf8_string(most);
+    }
+    let piece = |t: &mut Tape| match t.bool() {
+        true if !marks.is_empty() => *t.choose(marks),
+        _ => *t.choose(&[
+            "a", ",", "}", "]", "{", "[", ":", "\"", "\\", " ", "\n", "},{", "\"}", "é",
+        ]),
+    };
+    t.vec_of(most.div_ceil(2), piece).concat()
+}
+
+fn value(t: &mut Tape, depth: usize, marks: &[&str]) -> J {
     match t.pick(if depth == 0 { 4 } else { 6 }) {
-        0 => json!(t.utf8_string(8)),
+        0 => json!(quoted(t, 8, marks)),
         1 => json!(t.u64() as i64),
         2 => json!(t.bool()),
         3 => J::Null,
-        4 => t.vec_of(3, |t| value(t, depth - 1)).into(),
+        4 => t.vec_of(3, |t| value(t, depth - 1, marks)).into(),
         _ => J::Object(
-            t.vec_of(3, |t| (t.utf8_string(4), value(t, depth - 1)))
+            t.vec_of(3, |t| (quoted(t, 4, marks), value(t, depth - 1, marks)))
                 .into_iter()
                 .collect(),
         ),
@@ -257,8 +318,12 @@ fn call(t: &mut Tape, format: &Format, at: usize) -> Call {
     } else {
         at.to_string()
     };
+    let marks = format.marks();
     let args = match format.args {
-        Args::Json => t.vec_of(3, |t| (t.utf8_string(6), value(t, 2))).into_iter().collect(),
+        Args::Json => t
+            .vec_of(3, |t| (quoted(t, 6, &marks), value(t, 2, &marks)))
+            .into_iter()
+            .collect(),
         // Text is written as it is: what it says is not to look like the format's own. Any other value
         // is JSON, and a text in it can say anything.
         Args::Pairs { .. } => {
@@ -268,7 +333,7 @@ fn call(t: &mut Tape, format: &Format, at: usize) -> Call {
             keys[..count]
                 .iter()
                 .map(|k| {
-                    let other = t.one_in(3).then(|| value(t, 2)).filter(|v| !v.is_string());
+                    let other = t.one_in(3).then(|| value(t, 2, &marks)).filter(|v| !v.is_string());
                     (k.to_string(), other.unwrap_or_else(|| json!(plain(t, 4))))
                 })
                 .collect()
@@ -376,6 +441,38 @@ fn a_cut_or_damaged_reply_is_read_as_calls_it_has_or_as_an_error() {
     });
 }
 
+/// A reply that stops anywhere, with nothing to say that it was cut off (`cut_off` is false), has the calls whose
+/// closing text it reached, and no other: a call that is not closed would run without the rest of what it says.
+#[test]
+fn every_beginning_of_a_reply_has_only_the_calls_that_are_closed_in_it() {
+    check(|t| {
+        let format = format(t);
+        let pattern = Pattern::derive(&format.probe()).unwrap();
+        let calls = [call(t, &format, 0), call(t, &format, 1), call(t, &format, 2)];
+        let calls = &calls[..2 + t.pick(2)];
+        let (reply, ends) = (format.write(calls), format.ends(calls));
+        for (cut, _) in reply.char_indices().chain([(reply.len(), ' ')]) {
+            let begun = &reply[..cut];
+            let read = pattern.read(begun, false);
+            let said = || format!("{begun:?} is read as {read:?} with {pattern:?}");
+            let closed = ends.iter().take_while(|(_, closed)| *closed <= cut).count();
+            assert!(read.calls.len() <= closed, "{closed} calls are closed: {}", said());
+            // None is left out, unless what follows them is an error.
+            let whole = ends.iter().take_while(|(end, _)| *end <= cut).count();
+            let refused = !read.errors.is_empty() || !read.prose.is_empty();
+            assert!(
+                read.calls.len() >= whole || refused,
+                "{whole} calls are whole: {}",
+                said()
+            );
+            for (read, call) in read.calls.iter().zip(calls) {
+                let call = (&call.name, &format.reads(call));
+                assert_eq!((&read.name, &read.args), call, "{}", said());
+            }
+        }
+    });
+}
+
 /// The formats of `FORMATS` that write calls as Qwen3-Coder and as FunctionGemma do.
 fn known(open: &str) -> Pattern {
     let row = FORMATS.iter().find(|row| row.0[1] == open).unwrap();
@@ -408,6 +505,28 @@ fn a_comma_in_a_list_is_not_the_one_between_two_arguments() {
     );
     let read: Vec<_> = read.into_iter().map(|c| (c.name, c.args)).collect();
     assert_eq!(read, [("go".into(), json!({"a": [1, 2], "b": 3}))]);
+}
+
+/// A model's server leaves out the token that stopped the reply, which can be the last of what closes a call.
+#[test]
+fn a_call_without_its_stop_token_has_every_argument_and_an_open_one_is_an_error() {
+    let format = known("<start_function_call>call:");
+    for (arg, value) in [
+        ("7", json!(7)),
+        ("[1,{\"b\":2}]", json!([1, {"b": 2}])),
+        ("{\"b\":[]}", json!({"b": []})),
+        ("<escape>x}<escape>", json!("x}")),
+        ("{\"}<end_function_call>\":1}", json!({"}<end_function_call>": 1})),
+    ] {
+        let open = format!("<start_function_call>call:go{{a:{arg}");
+        for stopped in ["}", "}<end_func", "}<end_function_call>"] {
+            let read = calls_of(&format, &format!("{open}{stopped}"), false);
+            let read: Vec<_> = read.into_iter().map(|c| (c.name, c.args)).collect();
+            assert_eq!(read, [("go".into(), json!({"a": value}))], "{open}{stopped}");
+        }
+        let read = format.read(&open, false);
+        assert!(read.calls.is_empty() && !read.errors.is_empty(), "{open}: {read:?}");
+    }
 }
 
 const PIECES: [&str; 40] = [

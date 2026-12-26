@@ -98,6 +98,29 @@ impl Strings {
         self.at(&text.as_bytes()[..range.end], range.start)
     }
 
+    /// Whether one of the strings starts with `start` and goes on after it.
+    pub fn goes_on(&self, start: &[u8]) -> bool {
+        let Some(&lead) = start.first() else {
+            return !self.is_empty();
+        };
+        let (lo, hi) = (
+            self.first[usize::from(lead)] as usize,
+            self.first[usize::from(lead) + 1] as usize,
+        );
+        let string = |i: usize| &self.text[self.start[i] as usize..self.start[i + 1] as usize];
+        // The strings are in order, and those that start with `start` come right after it.
+        let (mut lo, mut end) = (lo, hi);
+        while lo < end {
+            let middle = lo + (end - lo) / 2;
+            if string(middle) <= start {
+                lo = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        lo < hi && string(lo).starts_with(start)
+    }
+
     #[inline]
     fn at(&self, text: &[u8], at: usize) -> Option<Found> {
         let rest = &text[at..];
@@ -182,6 +205,13 @@ mod tests {
                         set.find_here(text, start..end),
                         here,
                         "{strings:?} at {start} in ..{end}"
+                    );
+                    let part = &text.as_bytes()[start..end];
+                    let longer = |s: &&str| s.len() > part.len() && s.as_bytes().starts_with(part);
+                    assert_eq!(
+                        set.goes_on(part),
+                        strings.iter().any(longer),
+                        "{strings:?} after {start}..{end}"
                     );
                 }
             }

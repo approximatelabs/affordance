@@ -6,6 +6,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The length a file of `len` bytes can be cut back to so that `to` of them stay. None when a commit covers bytes past
+/// `to`, which are never cut off, or when the file does not have so many: made longer, it would end in zeros.
+fn repair_floor(to: u64, committed: u64, len: u64) -> Option<u64> {
+    (committed <= to && to <= len).then_some(to)
+}
+
+/// Cut a file back to its first `to` bytes, durably. `committed`: how many of them a commit covers. A file that
+/// would lose one of those is left as it is.
+pub(crate) fn cut_back(file: &std::fs::File, to: u64, committed: u64) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    let Some(floor) = repair_floor(to, committed, len) else {
+        return Err(std::io::Error::other(format!(
+            "cannot cut its {len} bytes back to {to}, with {committed} committed; restore the file from a copy"
+        )));
+    };
+    file.set_len(floor)?;
+    file.sync_all()
+}
+
 pub(crate) struct Row<T> {
     pub offset: u64,
     pub len: usize,
@@ -77,10 +96,7 @@ impl<T: DeserializeOwned> JsonLines<T> {
             .write(true)
             .open(&self.path)
             .map_err(|e| e.to_string())?;
-        file.set_len(self.offset)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        cut_back(&file, self.offset, self.committed).map_err(|e| e.to_string())
     }
     fn next_row(&mut self) -> Result<Option<Row<T>>, String> {
         // Yield the final record before completing its terminator. Consumers can reject
@@ -114,6 +130,13 @@ impl<T: DeserializeOwned> JsonLines<T> {
             }
             let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
             let body = body.strip_suffix(b"\r").unwrap_or(body);
+            // (A record is written with no white space around it: where a commit has some, a record was.)
+            if self.offset < self.committed && (body.is_empty() || body.trim_ascii().len() < body.len()) {
+                return Err(format!(
+                    "a committed {} record is blank ({} bytes are committed); restore the file from a copy",
+                    self.kind, self.committed
+                ));
+            }
             if body.is_empty() {
                 self.offset += count as u64;
                 continue;
@@ -164,6 +187,10 @@ impl<T: DeserializeOwned> Iterator for JsonLines<T> {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "jsonl_proofs.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
@@ -260,6 +287,40 @@ mod tests {
             }
             files.read_committed(saved.len() as u64).unwrap();
             assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
+        }
+    }
+
+    #[test]
+    fn a_blank_line_is_passed_over_past_the_commit_and_refused_within_it() {
+        let saved = b"{\"text\":\"saved\"}\n".as_slice();
+        for blank in [b"\n".as_slice(), b"\r\n", b"\n\n\n", b"   ", b"\r\n\t"] {
+            let files = Files::new();
+            let bytes = [saved, blank, saved].concat();
+            std::fs::write(files.0.join("records.jsonl"), &bytes).unwrap();
+            assert_eq!(files.read_committed(saved.len() as u64).unwrap().len(), 2);
+            for committed in [saved.len() + 1, bytes.len()] {
+                let error = files.read_committed(committed as u64).unwrap_err();
+                assert!(error.contains("record is blank"), "{error}");
+            }
+            assert_eq!(std::fs::read(files.0.join("records.jsonl")).unwrap(), bytes);
+        }
+    }
+
+    /// What `jsonl_proofs.rs` proves for every length, tried here on the file itself.
+    #[test]
+    fn a_file_is_never_cut_below_its_commit_nor_made_longer() {
+        let files = Files::new();
+        let path = files.0.join("records.jsonl");
+        for (len, committed, to) in (0..5).flat_map(|a| (0..7).flat_map(move |b| (0..7).map(move |c| (a, b, c)))) {
+            let bytes = &b"{\"a\"}"[..len];
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let cut = cut_back(&file, to as u64, committed as u64);
+            let kept = std::fs::read(&path).unwrap();
+            let case = format!("{len} bytes, {committed} committed, cut back to {to}");
+            assert_eq!(cut.is_ok(), committed <= to && to <= len, "{case}");
+            assert_eq!(kept, if cut.is_ok() { &bytes[..to] } else { bytes }, "{case}");
+            assert!(kept.len() >= committed.min(len), "{case}");
         }
     }
 

@@ -107,7 +107,9 @@ pub fn load(base: &Path, overrides: &Overrides) -> Result<Deployment, String> {
 /// One file: parsed (YAML; JSON is YAML too), its `${VAR}`s filled, its paths made absolute.
 fn read(file: &Path) -> Result<J, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut value = yaml::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    // Where and what is wrong, without the lines around it: a deployment may hold a secret.
+    let mut value = yaml::from_str(&text)
+        .map_err(|e| format!("{}: line {} column {}: {}", file.display(), e.line, e.column, e.message))?;
     if value.is_null() {
         value = J::Object(Map::new());
     }

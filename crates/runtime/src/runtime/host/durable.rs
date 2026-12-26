@@ -1344,7 +1344,7 @@ fn end_last_line(id: &str, file: &Path, kind: Kind) {
     }
 }
 
-/// Move a file's bytes past `keep` into a new file beside it, and return that file's name.
+/// Move a file's bytes past `keep`, where its last commit ends, into a new file beside it, and return that file's name.
 fn set_aside(journal: &Path, keep: u64) -> std::io::Result<String> {
     let kind = journal.file_stem().and_then(|s| s.to_str()).unwrap_or("journal");
     use std::io::{Read, Seek, SeekFrom};
@@ -1373,8 +1373,7 @@ fn set_aside(journal: &Path, keep: u64) -> std::io::Result<String> {
     saved.write_all(&tail)?;
     saved.sync_all()?;
     File::open(parent)?.sync_all()?;
-    file.set_len(keep)?;
-    file.sync_all()?;
+    crate::runtime::jsonl::cut_back(&file, keep, keep)?;
     Ok(name)
 }
 

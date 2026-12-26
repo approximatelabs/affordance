@@ -495,31 +495,36 @@ impl Pattern {
                     // Where strings are quoted any other value is JSON; where they are not, one that
                     // starts as a list, an object or a JSON string may be.
                     let quotes = !pairs.quote.0.trim().is_empty();
-                    // Where the JSON value at `from` ends, when what ends a value comes next: the text
-                    // that would end one written bare can be inside it. White space alone is that text
-                    // only where another pair follows.
+                    // Where the JSON value at `from` ends, when what ends a value comes next, and otherwise
+                    // the least that a value written bare has there: the text that would end one can be
+                    // inside a JSON value. White space alone is that text only where another pair follows.
                     let json_end = |from: usize, between: &str, after_pairs: Option<&str>| {
                         if !quotes && !text[from..].trim_start().starts_with(['[', '{', '"']) {
-                            return Ok(None);
+                            return Ok((None, from));
                         }
                         let mut values = serde_json::Deserializer::from_str(&text[from..]).into_iter::<J>();
                         let value = match values.next() {
                             Some(Ok(value)) => value,
                             Some(Err(e)) if quotes && e.is_eof() => return Err("an argument's value is not finished"),
-                            _ => return Ok(None),
+                            _ => return Ok((None, from)),
                         };
                         let end = from + values.byte_offset();
                         let rest = text[end..].trim_start();
                         let next = text.len() - rest.len();
                         let ends = [Some(between), after_pairs, Some(&self.between), Some(&self.tail)];
                         let mut ends = ends.into_iter().flatten().map(first_run).filter(|run| !run.is_empty());
-                        if ends.any(|run| rest.starts_with(run)) || rest.is_empty() && !value.is_number() {
-                            return Ok(Some(next));
+                        // The token that stopped the reply is cut off, and may be the last of what ends the pairs.
+                        let stopped = |end: &str| lit_to_end(text, next, end, stop_token(end)).is_some();
+                        if ends.any(|run| rest.starts_with(run))
+                            || rest.is_empty() && !value.is_number()
+                            || !rest.is_empty() && after_pairs.is_some_and(stopped)
+                        {
+                            return Ok((Some(next), end));
                         }
                         let parted = between.trim().is_empty() && !between.is_empty() && next > end;
                         let key_end = key_end_from(next).filter(|_| parted);
                         let another = key_end.is_some_and(|at| !text[next..at].trim().contains(char::is_whitespace));
-                        Ok(another.then_some(end))
+                        Ok((another.then_some(end), end))
                     };
                     loop {
                         let key_end = key_end_from(at).ok_or("an argument has no value")?;
@@ -535,8 +540,8 @@ impl Pattern {
                         }
                         let (quote_open, quote_close) = (pairs.quote.0.trim(), pairs.quote.1.trim());
                         let quoted = quotes && text[at..].trim_start().starts_with(quote_open);
-                        let json = match quoted {
-                            true => None,
+                        let (json, least) = match quoted {
+                            true => (None, at),
                             false => json_end(at, &between, after_pairs.as_deref())?,
                         };
                         let value = if quoted {
@@ -552,14 +557,14 @@ impl Pattern {
                             let more = first_run(&between);
                             let bare_end = || {
                                 [
-                                    text[at..].find(more).filter(|_| !more.is_empty()).map(|n| at + n),
+                                    text[least..].find(more).filter(|_| !more.is_empty()).map(|n| least + n),
                                     after_pairs
                                         .as_deref()
                                         .map(first_run)
                                         .filter(|run| !run.is_empty())
-                                        .and_then(|run| text[at..].find(run))
-                                        .map(|n| at + n),
-                                    Some(until(at)),
+                                        .and_then(|run| text[least..].find(run))
+                                        .map(|n| least + n),
+                                    Some(until(least)),
                                 ]
                                 .into_iter()
                                 .flatten()

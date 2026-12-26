@@ -50,8 +50,8 @@ deployment is valid YAML too); unknown keys are errors.
 - **`affordance config`** prints the resolved deployment (same arguments as `run`), with the
   values of `secrets` hidden. It refuses unknown fields and numbers out of range as `run` does, and
   leaves a model binding's own fields to `run`. An error about an argument or a field says which one it
-  is and what it takes, and leaves out what was given. An error in the YAML of a file shows the lines
-  around it.
+  is and what it takes, and leaves out what was given. An error in the YAML of a file gives the line and
+  the column, and leaves out the text there, which may hold a secret.
 
 ## Writing an app
 
@@ -386,8 +386,8 @@ to run it.
   last line may be torn: a bad line before it is damage, not an older commit, and recovery
   refuses it (naming its byte offset) rather than cut every journal back. Each truncation is
   printed with the instance id and byte counts. A file that is shorter than its last commit, or
-  whose last committed line lost its end, is damaged: the restore refuses that instance and leaves
-  its journal and store as they are.
+  whose last committed line lost its end, or with a committed line that is blank or no record, is
+  damaged: the restore refuses that instance and leaves its journal and store as they are.
 - **Restore.** `--restore` rebuilds every instance from its journal (same renders, same state) and
   resubmits its outstanding work. An instance whose start no commit recorded did nothing that
   left the process; it starts anew, in a new directory (the old one is set aside under

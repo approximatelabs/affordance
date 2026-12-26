@@ -435,6 +435,18 @@ impl SseParser {
     }
 }
 
+/// What a server answered, for an error message: without the credential the request carried, which a
+/// gateway may put in its page.
+fn without_key(answer: &str, headers: &[(&str, String)]) -> String {
+    super::model::redact_credentials(answer.to_string(), headers)
+}
+
+/// The start of what a server answered. The credential is taken out before the cut, which could leave
+/// a part of it that no later search would find.
+fn quoted(answer: &str, headers: &[(&str, String)]) -> String {
+    without_key(answer, headers).chars().take(300).collect()
+}
+
 /// Send `request` and wait for the response's status and headers.
 pub fn exchange(request: Request<'_>, timing: Timing, cancel: &CancelToken) -> Result<Exchange, HttpError> {
     if cancel.is_cancelled() {
@@ -543,7 +555,7 @@ fn json_request_with_head(
     let status = response.status;
     let retry_after = response.header("retry-after").map(str::to_string);
     let data = response.body(if status == 200 { BODY_MAX } else { ERROR_BODY_MAX })?;
-    let text = || String::from_utf8_lossy(&data[..data.len().min(300)]).into_owned();
+    let text = || quoted(&String::from_utf8_lossy(&data), headers);
     let json = match serde_json::from_slice(&data) {
         Ok(json) => json,
         Err(_) if status != 200 => J::String(String::from_utf8_lossy(&data).into_owned()),
@@ -610,7 +622,10 @@ pub(crate) fn post_sse_with_head(
         let rest = response.body(ERROR_BODY_MAX)?;
         let mut error = HttpError::new(
             Failure::Status(status),
-            format!("HTTP {status}: {}", String::from_utf8_lossy(&rest).trim()),
+            format!(
+                "HTTP {status}: {}",
+                without_key(&String::from_utf8_lossy(&rest), headers).trim()
+            ),
         );
         error.retry_after = retry_after;
         return Err(error);
@@ -621,10 +636,8 @@ pub(crate) fn post_sse_with_head(
             over.set(true);
             return Ok(true);
         }
-        let event = serde_json::from_str(data).map_err(|e| {
-            let shown: String = data.chars().take(300).collect();
-            HttpError::protocol(format!("bad event ({e}): {shown}"))
-        })?;
+        let event = serde_json::from_str(data)
+            .map_err(|e| HttpError::protocol(format!("bad event ({e}): {}", quoted(data, headers))))?;
         on_event(event)
     })
 }

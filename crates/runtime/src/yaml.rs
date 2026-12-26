@@ -38,9 +38,10 @@ pub struct Error {
     pub line: usize,
     /// The character in the line, from 1.
     pub column: usize,
-    /// What is wrong there.
+    /// What is wrong there. It may name a key, and never repeats a value, which may be a secret.
     pub message: String,
-    /// The lines around the place, with their numbers and a mark under it.
+    /// The lines around the place, with their numbers and a mark under it. They are the text as it
+    /// is written: a caller whose text may hold a secret leaves them out.
     pub excerpt: String,
 }
 
@@ -233,10 +234,7 @@ fn scalar(text: &str, plain: bool, tag: &Tag, at: Mark) -> Result<Value, Bad> {
     }
     let finite = |x: f64| match Number::from_f64(x) {
         Some(n) => Ok(Value::Number(n)),
-        None => Err(bad(
-            format!("JSON has no number for `{text}`; quote it if it is text"),
-            at,
-        )),
+        None => Err(bad("JSON has no number for this value; quote it if it is text", at)),
     };
     match tag {
         Tag::Bool => boolean(text)

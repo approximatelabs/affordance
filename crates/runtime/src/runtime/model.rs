@@ -186,7 +186,7 @@ const MIN_SECRET: usize = 8;
 
 // Providers can echo an invalid key in errors or diagnostic metadata. Keep those paths
 // private too; native token IDs and generated content are left to the provider's protocol.
-fn redact_credentials(mut text: String, headers: &[(&str, String)]) -> String {
+pub(super) fn redact_credentials(mut text: String, headers: &[(&str, String)]) -> String {
     // A real key is long. A placeholder a local server is given (`none`, `EMPTY`, `token`) is an
     // ordinary word: replacing it everywhere would rewrite metadata (`prompt_tokens`) and names.
     for key in headers
@@ -1067,7 +1067,8 @@ fn server_window(url: &str, model: Option<&str>, headers: &[(&str, String)]) -> 
             break;
         }
     }
-    Err(without_endpoint(&why.join("; "), url))
+    // An answer that is not JSON is quoted, and a gateway may have put the key it was sent in it.
+    Err(without_endpoint(&redact_credentials(why.join("; "), headers), url))
 }
 
 /// The context length in a server's answer at `path`.

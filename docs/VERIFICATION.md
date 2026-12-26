@@ -18,7 +18,8 @@ Verus sets, so `cargo build` compiles the functions as plain Rust with no new de
 
 ```sh
 ./tools/verify.sh            # Verus on crates/vm/src/fit.rs; expects "20 verified, 0 errors"
-cargo kani -p affordance-vm  # the bounded harnesses in crates/vm/src/emit_proofs.rs
+cargo kani -p affordance-vm       # crates/vm/src/emit_proofs.rs and publisher_proofs.rs
+cargo kani -p affordance-runtime  # crates/runtime/src/runtime/jsonl_proofs.rs
 ```
 
 `tools/verify.sh` finds Verus through `VERUS=/path/to/verus`, then `PATH`, then
@@ -147,6 +148,24 @@ range, on the right side, fits unless only the minimum is left, is maximal witho
 the reference loop without a step, is the first boundary past the stepped amount, and only moves
 forward as items are appended; rebased spans land inside the output. These are evidence, not
 proofs for all sizes; the first of them is subsumed by claims 1 and 2.
+
+`crates/vm/src/publisher_proofs.rs` is about where the publisher check goes on reading a text that has
+grown (`settled_place`). It covers every text of up to 8 bytes, any place an earlier read stopped at, and
+up to two tokens from each of the two passes that find added tokens. The place is never before the
+earlier one. It is where a character starts, it is inside no token of either pass, and it keeps the
+asked distance from the end of the text unless the earlier read had come further. That a token found
+again from such a place is the one a read of the whole text finds is tested in
+`tests/contract_tokenizer_seams.rs`, and is not part of this check.
+
+`crates/runtime/src/runtime/jsonl_proofs.rs` is about how far recovery cuts a journal back
+(`repair_floor`). It covers files of any length through every order of five steps, each an append, a
+commit, a crash, a loss of committed bytes or a repair. What a commit covers only grows. No repair cuts
+below it or makes a file longer, and a file that lost committed bytes stays as it is. The harness
+follows lengths. That the bytes themselves stay is tested on files in `tests/prop_runtime_recovery.rs`.
+A journal has no checksum, so a changed byte that leaves a valid record is not found.
+
+Each of these two harnesses was also checked with a deliberate bug: a place at a token's start that is
+not looked at again, and a repair that ignores the commit. Both fail.
 
 ## Not attempted: replay
 
