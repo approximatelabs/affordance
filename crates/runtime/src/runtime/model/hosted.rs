@@ -142,14 +142,18 @@ pub(super) fn anthropic_messages(doc: &J, cache_ttl: &str, model: &str) -> Resul
                     out["messages"][mi]["content"][bi]["type"].as_str(),
                     Some("text" | "image" | "tool_use" | "tool_result")
                 ) {
-                    out["messages"][mi]["content"][bi]["cache_control"] = mark.clone();
+                    if out["messages"][mi]["content"][bi].get("cache_control").is_none() {
+                        out["messages"][mi]["content"][bi]["cache_control"] = mark.clone();
+                    }
                     break 'outer;
                 }
             }
         }
     }
     if !system.is_empty() {
-        system.last_mut().unwrap()["cache_control"] = mark.clone();
+        if system.last().unwrap().get("cache_control").is_none() {
+            system.last_mut().unwrap()["cache_control"] = mark.clone();
+        }
         out["system"] = J::Array(system);
     }
     if !tools.is_empty() {
@@ -189,17 +193,23 @@ fn blocks(content: &J) -> Vec<J> {
         J::String(s) => text(s).into_iter().collect(),
         J::Array(parts) => parts
             .iter()
-            .filter_map(|p| match p["type"].as_str() {
-                Some("text") => text(p["text"].as_str().unwrap_or_default()),
-                Some("image_url") => {
-                    let url = p["image_url"]["url"].as_str().unwrap_or_default();
-                    let (media_type, data) = url
-                        .strip_prefix("data:")
-                        .and_then(|u| u.split_once(";base64,"))
-                        .unwrap_or_default();
-                    Some(json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}))
+            .filter_map(|p| {
+                let mut block = match p["type"].as_str() {
+                    Some("text") => text(p["text"].as_str().unwrap_or_default())?,
+                    Some("image_url") => {
+                        let url = p["image_url"]["url"].as_str().unwrap_or_default();
+                        let (media_type, data) = url
+                            .strip_prefix("data:")
+                            .and_then(|u| u.split_once(";base64,"))
+                            .unwrap_or_default();
+                        json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+                    }
+                    _ => return Some(p.clone()),
+                };
+                if let Some(mark) = p.get("cache_control").filter(|m| !m.is_null()) {
+                    block["cache_control"] = mark.clone();
                 }
-                _ => Some(p.clone()),
+                Some(block)
             })
             .collect(),
         _ => vec![],
@@ -313,51 +323,54 @@ pub(super) fn chat_reply(resp: &J) -> Result<(J, bool, J), String> {
     let msg = choice["message"]
         .as_object()
         .ok_or("chat: choice has no message object")?;
-    let content = match msg.get("content") {
-        Some(J::String(s)) => s.as_str(),
-        Some(J::Null) => "",
-        _ => return Err("chat: message content must be a string or null".into()),
-    };
-    let calls = match msg.get("tool_calls") {
-        None | Some(J::Null) => vec![],
-        Some(J::Array(calls)) => calls
-            .iter()
-            .map(|c| {
-                let function = &c["function"];
-                let name = function["name"]
-                    .as_str()
-                    .filter(|n| !n.is_empty())
-                    .ok_or("chat: tool call has no function name")?;
-                let args = function["arguments"]
-                    .as_str()
-                    .ok_or("chat: tool arguments must be JSON text")?;
-                let args: J = match serde_json::from_str(args) {
-                    Ok(args) => args,
-                    // A reply that ran out of tokens inside a call's arguments is cut off: its
-                    // calls are dropped below, as the other APIs' clients drop them.
-                    Err(_) if choice["finish_reason"] == "length" => J::Null,
-                    Err(e) => return Err(format!("chat: malformed tool arguments ({e})")),
-                };
-                let mut call = json!({"name": name, "arguments": args});
-                if let Some(id) = c["id"].as_str() {
-                    call["id"] = json!(id);
-                }
-                Ok(call)
-            })
-            .collect::<Result<Vec<_>, String>>()?,
-        _ => return Err("chat: tool_calls must be an array".into()),
-    };
     let finish = choice["finish_reason"]
         .as_str()
         .ok_or("chat: response has no finish_reason")?;
+    let cut_off = finish == "length";
+    let content = match msg.get("content") {
+        Some(J::String(s)) => s.as_str(),
+        None | Some(J::Null) => "",
+        _ => return Err("chat: message content must be a string or null".into()),
+    };
+    let calls = if cut_off {
+        vec![]
+    } else {
+        match msg.get("tool_calls") {
+            None | Some(J::Null) => vec![],
+            Some(J::Array(calls)) => calls
+                .iter()
+                .map(|c| {
+                    let function = &c["function"];
+                    let name = function["name"]
+                        .as_str()
+                        .filter(|n| !n.is_empty())
+                        .ok_or("chat: tool call has no function name")?;
+                    let args = function["arguments"]
+                        .as_str()
+                        .ok_or("chat: tool arguments must be JSON text")?;
+                    let args: J =
+                        serde_json::from_str(args).map_err(|e| format!("chat: malformed tool arguments ({e})"))?;
+                    if !args.is_object() {
+                        return Err("chat: malformed tool arguments (expected a JSON object)".into());
+                    }
+                    let mut call = json!({"name": name, "arguments": args});
+                    if let Some(id) = c["id"].as_str() {
+                        call["id"] = json!(id);
+                    }
+                    Ok(call)
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            _ => return Err("chat: tool_calls must be an array".into()),
+        }
+    };
     let reasoning = msg
         .get("reasoning_content")
         .or_else(|| msg.get("reasoning"))
         .and_then(J::as_str)
         .unwrap_or_default();
     Ok((
-        json!({"reasoning": reasoning, "content": content, "tool_calls": if finish == "length" { vec![] } else { calls }}),
-        finish == "length",
+        json!({"reasoning": reasoning, "content": content, "tool_calls": calls}),
+        cut_off,
         resp["usage"].clone(),
     ))
 }
@@ -414,7 +427,7 @@ fn response_parts(content: &J, assistant: bool) -> Result<Vec<J>, String> {
                     Some("text") => text(p["text"].as_str().ok_or("responses: text part needs text")?),
                     Some("image_url") if !assistant => {
                         let mut image = json!({"type":"input_image", "image_url":p["image_url"]["url"]});
-                        if let Some(detail) = p["image_url"].get("detail") {
+                        if let Some(detail) = p["image_url"].get("detail").filter(|d| !d.is_null()) {
                             image["detail"] = detail.clone();
                         }
                         image
@@ -542,6 +555,9 @@ pub(super) fn responses_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
                     .ok_or("responses: arguments must be JSON text")?;
                 let args: J =
                     serde_json::from_str(args).map_err(|e| format!("responses: malformed tool arguments ({e})"))?;
+                if !args.is_object() {
+                    return Err("responses: malformed tool arguments (expected a JSON object)".into());
+                }
                 calls.push(json!({"id":id, "name":name, "arguments":args}));
             }
             _ => {}

@@ -265,11 +265,14 @@ image parts as image blocks (base64 sources). Empty
 text is omitted and consecutive same-role messages are merged, as the API requires. `max_new`
 is `max_tokens`; `stop_reason: "max_tokens"` sets the reply's cut-off flag.
 
-The binding places up to three explicit `cache_control` breakpoints: the last tool,
+The binding places up to three automatic `cache_control` breakpoints: the last tool,
 the system prompt and the newest cacheable history block before the live screen. Thinking
-blocks are never marked directly. Cache reads depend on the provider's minimum prefix length
-and actual prefix equality. `useLog` retains each hosted screen's sent text/image content;
-it no longer becomes blank on the next turn. A fold deliberately starts a different prefix.
+blocks are never marked directly. Explicit non-null `cache_control` markers on `text` or
+`image_url` parts stay intact and keep their own TTL. Explicit and automatic markers count
+together toward Anthropic's four-breakpoint limit, and longer TTLs must precede shorter ones.
+Cache reads depend on the provider's minimum prefix length and actual prefix equality.
+`useLog` retains each hosted screen's sent text/image content; it no longer becomes blank
+on the next turn. A fold deliberately starts a different prefix.
 
 Usage is preserved under `model_meta.usage`, including `input_tokens`,
 `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`. Additive aliases
@@ -361,8 +364,11 @@ validation; the binding does not rewrite optional fields or expand the schema.
 
 The runtime supplies `max_output_tokens` from `max_new`, `store:false` and encrypted-reasoning
 inclusion. These transport-owned fields cannot be overridden by provider options. A response
-with `status:incomplete` and reason `max_output_tokens` sets `cut_off`; partial calls are not
-dispatched or replayed as unanswered native calls. Valid reasoning state remains available. HTTP-200 error objects, failed responses and other incomplete states are errors.
+with `status:incomplete` and reason `max_output_tokens` sets `cut_off` and keeps reported usage.
+Tool calls in that turn are neither dispatched nor replayed as unanswered native calls. Valid
+reasoning state remains available. Completed calls with malformed or non-object JSON arguments
+fail as refused with reported usage in `attempt.usage`, matching Chat and Anthropic. HTTP-200
+error objects, failed responses and other incomplete states are errors.
 
 `provider_options` accepts `reasoning`, `text`, `parallel_tool_calls`, `service_tier`, cache
 options and other provider extensions. A stable default `prompt_cache_key` hashes binding

@@ -107,13 +107,6 @@ impl Assembler {
         };
         match self {
             Assembler::Chat(s) => {
-                if s.id.is_null() {
-                    s.id = ev["id"].clone();
-                    s.model = ev["model"].clone();
-                }
-                if !ev["usage"].is_null() {
-                    s.usage = ev["usage"].clone();
-                }
                 let Some(choice) = ev["choices"].as_array().and_then(|c| c.first()) else {
                     return Ok(true);
                 };
@@ -252,7 +245,7 @@ impl Assembler {
                     }
                     // The starting count is provisional. Never promote it to a final count.
                     if ev["delta"]["stop_reason"].is_string()
-                        && usage.get("output_tokens").is_some()
+                        && usage.get("output_tokens").is_some_and(|v| !v.is_null())
                         && !ev["usage"]["output_tokens"].is_u64()
                     {
                         return Err("message_delta missing final usage.output_tokens".into());
@@ -262,8 +255,12 @@ impl Assembler {
             },
             Assembler::Responses(s) => match ev["type"].as_str().unwrap_or(name) {
                 "response.created" | "response.in_progress" => {
-                    s.id = ev["response"]["id"].clone();
-                    s.model = ev["response"]["model"].clone();
+                    if ev["response"]["id"].is_string() {
+                        s.id = ev["response"]["id"].clone();
+                    }
+                    if ev["response"]["model"].is_string() {
+                        s.model = ev["response"]["model"].clone();
+                    }
                 }
                 "response.output_text.delta" | "response.refusal.delta" => {
                     let t = ev["delta"].as_str().unwrap_or_default();
