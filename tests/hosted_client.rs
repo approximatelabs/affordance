@@ -516,6 +516,42 @@ fn responses(output: J) -> J {
 }
 
 #[test]
+fn responses_keeps_explicit_breakpoints_on_the_selected_input_parts() {
+    let f = Fixture::new();
+    let (url, peer) = server(vec![(200, "", responses(json!([])))]);
+    let mut client = Chat::responses(&url, "gpt-test", None, f.enc.clone());
+    client.provider_options = json!({"prompt_cache_options":{"mode":"explicit","ttl":"30m"}});
+    let marker = json!({"mode":"explicit","ttl":"12h"});
+    let doc = json!({"messages":[
+        {"role":"system","content":[{"type":"text","text":"Rules","prompt_cache_breakpoint":marker}]},
+        {"role":"user","content":[
+            {"type":"text","text":"Example","prompt_cache_breakpoint":{"mode":"explicit"},"local_only":true},
+            {"type":"image_url","image_url":{"url":PNG,"detail":"low"},"prompt_cache_breakpoint":marker},
+            {"type":"text","text":"Turn 1"}
+        ]},
+        {"role":"assistant","content":[{"type":"text","text":"Done","prompt_cache_breakpoint":marker}]}
+    ]});
+    client.generate(&f.request(&doc)).unwrap();
+    let body = peer.join().unwrap().remove(0).body;
+    assert_eq!(
+        body["prompt_cache_options"],
+        client.provider_options["prompt_cache_options"]
+    );
+    assert_eq!(
+        body["input"],
+        json!([
+            {"role":"developer","content":[{"type":"input_text","text":"Rules","prompt_cache_breakpoint":marker}]},
+            {"role":"user","content":[
+                {"type":"input_text","text":"Example","prompt_cache_breakpoint":{"mode":"explicit"}},
+                {"type":"input_image","image_url":PNG,"detail":"low","prompt_cache_breakpoint":marker},
+                {"type":"input_text","text":"Turn 1"}
+            ]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}
+        ])
+    );
+}
+
+#[test]
 fn responses_preserves_encrypted_output_call_ids_images_options_and_usage() {
     let f = Fixture::new();
     let output = json!([
@@ -1208,6 +1244,97 @@ fn sse_server(
     (url, task)
 }
 
+/// A complete call followed by one whose input ends partway through a JSON object.
+fn partial_tool_stream(stop: Option<&str>, usage: J) -> Vec<String> {
+    let mut events = vec![
+        json!({"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],
+            "usage":{"input_tokens":18,"cache_read_input_tokens":80,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"signed"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"look","id":"tu_1","input":{}}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","name":"scroll","id":"tu_2","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"by\":"}}),
+        json!({"type":"content_block_stop","index":2}),
+    ];
+    if let Some(stop) = stop {
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":usage}));
+        events.push(json!({"type":"message_stop"}));
+    }
+    events.into_iter().map(|e| format!("data: {e}\n\n")).collect()
+}
+
+#[test]
+fn anthropic_cutoff_keeps_final_usage_and_discards_the_entire_tool_batch() {
+    let f = Fixture::new();
+    let usage = json!({"output_tokens":64,"output_tokens_details":{"thinking_tokens":42}});
+    let (url, peer) = sse_server(partial_tool_stream(Some("max_tokens"), usage), Duration::ZERO);
+    let result = f.client(&url).generate_stream(&f.request(&session()), &mut |_| true);
+    peer.join().unwrap();
+    let reply = result.unwrap();
+    assert!(reply.cut_off && !reply.aborted);
+    let attempt = reply.attempt.unwrap();
+    assert_eq!(attempt.generation_id.as_deref(), Some("msg_1"));
+    assert_eq!(
+        attempt.usage.unwrap(),
+        json!({
+            "input_tokens":18,"cache_read_input_tokens":80,"output_tokens":64,
+            "output_tokens_details":{"thinking_tokens":42}
+        })
+    );
+    let usage = &reply.model_meta.unwrap()["usage"];
+    assert_eq!(usage["completion_tokens"], 64);
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 42);
+    let parsed = reply_json(&f.enc, &reply.ids);
+    assert_eq!(parsed["tool_calls"], json!([]));
+    let state: J = serde_json::from_str(parsed["provider_state"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        state["content"],
+        json!([{"type":"thinking","thinking":"","signature":"signed"}])
+    );
+}
+
+#[test]
+fn anthropic_rejects_malformed_completed_calls_with_final_usage() {
+    let f = Fixture::new();
+    let events = partial_tool_stream(Some("tool_use"), json!({"output_tokens":57}));
+    let (url, peer) = sse_server(events, Duration::ZERO);
+    let err = f
+        .client(&url)
+        .generate_stream(&f.request(&session()), &mut |_| true)
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.kind, FailureKind::Refused);
+    assert!(err.message.contains("malformed tool input"));
+    assert_eq!(err.attempt.unwrap().usage.unwrap()["output_tokens"], 57);
+}
+
+#[test]
+fn anthropic_distinguishes_a_disconnect_from_a_reported_cutoff() {
+    let f = Fixture::new();
+    let (url, peer) = sse_server(partial_tool_stream(None, J::Null), Duration::ZERO);
+    let err = f
+        .client(&url)
+        .generate_stream(&f.request(&session()), &mut |_| true)
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.kind, FailureKind::Interrupted);
+    assert_eq!(err.attempt.unwrap().generation_id.as_deref(), Some("msg_1"));
+}
+
+#[test]
+fn anthropic_never_settles_a_cutoff_with_the_initial_output_count() {
+    let f = Fixture::new();
+    let (url, peer) = sse_server(partial_tool_stream(Some("max_tokens"), json!({})), Duration::ZERO);
+    let err = f
+        .client(&url)
+        .generate_stream(&f.request(&session()), &mut |_| true)
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.kind, FailureKind::Refused);
+    assert!(err.message.contains("output_tokens"), "{err}");
+}
+
 fn chat_chunks(words: &[&str]) -> Vec<String> {
     let mut events: Vec<String> = words
         .iter()
@@ -1403,4 +1530,264 @@ fn a_cut_hosted_stream_is_interrupted_an_overload_event_is_busy_and_a_page_is_re
         call(vec![b"<html>Bad gateway: caf\xe9</html>".to_vec()]).kind,
         FailureKind::Refused
     );
+}
+
+#[test]
+fn anthropic_preserves_explicit_cache_control_without_overwriting_custom_ttl() {
+    let f = Fixture::new();
+    let (url, peer) = server(vec![(200, "", ok())]);
+    let custom = json!({"type": "ephemeral", "ttl": "1h"});
+    let doc = json!({
+        "messages": [
+            {"role": "system", "content": [
+                {"type": "text", "text": "Rules", "cache_control": custom, "local_only": true}
+            ]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "History", "cache_control": custom},
+                {"type": "image_url", "image_url": {"url": PNG}, "cache_control": custom}
+            ]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Turn 2", "cache_control": null}
+            ]}
+        ]
+    });
+    f.client(&url).generate(&f.request(&doc)).unwrap();
+    let body = peer.join().unwrap().remove(0).body;
+    assert_eq!(
+        body["system"],
+        json!([{"type": "text", "text": "Rules", "cache_control": custom}])
+    );
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(content[0]["cache_control"], custom);
+    assert_eq!(content[1]["cache_control"], custom);
+    assert!(content[2].get("cache_control").is_none());
+}
+
+#[test]
+fn responses_omits_null_prompt_cache_breakpoint_and_detail() {
+    let f = Fixture::new();
+    let (url, peer) = server(vec![(200, "", responses(json!([])))]);
+    let client = Chat::responses(&url, "gpt-test", None, f.enc.clone());
+    let doc = json!({
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "Hi", "prompt_cache_breakpoint": null},
+                {"type": "image_url", "image_url": {"url": PNG, "detail": null}, "prompt_cache_breakpoint": null}
+            ]}
+        ]
+    });
+    client.generate(&f.request(&doc)).unwrap();
+    let body = peer.join().unwrap().remove(0).body;
+    assert_eq!(
+        body["input"],
+        json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Hi"},
+                {"type": "input_image", "image_url": PNG}
+            ]
+        }])
+    );
+}
+
+#[test]
+fn chat_cutoff_mid_tool_batch_discards_calls_even_without_name_and_keeps_usage() {
+    let f = Fixture::new();
+    let stream = vec![
+        json!({"id": "c_cut", "model": "m", "choices": [{"index": 0, "delta": {"role": "assistant",
+            "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "look", "arguments": "{}"}}]}}]}),
+        json!({"id": "c_cut", "model": "m", "choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 1, "id": "call_2", "type": "function", "function": {"arguments": "{\"by\":"}}]}}]}),
+        json!({"id": "c_cut", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}),
+        json!({"id": "c_cut", "model": "m", "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 64}}),
+    ];
+    let mut events: Vec<String> = stream.into_iter().map(|e| format!("data: {e}\n\n")).collect();
+    events.push("data: [DONE]\n\n".into());
+    let (url, peer) = sse_server(events, Duration::ZERO);
+    let client = Chat::new(&url, "m", None, f.enc.clone());
+    let reply = client.generate_stream(&f.request(&session()), &mut |_| true).unwrap();
+    peer.join().unwrap();
+    assert!(reply.cut_off && !reply.aborted);
+    let attempt = reply.attempt.unwrap();
+    assert_eq!(attempt.generation_id.as_deref(), Some("c_cut"));
+    assert_eq!(attempt.usage.unwrap()["completion_tokens"], 64);
+    assert_eq!(reply.model_meta.unwrap()["usage"]["completion_tokens"], 64);
+    assert_eq!(reply_json(&f.enc, &reply.ids)["tool_calls"], json!([]));
+
+    // Non-streaming chat cutoff with omitted content and unnamed second tool call.
+    let whole = json!({
+        "id": "c_cut_whole",
+        "model": "m",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "length",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "look", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"arguments": "{\"by\":"}}
+                ]
+            }
+        }],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 70}
+    });
+    let (url, peer) = server(vec![(200, "", whole)]);
+    let reply = Chat::new(&url, "m", None, f.enc.clone())
+        .generate(&f.request(&session()))
+        .unwrap();
+    peer.join().unwrap();
+    assert!(reply.cut_off && !reply.aborted);
+    assert_eq!(reply.attempt.unwrap().usage.unwrap()["completion_tokens"], 70);
+    assert_eq!(reply_json(&f.enc, &reply.ids)["tool_calls"], json!([]));
+}
+
+#[test]
+fn responses_stream_cutoff_discards_partial_calls_and_keeps_final_usage() {
+    let f = Fixture::new();
+    let incomplete = json!({
+        "id": "resp_cut",
+        "model": "gpt-test",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Working."}], "encrypted_content": "enc"},
+            {"type": "function_call", "call_id": "call_1", "name": "look", "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_2", "name": "scroll", "arguments": "{\"by\":"}
+        ],
+        "usage": {
+            "input_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 20},
+            "output_tokens": 64,
+            "output_tokens_details": {"reasoning_tokens": 40}
+        }
+    });
+    let events: Vec<String> = vec![
+        json!({"type": "response.created", "response": {"id": "resp_cut", "model": "gpt-test", "status": "in_progress"}}),
+        json!({"type": "response.in_progress", "response": {"status": "in_progress"}}),
+        json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "call_id": "call_1", "name": "look", "arguments": ""}}),
+        json!({"type": "response.incomplete", "response": incomplete}),
+    ]
+    .into_iter()
+    .map(|e| format!("data: {e}\n\n"))
+    .collect();
+    let (url, peer) = sse_server(events, Duration::ZERO);
+    let client = Chat::responses(&url, "gpt-test", None, f.enc.clone());
+    let reply = client.generate_stream(&f.request(&session()), &mut |_| true).unwrap();
+    peer.join().unwrap();
+    assert!(reply.cut_off && !reply.aborted);
+    let attempt = reply.attempt.unwrap();
+    assert_eq!(attempt.generation_id.as_deref(), Some("resp_cut"));
+    assert_eq!(attempt.usage.unwrap()["output_tokens"], 64);
+    let usage = &reply.model_meta.unwrap()["usage"];
+    assert_eq!(usage["completion_tokens"], 64);
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 40);
+    let parsed = reply_json(&f.enc, &reply.ids);
+    assert_eq!(parsed["reasoning"], "Working.");
+    assert_eq!(parsed["tool_calls"], json!([]));
+    let state: J = serde_json::from_str(parsed["provider_state"].as_str().unwrap()).unwrap();
+    assert_eq!(state["output"].as_array().unwrap().len(), 1);
+    assert_eq!(state["output"][0]["type"], "reasoning");
+}
+
+#[test]
+fn all_hosted_protocols_reject_malformed_and_non_object_completed_tool_arguments_with_usage() {
+    let f = Fixture::new();
+    for bad_args in ["123", "[1,2]", "null", "{\"by\":"] {
+        // Chat (non-streaming)
+        let chat_resp = json!({
+            "id": "chat_bad",
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "look", "arguments": bad_args}}]
+                }
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 33}
+        });
+        let (url, peer) = server(vec![(200, "", chat_resp)]);
+        let err = Chat::new(&url, "m", None, f.enc.clone())
+            .generate(&f.request(&session()))
+            .unwrap_err();
+        peer.join().unwrap();
+        assert_eq!(err.kind, FailureKind::Refused, "chat {bad_args}: {err}");
+        assert!(
+            err.message.contains("malformed tool arguments"),
+            "chat {bad_args}: {err}"
+        );
+        let attempt = err.attempt.unwrap();
+        assert_eq!(attempt.generation_id.as_deref(), Some("chat_bad"));
+        assert_eq!(attempt.usage.unwrap()["completion_tokens"], 33);
+
+        // Responses (non-streaming)
+        let resp_body = json!({
+            "id": "resp_bad",
+            "model": "gpt-test",
+            "status": "completed",
+            "output": [{"type": "function_call", "call_id": "c1", "name": "look", "arguments": bad_args}],
+            "usage": {"input_tokens": 10, "output_tokens": 44}
+        });
+        let (url, peer) = server(vec![(200, "", resp_body)]);
+        let err = Chat::responses(&url, "gpt-test", None, f.enc.clone())
+            .generate(&f.request(&session()))
+            .unwrap_err();
+        peer.join().unwrap();
+        assert_eq!(err.kind, FailureKind::Refused, "responses {bad_args}: {err}");
+        assert!(
+            err.message.contains("malformed tool arguments"),
+            "responses {bad_args}: {err}"
+        );
+        let attempt = err.attempt.unwrap();
+        assert_eq!(attempt.generation_id.as_deref(), Some("resp_bad"));
+        assert_eq!(attempt.usage.unwrap()["output_tokens"], 44);
+
+        // Anthropic (streaming)
+        let events: Vec<String> = vec![
+            json!({"type": "message_start", "message": {"id": "msg_bad", "role": "assistant", "content": [], "usage": {"input_tokens": 10, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "look", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": bad_args}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 55}}),
+            json!({"type": "message_stop"}),
+        ]
+        .into_iter()
+        .map(|e| format!("data: {e}\n\n"))
+        .collect();
+        let (url, peer) = sse_server(events, Duration::ZERO);
+        let err = f
+            .client(&url)
+            .generate_stream(&f.request(&session()), &mut |_| true)
+            .unwrap_err();
+        peer.join().unwrap();
+        assert_eq!(err.kind, FailureKind::Refused, "anthropic {bad_args}: {err}");
+        assert!(
+            err.message.contains("malformed tool input"),
+            "anthropic {bad_args}: {err}"
+        );
+        let attempt = err.attempt.unwrap();
+        assert_eq!(attempt.generation_id.as_deref(), Some("msg_bad"));
+        assert_eq!(attempt.usage.unwrap()["output_tokens"], 55);
+    }
+}
+
+#[test]
+fn responses_distinguishes_a_disconnect_from_a_reported_cutoff() {
+    let f = Fixture::new();
+    let events: Vec<String> = vec![
+        json!({"type": "response.created", "response": {"id": "resp_drop", "model": "gpt-test", "status": "in_progress"}}),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "call_id": "c1", "name": "look", "arguments": ""}}),
+    ]
+    .into_iter()
+    .map(|e| format!("data: {e}\n\n"))
+    .collect();
+    let (url, peer) = sse_server(events, Duration::ZERO);
+    let err = Chat::responses(&url, "gpt-test", None, f.enc.clone())
+        .generate_stream(&f.request(&session()), &mut |_| true)
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.kind, FailureKind::Interrupted);
+    assert_eq!(err.attempt.unwrap().generation_id.as_deref(), Some("resp_drop"));
 }
