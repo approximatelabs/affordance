@@ -362,8 +362,11 @@ dispatched or replayed as unanswered native calls. Valid reasoning state remains
 options and other provider extensions. A stable default `prompt_cache_key` hashes binding
 identity plus the instance's name. It contains no credential path in clear text. An explicit nonempty
 key of at most 64 bytes may be supplied in provider options. Keep it stable across turns.
-Current models use `prompt_cache_options.ttl`; see the official
-[caching contract](https://developers.openai.com/api/docs/guides/prompt-caching).
+For [explicit caching](https://developers.openai.com/api/docs/guides/prompt-caching), set
+`prompt_cache_options.mode` to `"explicit"`. Mark the last reusable `text` or `image_url`
+part with `"prompt_cache_breakpoint":{"mode":"explicit"}`. The marker stays on the corresponding
+input part. Its optional `ttl` overrides `prompt_cache_options.ttl` for that boundary.
+Explicit mode with no marked parts creates no cache writes.
 
 Usage retains the provider's fields and adds `prompt_tokens`, `completion_tokens`,
 `prompt_tokens_details` and `completion_tokens_details` aliases for input/output usage and

@@ -409,16 +409,22 @@ fn response_parts(content: &J, assistant: bool) -> Result<Vec<J>, String> {
         J::String(s) => Ok(if s.is_empty() { vec![] } else { vec![text(s)] }),
         J::Array(parts) => parts
             .iter()
-            .map(|p| match p["type"].as_str() {
-                Some("text") => Ok(text(p["text"].as_str().ok_or("responses: text part needs text")?)),
-                Some("image_url") if !assistant => {
-                    let mut image = json!({"type":"input_image", "image_url":p["image_url"]["url"]});
-                    if let Some(detail) = p["image_url"].get("detail") {
-                        image["detail"] = detail.clone();
+            .map(|p| {
+                let mut part = match p["type"].as_str() {
+                    Some("text") => text(p["text"].as_str().ok_or("responses: text part needs text")?),
+                    Some("image_url") if !assistant => {
+                        let mut image = json!({"type":"input_image", "image_url":p["image_url"]["url"]});
+                        if let Some(detail) = p["image_url"].get("detail") {
+                            image["detail"] = detail.clone();
+                        }
+                        image
                     }
-                    Ok(image)
+                    _ => return Err("responses: unsupported content part (use text or user image_url)".into()),
+                };
+                if !assistant && let Some(marker) = p.get("prompt_cache_breakpoint") {
+                    part["prompt_cache_breakpoint"] = marker.clone();
                 }
-                _ => Err("responses: unsupported content part (use text or user image_url)".into()),
+                Ok(part)
             })
             .collect(),
         _ => Err("responses: content must be text or content parts".into()),

@@ -516,6 +516,42 @@ fn responses(output: J) -> J {
 }
 
 #[test]
+fn responses_keeps_explicit_breakpoints_on_the_selected_input_parts() {
+    let f = Fixture::new();
+    let (url, peer) = server(vec![(200, "", responses(json!([])))]);
+    let mut client = Chat::responses(&url, "gpt-test", None, f.enc.clone());
+    client.provider_options = json!({"prompt_cache_options":{"mode":"explicit","ttl":"30m"}});
+    let marker = json!({"mode":"explicit","ttl":"12h"});
+    let doc = json!({"messages":[
+        {"role":"system","content":[{"type":"text","text":"Rules","prompt_cache_breakpoint":marker}]},
+        {"role":"user","content":[
+            {"type":"text","text":"Example","prompt_cache_breakpoint":{"mode":"explicit"},"local_only":true},
+            {"type":"image_url","image_url":{"url":PNG,"detail":"low"},"prompt_cache_breakpoint":marker},
+            {"type":"text","text":"Turn 1"}
+        ]},
+        {"role":"assistant","content":[{"type":"text","text":"Done","prompt_cache_breakpoint":marker}]}
+    ]});
+    client.generate(&f.request(&doc)).unwrap();
+    let body = peer.join().unwrap().remove(0).body;
+    assert_eq!(
+        body["prompt_cache_options"],
+        client.provider_options["prompt_cache_options"]
+    );
+    assert_eq!(
+        body["input"],
+        json!([
+            {"role":"developer","content":[{"type":"input_text","text":"Rules","prompt_cache_breakpoint":marker}]},
+            {"role":"user","content":[
+                {"type":"input_text","text":"Example","prompt_cache_breakpoint":{"mode":"explicit"}},
+                {"type":"input_image","image_url":PNG,"detail":"low","prompt_cache_breakpoint":marker},
+                {"type":"input_text","text":"Turn 1"}
+            ]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}
+        ])
+    );
+}
+
+#[test]
 fn responses_preserves_encrypted_output_call_ids_images_options_and_usage() {
     let f = Fixture::new();
     let output = json!([
