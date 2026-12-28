@@ -235,6 +235,10 @@ pub(super) fn images(doc: &mut J) -> Result<(), String> {
 /// with the chat client's fields added: `prompt_tokens` (all input, cached or not),
 /// `prompt_tokens_details.cached_tokens` (cache reads) and `completion_tokens`.
 pub(super) fn anthropic_reply(resp: &J, model: &str) -> Result<(J, bool, J), String> {
+    let stop = resp["stop_reason"]
+        .as_str()
+        .ok_or("anthropic: response has no stop_reason")?;
+    let cut_off = stop == "max_tokens";
     let content = resp["content"]
         .as_array()
         .ok_or("anthropic: response has no content array")?;
@@ -243,7 +247,10 @@ pub(super) fn anthropic_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
         match b["type"].as_str() {
             Some("text") => text.push(b["text"].as_str().unwrap_or_default()),
             Some("thinking") => reasoning.push(b["thinking"].as_str().unwrap_or_default()),
-            Some("tool_use") => {
+            Some("tool_use") if !cut_off => {
+                if !b["input"].is_object() {
+                    return Err("anthropic: malformed tool input (expected a JSON object)".into());
+                }
                 let name = b["name"]
                     .as_str()
                     .filter(|n| !n.is_empty())
@@ -257,9 +264,6 @@ pub(super) fn anthropic_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
             _ => {}
         }
     }
-    let stop = resp["stop_reason"]
-        .as_str()
-        .ok_or("anthropic: response has no stop_reason")?;
     let mut usage = resp["usage"].clone();
     if let Some(u) = usage.as_object_mut() {
         let n = |k: &str| u.get(k).and_then(J::as_u64).unwrap_or(0);
@@ -281,7 +285,6 @@ pub(super) fn anthropic_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
         }
     }
     let reasoning: Vec<_> = reasoning.into_iter().filter(|r| !r.is_empty()).collect();
-    let cut_off = stop == "max_tokens";
     // Aborted calls are never dispatched: do not replay native tool blocks lacking results.
     let saved: Vec<_> = content
         .iter()
@@ -294,9 +297,6 @@ pub(super) fn anthropic_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
         })
         .cloned()
         .collect();
-    if cut_off {
-        calls.clear();
-    }
     Ok((
         json!({"reasoning": reasoning.join("\n\n"), "content": text.join("\n\n"), "tool_calls": calls, "provider_state": json!({"kind":"anthropic", "model":model, "content":saved}).to_string()}),
         cut_off,

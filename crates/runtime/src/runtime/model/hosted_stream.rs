@@ -236,15 +236,6 @@ impl Assembler {
                         _ => {}
                     }
                 }
-                "content_block_stop" => {
-                    let i = ev["index"].as_u64().unwrap_or(0) as usize;
-                    if let Some(input) = s.inputs.get(i).filter(|t| !t.is_empty())
-                        && s.blocks.get(i).is_some_and(J::is_object)
-                    {
-                        s.blocks[i]["input"] = serde_json::from_str(input)
-                            .map_err(|e| format!("anthropic: malformed tool input ({e})"))?;
-                    }
-                }
                 "message_delta" => {
                     for (k, v) in ev["delta"].as_object().into_iter().flatten() {
                         s.message.insert(k.clone(), v.clone());
@@ -258,6 +249,13 @@ impl Assembler {
                         if !v.is_null() {
                             usage[k] = v.clone();
                         }
+                    }
+                    // The starting count is provisional. Never promote it to a final count.
+                    if ev["delta"]["stop_reason"].is_string()
+                        && usage.get("output_tokens").is_some()
+                        && !ev["usage"]["output_tokens"].is_u64()
+                    {
+                        return Err("message_delta missing final usage.output_tokens".into());
                     }
                 }
                 _ => {}
@@ -368,12 +366,20 @@ impl Assembler {
                     json!({"id": s.id, "model": s.model, "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": s.usage}),
                 )
             }
-            Assembler::Anthropic(s) => {
+            Assembler::Anthropic(mut s) => {
                 let mut message = s.message;
                 if stopped {
                     message.insert("stop_reason".into(), json!("max_tokens"));
                 } else if !message.get("stop_reason").is_some_and(J::is_string) {
                     return Err(ENDED.into());
+                }
+                // A block can end mid-argument. Wait for the stop reason and final usage.
+                // Keep malformed input as text for diagnostics. The reply reader requires
+                // objects for completed calls and discards every call on a cutoff.
+                for (block, input) in s.blocks.iter_mut().zip(s.inputs) {
+                    if !input.is_empty() {
+                        block["input"] = serde_json::from_str(&input).unwrap_or_else(|_| J::String(input));
+                    }
                 }
                 message.insert(
                     "content".into(),

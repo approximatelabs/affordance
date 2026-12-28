@@ -1244,6 +1244,97 @@ fn sse_server(
     (url, task)
 }
 
+/// A complete call followed by one whose input ends partway through a JSON object.
+fn partial_tool_stream(stop: Option<&str>, usage: J) -> Vec<String> {
+    let mut events = vec![
+        json!({"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],
+            "usage":{"input_tokens":18,"cache_read_input_tokens":80,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"signed"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"look","id":"tu_1","input":{}}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","name":"scroll","id":"tu_2","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"by\":"}}),
+        json!({"type":"content_block_stop","index":2}),
+    ];
+    if let Some(stop) = stop {
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":usage}));
+        events.push(json!({"type":"message_stop"}));
+    }
+    events.into_iter().map(|e| format!("data: {e}\n\n")).collect()
+}
+
+#[test]
+fn anthropic_cutoff_keeps_final_usage_and_discards_the_entire_tool_batch() {
+    let f = Fixture::new();
+    let usage = json!({"output_tokens":64,"output_tokens_details":{"thinking_tokens":42}});
+    let (url, peer) = sse_server(partial_tool_stream(Some("max_tokens"), usage), Duration::ZERO);
+    let result = f.client(&url).generate_stream(&f.request(&session()), &mut |_| true);
+    peer.join().unwrap();
+    let reply = result.unwrap();
+    assert!(reply.cut_off && !reply.aborted);
+    let attempt = reply.attempt.unwrap();
+    assert_eq!(attempt.generation_id.as_deref(), Some("msg_1"));
+    assert_eq!(
+        attempt.usage.unwrap(),
+        json!({
+            "input_tokens":18,"cache_read_input_tokens":80,"output_tokens":64,
+            "output_tokens_details":{"thinking_tokens":42}
+        })
+    );
+    let usage = &reply.model_meta.unwrap()["usage"];
+    assert_eq!(usage["completion_tokens"], 64);
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 42);
+    let parsed = reply_json(&f.enc, &reply.ids);
+    assert_eq!(parsed["tool_calls"], json!([]));
+    let state: J = serde_json::from_str(parsed["provider_state"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        state["content"],
+        json!([{"type":"thinking","thinking":"","signature":"signed"}])
+    );
+}
+
+#[test]
+fn anthropic_rejects_malformed_completed_calls_with_final_usage() {
+    let f = Fixture::new();
+    let events = partial_tool_stream(Some("tool_use"), json!({"output_tokens":57}));
+    let (url, peer) = sse_server(events, Duration::ZERO);
+    let err = f
+        .client(&url)
+        .generate_stream(&f.request(&session()), &mut |_| true)
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.kind, FailureKind::Refused);
+    assert!(err.message.contains("malformed tool input"));
+    assert_eq!(err.attempt.unwrap().usage.unwrap()["output_tokens"], 57);
+}
+
+#[test]
+fn anthropic_distinguishes_a_disconnect_from_a_reported_cutoff() {
+    let f = Fixture::new();
+    let (url, peer) = sse_server(partial_tool_stream(None, J::Null), Duration::ZERO);
+    let err = f
+        .client(&url)
+        .generate_stream(&f.request(&session()), &mut |_| true)
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.kind, FailureKind::Interrupted);
+    assert_eq!(err.attempt.unwrap().generation_id.as_deref(), Some("msg_1"));
+}
+
+#[test]
+fn anthropic_never_settles_a_cutoff_with_the_initial_output_count() {
+    let f = Fixture::new();
+    let (url, peer) = sse_server(partial_tool_stream(Some("max_tokens"), json!({})), Duration::ZERO);
+    let err = f
+        .client(&url)
+        .generate_stream(&f.request(&session()), &mut |_| true)
+        .unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(err.kind, FailureKind::Refused);
+    assert!(err.message.contains("output_tokens"), "{err}");
+}
+
 fn chat_chunks(words: &[&str]) -> Vec<String> {
     let mut events: Vec<String> = words
         .iter()

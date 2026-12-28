@@ -278,6 +278,12 @@ are `prompt_tokens` (all three input counts), `prompt_tokens_details.cached_toke
 thinking-token details also receive a `completion_tokens_details.reasoning_tokens` alias. No prices are
 calculated. `cached_tokens` in request logs reports the cache read.
 
+On a streamed tool call, the message delta supplies the stop reason and cumulative usage.
+A `max_tokens` stop returns `cut_off` and discards the whole tool batch, including partial
+arguments. Signed thinking remains available for continuation. A malformed completed call
+fails with the reported counts in `attempt.usage`. If the stream reports a starting output
+count, the final delta must supply its own count.
+
 Thinking text is visible as `reasoning`; the original content blocks are also retained in
 opaque `provider_state`. `useLog` and `ModelContext` carry this field unchanged into later
 requests, including signatures, redacted blocks and original tool IDs. A lossy tokenizer is
