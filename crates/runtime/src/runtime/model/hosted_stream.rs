@@ -377,7 +377,7 @@ impl Assembler {
                 // Keep malformed input as text for diagnostics. The reply reader requires
                 // objects for completed calls and discards every call on a cutoff.
                 for (block, input) in s.blocks.iter_mut().zip(s.inputs) {
-                    if !input.is_empty() {
+                    if !input.is_empty() && block.is_object() {
                         block["input"] = serde_json::from_str(&input).unwrap_or_else(|_| J::String(input));
                     }
                 }

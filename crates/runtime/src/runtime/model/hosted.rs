@@ -421,7 +421,7 @@ fn response_parts(content: &J, assistant: bool) -> Result<Vec<J>, String> {
                     }
                     _ => return Err("responses: unsupported content part (use text or user image_url)".into()),
                 };
-                if !assistant && let Some(marker) = p.get("prompt_cache_breakpoint") {
+                if !assistant && let Some(marker) = p.get("prompt_cache_breakpoint").filter(|m| !m.is_null()) {
                     part["prompt_cache_breakpoint"] = marker.clone();
                 }
                 Ok(part)
