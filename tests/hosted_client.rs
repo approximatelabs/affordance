@@ -1791,3 +1791,147 @@ fn responses_distinguishes_a_disconnect_from_a_reported_cutoff() {
     assert_eq!(err.kind, FailureKind::Interrupted);
     assert_eq!(err.attempt.unwrap().generation_id.as_deref(), Some("resp_drop"));
 }
+
+#[test]
+fn chat_stream_preserves_reasoning_details_across_tool_turns_checkpoint_and_replay() {
+    use affordance::runtime::{InstanceSpec, Runtime, RuntimeConfig};
+    let f = Fixture::new();
+    let dir = f.key.with_extension("chat_reasoning");
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.tsx");
+    let views = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("views");
+    std::fs::write(
+        &app,
+        r#"
+          import {ModelContext} from "$V/lib/model.tsx";
+          import {Tool} from "$V/lib/tool.tsx";
+          import {useLog} from "$V/lib/log.tsx";
+          export default function Main() {
+            const log = useLog();
+            useEffect(() => {(async () => {
+              const first = await log.call();
+              await log.dispatch(first);
+              const second = await log.call();
+              harness.stop({
+                firstText: first.text,
+                firstReasoning: first.reasoning,
+                hasState: typeof first.provider_state === "string",
+                secondText: second.text,
+              });
+            })().catch(e => harness.stop({error: e.message}));}, []);
+            return <ModelContext system="Use look once." log={log.records}>
+              <Tool name="look" description="Look." schema={{type:'object',properties:{}}}
+                fn={() => "clear"}>{'[look]'}</Tool>
+            </ModelContext>;
+          }
+        "#
+        .replace("$V", views.to_str().unwrap()),
+    )
+    .unwrap();
+
+    let expected_details = json!([
+        {"type": "reasoning.text", "format": "anthropic-claude-v1", "index": 0, "id": "r0", "text": "Plan step.", "signature": "sig_ok"},
+        {"type": "reasoning.encrypted", "index": 1, "id": "r1", "data": "enc-blob", "extra": 7},
+        {"type": "reasoning.summary", "index": 2, "summary": "Checked."}
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        let mut seen = vec![];
+        // Turn 1: streamed SSE with split reasoning_details, late signature, and a tool call.
+        {
+            let (mut stream, _) = accept(&listener);
+            seen.push(receive(&mut stream));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let events = [
+                json!({"id":"c1","model":"or-model","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Plan step.","reasoning_details":[
+                    {"type":"reasoning.text","format":"anthropic-claude-v1","index":0,"id":"r0","text":"Plan ","signature":""},
+                    {"type":"reasoning.encrypted","index":1,"id":"r1","data":"enc","extra":7}
+                ]}}]}),
+                json!({"id":"c1","model":"or-model","choices":[{"index":0,"delta":{"reasoning_details":[
+                    {"type":"reasoning.text","format":"anthropic-claude-v1","index":0,"id":"r0","text":"step.","signature":"sig_ok"},
+                    {"type":"reasoning.encrypted","index":1,"id":"r1","data":"-blob"},
+                    {"type":"reasoning.summary","index":2,"summary":"Checked."}
+                ],"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"look","arguments":"{}"}}]}}]}),
+                json!({"id":"c1","model":"or-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                json!({"id":"c1","model":"or-model","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20}}),
+            ];
+            for e in events {
+                write!(stream, "data: {e}\n\n").unwrap();
+            }
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            stream.flush().unwrap();
+        }
+        // Turn 2: streamed SSE final answer.
+        {
+            let (mut stream, _) = accept(&listener);
+            seen.push(receive(&mut stream));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let events = [
+                json!({"id":"c2","model":"or-model","choices":[{"index":0,"delta":{"role":"assistant","content":"All clear."}}]}),
+                json!({"id":"c2","model":"or-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"id":"c2","model":"or-model","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":5}}),
+            ];
+            for e in events {
+                write!(stream, "data: {e}\n\n").unwrap();
+            }
+            write!(stream, "data: [DONE]\n\n").unwrap();
+            stream.flush().unwrap();
+        }
+        seen
+    });
+
+    let mut cfg = RuntimeConfig::new(&app);
+    cfg.dir = Some(dir.join("run"));
+    cfg.strict_replay = true;
+    cfg.library = Some(env!("CARGO_MANIFEST_DIR").into());
+    cfg.workers = 1;
+    cfg.model_threads = 1;
+    cfg.exec_threads = 1;
+    cfg.max_wall = Some(Duration::from_secs(10));
+    let mut client = Chat::new(&url, "or-model", None, f.enc.clone());
+    client.window = affordance::runtime::Window::Unbounded;
+    client.stream = true;
+    let client: Arc<dyn Model> = Arc::new(client);
+    let mut runtime = Runtime::new(cfg.clone(), f.enc.clone(), client.clone());
+    runtime.add_instance(InstanceSpec::new("a", json!({}))).unwrap();
+    let first = runtime.run().unwrap();
+    let report = &first.instances[0];
+    assert!(report.error.is_none(), "{:?}", report.error);
+    let stop = report.stopped.as_ref().unwrap();
+    assert_eq!(
+        stop,
+        &json!({"firstText": "", "firstReasoning": "Plan step.", "hasState": true, "secondText": "All clear."})
+    );
+
+    // Checkpoint restore and full journal replay make zero new requests and match exactly.
+    let recovered = Runtime::restore(cfg.clone(), f.enc.clone(), client.clone())
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(recovered.instances[0].stopped, report.stopped);
+    std::fs::remove_file(crate::shared::inst(&dir, "run/a/checkpoint.json")).unwrap();
+    let replay = Runtime::restore(cfg, f.enc.clone(), client).unwrap().run().unwrap();
+    assert_eq!(replay.instances[0].stopped, report.stopped);
+
+    let seen = peer.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    let turn2_msgs = seen[1].body["messages"].as_array().unwrap();
+    let assistant = turn2_msgs.iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(assistant["reasoning_details"], expected_details);
+    assert_eq!(assistant["content"], "");
+    assert!(assistant.get("reasoning").is_none());
+    for msg in turn2_msgs.iter().filter(|m| m["role"] != "assistant") {
+        assert!(msg.get("reasoning_details").is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

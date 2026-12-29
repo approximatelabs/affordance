@@ -2491,7 +2491,7 @@ impl Chat {
         };
         let mut body = match &self.api {
             Api::Chat => {
-                let mut body = json!({"messages": hosted::messages(&doc)});
+                let mut body = json!({"messages": hosted::messages(&doc, &self.model).map_err(|e| unsent(e.into()))?});
                 if doc["tools"].as_array().is_some_and(|t| !t.is_empty()) {
                     body["tools"] = doc["tools"].clone();
                 }
@@ -2692,7 +2692,7 @@ impl Chat {
             .with_attempt(meta));
         }
         let (reply, cut_off, usage) = match self.api {
-            Api::Chat => hosted::chat_reply(&resp),
+            Api::Chat => hosted::chat_reply(&resp, &self.model),
             Api::Anthropic { .. } => hosted::anthropic_reply(&resp, &self.model),
             Api::Responses { .. } => hosted::responses_reply(&resp, &self.model),
         }

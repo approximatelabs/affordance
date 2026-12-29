@@ -28,8 +28,9 @@ pub(super) fn has_tool_call(response: &J, api: &super::Api) -> bool {
 }
 
 /// The OpenAI message list from `MessagesApp`'s turns: assistant tool calls get the ids of
-/// the tool results that follow them and string arguments.
-pub(super) fn messages(doc: &J) -> Vec<J> {
+/// the tool results that follow them and string arguments. Opaque `reasoning_details` from
+/// `provider_state` are restored on matching assistant turns without altering visible text.
+pub(super) fn messages(doc: &J, model: &str) -> Result<Vec<J>, String> {
     let turns = doc["messages"].as_array().cloned().unwrap_or_default();
     let mut out = vec![];
     for (i, t) in turns.iter().enumerate() {
@@ -38,17 +39,27 @@ pub(super) fn messages(doc: &J) -> Vec<J> {
             m["content"] = json!("");
         }
         match t["role"].as_str() {
-            Some("assistant") if t["tool_calls"].as_array().is_some_and(|c| !c.is_empty()) => {
-                m["tool_calls"] = tool_calls(&turns, i)
-                    .into_iter()
-                    .map(|(id, name, args)| {
-                        let args = match args {
-                            J::String(s) => s,
-                            a => a.to_string(),
-                        };
-                        json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})
-                    })
-                    .collect();
+            Some("assistant") => {
+                if let Some(details) = native_state(t, "chat", model, "reasoning_details")?
+                    && !details.is_empty()
+                {
+                    if details.iter().any(|d| !d.is_object()) {
+                        return Err("chat: expected reasoning detail object".into());
+                    }
+                    m["reasoning_details"] = J::Array(details);
+                }
+                if t["tool_calls"].as_array().is_some_and(|c| !c.is_empty()) {
+                    m["tool_calls"] = tool_calls(&turns, i)
+                        .into_iter()
+                        .map(|(id, name, args)| {
+                            let args = match args {
+                                J::String(s) => s,
+                                a => a.to_string(),
+                            };
+                            json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})
+                        })
+                        .collect();
+                }
             }
             Some("tool") => {
                 m["tool_call_id"] = t["tool_call_id"].clone();
@@ -57,7 +68,7 @@ pub(super) fn messages(doc: &J) -> Vec<J> {
         }
         out.push(m);
     }
-    out
+    Ok(out)
 }
 
 /// The Anthropic Messages fields (`system`, `messages`, `tools`) from `MessagesApp`'s turns.
@@ -315,7 +326,7 @@ pub(super) fn anthropic_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
 }
 
 /// The chat completions reply JSON, whether it was cut off, and its usage.
-pub(super) fn chat_reply(resp: &J) -> Result<(J, bool, J), String> {
+pub(super) fn chat_reply(resp: &J, model: &str) -> Result<(J, bool, J), String> {
     let choice = resp["choices"]
         .as_array()
         .and_then(|c| c.first())
@@ -368,11 +379,22 @@ pub(super) fn chat_reply(resp: &J) -> Result<(J, bool, J), String> {
         .or_else(|| msg.get("reasoning"))
         .and_then(J::as_str)
         .unwrap_or_default();
-    Ok((
-        json!({"reasoning": reasoning, "content": content, "tool_calls": calls}),
-        cut_off,
-        resp["usage"].clone(),
-    ))
+    let mut reply = json!({"reasoning": reasoning, "content": content, "tool_calls": calls});
+    // Keep opaque reasoning blocks only on normal completions; cutoffs, content filters, or
+    // provider errors may hold partial or unsigned fragments that fail on continuation.
+    if matches!(finish, "stop" | "tool_calls" | "function_call")
+        && let Some(details) = msg.get("reasoning_details").filter(|v| !v.is_null())
+    {
+        let details = details.as_array().ok_or("chat: expected reasoning_details array")?;
+        if details.iter().any(|d| !d.is_object()) {
+            return Err("chat: expected reasoning detail object".into());
+        }
+        if !details.is_empty() {
+            reply["provider_state"] =
+                json!(json!({"kind": "chat", "model": model, "reasoning_details": details}).to_string());
+        }
+    }
+    Ok((reply, cut_off, resp["usage"].clone()))
 }
 
 // JSON text stays opaque in interpreter state: numbers, unknown fields and signed text are
