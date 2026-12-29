@@ -202,6 +202,16 @@ To run Lumine 2 over an OpenAI-compatible `chat` endpoint, set `template_options
 on the `messages` template. `MessagesApp` then emits protocol syntax `chat:lumine`, parsing
 Lumine 2 thought and mouse/key action tags from the chat completion's text content.
 
+## Preserving chat `reasoning_details`
+
+Some `chat` gateways such as OpenRouter return structured `reasoning_details` blocks with
+signed or encrypted reasoning. On a completed assistant turn, the client folds streamed
+deltas in arrival order and stores them in `provider_state`, an opaque JSON field on the
+logged turn. Later requests to the same model send those `reasoning_details` back on that
+assistant turn without adding reasoning text to message content. Cut-off, filtered, or
+cancelled turns discard partial blocks, and ordinary chat turns without `reasoning_details`
+stay unchanged.
+
 ## The output limit on chat completions
 
 A `chat` binding sends each call's output limit (`max_new`) as `max_tokens`, the field that

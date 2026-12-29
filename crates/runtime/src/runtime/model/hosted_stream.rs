@@ -20,10 +20,82 @@ pub(super) struct ChatStream {
     content: String,
     /// The reasoning, and the field the provider sends it in (`reasoning_content` or `reasoning`).
     reasoning: Option<(String, String)>,
+    /// Opaque structured reasoning blocks (such as OpenRouter `reasoning_details`) in first-seen order.
+    details: Vec<J>,
     /// Tool calls by index: id, name, arguments text.
     calls: Vec<(J, String, String)>,
     finish: Option<String>,
     usage: J,
+}
+
+/// Fold streamed `reasoning_details` fragments in first-seen order.
+/// Indexed blocks merge by `(index, compatible type, compatible id)` where omitted or empty `id`
+/// acts as absent while explicit `id: null` only matches `id: null`. Fragments with the same
+/// non-empty `id` also merge when at most one carries `index`, keeping anonymous unindexed blocks
+/// independent.
+fn chat_details(out: &mut Vec<J>, delta: &J) -> Result<(), String> {
+    if delta.is_null() {
+        return Ok(());
+    }
+    let absent_type = |v: &J| v.is_null() || v.as_str() == Some("");
+    let has_id = |o: &Map<String, J>| o.get("id").and_then(J::as_str).is_some_and(|s| !s.is_empty());
+    let id_compatible = |a: &Map<String, J>, b: &Map<String, J>| match (a.get("id"), b.get("id")) {
+        (None, _) | (_, None) => true,
+        (Some(J::String(s)), _) | (_, Some(J::String(s))) if s.is_empty() => true,
+        (Some(x), Some(y)) => x == y,
+    };
+    for part in delta.as_array().ok_or("expected reasoning_details array")? {
+        let fields = part.as_object().ok_or("expected reasoning detail object")?;
+        let slot = out.iter_mut().rev().find(|b| {
+            let Some(b_obj) = b.as_object() else {
+                return false;
+            };
+            let same_type = absent_type(&part["type"]) || absent_type(&b["type"]) || part["type"] == b["type"];
+            let same_id = id_compatible(fields, b_obj);
+            let keyed_by_index = part["index"].is_u64() && part["index"] == b["index"];
+            let keyed_by_id = (part["index"].is_null() || b["index"].is_null())
+                && has_id(fields)
+                && fields.get("id") == b_obj.get("id");
+            same_type && same_id && (keyed_by_index || keyed_by_id)
+        });
+        let Some(block) = slot else {
+            if out.len() >= MAX_PARTS {
+                return Err("too many reasoning details".into());
+            }
+            out.push(part.clone());
+            continue;
+        };
+        let obj = block.as_object_mut().ok_or("expected reasoning detail object")?;
+        for (key, value) in fields {
+            if value.is_null() {
+                continue;
+            }
+            match obj.get_mut(key) {
+                None => {
+                    obj.insert(key.clone(), value.clone());
+                }
+                Some(existing) if existing.is_null() => {
+                    *existing = value.clone();
+                }
+                Some(J::String(dst)) if matches!(key.as_str(), "data" | "text" | "summary") => {
+                    if let J::String(src) = value {
+                        dst.push_str(src);
+                    } else {
+                        return Err("conflicting reasoning metadata".into());
+                    }
+                }
+                Some(J::String(dst)) if value.is_string() && dst.is_empty() => {
+                    *dst = value.as_str().unwrap_or_default().to_owned();
+                }
+                Some(J::String(_)) if value.as_str() == Some("") => {}
+                Some(existing) if existing != value => {
+                    return Err("conflicting reasoning metadata".into());
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -126,6 +198,9 @@ impl Assembler {
                         text(Delta::Reasoning(t), &mut go);
                         break;
                     }
+                }
+                if go {
+                    chat_details(&mut s.details, &delta["reasoning_details"])?;
                 }
                 for call in delta["tool_calls"].as_array().into_iter().flatten() {
                     let i = call["index"].as_u64().unwrap_or(0) as usize;
@@ -352,6 +427,9 @@ impl Assembler {
                 if let Some((text, key)) = s.reasoning {
                     message[key] = json!(text);
                 }
+                if matches!(finish.as_str(), "stop" | "tool_calls" | "function_call") && !s.details.is_empty() {
+                    message["reasoning_details"] = J::Array(s.details);
+                }
                 if !stopped && !s.calls.is_empty() {
                     message["tool_calls"] = s
                         .calls
@@ -497,6 +575,147 @@ mod tests {
     }
 
     #[test]
+    fn chat_stream_retains_indexed_continuation_blocks() {
+        let stream = r#"data: {"id":"c","model":"m","choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"data":"fixture","id":"a"}]}}]}
+
+data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","index":0,"data":"-blob","id":"a"},{"type":"reasoning.summary","index":1,"summary":"test"}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        let response = run(Api::Chat, stream, None).0.unwrap();
+        assert_eq!(
+            response["choices"][0]["message"]["reasoning_details"],
+            json!([
+                {"type":"reasoning.encrypted","index":0,"data":"fixture-blob","id":"a"},
+                {"type":"reasoning.summary","index":1,"summary":"test"}
+            ])
+        );
+    }
+
+    #[test]
+    fn chat_sends_continuation_only_with_its_assistant_turn() {
+        let details = json!([{"type":"reasoning.encrypted","data":"fixture","id":"a","index":0}]);
+        let doc = json!({"messages":[
+            {"role":"assistant","content":"","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}],
+             "provider_state":json!({"kind":"chat","model":"m","reasoning_details":details}).to_string()},
+            {"role":"tool","tool_call_id":"a","content":"done"}]});
+        let messages = crate::runtime::model::hosted::messages(&doc, "m").unwrap();
+        assert_eq!(messages[0]["reasoning_details"], details);
+        assert!(messages[1].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn chat_opaque_state_is_bound_to_completed_turns_and_model() {
+        use crate::runtime::model::hosted::{chat_reply, messages};
+        let details = json!([{"type":"reasoning.text","text":"x","signature":"signed","extra":2}]);
+        let mut resp = json!({"choices":[{"finish_reason":"tool_calls","message":{"reasoning_details":details,
+            "tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]});
+        let reply = chat_reply(&resp, "m").unwrap().0;
+        let doc = json!({"messages":[{"role":"assistant","tool_calls":reply["tool_calls"],"provider_state":reply["provider_state"]},
+          {"role":"tool","content":"r","tool_call_id":"a"}]});
+        assert_eq!(messages(&doc, "m").unwrap()[0]["reasoning_details"], details);
+        assert!(messages(&doc, "other").is_err());
+
+        // Completed non-tool turns also keep opaque reasoning blocks for multi-turn continuation.
+        let prose_resp =
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"3","reasoning_details":details}}]});
+        let prose_reply = chat_reply(&prose_resp, "m").unwrap().0;
+        let prose_doc = json!({"messages":[
+            {"role":"assistant","content":"3","provider_state":prose_reply["provider_state"]},
+            {"role":"user","content":"Are you sure?"}
+        ]});
+        let out = messages(&prose_doc, "m").unwrap();
+        assert_eq!(out[0]["reasoning_details"], details);
+        assert!(out[1].get("reasoning_details").is_none());
+
+        // Cutoffs and abnormal stops drop partial reasoning state so unsigned fragments are never replayed.
+        for reason in ["length", "content_filter", "error"] {
+            resp["choices"][0]["finish_reason"] = json!(reason);
+            assert!(chat_reply(&resp, "m").unwrap().0.get("provider_state").is_none());
+        }
+
+        // Cross-protocol state is ignored, empty arrays are omitted, and non-object items fail.
+        let other_api = json!({"messages":[{"role":"assistant","content":"ok",
+            "provider_state":json!({"kind":"anthropic","model":"m","content":[]}).to_string()}]});
+        assert!(messages(&other_api, "m").unwrap()[0].get("reasoning_details").is_none());
+        let empty_details = json!({"messages":[{"role":"assistant","content":"ok",
+            "provider_state":json!({"kind":"chat","model":"m","reasoning_details":[]}).to_string()}]});
+        assert!(
+            messages(&empty_details, "m").unwrap()[0]
+                .get("reasoning_details")
+                .is_none()
+        );
+        let bad_item = json!({"messages":[{"role":"assistant","content":"ok",
+            "provider_state":json!({"kind":"chat","model":"m","reasoning_details":["bad"]}).to_string()}]});
+        assert!(messages(&bad_item, "m").is_err());
+    }
+
+    #[test]
+    fn chat_stream_cutoff_and_caller_stop_drop_reasoning_details() {
+        let make = |finish: &str| {
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"id":"c","model":"m","choices":[{"delta":{"content":"Hi","reasoning_details":[{"type":"reasoning.encrypted","index":0,"id":"a","data":"part"}]}}]}),
+                json!({"choices":[{"delta":{"content":"!"},"finish_reason":finish}]}),
+            )
+        };
+        for reason in ["length", "content_filter"] {
+            let resp = run(Api::Chat, &make(reason), None).0.unwrap();
+            assert!(resp["choices"][0]["message"].get("reasoning_details").is_none());
+        }
+        let stopped = run(Api::Chat, &make("stop"), Some(1)).0.unwrap();
+        assert!(stopped["choices"][0]["message"].get("reasoning_details").is_none());
+    }
+
+    #[test]
+    fn chat_preserves_distinct_blocks_handles_late_signatures_and_rejects_conflicts() {
+        let mut blocks = vec![];
+        let parts = json!([
+            {"type":"reasoning.text","index":0,"id":"a","text":"x","signature":""},
+            {"type":"reasoning.text","index":0,"id":"b","text":"y","signature":"s"},
+            {"type":"reasoning.text","text":"z"},
+            {"type":"reasoning.text","text":"t"},
+            {"type":"reasoning.encrypted","id":"u1","data":"aa"},
+            {"type":"reasoning.encrypted","index":0,"id":null,"data":"text-sig"},
+            {"type":"reasoning.encrypted","index":0,"id":"call_1","data":"call-sig"}
+        ]);
+        chat_details(&mut blocks, &parts).unwrap();
+        // Trailing signature fills an empty initial signature, mixed indexed/unindexed same-id merges,
+        // and explicit id: null stays separate from id: "call_1" at the same index.
+        chat_details(
+            &mut blocks,
+            &json!([
+                {"type":"reasoning.text","id":"a","text":"!","signature":"signed"},
+                {"type":"reasoning.text","index":0,"id":"a","signature":""},
+                {"type":"reasoning.encrypted","id":"u1","data":"bb"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(blocks),
+            json!([
+                {"type":"reasoning.text","index":0,"id":"a","text":"x!","signature":"signed"},
+                {"type":"reasoning.text","index":0,"id":"b","text":"y","signature":"s"},
+                {"type":"reasoning.text","text":"z"},
+                {"type":"reasoning.text","text":"t"},
+                {"type":"reasoning.encrypted","id":"u1","data":"aabb"},
+                {"type":"reasoning.encrypted","index":0,"id":null,"data":"text-sig"},
+                {"type":"reasoning.encrypted","index":0,"id":"call_1","data":"call-sig"}
+            ])
+        );
+        // Conflicting non-empty metadata is rejected rather than silently overwritten.
+        assert!(
+            chat_details(
+                &mut blocks,
+                &json!([{"type":"reasoning.text","index":0,"id":"b","signature":"bad"}])
+            )
+            .is_err()
+        );
+        assert!(chat_details(&mut blocks, &json!("bad")).is_err());
+    }
+
+    #[test]
     fn chat_chunks_rebuild_the_completion() {
         let stream = r#"data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Think."}}]}
 
@@ -526,7 +745,7 @@ data: [DONE]
                 "Call { index: 0, id: None, name: None, arguments: \"\\\":1}\" }"
             ]
         );
-        let (reply, cut_off, usage) = crate::runtime::model::hosted::chat_reply(&resp).unwrap();
+        let (reply, cut_off, usage) = crate::runtime::model::hosted::chat_reply(&resp, "m").unwrap();
         assert_eq!(
             reply,
             json!({"reasoning": "Think.", "content": "Hello", "tool_calls": [{"id": "t1", "name": "ls", "arguments": {"p": 1}}]})
@@ -535,7 +754,7 @@ data: [DONE]
         assert_eq!(usage["completion_tokens"], 4);
         // Stopped in the middle: the text so far, cut off, with no call.
         let (resp, _) = run(Api::Chat, stream, Some(2));
-        let (reply, cut_off, _) = crate::runtime::model::hosted::chat_reply(&resp.unwrap()).unwrap();
+        let (reply, cut_off, _) = crate::runtime::model::hosted::chat_reply(&resp.unwrap(), "m").unwrap();
         assert_eq!(
             reply,
             json!({"reasoning": "Think.", "content": "Hel", "tool_calls": []})
