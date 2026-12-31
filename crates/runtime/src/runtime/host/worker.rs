@@ -641,11 +641,13 @@ pub(super) fn feed(
             error,
             kind,
             retry_after_ms,
+            evidence,
         } => Input::ModelError {
             task,
             error,
             kind,
             retry_after_ms,
+            evidence: evidence.map(|e| *e),
             clock_ms,
         },
         InputKind::Result { task, outcome } => Input::Result {
@@ -724,6 +726,7 @@ fn expand_input_for_ephemeral(shared: &Shared, input: &mut Input) -> Result<(), 
         Input::Result { outcome, .. } => match outcome {
             Outcome::Ok(v) => *v = blobs.expand(v)?,
             Outcome::Error(e) => *e = blobs.text(e)?.into_owned(),
+            Outcome::CodedError { message, .. } => *message = blobs.text(message)?.into_owned(),
         },
         _ => {}
     }

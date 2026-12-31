@@ -411,8 +411,9 @@ as each attempt progresses through `AttemptPhase` (`unsent`, `possibly_sent`, `r
 header `request_id`, a provider-assigned `generation_id` as soon as the first response or SSE chunk
 supplies one, `retry_after_ms`, `rate_limited` (true only on explicit provider HTTP 429 or stream
 `rate_limit_error` / `rate_limit_exceeded`), and raw pre-normalization `usage`. Callback panics are
-caught so an observer error never drops a reply. `CallId` and `AttemptMeta` stay host-side and never
-enter journals, traces, or app-visible values.
+caught so an observer error never drops a reply. `CallId` and raw `AttemptMeta` stay host-side
+and never enter journals or app-visible values. Bounded, redacted `ModelErrorEvidence` from failed
+attempts is journaled on `Input::ModelError` and emitted on `model_error` trace records (below).
 
 Bindings that share a `quota_group` (configured on the binding or via `Runtime::set_quota_group`)
 share provider cooldown state in the host's model gate through a `QuotaCoordinator`
@@ -459,13 +460,22 @@ When the server asks for a wait (`Retry-After` on any binding kind, or a hosted 
 rate-limit reset headers), the
 next attempt waits at least that long, up to 300 s.
 
-Each failure is a journaled input carrying its kind and the server's requested wait, and the
-wait runs on the instance's clock. A replay or a restore therefore retries exactly as the run
-did. The trace has one `model_error` record per failure with `kind`, `failures` and
-`retry_in_ms`. A restored instance keeps the policy it was started with.
+Each failure is a journaled input with its kind, server retry wait, and bounded provider
+evidence (`ModelErrorEvidence`). The retry wait runs on the instance's clock. Replay and restore
+therefore retry and emit identical evidence without new network calls. Each failure writes a
+`model_error` trace record carrying `task`, `kind`, `code`, `failures`, and optional `retry_in_ms`.
+Available provider evidence (`phase`, `tag`, `status`, `request_id`, `generation_id`,
+`rate_limited`, `model`) appears on the same record. Terminal `usage` (with additive normalized
+aliases) is included only when `phase` is `complete`, keeping uncertain charges from broken
+streams distinct from final bills. `code` separates malformed completed output (`malformed_reply`)
+from rejected requests (`request_rejected`) and interruptions (`interrupted`). A `malformed_reply`
+is never silently retried, even when `retry.refused` is positive, so a completed generation is
+billed once. A restored instance keeps the policy it was started with.
 
-When the policy gives no further attempt, the awaiting task sees the error as a rejected
-promise, which the app can catch (`useLoop` stops the instance with it: `loop_error`).
+When no further attempt remains, the awaiting task sees a rejected `ModelError` with a stable
+`code` property (`malformed_reply`, `request_rejected`, `interrupted`, `unreachable`, `busy`,
+`server`, `cancelled`, or `partial`). The app decides whether to continue or stop (`useLoop`
+stops the instance with `loop_error` and forwards `code`).
 
 A decision model whose answer is a next-token readout runs on a token-id binding: the `d1`
 template app lists the screen's tools as options and reads its reply as one option code

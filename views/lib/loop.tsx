@@ -30,7 +30,7 @@ export function useLoop(log, options) {
           return;
         }
       } catch (e) {
-        harness.stop({reason: "loop_error", error: e.message});
+        harness.stop(e.code ? {reason: "loop_error", code: e.code, error: e.message} : {reason: "loop_error", error: e.message});
         return;
       }
       setStep(s => s + 1);
@@ -52,7 +52,7 @@ export function useConversation(log, options) {
       try {
         await log.step();
       } catch (e) {
-        harness.stop({reason: "conversation_error", error: e.message});
+        harness.stop(e.code ? {reason: "conversation_error", code: e.code, error: e.message} : {reason: "conversation_error", error: e.message});
         return;
       }
       setStep(s => s + 1);

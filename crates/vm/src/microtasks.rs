@@ -403,6 +403,16 @@ impl Queue {
             } else {
                 format!("host effect failed: {e}")
             })),
+            Outcome::CodedError { name, code, message } => {
+                let text = format!("{name}: {message}");
+                let reason = crate::interp::make_error(name, message, Some(text.clone()), None);
+                if let Value::Map(obj) = &reason {
+                    obj.write()
+                        .expect("a fresh object")
+                        .insert(Rc::from("code"), Value::str(code));
+                }
+                Settle::Err(Rejection { text, reason })
+            }
         };
         self.settle(&p, result);
     }

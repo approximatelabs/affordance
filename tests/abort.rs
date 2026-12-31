@@ -313,6 +313,7 @@ fn an_aborted_model_call_that_fails_ends_as_stopped_not_retried() {
         error: "HTTP 503".into(),
         kind: affordance::runtime::model::FailureKind::Interrupted,
         retry_after_ms: None,
+        evidence: None,
         clock_ms: rig.clock,
     });
     assert!(

@@ -292,6 +292,7 @@ enum InputKind {
         error: String,
         kind: super::model::FailureKind,
         retry_after_ms: Option<u64>,
+        evidence: Option<Box<super::model::ModelErrorEvidence>>,
     },
     Result {
         task: u64,

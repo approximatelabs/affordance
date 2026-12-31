@@ -170,9 +170,14 @@ so `(instance, incarnation, handler, effect)` correlates retries and restores to
 Wrapping `GenRequest::with_attempt_hook` receives `AttemptMeta` at `response_head`, when a provider
 `generation_id` first arrives over SSE, and on completion. Both `GenReply.attempt` and
 `ModelError.attempt` carry the final `AttemptMeta`, including `AttemptPhase`, HTTP status, redacted
-trace `request_id`, `generation_id`, `rate_limited`, and raw pre-normalization `usage`. A wrapper
-can return `FailureKind::Busy` with `retry_after` to defer reconciliation on Affordance's retry
-scheduler without cooling other agents in the same `quota_group`.
+trace `request_id`, `generation_id`, `rate_limited`, and raw pre-normalization `usage`. Failed
+attempts journal bounded `ModelErrorEvidence` on `Input::ModelError` and emit it on `model_error`
+and `render_error` trace records (`task`, `code`, `phase`, `tag`, `status`, `request_id`,
+`generation_id`, `rate_limited`, `model`, and normalized `usage` only when `phase` is `complete`).
+A completed HTTP 200 reply with malformed tool arguments fails once with `code: "malformed_reply"`.
+It keeps its terminal usage, skips silent retries, and rejects in TSX with `error.code === "malformed_reply"`.
+A wrapper can return `FailureKind::Busy` with `retry_after` to defer reconciliation on Affordance's
+retry scheduler without cooling other agents in the same `quota_group`.
 
 Every binding uses Affordance's one HTTP client (`crates/runtime/src/runtime/http.rs`), the one
 `fetch` uses too, including server-sent events and cancellation. URLs take `http://` or `https://`.

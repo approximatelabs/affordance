@@ -99,6 +99,10 @@ pub enum Input {
         /// How long the server asked the caller to wait before trying again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_after_ms: Option<u64>,
+        /// Structured provider evidence (classification, lifecycle phase, request tag, status,
+        /// generation id, and definitive terminal usage when complete). Absent in older journals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<super::model::ModelErrorEvidence>,
         /// When the failure arrived, on the instance's clock.
         clock_ms: i64,
     },
@@ -994,7 +998,7 @@ impl Instance {
             Input::Event { payload, .. } | Input::Props { props: payload, .. } => b.lower(payload),
             // Errors reach the app as thrown messages, not values: they stay text.
             Input::Result {
-                outcome: Outcome::Error(_),
+                outcome: Outcome::Error(_) | Outcome::CodedError { .. },
                 ..
             }
             | Input::ModelError { .. }
@@ -1595,12 +1599,67 @@ impl Instance {
                 error,
                 kind,
                 retry_after_ms,
+                evidence,
                 ..
             } => {
+                let code = evidence
+                    .as_ref()
+                    .map_or_else(|| super::model::FailureCode::from_kind(kind), |e| e.code);
+                let attach_evidence = |record: &mut J, ev: Option<&super::model::ModelErrorEvidence>| {
+                    let Some(ev) = ev else { return };
+                    if let Some(phase) = ev.phase {
+                        record["phase"] = json!(phase);
+                    }
+                    if let Some(tag) = &ev.tag {
+                        record["tag"] = json!(tag);
+                    }
+                    if let Some(status) = ev.status {
+                        record["status"] = json!(status);
+                    }
+                    if let Some(request_id) = &ev.request_id {
+                        record["request_id"] = json!(request_id);
+                    }
+                    if let Some(generation_id) = &ev.generation_id {
+                        record["generation_id"] = json!(generation_id);
+                    }
+                    if ev.rate_limited {
+                        record["rate_limited"] = json!(true);
+                    }
+                    if let Some(usage) = &ev.usage {
+                        record["usage"] = usage.clone();
+                    }
+                    if let Some(model) = &ev.model {
+                        record["model"] = json!(model);
+                    }
+                };
                 let owner = self.tasks.get(&task).map(|(o, _)| *o);
                 // A call told to stop that fails instead ends as stopped, with nothing generated.
+                // Still record any post-send provider evidence so host accounting sees it.
                 if let Some(Some((h, i))) = owner.filter(|_| self.aborting.contains(&task)) {
                     self.tasks.remove(&task);
+                    if let Some(ev) = evidence.as_ref().filter(|ev| {
+                        ev.phase.is_some_and(|p| p >= super::model::AttemptPhase::PossiblySent)
+                            || ev.request_id.is_some()
+                            || ev.generation_id.is_some()
+                            || ev.status.is_some()
+                            || ev.usage.is_some()
+                    }) {
+                        let page = self
+                            .open
+                            .get(&(h, i))
+                            .and_then(|o| o.model.as_ref())
+                            .is_some_and(|c| c.page);
+                        let mut record = json!({
+                            "t": if page { "model_error" } else { "render_error" },
+                            "task": task,
+                            "error": error,
+                            "kind": kind.name(),
+                            "code": code.name(),
+                            "aborted": true,
+                        });
+                        attach_evidence(&mut record, Some(ev));
+                        self.note(record);
+                    }
                     let outcome = self.aborted_reply(enc, h, i, &[]);
                     self.resolve(h, i, outcome);
                     out.extend(self.pump(view, enc)?);
@@ -1612,7 +1671,8 @@ impl Instance {
                     // One attempt failed. The retry policy (the call's own, else its binding's)
                     // says whether there is another and after how long, from the kind of failure,
                     // how many there have been, how long since the first, and the wait the server
-                    // asked for. All of that is journaled, so a replay decides the same.
+                    // asked for. A completed malformed reply is never silently retried: the
+                    // provider already completed and billed the generation.
                     let slot = self.open.entry((h, i)).or_default();
                     let (failures, since) = slot
                         .retry
@@ -1620,11 +1680,23 @@ impl Instance {
                         .map_or((1, self.clock_ms), |r| (r.failures + 1, r.since));
                     let page = slot.model.as_ref().is_some_and(|c| c.page);
                     let policy = slot.policy.clone().unwrap_or_else(|| self.cfg.retry.clone());
-                    let wait = policy.next(kind, failures, since, self.clock_ms, retry_after_ms);
-                    let mut record = json!({"t": if page { "model_error" } else { "render_error" }, "error": error, "kind": kind.name(), "failures": failures});
+                    let wait = if code == super::model::FailureCode::MalformedReply {
+                        None
+                    } else {
+                        policy.next(kind, failures, since, self.clock_ms, retry_after_ms)
+                    };
+                    let mut record = json!({
+                        "t": if page { "model_error" } else { "render_error" },
+                        "task": task,
+                        "error": error,
+                        "kind": kind.name(),
+                        "code": code.name(),
+                        "failures": failures,
+                    });
                     if let Some(wait) = wait {
                         record["retry_in_ms"] = json!(wait);
                     }
+                    attach_evidence(&mut record, evidence.as_ref());
                     self.note(record);
                     if let Some(wait) = wait {
                         let at = self.clock_ms.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
@@ -1642,12 +1714,27 @@ impl Instance {
                     if let Some(no) = self.open.get(&(h, i)).and_then(|o| o.model.as_ref()).map(|c| c.no) {
                         self.kept.remove(&no);
                     }
-                    self.resolve(h, i, Outcome::Error(error));
+                    self.resolve(
+                        h,
+                        i,
+                        Outcome::CodedError {
+                            name: "ModelError".into(),
+                            code: code.name().into(),
+                            message: error,
+                        },
+                    );
                     out.extend(self.pump(view, enc)?);
                     return Ok(out);
                 }
                 self.tasks.remove(&task);
-                self.note(json!({"t": "late_reply", "task": task}));
+                let mut record = json!({"t": "late_reply", "task": task});
+                if evidence.is_some() {
+                    record["error"] = json!(error);
+                    record["kind"] = json!(kind.name());
+                    record["code"] = json!(code.name());
+                    attach_evidence(&mut record, evidence.as_ref());
+                }
+                self.note(record);
             }
             Input::Result { task, outcome, .. } => match self.tasks.remove(&task) {
                 Some((Some((h, i)), _)) => {

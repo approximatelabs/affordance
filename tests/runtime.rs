@@ -625,6 +625,7 @@ fn model_errors_retry_with_backoff_then_stop() {
                     error: "HTTP 400 invalid request".into(),
                     kind: affordance::runtime::model::FailureKind::Refused,
                     retry_after_ms: None,
+                    evidence: None,
                     clock_ms: clock,
                 },
             )
@@ -655,6 +656,7 @@ fn model_errors_retry_with_backoff_then_stop() {
                 error: "HTTP 400 invalid request".into(),
                 kind: affordance::runtime::model::FailureKind::Refused,
                 retry_after_ms: None,
+                evidence: None,
                 clock_ms: clock,
             },
         )
@@ -698,6 +700,7 @@ fn inference_outage_preserves_agent_and_retry_across_restore() {
                 error: "connection refused".into(),
                 kind: affordance::runtime::model::FailureKind::Interrupted,
                 retry_after_ms: None,
+                evidence: None,
                 clock_ms: clock,
             },
         );
@@ -1239,6 +1242,7 @@ fn a_render_rate_limited_is_retried_not_failed() {
                 error: "HTTP 429 too many requests".into(),
                 kind: affordance::runtime::model::FailureKind::Interrupted,
                 retry_after_ms: None,
+                evidence: None,
                 clock_ms: clock,
             },
         );
