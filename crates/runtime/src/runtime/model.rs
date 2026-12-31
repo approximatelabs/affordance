@@ -525,6 +525,17 @@ pub struct GenReply {
     pub attempt: Option<AttemptMeta>,
 }
 
+/// Definitive terminal metadata attached to a failed completed model reply (boxed inside
+/// [`ModelError`] so `Result<_, ModelError>` stays compact).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalEvidence {
+    /// Definitive normalized usage reported on a completed failed attempt (for example a
+    /// malformed reply on HTTP 200), redacted and bounded. Never set for provisional counts.
+    pub usage: Option<J>,
+    /// Provider-reported model id on the failed response, when present (redacted and bounded).
+    pub model: Option<String>,
+}
+
 /// One failed attempt at a model call: what failed, and what kind of failure it was. The
 /// instance's retry policy decides from the kind whether the call is made again.
 #[derive(Debug, Clone, PartialEq)]
@@ -533,10 +544,108 @@ pub struct ModelError {
     pub message: String,
     /// What kind of failure it was: what a retry policy decides on.
     pub kind: FailureKind,
+    /// Machine-readable classification separating malformed completed replies from rejected
+    /// requests and interruptions. When `None`, derived from `kind`.
+    pub code: Option<FailureCode>,
     /// How long the server asked the caller to wait before trying again (`Retry-After`).
     pub retry_after: Option<Duration>,
     /// Structured host-side metadata for the failed HTTP attempt, when known.
     pub attempt: Option<Box<AttemptMeta>>,
+    /// Definitive terminal usage and provider model id on a completed failed attempt.
+    pub terminal: Option<Box<TerminalEvidence>>,
+}
+
+/// Machine-readable classification of a failed model attempt.
+///
+/// Unlike [`FailureKind::Refused`], this separates a completed provider generation whose output
+/// failed validation (`MalformedReply`) from an unbilled or rejected request (`RequestRejected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    /// The provider completed a generation (HTTP 200), but its reply broke the protocol
+    /// (for example malformed or non-object tool arguments, a tool call on a non-callable
+    /// render, or a lossy tokenizer roundtrip). Never silently retried.
+    MalformedReply,
+    /// The request was rejected before producing a valid completed generation (HTTP 4xx,
+    /// local validation failure, non-JSON error page, or provider error payload).
+    RequestRejected,
+    /// Nothing was sent (connection refused, DNS failure, or connect timeout).
+    Unreachable,
+    /// The exchange broke after sending (disconnect, reset, stall, or read timeout).
+    Interrupted,
+    /// The server reported busy or rate-limited (HTTP 429, 503, 529, or busy stream error).
+    Busy,
+    /// The server reported an internal failure (other 5xx or server stream error).
+    Server,
+    /// Cancelled locally.
+    Cancelled,
+    /// Failed after part of the reply was written to a pipe.
+    Partial,
+}
+
+impl FailureCode {
+    /// Stable wire name used in journals, traces, and TSX `error.code`.
+    pub fn name(self) -> &'static str {
+        match self {
+            FailureCode::MalformedReply => "malformed_reply",
+            FailureCode::RequestRejected => "request_rejected",
+            FailureCode::Unreachable => "unreachable",
+            FailureCode::Interrupted => "interrupted",
+            FailureCode::Busy => "busy",
+            FailureCode::Server => "server",
+            FailureCode::Cancelled => "cancelled",
+            FailureCode::Partial => "partial",
+        }
+    }
+    /// Default failure code derived from a `FailureKind`.
+    pub fn from_kind(kind: FailureKind) -> Self {
+        match kind {
+            FailureKind::Unreachable => FailureCode::Unreachable,
+            FailureKind::Interrupted => FailureCode::Interrupted,
+            FailureKind::Busy => FailureCode::Busy,
+            FailureKind::Server => FailureCode::Server,
+            FailureKind::Refused => FailureCode::RequestRejected,
+            FailureKind::Cancelled => FailureCode::Cancelled,
+            FailureKind::Partial => FailureCode::Partial,
+        }
+    }
+}
+
+/// Structured provider evidence for one failed model attempt.
+///
+/// Journaled on `Input::ModelError` and emitted on `model_error` / `render_error` trace records
+/// so host ledgers and deterministic replays observe the exact same failure classification and
+/// definitive billing evidence. `usage` is present only when `phase == Some(AttemptPhase::Complete)`
+/// so uncertain charges stay strictly distinct from final ones.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelErrorEvidence {
+    /// Machine-readable failure classification.
+    pub code: FailureCode,
+    /// Furthest HTTP lifecycle phase reached before failure, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AttemptPhase>,
+    /// Caller-supplied request tag (`model(view, {tag})`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// HTTP status code once response headers arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Provider trace header, redacted and bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Provider generation/message/response id, redacted and bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    /// True when the provider explicitly rate-limited this attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rate_limited: bool,
+    /// Definitive terminal usage when `phase == Some(AttemptPhase::Complete)`.
+    /// Always omitted when the stream/exchange did not complete cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<J>,
+    /// Provider-reported model id, redacted and bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// The kinds of failure a model call can end in. A client makes one attempt and reports one of
@@ -740,23 +849,69 @@ impl FailureKind {
 }
 
 impl ModelError {
-    /// A failure that retrying will not fix (a rejected request, a malformed reply).
+    /// A failure that retrying will not fix (a rejected request, config error, or protocol error).
     pub fn fatal(message: impl Into<String>) -> Self {
         Self::of(FailureKind::Refused, message)
+    }
+    /// A completed HTTP 200 generation whose reply broke the protocol (for example malformed
+    /// tool arguments or a tool call on a non-callable render). Never silently retried.
+    pub fn malformed_reply(message: impl Into<String>) -> Self {
+        let mut err = Self::of(FailureKind::Refused, message);
+        err.code = Some(FailureCode::MalformedReply);
+        err
     }
     /// A failure of `kind`.
     pub fn of(kind: FailureKind, message: impl Into<String>) -> Self {
         ModelError {
             message: message.into(),
             kind,
+            code: None,
             retry_after: None,
             attempt: None,
+            terminal: None,
         }
+    }
+    /// Machine-readable failure classification for this error.
+    pub fn code(&self) -> FailureCode {
+        self.code.unwrap_or_else(|| FailureCode::from_kind(self.kind))
     }
     /// Attach structured attempt lifecycle metadata to this error.
     pub fn with_attempt(mut self, attempt: AttemptMeta) -> Self {
         self.attempt = Some(Box::new(attempt));
         self
+    }
+    /// Attach definitive terminal usage and provider model id from a completed failed response.
+    pub fn with_terminal_evidence(mut self, usage: Option<J>, model: Option<String>) -> Self {
+        if usage.is_some() || model.is_some() {
+            self.terminal = Some(Box::new(TerminalEvidence { usage, model }));
+        }
+        self
+    }
+    /// Build bounded, redacted failure evidence for journaling and host trace emission.
+    /// Terminal `usage` is emitted only when `phase == Some(AttemptPhase::Complete)` so
+    /// provisional counts on broken streams never masquerade as final charges.
+    pub fn evidence(&self, tag: Option<String>) -> ModelErrorEvidence {
+        let meta = self.attempt.as_deref();
+        let phase = meta.map(|m| m.phase);
+        let terminal = self.terminal.as_deref();
+        let usage = if phase == Some(AttemptPhase::Complete) {
+            terminal
+                .and_then(|t| t.usage.clone())
+                .or_else(|| meta.and_then(|m| m.usage.clone()))
+        } else {
+            None
+        };
+        ModelErrorEvidence {
+            code: self.code(),
+            phase,
+            tag,
+            status: meta.and_then(|m| m.status),
+            request_id: meta.and_then(|m| m.request_id.clone()),
+            generation_id: meta.and_then(|m| m.generation_id.clone()),
+            rate_limited: meta.is_some_and(|m| m.rate_limited),
+            usage,
+            model: terminal.and_then(|t| t.model.clone()),
+        }
     }
     /// The call was stopped by this side.
     pub fn cancelled(message: impl Into<String>) -> Self {
@@ -2684,37 +2839,65 @@ impl Chat {
         if let Some(usage) = resp.get("usage").and_then(|u| sanitize_attempt_usage(u, &headers)) {
             meta.usage = Some(usage);
         }
+        let provider_model = resp["model"].as_str().and_then(|m| sanitize_attempt_id(m, &headers));
+        let response_complete = !stopped
+            && match &self.api {
+                Api::Chat => resp["choices"].as_array().and_then(|c| c.first()).is_some_and(|c| {
+                    c["finish_reason"]
+                        .as_str()
+                        .is_some_and(|f| !f.is_empty() && f != "error")
+                }),
+                Api::Anthropic { .. } => resp["stop_reason"].as_str().is_some_and(|s| !s.is_empty()),
+                Api::Responses { .. } => matches!(resp["status"].as_str(), Some("completed" | "incomplete")),
+            };
+        if response_complete {
+            meta.phase = AttemptPhase::Complete;
+        }
+        let reply_error = |message: String, meta: AttemptMeta| {
+            req.observe_attempt(&meta);
+            let terminal_usage = response_complete
+                .then(|| {
+                    meta.usage
+                        .as_ref()
+                        .and_then(|raw| sanitize_attempt_usage(&hosted::normalize_usage(&self.api, raw), &headers))
+                })
+                .flatten();
+            let err = if response_complete {
+                ModelError::malformed_reply(message)
+            } else {
+                ModelError::fatal(message)
+            };
+            err.with_attempt(meta)
+                .with_terminal_evidence(terminal_usage, provider_model.clone())
+        };
         if !callable && hosted::has_tool_call(&resp, &self.api) {
-            return Err(ModelError::fatal(format!(
-                "{}: provider returned a tool call for a non-callable render",
-                self.kind()
-            ))
-            .with_attempt(meta));
+            return Err(reply_error(
+                format!(
+                    "{}: provider returned a tool call for a non-callable render",
+                    self.kind()
+                ),
+                meta,
+            ));
         }
         let (reply, cut_off, usage) = match self.api {
             Api::Chat => hosted::chat_reply(&resp, &self.model),
             Api::Anthropic { .. } => hosted::anthropic_reply(&resp, &self.model),
             Api::Responses { .. } => hosted::responses_reply(&resp, &self.model),
         }
-        .map_err(|e| ModelError::from(e).with_attempt(meta.clone()))?;
+        .map_err(|e| reply_error(e, meta.clone()))?;
         let wire = reply.to_string();
         let ids = self
             .enc
             .tok
             .encode(wire.as_str(), false)
-            .map_err(|e| ModelError::from(e.to_string()).with_attempt(meta.clone()))?
+            .map_err(|e| reply_error(e.to_string(), meta.clone()))?
             .get_ids()
             .to_vec();
-        if self
-            .enc
-            .decode(&ids)
-            .map_err(|e| ModelError::from(e).with_attempt(meta.clone()))?
-            != wire
-        {
-            return Err(ModelError::fatal(
-                "hosted reply tokenizer is lossy; use a tokenizer with an exact text roundtrip to preserve provider state",
-            )
-            .with_attempt(meta));
+        if self.enc.decode(&ids).map_err(|e| reply_error(e, meta.clone()))? != wire {
+            return Err(reply_error(
+                "hosted reply tokenizer is lossy; use a tokenizer with an exact text roundtrip to preserve provider state".into(),
+                meta,
+            ));
         }
         if !stopped {
             meta.phase = AttemptPhase::Complete;

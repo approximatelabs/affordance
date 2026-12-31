@@ -51,6 +51,16 @@ pub enum Outcome {
     Ok(J),
     /// Why it failed; a typed error keeps its name (`AbortError: ...`).
     Error(String),
+    /// A structured error carrying a stable machine-readable `code` (exposed as `error.code`
+    /// in TSX) alongside its JS error class `name` and human-readable `message`.
+    CodedError {
+        /// Error class name (for example `"ModelError"`).
+        name: String,
+        /// Stable machine-readable failure code (for example `"malformed_reply"`).
+        code: String,
+        /// Human-readable message.
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -829,6 +839,7 @@ pub fn typed_error(e: &str) -> Option<&'static str> {
         "InvalidStateError",
         "AggregateError",
         "ContextError",
+        "ModelError",
     ]
     .into_iter()
     .find(|n| e.starts_with(n) && e[n.len()..].starts_with(": "))

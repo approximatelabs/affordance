@@ -229,6 +229,17 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
                     kind: super::super::model::FailureKind::Refused,
                     retry_after_ms: None,
                     error: format!("no model binding {:?}", slot.agent.cfg.model),
+                    evidence: Some(Box::new(super::super::model::ModelErrorEvidence {
+                        code: super::super::model::FailureCode::RequestRejected,
+                        phase: Some(super::super::model::AttemptPhase::Unsent),
+                        tag: opts.tag,
+                        status: None,
+                        request_id: None,
+                        generation_id: None,
+                        rate_limited: false,
+                        usage: None,
+                        model: None,
+                    })),
                 },
             ),
         );
@@ -288,6 +299,17 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
                         kind: super::super::model::FailureKind::Refused,
                         retry_after_ms: None,
                         error: format!("model(): pipe: no machine {role:?} is bound to this agent"),
+                        evidence: Some(Box::new(super::super::model::ModelErrorEvidence {
+                            code: super::super::model::FailureCode::RequestRejected,
+                            phase: Some(super::super::model::AttemptPhase::Unsent),
+                            tag: req.tag,
+                            status: None,
+                            request_id: None,
+                            generation_id: None,
+                            rate_limited: false,
+                            usage: None,
+                            model: None,
+                        })),
                     },
                 ),
             );
@@ -497,21 +519,30 @@ fn dispatch_generate(shared: &Arc<Shared>, w: usize, slot: &mut Slot, cmd: Comma
                     }
                     // A reply partly written to a pipe cannot be started again: whoever reads
                     // the pipe would get its beginning twice. The app gets the error.
-                    Err(e) if pipe.as_ref().is_some_and(|p| p.wrote) => InputKind::ModelError {
-                        task,
-                        kind: super::super::model::FailureKind::Partial,
-                        retry_after_ms: None,
-                        error: format!(
-                            "{e}, after part of the reply was written to its pipe ({}ms)",
-                            started.elapsed().as_millis()
-                        ),
-                    },
-                    Err(e) => InputKind::ModelError {
-                        task,
-                        kind: e.kind,
-                        retry_after_ms: e.retry_after.map(|d| d.as_millis() as u64),
-                        error: format!("{e} ({}ms)", started.elapsed().as_millis()),
-                    },
+                    Err(e) if pipe.as_ref().is_some_and(|p| p.wrote) => {
+                        let mut evidence = e.evidence(req.tag.clone());
+                        evidence.code = super::super::model::FailureCode::Partial;
+                        InputKind::ModelError {
+                            task,
+                            kind: super::super::model::FailureKind::Partial,
+                            retry_after_ms: None,
+                            error: format!(
+                                "{e}, after part of the reply was written to its pipe ({}ms)",
+                                started.elapsed().as_millis()
+                            ),
+                            evidence: Some(Box::new(evidence)),
+                        }
+                    }
+                    Err(e) => {
+                        let evidence = e.evidence(req.tag.clone());
+                        InputKind::ModelError {
+                            task,
+                            kind: e.kind,
+                            retry_after_ms: e.retry_after.map(|d| d.as_millis() as u64),
+                            error: format!("{e} ({}ms)", started.elapsed().as_millis()),
+                            evidence: Some(Box::new(evidence)),
+                        }
+                    }
                 };
                 job_shared.done(&req.client, incarnation, task);
                 let post = move || {

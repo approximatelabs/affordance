@@ -1935,3 +1935,508 @@ fn chat_stream_preserves_reasoning_details_across_tool_turns_checkpoint_and_repl
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Across Chat, Anthropic, and Responses, the stock host carries structured failure evidence on
+/// journaled `model_error` events and exposes `error.code` to TSX:
+/// - malformed completed tool call: `malformed_reply`, `phase: "complete"`, definitive `usage`,
+///   `generation_id`, `status: 200`, `tag`, never silently retried even with `retry.refused > 0`,
+///   and replays identically without a new network call;
+/// - identical partial batch at a length cutoff: clean `cut_off` reply with `generate` billing;
+/// - unbilled HTTP 400: `request_rejected`, `phase: "response_head"`, `status: 400`, no `usage`;
+/// - broken stream after provisional usage: `interrupted`, `phase: "streaming"`, `generation_id`,
+///   no terminal `usage` (uncertain charge stays distinct from a final one).
+#[test]
+fn hosted_bindings_preserve_paid_failure_evidence_and_replay_without_network() {
+    use affordance::runtime::{Instance, InstanceSpec, Observed, Observer, Runtime, RuntimeConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new();
+    let views = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("views");
+
+    let write_app = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        let app = dir.join("app.tsx");
+        std::fs::write(
+            &app,
+            r#"
+              import {ModelContext} from "$V/lib/model.tsx";
+              import {Tool} from "$V/lib/tool.tsx";
+              import {useLog} from "$V/lib/log.tsx";
+              export default function Main({tag, retry}) {
+                const log = useLog();
+                const [ran, setRan] = useState(0, "ran");
+                useEffect(() => {(async () => {
+                  try {
+                    const out = await log.call({tag, retry});
+                    if (out.calls.length > 0) await log.dispatch(out);
+                    harness.stop({ok: true, cut_off: out.cut_off, calls: out.calls.length, ran});
+                  } catch (e) {
+                    harness.stop({
+                      ok: false,
+                      isError: e instanceof Error,
+                      name: e.name,
+                      code: e.code ?? null,
+                      message: e.message,
+                      ran,
+                    });
+                  }
+                })().catch(e => harness.stop({fatal: e.message}));}, []);
+                return <ModelContext system="Submit moves." log={log.records}>
+                  <Tool name="submit" description="Submit." schema={{type:'object',properties:{moves:{type:'array'}}}}
+                    fn={() => { setRan(r => r + 1); return "submitted"; }}>{'[submit]'}</Tool>
+                </ModelContext>;
+              }
+            "#
+            .replace("$V", views.to_str().unwrap()),
+        )
+        .unwrap();
+        app
+    };
+
+    let make_client = |kind: &str, url: &str| {
+        let mut client = match kind {
+            "anthropic" => Chat::anthropic(url, "claude-test", None, f.enc.clone()),
+            "responses" => Chat::responses(url, "gpt-test", None, f.enc.clone()),
+            _ => Chat::new(url, "chat-test", None, f.enc.clone()),
+        };
+        client.window = affordance::runtime::Window::Unbounded;
+        client.stream = true;
+        client
+    };
+
+    let stream_events = |kind: &str, mode: &str| -> Vec<String> {
+        let gen_id = format!("{kind}_{mode}_gen");
+        let events: Vec<J> = match (kind, mode) {
+            ("chat", "malformed" | "cutoff") => {
+                let finish = if mode == "cutoff" { "length" } else { "tool_calls" };
+                vec![
+                    json!({"id": gen_id, "model": "chat-test", "choices": [{"index": 0, "delta": {"role": "assistant",
+                        "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "submit", "arguments": "{\"moves\":["}}]}}]}),
+                    json!({"id": gen_id, "model": "chat-test", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
+                    json!({"id": gen_id, "model": "chat-test", "choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 45, "cost": 0.0012}}),
+                ]
+            }
+            ("chat", "broken") => vec![
+                json!({"id": gen_id, "model": "chat-test", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "partial"}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 1}}),
+            ],
+            ("anthropic", "malformed" | "cutoff") => {
+                let stop = if mode == "cutoff" { "max_tokens" } else { "tool_use" };
+                vec![
+                    json!({"type": "message_start", "message": {"id": gen_id, "model": "claude-test", "role": "assistant", "content": [],
+                        "usage": {"input_tokens": 100, "cache_read_input_tokens": 20, "output_tokens": 1}}}),
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "submit", "input": {}}}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"moves\":["}}),
+                    json!({"type": "content_block_stop", "index": 0}),
+                    json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 45}}),
+                    json!({"type": "message_stop"}),
+                ]
+            }
+            ("anthropic", "broken") => vec![
+                json!({"type": "message_start", "message": {"id": gen_id, "model": "claude-test", "role": "assistant", "content": [],
+                    "usage": {"input_tokens": 100, "output_tokens": 1}}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "half"}}),
+            ],
+            ("responses", "malformed" | "cutoff") => {
+                let (ev_type, status, details) = if mode == "cutoff" {
+                    (
+                        "response.incomplete",
+                        "incomplete",
+                        json!({"reason": "max_output_tokens"}),
+                    )
+                } else {
+                    ("response.completed", "completed", J::Null)
+                };
+                let mut done = json!({
+                    "id": gen_id,
+                    "model": "gpt-test",
+                    "status": status,
+                    "output": [{"type": "function_call", "call_id": "fc_1", "name": "submit", "arguments": "{\"moves\":["}],
+                    "usage": {"input_tokens": 120, "input_tokens_details": {"cached_tokens": 20}, "output_tokens": 45, "output_tokens_details": {"reasoning_tokens": 10}}
+                });
+                if !details.is_null() {
+                    done["incomplete_details"] = details;
+                }
+                vec![
+                    json!({"type": "response.created", "response": {"id": gen_id, "model": "gpt-test", "status": "in_progress"}}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "call_id": "fc_1", "name": "submit", "arguments": ""}}),
+                    json!({"type": ev_type, "response": done}),
+                ]
+            }
+            ("responses", "broken") => vec![
+                json!({"type": "response.created", "response": {"id": gen_id, "model": "gpt-test", "status": "in_progress"}}),
+                json!({"type": "response.output_text.delta", "delta": "half"}),
+            ],
+            _ => unreachable!(),
+        };
+        let mut out: Vec<String> = events.into_iter().map(|e| format!("data: {e}\n\n")).collect();
+        if kind == "chat" && mode != "broken" {
+            out.push("data: [DONE]\n\n".into());
+        }
+        out
+    };
+
+    for kind in ["chat", "anthropic", "responses"] {
+        // 1. Malformed completed call (with retry.refused = 2 to prove no silent retry of paid reply).
+        {
+            let dir = f.key.with_extension(format!("ev_{kind}_malformed"));
+            let app = write_app(&dir);
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let events = stream_events(kind, "malformed");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = accept(&listener);
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = receive(&mut stream);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: req-{kind}-mal\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                for ev in events {
+                    stream.write_all(ev.as_bytes()).unwrap();
+                }
+                stream.flush().unwrap();
+            });
+
+            let observed: Arc<std::sync::Mutex<Vec<J>>> = Default::default();
+            let obs_c = observed.clone();
+            let mut cfg = RuntimeConfig::new(&app);
+            cfg.dir = Some(dir.join("run"));
+            cfg.strict_replay = true;
+            cfg.library = Some(env!("CARGO_MANIFEST_DIR").into());
+            cfg.workers = 1;
+            cfg.model_threads = 1;
+            cfg.exec_threads = 1;
+            cfg.max_wall = Some(Duration::from_secs(10));
+            cfg.observe_deltas = false;
+            cfg.observer = Some(Observer(Arc::new(move |_, _, seen| {
+                if let Observed::Trace(rec) = seen {
+                    obs_c.lock().unwrap().push(rec.clone());
+                }
+            })));
+
+            let client: Arc<dyn Model> = Arc::new(make_client(kind, &url));
+            let mut rt = Runtime::new(cfg.clone(), f.enc.clone(), client.clone());
+            rt.add_instance(InstanceSpec::new(
+                "a",
+                json!({"tag": format!("turn-{kind}-mal"), "retry": {"refused": 2, "wait_s": [0.01, 0.01]}}),
+            ))
+            .unwrap();
+            let report = rt.run().unwrap();
+            peer.join().unwrap();
+
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "{kind}: paid malformed reply must not be retried"
+            );
+            let stop = report.instances[0].stopped.as_ref().unwrap();
+            assert_eq!(stop["ok"], false, "{kind}: {stop}");
+            assert_eq!(stop["isError"], true, "{kind}: {stop}");
+            assert_eq!(stop["name"], "ModelError", "{kind}: {stop}");
+            assert_eq!(stop["code"], "malformed_reply", "{kind}: {stop}");
+            assert_eq!(stop["ran"], 0, "{kind}: partial tool call must never run");
+
+            let recs = observed.lock().unwrap().clone();
+            assert!(
+                !recs.iter().any(|r| r["t"] == "generate"),
+                "{kind}: malformed reply must not emit generate"
+            );
+            let err_recs: Vec<&J> = recs.iter().filter(|r| r["t"] == "model_error").collect();
+            assert_eq!(err_recs.len(), 1, "{kind}: {err_recs:?}");
+            let ev = err_recs[0];
+            assert!(ev["task"].is_u64(), "{kind}: {ev}");
+            assert_eq!(ev["kind"], "refused", "{kind}: {ev}");
+            assert_eq!(ev["code"], "malformed_reply", "{kind}: {ev}");
+            assert_eq!(ev["phase"], "complete", "{kind}: {ev}");
+            assert_eq!(ev["status"], 200, "{kind}: {ev}");
+            assert_eq!(ev["tag"], format!("turn-{kind}-mal"), "{kind}: {ev}");
+            assert_eq!(ev["request_id"], format!("req-{kind}-mal"), "{kind}: {ev}");
+            assert_eq!(ev["generation_id"], format!("{kind}_malformed_gen"), "{kind}: {ev}");
+            assert_eq!(
+                ev["model"],
+                match kind {
+                    "anthropic" => "claude-test",
+                    "responses" => "gpt-test",
+                    _ => "chat-test",
+                },
+                "{kind}: {ev}"
+            );
+            assert_eq!(ev["usage"]["prompt_tokens"], 120, "{kind}: {ev}");
+            assert_eq!(ev["usage"]["completion_tokens"], 45, "{kind}: {ev}");
+
+            // Replay from journal (with checkpoint deleted) must reproduce identical outcome and
+            // identical model_error trace evidence with zero new network requests.
+            std::fs::remove_file(crate::shared::inst(&dir, "run/a/checkpoint.json")).unwrap();
+            let replay = Runtime::restore(cfg, f.enc.clone(), client).unwrap().run().unwrap();
+            assert_eq!(replay.instances[0].stopped, report.instances[0].stopped);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "{kind}: restore must make zero network calls"
+            );
+
+            // Direct Instance journal replay verifies the exact model_error trace record is re-emitted.
+            let journal_path = crate::shared::inst(&dir, "run/a/journal.jsonl");
+            let journal_text = std::fs::read_to_string(&journal_path).unwrap();
+            let inputs: Vec<affordance::runtime::Input> =
+                journal_text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            let mut icfg: affordance::runtime::InstanceConfig = serde_json::from_value(json!({
+                "id": "a",
+                "props": {"tag": format!("turn-{kind}-mal"), "retry": {"refused": 2, "wait_s": [0.01, 0.01]}},
+                "max_new": 4096,
+                "start_ms": 0,
+                "model": "default"
+            }))
+            .unwrap();
+            icfg.template = make_client(kind, &url).template();
+            let view = affordance::View::load(&app, "Main", &f.enc).unwrap();
+            let mut inst = Instance::new(icfg).unwrap();
+            inst.start(&view, &f.enc).unwrap();
+            let mut replayed_errors = vec![];
+            for input in inputs {
+                inst.handle(&view, &f.enc, input).unwrap();
+                for t in inst.take_trace() {
+                    if t["t"] == "model_error" {
+                        replayed_errors.push(t);
+                    }
+                }
+            }
+            assert_eq!(replayed_errors.len(), 1, "{kind}: journal replay must emit model_error");
+            assert_eq!(replayed_errors[0]["code"], ev["code"]);
+            assert_eq!(replayed_errors[0]["phase"], ev["phase"]);
+            assert_eq!(replayed_errors[0]["status"], ev["status"]);
+            assert_eq!(replayed_errors[0]["tag"], ev["tag"]);
+            assert_eq!(replayed_errors[0]["generation_id"], ev["generation_id"]);
+            assert_eq!(replayed_errors[0]["usage"], ev["usage"]);
+
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 2. Identical partial batch at a length cutoff -> clean cut_off reply with generate usage.
+        {
+            let dir = f.key.with_extension(format!("ev_{kind}_cutoff"));
+            let app = write_app(&dir);
+            let (url, peer) = sse_server(stream_events(kind, "cutoff"), Duration::ZERO);
+            let observed: Arc<std::sync::Mutex<Vec<J>>> = Default::default();
+            let obs_c = observed.clone();
+            let mut cfg = RuntimeConfig::new(&app);
+            cfg.library = Some(env!("CARGO_MANIFEST_DIR").into());
+            cfg.workers = 1;
+            cfg.model_threads = 1;
+            cfg.exec_threads = 1;
+            cfg.max_wall = Some(Duration::from_secs(10));
+            cfg.observe_deltas = false;
+            cfg.observer = Some(Observer(Arc::new(move |_, _, seen| {
+                if let Observed::Trace(rec) = seen {
+                    obs_c.lock().unwrap().push(rec.clone());
+                }
+            })));
+            let mut rt = Runtime::new(cfg, f.enc.clone(), Arc::new(make_client(kind, &url)));
+            rt.add_instance(InstanceSpec::new(
+                "a",
+                json!({"tag": format!("turn-{kind}-cut"), "retry": false}),
+            ))
+            .unwrap();
+            let report = rt.run().unwrap();
+            peer.join().unwrap();
+            let stop = report.instances[0].stopped.as_ref().unwrap();
+            assert_eq!(
+                stop,
+                &json!({"ok": true, "cut_off": true, "calls": 0, "ran": 0}),
+                "{kind}"
+            );
+            let recs = observed.lock().unwrap();
+            assert!(!recs.iter().any(|r| r["t"] == "model_error"), "{kind}");
+            let generated = recs.iter().find(|r| r["t"] == "generate").unwrap();
+            assert_eq!(generated["tag"], format!("turn-{kind}-cut"));
+            assert_eq!(generated["request_id"], format!("{kind}_cutoff_gen"));
+            assert_eq!(generated["model_meta"]["usage"]["completion_tokens"], 45);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 3. Unbilled HTTP 400 -> request_rejected, phase response_head, status 400, no usage/gen id.
+        {
+            let dir = f.key.with_extension(format!("ev_{kind}_400"));
+            let app = write_app(&dir);
+            let (url, peer) = server(vec![(400, "", json!({"error": {"message": "bad request"}}))]);
+            let observed: Arc<std::sync::Mutex<Vec<J>>> = Default::default();
+            let obs_c = observed.clone();
+            let mut cfg = RuntimeConfig::new(&app);
+            cfg.library = Some(env!("CARGO_MANIFEST_DIR").into());
+            cfg.workers = 1;
+            cfg.model_threads = 1;
+            cfg.exec_threads = 1;
+            cfg.max_wall = Some(Duration::from_secs(10));
+            cfg.observe_deltas = false;
+            cfg.observer = Some(Observer(Arc::new(move |_, _, seen| {
+                if let Observed::Trace(rec) = seen {
+                    obs_c.lock().unwrap().push(rec.clone());
+                }
+            })));
+            let mut rt = Runtime::new(cfg, f.enc.clone(), Arc::new(make_client(kind, &url)));
+            rt.add_instance(InstanceSpec::new(
+                "a",
+                json!({"tag": format!("turn-{kind}-400"), "retry": false}),
+            ))
+            .unwrap();
+            let report = rt.run().unwrap();
+            peer.join().unwrap();
+            let stop = report.instances[0].stopped.as_ref().unwrap();
+            assert_eq!(stop["ok"], false, "{kind}: {stop}");
+            assert_eq!(stop["name"], "ModelError", "{kind}: {stop}");
+            assert_eq!(stop["code"], "request_rejected", "{kind}: {stop}");
+            let recs = observed.lock().unwrap();
+            let ev = recs.iter().find(|r| r["t"] == "model_error").unwrap();
+            assert_eq!(ev["code"], "request_rejected", "{kind}: {ev}");
+            assert_eq!(ev["phase"], "response_head", "{kind}: {ev}");
+            assert_eq!(ev["status"], 400, "{kind}: {ev}");
+            assert_eq!(ev["tag"], format!("turn-{kind}-400"), "{kind}: {ev}");
+            assert!(ev.get("generation_id").is_none(), "{kind}: {ev}");
+            assert!(ev.get("usage").is_none(), "{kind}: {ev}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // 4. Broken stream after provisional usage -> interrupted, phase streaming, generation_id
+        // present, and NO terminal usage (uncertain charge stays distinct from final ones).
+        {
+            let dir = f.key.with_extension(format!("ev_{kind}_broken"));
+            let app = write_app(&dir);
+            let (url, peer) = sse_server(stream_events(kind, "broken"), Duration::ZERO);
+            let observed: Arc<std::sync::Mutex<Vec<J>>> = Default::default();
+            let obs_c = observed.clone();
+            let mut cfg = RuntimeConfig::new(&app);
+            cfg.library = Some(env!("CARGO_MANIFEST_DIR").into());
+            cfg.workers = 1;
+            cfg.model_threads = 1;
+            cfg.exec_threads = 1;
+            cfg.max_wall = Some(Duration::from_secs(10));
+            cfg.observe_deltas = false;
+            cfg.observer = Some(Observer(Arc::new(move |_, _, seen| {
+                if let Observed::Trace(rec) = seen {
+                    obs_c.lock().unwrap().push(rec.clone());
+                }
+            })));
+            let mut rt = Runtime::new(cfg, f.enc.clone(), Arc::new(make_client(kind, &url)));
+            rt.add_instance(InstanceSpec::new(
+                "a",
+                json!({"tag": format!("turn-{kind}-broken"), "retry": false}),
+            ))
+            .unwrap();
+            let report = rt.run().unwrap();
+            peer.join().unwrap();
+            let stop = report.instances[0].stopped.as_ref().unwrap();
+            assert_eq!(stop["ok"], false, "{kind}: {stop}");
+            assert_eq!(stop["name"], "ModelError", "{kind}: {stop}");
+            assert_eq!(stop["code"], "interrupted", "{kind}: {stop}");
+            let recs = observed.lock().unwrap();
+            let ev = recs.iter().find(|r| r["t"] == "model_error").unwrap();
+            assert_eq!(ev["code"], "interrupted", "{kind}: {ev}");
+            assert_eq!(ev["phase"], "streaming", "{kind}: {ev}");
+            assert_eq!(ev["status"], 200, "{kind}: {ev}");
+            assert_eq!(ev["tag"], format!("turn-{kind}-broken"), "{kind}: {ev}");
+            assert_eq!(ev["generation_id"], format!("{kind}_broken_gen"), "{kind}: {ev}");
+            assert!(
+                ev.get("usage").is_none(),
+                "{kind}: provisional usage on broken stream must never be emitted as terminal usage: {ev}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    // 5. Non-streaming malformed reply and late_reply evidence both carry full structured evidence.
+    {
+        let dir = f.key.with_extension("ev_nonstream_mal");
+        let app = write_app(&dir);
+        let body = json!({
+            "id": "chat_nonstream_gen",
+            "model": "chat-test",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "submit", "arguments": "{\"moves\":["}}]
+                }
+            }],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 19}
+        });
+        let (url, peer) = server(vec![(200, "X-Request-Id: req-nonstream\r\n", body)]);
+        let observed: Arc<std::sync::Mutex<Vec<J>>> = Default::default();
+        let obs_c = observed.clone();
+        let mut cfg = RuntimeConfig::new(&app);
+        cfg.library = Some(env!("CARGO_MANIFEST_DIR").into());
+        cfg.workers = 1;
+        cfg.model_threads = 1;
+        cfg.exec_threads = 1;
+        cfg.max_wall = Some(Duration::from_secs(10));
+        cfg.observe_deltas = false;
+        cfg.observer = Some(Observer(Arc::new(move |_, _, seen| {
+            if let Observed::Trace(rec) = seen {
+                obs_c.lock().unwrap().push(rec.clone());
+            }
+        })));
+        let mut client = make_client("chat", &url);
+        client.stream = false;
+        let mut rt = Runtime::new(cfg, f.enc.clone(), Arc::new(client));
+        rt.add_instance(InstanceSpec::new(
+            "a",
+            json!({"tag": "nonstream-mal", "retry": {"refused": 1}}),
+        ))
+        .unwrap();
+        let report = rt.run().unwrap();
+        peer.join().unwrap();
+        let stop = report.instances[0].stopped.as_ref().unwrap();
+        assert_eq!(stop["code"], "malformed_reply");
+        let recs = observed.lock().unwrap();
+        let ev = recs.iter().find(|r| r["t"] == "model_error").unwrap();
+        assert_eq!(ev["phase"], "complete");
+        assert_eq!(ev["code"], "malformed_reply");
+        assert_eq!(ev["generation_id"], "chat_nonstream_gen");
+        assert_eq!(ev["usage"]["completion_tokens"], 19);
+
+        // Late ModelError preserves evidence on `late_reply`.
+        let mut icfg: affordance::runtime::InstanceConfig = serde_json::from_value(json!({
+            "id": "a", "props": {"tag": "late", "retry": false}, "max_new": 64, "start_ms": 0, "model": "default"
+        }))
+        .unwrap();
+        icfg.template = make_client("chat", &url).template();
+        let view = affordance::View::load(&app, "Main", &f.enc).unwrap();
+        let mut inst = Instance::new(icfg).unwrap();
+        inst.start(&view, &f.enc).unwrap();
+        inst.take_trace();
+        inst.handle(
+            &view,
+            &f.enc,
+            affordance::runtime::Input::ModelError {
+                task: 999,
+                error: "late".into(),
+                kind: FailureKind::Refused,
+                retry_after_ms: None,
+                evidence: Some(affordance::runtime::ModelErrorEvidence {
+                    code: affordance::runtime::FailureCode::MalformedReply,
+                    phase: Some(affordance::runtime::AttemptPhase::Complete),
+                    tag: Some("late".into()),
+                    status: Some(200),
+                    request_id: None,
+                    generation_id: Some("gen_late".into()),
+                    rate_limited: false,
+                    usage: Some(json!({"prompt_tokens": 10, "completion_tokens": 5})),
+                    model: Some("chat-test".into()),
+                }),
+                clock_ms: 1,
+            },
+        )
+        .unwrap();
+        let late = inst.take_trace().into_iter().find(|r| r["t"] == "late_reply").unwrap();
+        assert_eq!(late["code"], "malformed_reply");
+        assert_eq!(late["generation_id"], "gen_late");
+        assert_eq!(late["usage"]["completion_tokens"], 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

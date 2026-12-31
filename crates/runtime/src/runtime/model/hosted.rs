@@ -252,6 +252,53 @@ pub(super) fn images(doc: &mut J) -> Result<(), String> {
     Ok(())
 }
 
+/// Add common token-count aliases (`prompt_tokens`, `completion_tokens`, and details) onto a
+/// raw Anthropic usage object without removing or altering any provider field.
+pub(super) fn anthropic_usage(raw: &J) -> J {
+    let mut usage = raw.clone();
+    if let Some(u) = usage.as_object_mut() {
+        let n = |k: &str| u.get(k).and_then(J::as_u64).unwrap_or(0);
+        let read = n("cache_read_input_tokens");
+        let input = n("input_tokens") + n("cache_creation_input_tokens") + read;
+        let output = n("output_tokens");
+        let write = n("cache_creation_input_tokens");
+        u.insert("prompt_tokens".into(), json!(input));
+        u.insert("completion_tokens".into(), json!(output));
+        u.insert(
+            "prompt_tokens_details".into(),
+            json!({"cached_tokens": read, "cache_write_tokens": write}),
+        );
+        if let Some(mut details) = u.get("output_tokens_details").and_then(J::as_object).cloned() {
+            if let Some(thinking) = details.get("thinking_tokens").cloned() {
+                details.entry("reasoning_tokens").or_insert(thinking);
+            }
+            u.insert("completion_tokens_details".into(), J::Object(details));
+        }
+    }
+    usage
+}
+
+/// Add common token-count aliases onto a raw Responses usage object without removing provider fields.
+pub(super) fn responses_usage(raw: &J) -> J {
+    let mut usage = raw.clone();
+    if let Some(u) = usage.as_object_mut() {
+        u.insert("prompt_tokens".into(), raw["input_tokens"].clone());
+        u.insert("completion_tokens".into(), raw["output_tokens"].clone());
+        u.insert("prompt_tokens_details".into(), raw["input_tokens_details"].clone());
+        u.insert("completion_tokens_details".into(), raw["output_tokens_details"].clone());
+    }
+    usage
+}
+
+/// Normalize a raw hosted usage object using the binding's additive aliases.
+pub(super) fn normalize_usage(api: &super::Api, raw: &J) -> J {
+    match api {
+        super::Api::Chat => raw.clone(),
+        super::Api::Anthropic { .. } => anthropic_usage(raw),
+        super::Api::Responses { .. } => responses_usage(raw),
+    }
+}
+
 /// An Anthropic Messages response as the chat reply JSON, whether it was cut off, and its usage
 /// with the chat client's fields added: `prompt_tokens` (all input, cached or not),
 /// `prompt_tokens_details.cached_tokens` (cache reads) and `completion_tokens`.
@@ -285,26 +332,7 @@ pub(super) fn anthropic_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
             _ => {}
         }
     }
-    let mut usage = resp["usage"].clone();
-    if let Some(u) = usage.as_object_mut() {
-        let n = |k: &str| u.get(k).and_then(J::as_u64).unwrap_or(0);
-        let read = n("cache_read_input_tokens");
-        let input = n("input_tokens") + n("cache_creation_input_tokens") + read;
-        let output = n("output_tokens");
-        let write = n("cache_creation_input_tokens");
-        u.insert("prompt_tokens".into(), json!(input));
-        u.insert("completion_tokens".into(), json!(output));
-        u.insert(
-            "prompt_tokens_details".into(),
-            json!({"cached_tokens": read, "cache_write_tokens": write}),
-        );
-        if let Some(mut details) = u.get("output_tokens_details").and_then(J::as_object).cloned() {
-            if let Some(thinking) = details.get("thinking_tokens").cloned() {
-                details.entry("reasoning_tokens").or_insert(thinking);
-            }
-            u.insert("completion_tokens_details".into(), J::Object(details));
-        }
-    }
+    let usage = anthropic_usage(&resp["usage"]);
     let reasoning: Vec<_> = reasoning.into_iter().filter(|r| !r.is_empty()).collect();
     // Aborted calls are never dispatched: do not replay native tool blocks lacking results.
     let saved: Vec<_> = content
@@ -585,19 +613,7 @@ pub(super) fn responses_reply(resp: &J, model: &str) -> Result<(J, bool, J), Str
             _ => {}
         }
     }
-    let mut usage = resp["usage"].clone();
-    if let Some(u) = usage.as_object_mut() {
-        u.insert("prompt_tokens".into(), resp["usage"]["input_tokens"].clone());
-        u.insert("completion_tokens".into(), resp["usage"]["output_tokens"].clone());
-        u.insert(
-            "prompt_tokens_details".into(),
-            resp["usage"]["input_tokens_details"].clone(),
-        );
-        u.insert(
-            "completion_tokens_details".into(),
-            resp["usage"]["output_tokens_details"].clone(),
-        );
-    }
+    let usage = responses_usage(&resp["usage"]);
     let saved: Vec<_> = output
         .iter()
         .filter(|item| !cut_off || item["type"] != "function_call")

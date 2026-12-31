@@ -29,8 +29,8 @@ pub use host::{
     RuntimeConfig,
 };
 pub use model::{
-    Api, AttemptHook, AttemptMeta, AttemptPhase, CallId, Chat, Completions, Credentials, Delta, FnModel, GenReply,
-    GenRequest, LimitField, Model, Sessions, Sglang, Window,
+    Api, AttemptHook, AttemptMeta, AttemptPhase, CallId, Chat, Completions, Credentials, Delta, FailureCode, FnModel,
+    GenReply, GenRequest, LimitField, Model, ModelErrorEvidence, Sessions, Sglang, Window,
 };
 
 mod checkpoint;
